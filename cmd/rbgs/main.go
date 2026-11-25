@@ -61,7 +61,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadscontroller "sigs.k8s.io/rbgs/internal/controller/workloads"
-	"sigs.k8s.io/rbgs/pkg/features"
 	instancesync "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	"sigs.k8s.io/rbgs/pkg/scheduler"
 	utilclient "sigs.k8s.io/rbgs/pkg/utils/client"
@@ -154,8 +153,6 @@ func main() {
 		// Pprof profiling
 		enablePprof bool
 		pprofAddr   string
-		// KEP-527 RoleInstance lifecycle hooks
-		enableRoleInstanceLifecycleHooks bool
 	)
 	flag.StringVar(
 		&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -224,10 +221,6 @@ func main() {
 	)
 	flag.BoolVar(&enablePprof, "enable-pprof", false, "Enable pprof profiling server for performance debugging.")
 	flag.StringVar(&pprofAddr, "pprof-bind-address", ":6060", "The address the pprof endpoint binds to.")
-	flag.BoolVar(
-		&enableRoleInstanceLifecycleHooks, "feature-role-instance-lifecycle-hooks", false,
-		"Enable the KEP-527 RoleInstance lifecycle-hook protocol (preUpdate, preRecover, postReady, and preDelete).",
-	)
 
 	// Register logger flags before Parse so that zap flags (--zap-log-level etc.) are recognized.
 	opts := zap.Options{
@@ -250,7 +243,6 @@ func main() {
 	opts.BindFlags(flag.CommandLine)
 
 	flag.Parse()
-	features.SetRoleInstanceLifecycleHooks(enableRoleInstanceLifecycleHooks)
 
 	// Validate webhook mode to prevent typos silently disabling webhooks.
 	if err := validateWebhookMode(webhookMode); err != nil {
