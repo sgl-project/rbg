@@ -1530,6 +1530,11 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	require.Contains(t, live.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{
 		Type: workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, Status: v1.ConditionFalse,
 	})
+	require.False(t, slices.ContainsFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return cond.Type == workloadsv1alpha2.RoleInstanceProgressing &&
+			cond.Status == v1.ConditionTrue &&
+			cond.Reason == synccontrol.GroupRestartBudgetExceeded
+	}), "a live reset must clear the budget-owned Progressing blocker")
 	for _, cond := range live.Status.Conditions {
 		require.NotEqual(t, workloadsv1alpha2.RoleInstanceDegraded, cond.Type)
 		require.NotEqual(t, synccontrol.GroupRestartBudgetExceeded, cond.Reason)
