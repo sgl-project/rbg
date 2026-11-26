@@ -197,6 +197,7 @@ Parent controllers must aggregate through the documented reason-family mapping a
 
 ```text
 Configuration
+RestartBudget
 Permission
 Admission
 Quota
@@ -233,7 +234,7 @@ Automation should use a small, stable decision table:
 | --- | --- |
 | Is it serving? | RBG and RIS define no `Ready` condition. Evaluate serving readiness from the facts required by consumer policy: per-role `roleStatuses`, RIS `readyReplicas` / `availableReplicas` versus targets, and RI `RoleInstanceReady` plus configured gates |
 | Is the change done? | `Progressing=False`, `reason=Converged`, `status.observedGeneration == metadata.generation`, and the `Progressing` condition's own `observedGeneration == metadata.generation` |
-| Does it need attention? | `Degraded=True`, or `Progressing=True` with a reason in the configuration-compatibility, permission, admission, quota, resources, gang, dependencies, or unclassified families |
+| Does it need attention? | `Degraded=True`, or `Progressing=True` with a reason in the configuration-compatibility, restart-budget, permission, admission, quota, resources, gang, dependencies, or unclassified families |
 | Unknown / unrecognized reason | Treat as still progressing, not as failure |
 
 The condition-level `observedGeneration` check is required for completion: a legacy or rolled-back controller can advance `status.observedGeneration` while leaving a `Converged` condition written for an older generation. A missing or stale condition `observedGeneration` must be treated as incomplete, not done.
@@ -309,7 +310,7 @@ Each condition has one reason. Overall RBG progress in established children uses
 | Condition / Status | Reasons |
 | --- | --- |
 | Progressing=True | `Creating`, `RoleInstanceSetUpdated`, `Recovering` |
-| Progressing=True, blocked or waiting | `InvalidSpec`, `IncompatibleGangConfig`, `SchedulerUnsupported`, `PermissionDenied`, `AdmissionDenied`, `WaitingForQuota`, `WaitingForResources`, `WaitingForGang`, `WaitingForDependencies`, `UnclassifiedBlocker`, `RolesNotReady` |
+| Progressing=True, blocked or waiting | `InvalidSpec`, `IncompatibleGangConfig`, `SchedulerUnsupported`, `RestartBudgetExceeded`, `PermissionDenied`, `AdmissionDenied`, `WaitingForQuota`, `WaitingForResources`, `WaitingForGang`, `WaitingForDependencies`, `UnclassifiedBlocker`, `RolesNotReady` |
 | Progressing=False | `Converged`, `Paused` |
 | Unknown | `ObservationIncomplete` |
 
