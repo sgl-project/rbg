@@ -73,22 +73,34 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 			return readRIS(g).Spec.RoleInstanceTemplate.Components[0].Template.Spec.Affinity
 		}
 		Eventually(affinity, timeout, interval).Should(BeNil())
-		// Wait for the child's status workflow to converge. Reading a fixed
-		// resourceVersion is flaky under load: unrelated status writes can still
-		// be in flight after observedGeneration has caught up.
-		Eventually(func(g Gomega) {
-			ris := readRIS(g)
-			var progressing *workloadsv1alpha2.RoleInstanceSetCondition
+		findSetCondition := func(ris *workloadsv1alpha2.RoleInstanceSet, typ workloadsv1alpha2.RoleInstanceSetConditionType) *workloadsv1alpha2.RoleInstanceSetCondition {
 			for i := range ris.Status.Conditions {
-				if ris.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
-					progressing = &ris.Status.Conditions[i]
-					break
+				if ris.Status.Conditions[i].Type == typ {
+					return &ris.Status.Conditions[i]
 				}
 			}
-			g.Expect(progressing).NotTo(BeNil())
-			g.Expect(progressing.Status).To(Equal(corev1.ConditionFalse))
-			g.Expect(progressing.Reason).To(Equal(constants.ProgressingReasonConverged))
+			return nil
+		}
+		Eventually(func() error {
+			ris := readRIS(Default)
+			progressing := findSetCondition(ris, workloadsv1alpha2.RoleInstanceSetProgressing)
+			established := findSetCondition(ris, workloadsv1alpha2.RoleInstanceSetEstablished)
+			if progressing == nil || progressing.Status != corev1.ConditionFalse ||
+				progressing.Reason != constants.ProgressingReasonConverged ||
+				progressing.ObservedGeneration != ris.Generation {
+				return fmt.Errorf("RoleInstanceSet %s has not converged: %+v", ris.Name, progressing)
+			}
+			if established == nil || established.Status != corev1.ConditionTrue ||
+				established.ObservedGeneration != ris.Generation {
+				return fmt.Errorf("RoleInstanceSet %s is not established: %+v", ris.Name, established)
+			}
+			return nil
 		}, timeout, interval).Should(Succeed())
+		// Drain the initial child events before testing the annotation-only watch.
+		initialVersion := readRIS(Default).ResourceVersion
+		Consistently(func(g Gomega) string {
+			return readRIS(g).ResourceVersion
+		}, 2*time.Second, interval).Should(Equal(initialVersion))
 		setTopology := func(topologyKey string) {
 			latest := &workloadsv1alpha2.RoleBasedGroup{}
 			Expect(testutil.K8sClient.Get(testutil.Ctx, rbgKey, latest)).To(Succeed())
