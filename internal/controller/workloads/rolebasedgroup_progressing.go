@@ -301,8 +301,10 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	observations, readErr := r.collectRISObservations(ctx, rbg)
 	facts := r.observeRuntimeFacts(ctx, rbg)
-	observationErr := stderrors.Join(readErr, facts.observationError())
-	childBlocker := childDerivedBlockerForObservationFailure(rbg, observationErr)
+	// Restart-budget facts are observed from RoleInstanceSets. A gang or
+	// dependency read failure must not preserve a child blocker that the
+	// successful RoleInstanceSet reads already show as cleared.
+	childBlocker := childDerivedBlockerForObservationFailure(rbg, readErr)
 	r.updateRBGDegradedCondition(rbg, observations, facts)
 	if childBlocker != nil && rbgBlockerFamilyRank(childBlocker.Reason) < rbgBlockerFamilyRank(reason) {
 		condition = *childBlocker
