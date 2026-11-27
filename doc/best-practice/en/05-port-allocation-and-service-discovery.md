@@ -493,6 +493,14 @@ The first Pod name depends on the role pattern:
 A `standalonePattern` role has a single component named after the role, so the `{componentName}` segment of `from` (and the RoleScoped fallback key `<componentName>.<portName>`) must be the role name.
 
 
+### RoleScoped Allocations on Update
+
+Existing RoleScoped assignments are preserved: the controller copies the
+already-allocated values instead of reallocating them. When an update requests
+a new RoleScoped allocation, the controller allocates the missing key on the
+RoleInstanceSet and it propagates to existing RoleInstances on the next
+same-shape spec move.
+
 ### Port Allocation Storage and Propagation
 
 Port values propagate through annotations across resource levels, without relying on ConfigMaps or additional CRDs:
