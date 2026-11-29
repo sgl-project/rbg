@@ -38,22 +38,60 @@ func roleWithPattern(name, pattern string) RoleSpec {
 	return role
 }
 
+// roleWithMalformedSelector returns a role whose workload type annotation is the
+// bare "RoleInstanceSet". Admission rejects that value on new roles but keeps it
+// on stored ones, and the controller runs it as RoleInstanceSet.
+func roleWithMalformedSelector(name, pattern string) RoleSpec {
+	role := roleWithPattern(name, pattern)
+	if role.Annotations == nil {
+		role.Annotations = map[string]string{}
+	}
+	role.Annotations[constants.RoleWorkloadTypeAnnotationKey] = "RoleInstanceSet"
+	return role
+}
+
 const (
 	stateful  = string(constants.StatefulPattern)
 	stateless = string(constants.StatelessPattern)
 )
 
-// patternChangeCases are the role updates both validators see. warnFrom and warnTo
-// are empty when the update must not warn.
+// switchEffect is the part of the warning that names a switch between the two patterns.
+func switchEffect(from, to string) string {
+	return "changing rbg.workloads.x-k8s.io/role-instance-pattern from " + from + " to " + to +
+		" deletes all RoleInstances of this role at once"
+}
+
+// repairEffect is the part of the warning that names a change from an unknown value.
+func repairEffect(from, to string) string {
+	return `changing rbg.workloads.x-k8s.io/role-instance-pattern from the unknown value "` + from + `" to ` + to +
+		" deletes at once all RoleInstances of this role that the " + to + " pattern did not create"
+}
+
+// patternChangeCases are the role updates both validators see. effect is empty
+// when the update must not warn.
 var patternChangeCases = []struct {
 	name             string
 	oldRole, newRole RoleSpec
-	warnFrom, warnTo string
+	effect           string
 }{
-	{name: "unset to Stateless", oldRole: roleWithPattern("worker", ""), newRole: roleWithPattern("worker", stateless), warnFrom: stateful, warnTo: stateless},
-	{name: "Stateful to Stateless", oldRole: roleWithPattern("worker", stateful), newRole: roleWithPattern("worker", stateless), warnFrom: stateful, warnTo: stateless},
-	{name: "Stateless to Stateful", oldRole: roleWithPattern("worker", stateless), newRole: roleWithPattern("worker", stateful), warnFrom: stateless, warnTo: stateful},
-	{name: "Stateless to unset", oldRole: roleWithPattern("worker", stateless), newRole: roleWithPattern("worker", ""), warnFrom: stateless, warnTo: stateful},
+	{name: "unset to Stateless", oldRole: roleWithPattern("worker", ""), newRole: roleWithPattern("worker", stateless), effect: switchEffect(stateful, stateless)},
+	{name: "Stateful to Stateless", oldRole: roleWithPattern("worker", stateful), newRole: roleWithPattern("worker", stateless), effect: switchEffect(stateful, stateless)},
+	{name: "Stateless to Stateful", oldRole: roleWithPattern("worker", stateless), newRole: roleWithPattern("worker", stateful), effect: switchEffect(stateless, stateful)},
+	{name: "Stateless to unset", oldRole: roleWithPattern("worker", stateless), newRole: roleWithPattern("worker", ""), effect: switchEffect(stateless, stateful)},
+	{
+		name:    "a stored malformed RoleInstanceSet selector on both sides",
+		oldRole: roleWithMalformedSelector("worker", ""),
+		newRole: roleWithMalformedSelector("worker", stateless),
+		effect:  switchEffect(stateful, stateless),
+	},
+	{
+		name:    "a malformed selector fixed in the same update",
+		oldRole: roleWithMalformedSelector("worker", stateless),
+		newRole: roleWithPattern("worker", ""),
+		effect:  switchEffect(stateless, stateful),
+	},
+	{name: "unknown to Stateless", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", stateless), effect: repairEffect("stateless", stateless)},
+	{name: "unknown to unset", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", ""), effect: repairEffect("stateless", stateful)},
 	{name: "unset to Stateful keeps the pattern", oldRole: roleWithPattern("worker", ""), newRole: roleWithPattern("worker", stateful)},
 	{name: "Stateful to unset keeps the pattern", oldRole: roleWithPattern("worker", stateful), newRole: roleWithPattern("worker", "")},
 	{
@@ -66,7 +104,8 @@ var patternChangeCases = []struct {
 		oldRole: roleWithWorkloadType("worker", constants.DeploymentWorkloadType),
 		newRole: roleWithPattern("worker", stateless),
 	},
-	{name: "an unknown pattern", oldRole: roleWithPattern("worker", ""), newRole: roleWithPattern("worker", "stateless")},
+	{name: "unset to an unknown pattern", oldRole: roleWithPattern("worker", ""), newRole: roleWithPattern("worker", "stateless")},
+	{name: "one unknown pattern to another", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", "STATELESS")},
 }
 
 func TestRoleBasedGroupValidator_WarnsOnRoleInstancePatternChange(t *testing.T) {
@@ -76,15 +115,14 @@ func TestRoleBasedGroupValidator_WarnsOnRoleInstancePatternChange(t *testing.T) 
 			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
 			warnings, err := v.ValidateUpdate(ctx, rbgWithRoles(tc.oldRole), rbgWithRoles(tc.newRole))
 			require.NoError(t, err, "the switch is still accepted")
-			if tc.warnFrom == "" {
+			if tc.effect == "" {
 				assert.Empty(t, warnings)
 				return
 			}
 			require.Len(t, warnings, 1)
 			assert.Equal(t,
-				`spec.roles[0] (role "worker"): changing rbg.workloads.x-k8s.io/role-instance-pattern from `+
-					tc.warnFrom+` to `+tc.warnTo+` deletes all RoleInstances of this role at once and creates new ones; `+
-					`a later release will reject this change, so to switch patterns delete the role and add it again`,
+				`spec.roles[0] (role "worker"): `+tc.effect+`, and creates new ones; a later release will reject this change, `+
+					`so to switch patterns, remove the role, wait until its RoleInstances are deleted, then add it back in a separate update`,
 				warnings[0])
 		})
 	}
@@ -127,15 +165,15 @@ func TestRoleBasedGroupSetValidator_WarnsOnRoleInstancePatternChange(t *testing.
 			v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
 			warnings, err := v.ValidateUpdate(ctx, rbgSetWithRoles(tc.oldRole), rbgSetWithRoles(tc.newRole))
 			require.NoError(t, err, "the switch is still accepted")
-			if tc.warnFrom == "" {
+			if tc.effect == "" {
 				assert.Empty(t, warnings)
 				return
 			}
 			require.Len(t, warnings, 1)
 			assert.Equal(t,
-				`spec.groupTemplate.spec.roles[0] (role "worker"): changing rbg.workloads.x-k8s.io/role-instance-pattern from `+
-					tc.warnFrom+` to `+tc.warnTo+` deletes all RoleInstances of this role at once in each child RoleBasedGroup `+
-					`the set updates in place, and creates new ones; to switch patterns, delete the role and add it again`,
+				`spec.groupTemplate.spec.roles[0] (role "worker"): `+tc.effect+` in each child RoleBasedGroup the set updates in place, `+
+					`and creates new ones; to switch patterns, remove the role, wait until its RoleInstances are deleted, `+
+					`then add it back in a separate update`,
 				warnings[0])
 		})
 	}

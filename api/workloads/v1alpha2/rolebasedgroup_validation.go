@@ -829,9 +829,8 @@ func roleInstancePatternChangeWarnings(rbg, oldRBG *RoleBasedGroup) []string {
 	warnings := make([]string, 0, len(changes))
 	for _, change := range changes {
 		warnings = append(warnings, fmt.Sprintf(
-			"spec.roles[%d] (role %q): changing %s from %s to %s deletes all RoleInstances of this role at once "+
-				"and creates new ones; a later release will reject this change, so to switch patterns delete the role and add it again",
-			change.index, change.name, constants.RoleInstancePatternKey, change.from, change.to,
+			"spec.roles[%d] (role %q): %s, and creates new ones; a later release will reject this change, so %s",
+			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
 		))
 	}
 	return warnings
@@ -851,58 +850,84 @@ func groupSetRoleInstancePatternChangeWarnings(rbgs, oldRBGS *RoleBasedGroupSet)
 	warnings := make([]string, 0, len(changes))
 	for _, change := range changes {
 		warnings = append(warnings, fmt.Sprintf(
-			"spec.groupTemplate.spec.roles[%d] (role %q): changing %s from %s to %s deletes all RoleInstances of this role at once "+
-				"in each child RoleBasedGroup the set updates in place, and creates new ones; to switch patterns, delete the role and add it again",
-			change.index, change.name, constants.RoleInstancePatternKey, change.from, change.to,
+			"spec.groupTemplate.spec.roles[%d] (role %q): %s in each child RoleBasedGroup the set updates in place, "+
+				"and creates new ones; %s",
+			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
 		))
 	}
 	return warnings
 }
 
-// roleInstancePatternChange is a role whose effective instance pattern an update switches.
+// roleInstancePatternSwitchSteps is how to switch patterns on purpose. Removing and
+// re-adding the role in one update keeps its name, so it is matched as the same
+// role and is the same switch.
+const roleInstancePatternSwitchSteps = "to switch patterns, remove the role, wait until its RoleInstances are deleted, " +
+	"then add it back in a separate update"
+
+// roleInstancePatternChange is a role whose instance pattern an update switches.
+// from is the stored value when it is not a known pattern.
 type roleInstancePatternChange struct {
 	index    int
 	name     string
 	from, to constants.InstancePatternType
 }
 
+// effect says which RoleInstances the change deletes. The RoleInstanceSet
+// controller does not reconcile a role with an unknown pattern, so the role still
+// has the instances of the pattern it ran before, if any; cleanupStaleInstances
+// deletes those that the new pattern did not create.
+func (c roleInstancePatternChange) effect() string {
+	if isKnownInstancePattern(c.from) {
+		return fmt.Sprintf("changing %s from %s to %s deletes all RoleInstances of this role at once",
+			constants.RoleInstancePatternKey, c.from, c.to)
+	}
+	return fmt.Sprintf("changing %s from the unknown value %q to %s deletes at once all RoleInstances of this role "+
+		"that the %s pattern did not create", constants.RoleInstancePatternKey, c.from, c.to, c.to)
+}
+
 // roleInstancePatternChanges returns the roles in roles that oldRoles already has
-// under the same name, that are RoleInstanceSet roles in both, and whose effective
-// pattern differs. Added roles and roles changing their workload type are left out.
+// under the same name, that run as RoleInstanceSet roles in both, and whose
+// pattern changes to a known one: from the other known pattern, or from a stored
+// unknown value. Added roles, roles changing their workload type and changes to
+// an unknown value are left out.
 func roleInstancePatternChanges(roles, oldRoles []RoleSpec) []roleInstancePatternChange {
 	oldPatterns := make(map[string]constants.InstancePatternType, len(oldRoles))
 	for i := range oldRoles {
-		if pattern, ok := effectiveRoleInstancePattern(&oldRoles[i]); ok {
+		if pattern, ok := roleInstancePattern(&oldRoles[i]); ok {
 			oldPatterns[oldRoles[i].Name] = pattern
 		}
 	}
 	var changes []roleInstancePatternChange
 	for i := range roles {
 		oldPattern, existed := oldPatterns[roles[i].Name]
-		pattern, ok := effectiveRoleInstancePattern(&roles[i])
-		if existed && ok && pattern != oldPattern {
+		pattern, ok := roleInstancePattern(&roles[i])
+		if existed && ok && isKnownInstancePattern(pattern) && pattern != oldPattern {
 			changes = append(changes, roleInstancePatternChange{index: i, name: roles[i].Name, from: oldPattern, to: pattern})
 		}
 	}
 	return changes
 }
 
-// effectiveRoleInstancePattern returns the pattern a RoleInstanceSet role runs with.
-// An unset annotation means Stateful, as the RoleInstanceSet reconciler renders it.
-// It returns false for a role with another workload type and for an unknown
-// pattern, which the RoleInstanceSet controller refuses to reconcile.
-func effectiveRoleInstancePattern(role *RoleSpec) (constants.InstancePatternType, bool) {
-	if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType {
+// roleInstancePattern returns the pattern a RoleInstanceSet role has, with an
+// unset annotation as Stateful, the way the RoleInstanceSet reconciler renders it.
+// An unknown value is returned as is. It returns false for a role the controller
+// does not run as a RoleInstanceSet. The controller picks the reconciler from
+// GetWorkloadSpec, which also runs a stored value that is not in apiVersion/kind
+// form as RoleInstanceSet, so the check uses it rather than GetWorkloadType.
+func roleInstancePattern(role *RoleSpec) (constants.InstancePatternType, bool) {
+	if workload := role.GetWorkloadSpec(); workload.String() != constants.RoleInstanceSetWorkloadType {
 		return "", false
 	}
-	switch pattern := constants.InstancePatternType(role.Annotations[constants.RoleInstancePatternKey]); pattern {
-	case "", constants.StatefulPattern:
-		return constants.StatefulPattern, true
-	case constants.StatelessPattern:
-		return constants.StatelessPattern, true
-	default:
-		return "", false
+	if pattern := constants.InstancePatternType(role.Annotations[constants.RoleInstancePatternKey]); pattern != "" {
+		return pattern, true
 	}
+	return constants.StatefulPattern, true
+}
+
+// isKnownInstancePattern reports whether the RoleInstanceSet controller reconciles
+// pattern; it refuses any other value.
+func isKnownInstancePattern(pattern constants.InstancePatternType) bool {
+	return pattern == constants.StatefulPattern || pattern == constants.StatelessPattern
 }
 
 // validateDiscoveryConfigVersion checks the KEP-576 content-version

@@ -79,6 +79,22 @@ var _ = Describe("Role instance pattern change warnings", func() {
 			To(HaveKeyWithValue(constants.RoleInstancePatternKey, string(constants.StatelessPattern)))
 	})
 
+	It("warns when a stored unknown pattern is changed to a known one", func() {
+		role := wrappers.BuildStandaloneRole("worker").WithReplicas(2).Obj()
+		setPattern(&role, "stateless")
+		group := wrappers.BuildBasicRoleBasedGroup("group", namespace).WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
+		Expect(c.Create(testutil.Ctx, group)).To(Succeed())
+		Expect(warnings.All()).To(BeEmpty())
+
+		updated := getRBG(group.Name, namespace)
+		setPattern(&updated.Spec.Roles[0], constants.StatelessPattern)
+		Expect(c.Update(testutil.Ctx, updated)).To(Succeed())
+		Expect(warnings.All()).To(ConsistOf(ContainSubstring(
+			`spec.roles[0] (role "worker"): changing ` + constants.RoleInstancePatternKey +
+				` from the unknown value "stateless" to Stateless deletes at once all RoleInstances of this role` +
+				` that the Stateless pattern did not create`)))
+	})
+
 	It("warns when a RoleBasedGroupSet template switches a role", func() {
 		role := wrappers.BuildStandaloneRole("worker").WithReplicas(2).Obj()
 		setPattern(&role, constants.StatelessPattern)
