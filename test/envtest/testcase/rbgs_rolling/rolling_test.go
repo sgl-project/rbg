@@ -921,6 +921,47 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 		Expect(string(merged.Data.Raw)).To(Equal(stored))
 	})
 
+	// #522: a deleted current ControllerRevision used to fail every reconcile with
+	// NotFound, so a later scale was never applied.
+	It("rebuilds a deleted current revision from the groups that still run it", func() {
+		setName := "rbgs-lost-revision"
+		Expect(testutil.K8sClient.Create(testutil.Ctx, buildRollingSet(setName, testNs, 2, 1, 1, 0, 2))).Should(Succeed())
+		oldRevision := waitRollout(testNs, setName, rolloutComplete).Status.CurrentRevision
+		initialChildren := fetchChildren(testNs, setName)
+		Expect(initialChildren).To(HaveLen(2))
+
+		By("changing the template while partition 2 holds both groups on the current revision")
+		updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+			setTemplateImage(set, "nginx:lost-revision")
+		})
+		newRevision := waitUpdateRevision(testNs, setName, oldRevision)
+
+		By("deleting the current ControllerRevision, then scaling the set from 2 to 3")
+		Expect(testutil.K8sClient.Delete(testutil.Ctx, &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Namespace: testNs, Name: oldRevision},
+		})).To(Succeed())
+		updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+			set.Spec.Replicas = ptr.To(int32(3))
+		})
+		Eventually(func(g Gomega) {
+			set := mustFetchSet(testNs, setName)
+			g.Expect(set.Status.ObservedGeneration).To(Equal(set.Generation))
+			g.Expect(fetchChildren(testNs, setName)).To(HaveLen(3))
+		}, timeout, interval).Should(Succeed())
+		waitChildRevision(testNs, setName, 2, newRevision)
+
+		rebuilt := &appsv1.ControllerRevision{}
+		Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKey{Namespace: testNs, Name: oldRevision}, rebuilt)).
+			To(Succeed(), "the groups' template hashes to the deleted revision's name")
+		children := fetchChildren(testNs, setName)
+		for ordinal, initial := range initialChildren {
+			Expect(children[ordinal].UID).To(Equal(initial.UID))
+			Expect(children[ordinal].Labels[constants.GroupSetRevisionLabelKey]).To(Equal(oldRevision))
+			Expect(childImage(children[ordinal])).To(Equal(childImage(initial)))
+		}
+		Expect(mustFetchSet(testNs, setName).Status.CurrentRevision).To(Equal(oldRevision))
+	})
+
 	DescribeTable("refills an ordinal when a terminating orphan disappears without unrelated writes",
 		func(strategy workloadsv1alpha2.GroupUpdateStrategyType) {
 			setName := "rbgs-terminating-orphan"

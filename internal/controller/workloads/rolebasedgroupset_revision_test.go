@@ -2786,3 +2786,69 @@ func TestEnsureGroupSetRevision_DataSurvivesStrategicMergePatch(t *testing.T) {
 	assert.Equal(t, string(stored.Data.Raw), string(merged.Data.Raw), "merging must not rewrite the immutable payload")
 	assert.Equal(t, []string{"rbg.io/probe"}, merged.Finalizers)
 }
+
+// A deleted current ControllerRevision used to fail every reconcile with NotFound
+// (#522). The children still carry the current template, so the revision is
+// bootstrapped from them again, as on the set's first rolling entry.
+func TestGroupSetRevisions_RebuildsDeletedCurrentRevision(t *testing.T) {
+	for name, template := range map[string]*workloadsv1alpha2.RoleBasedGroupTemplateSpec{
+		"plain template":          revisionTestTemplate(nil),
+		"v1alpha1 PodGroupPolicy": revisionTestPodGroupPolicyTemplate(120),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			r, set, current := revisionTestPolicyFixture(t, 2, template)
+			set.Spec.RolloutStrategy.Partition = ptr.To(intstr.FromInt(2))
+			set.Spec.GroupTemplate.Spec.Roles[0].Replicas = ptr.To(int32(3))
+			require.NoError(t, r.client.Update(ctx, set))
+			require.NoError(t, r.client.Delete(ctx, revisionTestPolicySnapshot(t, r, set, current)))
+			initial := []*workloadsv1alpha2.RoleBasedGroup{revisionTestGetChild(t, r, set, 0), revisionTestGetChild(t, r, set, 1)}
+
+			children, err := r.listRollingGroupSetChildren(ctx, set)
+			require.NoError(t, err)
+			loaded, update, err := r.groupSetRevisions(ctx, set, children)
+			require.NoError(t, err)
+			assert.Equal(t, current.name, loaded.name, "the children's template hashes to the deleted revision")
+			assert.True(t, groupSetTemplatesEqual(current.template, loaded.template))
+			key := constants.ConversionV1alpha1PodGroupPolicyAnnotationKey
+			wantPolicy, wantPresent := current.template.Annotations[key]
+			gotPolicy, gotPresent := loaded.template.Annotations[key]
+			assert.Equal(t, wantPresent, gotPresent)
+			assert.Equal(t, wantPolicy, gotPolicy)
+			assert.NotEqual(t, current.name, update.name)
+			revisionTestPolicySnapshot(t, r, set, loaded)
+
+			changed, _ := revisionTestSync(t, r, set, loaded, update)
+			assert.False(t, changed, "partition 2 still holds both children")
+			for index, child := range initial {
+				assert.Equal(t, child, revisionTestGetChild(t, r, set, index))
+			}
+		})
+	}
+}
+
+// An unready child is updated whatever its ordinal, so the lowest-ordinal child
+// can already run the update revision while a higher one still runs the deleted
+// current revision. The revision is rebuilt from the child that carries its name.
+func TestGroupSetRevisions_RebuildsDeletedCurrentRevisionFromItsChildren(t *testing.T) {
+	ctx := context.Background()
+	r, set, current := revisionTestPolicyFixture(t, 2, revisionTestTemplate(nil))
+	set.Spec.GroupTemplate.Spec.Roles[0].Replicas = ptr.To(int32(3))
+	require.NoError(t, r.client.Update(ctx, set))
+	children, err := r.listRollingGroupSetChildren(ctx, set)
+	require.NoError(t, err)
+	_, update, err := r.groupSetRevisions(ctx, set, children)
+	require.NoError(t, err)
+	set.Status.UpdateRevision = update.name
+	require.NoError(t, r.client.Status().Update(ctx, set))
+	require.NoError(t, r.updateRollingGroupSetChild(ctx, set, revisionTestGetChild(t, r, set, 0), update))
+	require.Equal(t, update.name, revisionTestGetChild(t, r, set, 0).Labels[constants.GroupSetRevisionLabelKey])
+	require.NoError(t, r.client.Delete(ctx, revisionTestPolicySnapshot(t, r, set, current)))
+
+	children, err = r.listRollingGroupSetChildren(ctx, set)
+	require.NoError(t, err)
+	loaded, _, err := r.groupSetRevisions(ctx, set, children)
+	require.NoError(t, err)
+	assert.Equal(t, current.name, loaded.name, "rebuilt from group 1, which still runs it")
+	assert.True(t, groupSetTemplatesEqual(current.template, loaded.template))
+}

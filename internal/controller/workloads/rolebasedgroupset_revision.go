@@ -31,6 +31,7 @@ import (
 	utiljson "k8s.io/apimachinery/pkg/util/json"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/utils"
@@ -228,7 +229,18 @@ func (r *RoleBasedGroupSetReconciler) groupSetRevisions(
 	}
 	if set.Status.CurrentRevision != "" {
 		revision := &appsv1.ControllerRevision{}
-		if err := r.apiReader.Get(ctx, client.ObjectKey{Namespace: set.Namespace, Name: set.Status.CurrentRevision}, revision); err != nil {
+		err := r.apiReader.Get(ctx, client.ObjectKey{Namespace: set.Namespace, Name: set.Status.CurrentRevision}, revision)
+		if apierrors.IsNotFound(err) {
+			// The current revision was deleted. Returning the error would fail every
+			// later reconcile, and the set does not watch ControllerRevisions (#522).
+			// Rebuild it from the children that still run it, as on the set's first
+			// rolling entry.
+			log.FromContext(ctx).Info("Current ControllerRevision not found, rebuilding it from the children",
+				"revision", set.Status.CurrentRevision)
+			return r.bootstrapGroupSetCurrentRevision(ctx, set,
+				groupSetChildrenAtRevision(children, set.Status.CurrentRevision), update)
+		}
+		if err != nil {
 			return nil, nil, err
 		}
 		if !metav1.IsControlledBy(revision, set) {
@@ -246,7 +258,34 @@ func (r *RoleBasedGroupSetReconciler) groupSetRevisions(
 		}
 		return &groupSetRevision{name: revision.Name, template: template}, update, nil
 	}
+	return r.bootstrapGroupSetCurrentRevision(ctx, set, children, update)
+}
 
+// groupSetChildrenAtRevision returns the children labeled with revision. The
+// lowest-ordinal child is not always one of them: an unready child is updated
+// whatever its ordinal. When no child carries the label, it returns all of
+// children.
+func groupSetChildrenAtRevision(
+	children *workloadsv1alpha2.RoleBasedGroupList, revision string,
+) *workloadsv1alpha2.RoleBasedGroupList {
+	atRevision := &workloadsv1alpha2.RoleBasedGroupList{}
+	for i := range children.Items {
+		if children.Items[i].Labels[constants.GroupSetRevisionLabelKey] == revision {
+			atRevision.Items = append(atRevision.Items, children.Items[i])
+		}
+	}
+	if len(atRevision.Items) == 0 {
+		return children
+	}
+	return atRevision
+}
+
+// bootstrapGroupSetCurrentRevision derives the current revision from the
+// lowest-ordinal child in range, or uses update when there is none.
+func (r *RoleBasedGroupSetReconciler) bootstrapGroupSetCurrentRevision(
+	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
+	update *groupSetRevision,
+) (*groupSetRevision, *groupSetRevision, error) {
 	// Legacy children have no revision label; preserve their template before replacing any of them.
 	var oldest *workloadsv1alpha2.RoleBasedGroup
 	for i := range children.Items {
