@@ -230,6 +230,7 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 	}
 
 	condition := computeRBGProgressingCondition(rbg, roleStatuses, observations, expectedRevisions, facts, entryBlockers.own, nil)
+	condition.Message = boundConditionMessage(condition.Message)
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, condition)
 	// The restart-budget blocker is child-derived evidence tracked separately
 	// from the mutable RBG condition, so it survives later status writes.
@@ -247,7 +248,7 @@ func setRBGObservationIncomplete(rbg *workloadsv1alpha2.RoleBasedGroup, err erro
 		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
 		Status:             metav1.ConditionUnknown,
 		Reason:             constants.DegradedReasonObservationIncomplete,
-		Message:            err.Error(),
+		Message:            boundConditionMessage(err.Error()),
 		ObservedGeneration: rbg.Generation,
 	})
 }
@@ -378,7 +379,7 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 		Status:             metav1.ConditionTrue,
 		LastTransitionTime: metav1.Now(),
 		Reason:             reason,
-		Message:            message,
+		Message:            boundConditionMessage(message),
 		ObservedGeneration: rbg.Generation,
 	}
 	// The own-operation blocker competes with fresh child blockers through the
@@ -411,6 +412,7 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 			rbg, rbg.Status.RoleStatuses, observations, nil, facts,
 			entryBlockers.own, &rbgOwnBlocker{reason: reason, message: message},
 		); isRBGBlockerFamily(computed.Reason) && computed.Status == metav1.ConditionTrue {
+			computed.Message = boundConditionMessage(computed.Message)
 			condition = computed
 		}
 	}
