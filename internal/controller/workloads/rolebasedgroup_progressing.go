@@ -162,15 +162,29 @@ type risObservation struct {
 // blocker is controller-owned evidence; the child blocker is a separately
 // tracked restart-budget fact that must survive later mutable status writes.
 type rbgEntryBlockers struct {
-	own   *metav1.Condition
-	child *metav1.Condition
+	own        *metav1.Condition
+	child      *metav1.Condition
+	childRoles map[string]bool
 }
 
 func newRBGEntryBlockers(rbg *workloadsv1alpha2.RoleBasedGroup) *rbgEntryBlockers {
 	return &rbgEntryBlockers{
-		own:   rbgEntryOwnBlocker(rbg),
-		child: rbgEntryChildBlocker(rbg),
+		own:        rbgEntryOwnBlocker(rbg),
+		child:      rbgEntryChildBlocker(rbg),
+		childRoles: allRoleNames(rbg),
 	}
+}
+
+func allRoleNames(rbg *workloadsv1alpha2.RoleBasedGroup) map[string]bool {
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != constants.ProgressingReasonRestartBudgetExceeded {
+		return nil
+	}
+	roles := make(map[string]bool, len(rbg.Spec.Roles))
+	for i := range rbg.Spec.Roles {
+		roles[rbg.Spec.Roles[i].Name] = true
+	}
+	return roles
 }
 
 // updateRBGProgressingCondition computes the RBG Progressing condition and records it on
@@ -497,6 +511,38 @@ func restartBudgetBlockerFromObservations(
 	}
 }
 
+func restartBudgetBlockerFromRoles(rbg *workloadsv1alpha2.RoleBasedGroup, roles map[string]bool) *metav1.Condition {
+	if len(roles) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(roles))
+	for role := range roles {
+		names = append(names, role)
+	}
+	return &metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(),
+		Reason:             constants.ProgressingReasonRestartBudgetExceeded,
+		Message:            rbgBlockerMessage(constants.ProgressingReasonRestartBudgetExceeded, names),
+		ObservedGeneration: rbg.Generation,
+	}
+}
+
+func observedRestartBudgetRoles(observations map[string]risObservation) map[string]bool {
+	roles := make(map[string]bool)
+	for roleName, observation := range observations {
+		if observation.progressing == nil ||
+			observation.progressing.Status != v1.ConditionTrue ||
+			observation.progressing.ObservedGeneration != observation.generation ||
+			observation.progressing.Reason != constants.ProgressingReasonRestartBudgetExceeded {
+			continue
+		}
+		roles[roleName] = true
+	}
+	return roles
+}
+
 // refreshEntryChildBlocker updates the separately tracked child-derived blocker
 // from every RoleInstanceSet that could be observed. A claimability rejection is
 // evidence that the foreign child does not belong to this RBG, so it clears a
@@ -509,15 +555,29 @@ func refreshEntryChildBlocker(
 	readErr error,
 	entryBlockers *rbgEntryBlockers,
 ) {
-	if fresh := restartBudgetBlockerFromObservations(rbg, observations); fresh != nil {
-		if readErr == nil || allObservationErrorsAreClaimability(readErr) || entryBlockers.child == nil {
-			entryBlockers.child = fresh
-		}
+	freshRoles := observedRestartBudgetRoles(observations)
+	if readErr == nil || allObservationErrorsAreClaimability(readErr) || entryBlockers.child == nil {
+		entryBlockers.child = restartBudgetBlockerFromRoles(rbg, freshRoles)
+		entryBlockers.childRoles = freshRoles
 		return
 	}
-	if readErr == nil || allObservationErrorsAreClaimability(readErr) {
-		entryBlockers.child = nil
+	if entryBlockers.child != nil {
+		union := make(map[string]bool, len(entryBlockers.childRoles)+len(freshRoles))
+		for role := range entryBlockers.childRoles {
+			union[role] = true
+		}
+		for role := range freshRoles {
+			union[role] = true
+		}
+		if len(union) == 0 {
+			return
+		}
+		entryBlockers.child = restartBudgetBlockerFromRoles(rbg, union)
+		entryBlockers.childRoles = union
+		return
 	}
+	entryBlockers.child = nil
+	entryBlockers.childRoles = nil
 }
 
 func allObservationErrorsAreClaimability(err error) bool {

@@ -1212,6 +1212,59 @@ func TestFinalizationKeepsPartialRestartBudgetWithSiblingReadFailure(t *testing.
 	}
 }
 
+func TestFinalizationGrowsPartialRestartBudgetWithSiblingReadFailure(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Status.Conditions = []metav1.Condition{{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		Message:            "restart budget affects roles prefill",
+		ObservedGeneration: rbg.Generation,
+	}}
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	role := &rbg.Spec.Roles[1]
+	exhausted := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
+			Labels: map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+		},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			ObservedGeneration: rbg.Generation,
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+				Status:             corev1.ConditionTrue,
+				Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+				ObservedGeneration: rbg.Generation,
+			}},
+		},
+	}
+	otherRole := &rbg.Spec.Roles[0]
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rbg, exhausted).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok && key.Name == rbg.GetWorkloadName(otherRole) {
+					return stderrors.New("read timed out")
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	entryBlockers := newRBGEntryBlockers(rbg)
+	r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers)
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded ||
+		!strings.Contains(condition.Message, "prefill") || !strings.Contains(condition.Message, "decode") {
+		t.Fatalf("partial restart budget must retain prior and fresh affected roles, got %+v", condition)
+	}
+}
+
 func TestFinalizationKeepsChildBlockerOnFailedFinalRead(t *testing.T) {
 	ctx := context.Background()
 	rbg := newProgressingRBG()

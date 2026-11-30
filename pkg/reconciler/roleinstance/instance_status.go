@@ -632,6 +632,25 @@ func mergeBudgetStatus(clone *workloadsv1alpha2.RoleInstance, newStatus *workloa
 	clone.Status.RestartBudgetExhausted = liveBudget.RestartBudgetExhausted
 	if budgetManaged {
 		synccontrol.EnforceRestartBudgetConditions(clone)
+		preserveLiveBudgetTransitionTimes(clone, liveBudget)
+	}
+}
+
+// preserveLiveBudgetTransitionTimes keeps the API object's transition time when
+// budget enforcement restores the same live condition status. A stale computed
+// status may temporarily replace a live True condition with False; the final
+// status is still True, so KEP-502 requires the original transition time.
+func preserveLiveBudgetTransitionTimes(instance *workloadsv1alpha2.RoleInstance, live workloadsv1alpha2.RoleInstanceStatus) {
+	for _, liveCondition := range live.Conditions {
+		if liveCondition.Reason != synccontrol.GroupRestartBudgetExceeded {
+			continue
+		}
+		for i := range instance.Status.Conditions {
+			final := &instance.Status.Conditions[i]
+			if final.Type == liveCondition.Type && final.Status == liveCondition.Status && final.Reason == liveCondition.Reason {
+				final.LastTransitionTime = liveCondition.LastTransitionTime
+			}
+		}
 	}
 }
 
