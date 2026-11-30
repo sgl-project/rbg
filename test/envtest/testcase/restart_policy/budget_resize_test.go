@@ -172,43 +172,43 @@ var _ = Describe("LWS-compatible restart budget revisions", func() {
 				}
 				return live.Status.GroupRestartCount == 1
 			}, timeout, interval).Should(BeTrue())
+			instanceProgressingCondition := func() (*v2.RoleInstanceCondition, int64) {
+				live := &v2.RoleInstance{}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(&target), live); err != nil {
+					return nil, 0
+				}
+				for i := range live.Status.Conditions {
+					if live.Status.Conditions[i].Type == v2.RoleInstanceProgressing {
+						return &live.Status.Conditions[i], live.Generation
+					}
+				}
+				return nil, 0
+			}
+			setProgressingCondition := func() (*v2.RoleInstanceSetCondition, int64) {
+				list := &v2.RoleInstanceSetList{}
+				if err := cli.List(ctx, list, client.InNamespace(namespace)); err != nil || len(list.Items) != 1 {
+					return nil, 0
+				}
+				for i := range list.Items[0].Status.Conditions {
+					if list.Items[0].Status.Conditions[i].Type == v2.RoleInstanceSetProgressing {
+						return &list.Items[0].Status.Conditions[i], list.Items[0].Generation
+					}
+				}
+				return nil, 0
+			}
+			groupProgressingCondition := func() (*metav1.Condition, int64) {
+				live := &v2.RoleBasedGroup{}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(group), live); err != nil {
+					return nil, 0
+				}
+				for i := range live.Status.Conditions {
+					if live.Status.Conditions[i].Type == string(v2.RoleBasedGroupProgressing) {
+						return &live.Status.Conditions[i], live.Generation
+					}
+				}
+				return nil, 0
+			}
 			if exhausted && recoverFirst {
-				instanceProgressingCondition := func() (*v2.RoleInstanceCondition, int64) {
-					live := &v2.RoleInstance{}
-					if err := cli.Get(ctx, client.ObjectKeyFromObject(&target), live); err != nil {
-						return nil, 0
-					}
-					for i := range live.Status.Conditions {
-						if live.Status.Conditions[i].Type == v2.RoleInstanceProgressing {
-							return &live.Status.Conditions[i], live.Generation
-						}
-					}
-					return nil, 0
-				}
-				setProgressingCondition := func() (*v2.RoleInstanceSetCondition, int64) {
-					list := &v2.RoleInstanceSetList{}
-					if err := cli.List(ctx, list, client.InNamespace(namespace)); err != nil || len(list.Items) != 1 {
-						return nil, 0
-					}
-					for i := range list.Items[0].Status.Conditions {
-						if list.Items[0].Status.Conditions[i].Type == v2.RoleInstanceSetProgressing {
-							return &list.Items[0].Status.Conditions[i], list.Items[0].Generation
-						}
-					}
-					return nil, 0
-				}
-				groupProgressingCondition := func() (*metav1.Condition, int64) {
-					live := &v2.RoleBasedGroup{}
-					if err := cli.Get(ctx, client.ObjectKeyFromObject(group), live); err != nil {
-						return nil, 0
-					}
-					for i := range live.Status.Conditions {
-						if live.Status.Conditions[i].Type == string(v2.RoleBasedGroupProgressing) {
-							return &live.Status.Conditions[i], live.Generation
-						}
-					}
-					return nil, 0
-				}
 				Eventually(func() string {
 					condition, _ := instanceProgressingCondition()
 					if condition == nil {
@@ -307,6 +307,20 @@ var _ = Describe("LWS-compatible restart budget revisions", func() {
 				return readyInstances() == 2
 			}, timeout, interval).Should(BeTrue(), "new size/topology revision receives fresh per-group budgets, as in LWS")
 			if exhausted {
+				Eventually(func() error {
+					setProgressing, setGeneration := setProgressingCondition()
+					groupProgressing, groupGeneration := groupProgressingCondition()
+					if setProgressing == nil || groupProgressing == nil ||
+						setProgressing.Status != v1.ConditionFalse ||
+						setProgressing.Reason != constants.ProgressingReasonConverged ||
+						setProgressing.ObservedGeneration != setGeneration ||
+						groupProgressing.Status != metav1.ConditionFalse ||
+						groupProgressing.Reason != constants.ProgressingReasonConverged ||
+						groupProgressing.ObservedGeneration != groupGeneration {
+						return fmt.Errorf("RIS=%+v RBG=%+v", setProgressing, groupProgressing)
+					}
+					return nil
+				}, timeout, interval).Should(Succeed(), "new size/topology revision must clear the propagated restart-budget blocker")
 				return
 			}
 

@@ -333,7 +333,10 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// cleared; a lower-priority own blocker still loses the family race.
 	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	observations, readErr := r.collectRISObservations(ctx, rbg)
-	facts := r.observeRuntimeFacts(ctx, rbg)
+	var facts rbgRuntimeFacts
+	if readErr == nil {
+		facts = r.observeRuntimeFacts(ctx, rbg)
+	}
 	// Restart-budget facts are observed from RoleInstanceSets. A gang or
 	// dependency read failure must not preserve a child blocker that the
 	// successful RoleInstanceSet reads already show as cleared.
@@ -341,8 +344,13 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	r.updateRBGDegradedCondition(rbg, observations, facts)
 	if childBlocker != nil && rbgBlockerFamilyRank(childBlocker.Reason) < rbgBlockerFamilyRank(reason) {
 		condition = *childBlocker
-	} else if selected, detail := rbgCurrentBlocker(observations, facts, entryBlockers.own, &rbgOwnBlocker{reason: reason, message: message}); selected != "" {
-		condition.Reason, condition.Message = selected, detail
+	} else if readErr == nil && facts.observationError() == nil {
+		if computed := computeRBGProgressingCondition(
+			rbg, rbg.Status.RoleStatuses, observations, nil, facts,
+			entryBlockers.own, &rbgOwnBlocker{reason: reason, message: message},
+		); isRBGBlockerFamily(computed.Reason) && computed.Status == metav1.ConditionTrue {
+			condition = computed
+		}
 	}
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, condition)
 	if !allRolesUseRoleInstanceSet(rbg) {

@@ -770,6 +770,35 @@ func TestReportBlockerWithIncompleteChildObservation(t *testing.T) {
 	r := &RoleBasedGroupReconciler{client: c, recorder: record.NewFakeRecorder(2)}
 	require.NoError(t, r.reportRBGProgressingBlocker(ctx, group, nil, workloadconstants.ProgressingReasonWaitingForQuota, "own quota error"))
 	got := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	// A partial child read is not evidence about current child blockers, so the
+	// own blocker is retained instead of aggregating the readable role's fact.
+	require.Equal(t, workloadconstants.ProgressingReasonWaitingForQuota, got.Reason)
+	require.NoError(t, r.reportRBGProgressingBlocker(ctx, group, nil, workloadconstants.ProgressingReasonInvalidSpec, "invalid spec"))
+	got = apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, got.Reason)
+	require.Equal(t, "invalid spec", got.Message)
+	require.Nil(t, apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)))
+	degraded := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+	require.NotNil(t, degraded)
+	require.Equal(t, metav1.ConditionTrue, degraded.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, degraded.Reason)
+}
+
+func TestReportBlockerAggregatesReadableChildObservation(t *testing.T) {
+	ctx := context.Background()
+	group := newProgressingRBG()
+	group.UID = "group"
+	set := exhaustedRoleSet(group, &group.Spec.Roles[1])
+	set.Status.Conditions = append(set.Status.Conditions, workloadsv1alpha2.RoleInstanceSetCondition{
+		Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+		Reason: workloadconstants.ProgressingReasonPermissionDenied, ObservedGeneration: set.Generation,
+	})
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).Build()
+	r := &RoleBasedGroupReconciler{client: c, recorder: record.NewFakeRecorder(2)}
+	require.NoError(t, r.reportRBGProgressingBlocker(ctx, group, nil, workloadconstants.ProgressingReasonWaitingForQuota, "own quota error"))
+	got := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	require.Equal(t, workloadconstants.ProgressingReasonPermissionDenied, got.Reason)
 	require.NoError(t, r.reportRBGProgressingBlocker(ctx, group, nil, workloadconstants.ProgressingReasonInvalidSpec, "invalid spec"))
 	got = apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
@@ -1214,6 +1243,102 @@ func TestEntryChildBlockerSurvivesObservationIncompleteAndOwnFailure(t *testing.
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
 		t.Fatalf("entry child blocker must survive ObservationIncomplete and a lower-priority own failure, got %+v", condition)
+	}
+}
+
+func TestHigherPriorityOwnBlockerOutranksEntryChildBlocker(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	objects := make([]client.Object, 0, 1+len(rbg.Spec.Roles))
+	objects = append(objects, rbg)
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
+				Labels: map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: rbg.Generation,
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+					Status:             corev1.ConditionTrue,
+					Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+					ObservedGeneration: rbg.Generation,
+				}},
+			},
+		}
+		objects = append(objects, set)
+	}
+	failRISReads := false
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if failRISReads {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
+						return stderrors.New("observe RoleInstanceSet failed")
+					}
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	entryBlockers := newRBGEntryBlockers(rbg)
+	r.updateRBGWorkloadConditions(ctx, rbg, readyRoleStatuses(), expectedRevisions(), r.observeRuntimeFacts(ctx, rbg), entryBlockers)
+	failRISReads = true
+	if err := r.reportRBGProgressingBlocker(
+		ctx, rbg, entryBlockers, workloadconstants.ProgressingReasonInvalidSpec, "invalid role spec",
+	); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonInvalidSpec {
+		t.Fatalf("configuration-family blocker must outrank a retained restart-budget blocker, got %+v", condition)
+	}
+	if strings.Contains(condition.Message, observationIncompleteSuffixSeparator) {
+		t.Fatalf("own blocker message must not inherit the observation-incomplete suffix, got %q", condition.Message)
+	}
+}
+
+func TestRISReadFailureSkipsRuntimeFactReads(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	coordinatedPolicyReads := 0
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rbg).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				switch obj.(type) {
+				case *workloadsv1alpha2.RoleInstanceSet:
+					return stderrors.New("observe RoleInstanceSet failed")
+				case *workloadsv1alpha2.CoordinatedPolicy:
+					coordinatedPolicyReads++
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	if err := r.reportRBGProgressingBlocker(
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if coordinatedPolicyReads != 0 {
+		t.Fatalf("RoleInstanceSet read failure must skip runtime fact reads, got %d CoordinatedPolicy reads", coordinatedPolicyReads)
 	}
 }
 
