@@ -280,27 +280,66 @@ func TestEngineRuntimeProfileWatchHandlersForRBG(t *testing.T) {
 		}
 		return obj
 	}
+	noRefs := func(labeled bool) *workloadsv1alpha2.RoleBasedGroup {
+		obj := group("", false)
+		obj.Spec.Roles[0].EngineRuntimes = nil
+		if labeled {
+			obj.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue}
+		}
+		return obj
+	}
 
 	// The backfill's own patch: only the old object lacks the label.
 	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
-	q := newProfileRequestQueue()
+	q := newProfileRequestQueue(t)
 	h.Update(ctx, event.UpdateEvent{ObjectOld: group("ik", false), ObjectNew: group("ik", true)}, q)
 	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
 		"the backfill's own patch must not mark drift")
 	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
 
 	// A write that skipped the defaulter strips the label and moves the reference.
-	q = newProfileRequestQueue()
+	q = newProfileRequestQueue(t)
 	h.Update(ctx, event.UpdateEvent{ObjectOld: group("ik", true), ObjectNew: group("ik-v2", false)}, q)
 	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
 		"an unlabeled referencing object must mark drift")
 	assert.Equal(t, []string{"ik", "ik-v2"}, drainProfileRequests(q),
 		"both the old and the new profile must be reconciled")
 
+	// A label-only update still passes the watch predicate and reaches the handler.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	labelOnly := event.UpdateEvent{ObjectOld: group("ik", true), ObjectNew: group("ik", false)}
+	assert.True(t, engineRuntimeLabelOrGenerationChanged().Update(labelOnly),
+		"a label-only update must pass the watch predicate")
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, labelOnly, q)
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"an unlabeled referencing object must mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// A stale label on an object with no profile references is the scanner's
+	// responsibility; the controller must not mark drift or enqueue a profile.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	staleLabel := event.UpdateEvent{ObjectOld: noRefs(false), ObjectNew: noRefs(true)}
+	assert.True(t, engineRuntimeLabelOrGenerationChanged().Update(staleLabel),
+		"a label-only update must pass the watch predicate")
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, staleLabel, q)
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"a no-reference stale label must not mark controller drift")
+	assert.Empty(t, drainProfileRequests(q))
+
+	// A create that skipped the defaulter marks drift and enqueues the profile.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	q = newProfileRequestQueue(t)
+	h.Create(ctx, event.CreateEvent{Object: group("ik", false)}, q)
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"an unlabeled referencing object must mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
 	// A delete drops the object's backfill failure state.
 	gone := group("ik", false)
 	r.recordEngineRuntimeLabelBackfillFailure(gone, errors.New("webhook rejected the patch"), time.Now())
-	q = newProfileRequestQueue()
+	q = newProfileRequestQueue(t)
 	h.Delete(ctx, event.DeleteEvent{Object: gone}, q)
 	_, kept := r.engineRuntimeLabelBackfillFailure.Load(engineRuntimeLabelBackfillKeyForObject(gone))
 	assert.False(t, kept, "a deleted object's failure state must be dropped")
@@ -321,36 +360,77 @@ func TestEngineRuntimeProfileWatchHandlersForRBGSet(t *testing.T) {
 		}
 		return obj
 	}
+	noRefs := func(labeled bool) *workloadsv1alpha2.RoleBasedGroupSet {
+		obj := set("", false)
+		obj.Spec.GroupTemplate.Spec.Roles[0].EngineRuntimes = nil
+		if labeled {
+			obj.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue}
+		}
+		return obj
+	}
 
 	// The backfill's own patch: only the old object lacks the label.
 	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
-	q := newProfileRequestQueue()
+	q := newProfileRequestQueue(t)
 	h.Update(ctx, event.UpdateEvent{ObjectOld: set("ik", false), ObjectNew: set("ik", true)}, q)
 	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
 		"the backfill's own patch must not mark drift")
 	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
 
 	// A write that skipped the defaulter strips the label and moves the reference.
-	q = newProfileRequestQueue()
+	q = newProfileRequestQueue(t)
 	h.Update(ctx, event.UpdateEvent{ObjectOld: set("ik", true), ObjectNew: set("ik-v2", false)}, q)
 	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
 		"an unlabeled referencing object must mark drift")
 	assert.Equal(t, []string{"ik", "ik-v2"}, drainProfileRequests(q),
 		"both the old and the new profile must be reconciled")
 
+	// A label-only update still passes the watch predicate and reaches the handler.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	labelOnly := event.UpdateEvent{ObjectOld: set("ik", true), ObjectNew: set("ik", false)}
+	assert.True(t, engineRuntimeLabelOrGenerationChanged().Update(labelOnly),
+		"a label-only update must pass the watch predicate")
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, labelOnly, q)
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"an unlabeled referencing object must mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// A stale label on an object with no profile references is the scanner's
+	// responsibility; the controller must not mark drift or enqueue a profile.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	staleLabel := event.UpdateEvent{ObjectOld: noRefs(false), ObjectNew: noRefs(true)}
+	assert.True(t, engineRuntimeLabelOrGenerationChanged().Update(staleLabel),
+		"a label-only update must pass the watch predicate")
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, staleLabel, q)
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"a no-reference stale label must not mark controller drift")
+	assert.Empty(t, drainProfileRequests(q))
+
+	// A create that skipped the defaulter marks drift and enqueues the profile.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	q = newProfileRequestQueue(t)
+	h.Create(ctx, event.CreateEvent{Object: set("ik", false)}, q)
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"an unlabeled referencing object must mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
 	// A delete drops the object's backfill failure state.
 	gone := set("ik", false)
 	r.recordEngineRuntimeLabelBackfillFailure(gone, errors.New("webhook rejected the patch"), time.Now())
-	q = newProfileRequestQueue()
+	q = newProfileRequestQueue(t)
 	h.Delete(ctx, event.DeleteEvent{Object: gone}, q)
 	_, kept := r.engineRuntimeLabelBackfillFailure.Load(engineRuntimeLabelBackfillKeyForObject(gone))
 	assert.False(t, kept, "a deleted object's failure state must be dropped")
 	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
 }
 
-func newProfileRequestQueue() workqueue.TypedRateLimitingInterface[ctrl.Request] {
-	return workqueue.NewTypedRateLimitingQueue(
+func newProfileRequestQueue(t *testing.T) workqueue.TypedRateLimitingInterface[ctrl.Request] {
+	q := workqueue.NewTypedRateLimitingQueue(
 		workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+	t.Cleanup(q.ShutDown)
+	return q
 }
 
 func drainProfileRequests(q workqueue.TypedRateLimitingInterface[ctrl.Request]) []string {

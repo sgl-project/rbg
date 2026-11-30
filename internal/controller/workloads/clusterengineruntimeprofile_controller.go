@@ -510,8 +510,11 @@ func (r *ClusterEngineRuntimeProfileReconciler) engineRuntimeProfileRequestsForR
 			if !ok {
 				return
 			}
-			markEngineRuntimeLabelDrift(rbg.Labels, &rbg.Spec)
-			addProfileRequests(q, profilesReferencedBy(&rbg.Spec))
+			requests := profilesReferencedBy(&rbg.Spec)
+			if len(requests) > 0 {
+				markEngineRuntimeLabelDrift(rbg.Labels, &rbg.Spec)
+			}
+			addProfileRequests(q, requests)
 		},
 		UpdateFunc: func(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			oldRBG, oldOK := e.ObjectOld.(*workloadsv1alpha2.RoleBasedGroup)
@@ -519,12 +522,14 @@ func (r *ClusterEngineRuntimeProfileReconciler) engineRuntimeProfileRequestsForR
 			if !oldOK || !newOK {
 				return
 			}
-			markEngineRuntimeLabelDrift(newRBG.Labels, &newRBG.Spec)
+			oldRequests := profilesReferencedBy(&oldRBG.Spec)
+			newRequests := profilesReferencedBy(&newRBG.Spec)
+			if len(oldRequests) > 0 || len(newRequests) > 0 {
+				markEngineRuntimeLabelDrift(newRBG.Labels, &newRBG.Spec)
+			}
 			// Enqueue the union so removing the last reference still repairs a
 			// stale label left behind by a bypassed write.
-			addProfileRequests(q,
-				profilesReferencedBy(&oldRBG.Spec),
-				profilesReferencedBy(&newRBG.Spec))
+			addProfileRequests(q, oldRequests, newRequests)
 		},
 		DeleteFunc: func(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			rbg, ok := e.Object.(*workloadsv1alpha2.RoleBasedGroup)
@@ -545,8 +550,11 @@ func (r *ClusterEngineRuntimeProfileReconciler) engineRuntimeProfileRequestsForR
 			if !ok {
 				return
 			}
-			markEngineRuntimeLabelDrift(rbgs.Labels, &rbgs.Spec.GroupTemplate.Spec)
-			addProfileRequests(q, profilesReferencedBy(&rbgs.Spec.GroupTemplate.Spec))
+			requests := profilesReferencedBy(&rbgs.Spec.GroupTemplate.Spec)
+			if len(requests) > 0 {
+				markEngineRuntimeLabelDrift(rbgs.Labels, &rbgs.Spec.GroupTemplate.Spec)
+			}
+			addProfileRequests(q, requests)
 		},
 		UpdateFunc: func(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			oldRBGS, oldOK := e.ObjectOld.(*workloadsv1alpha2.RoleBasedGroupSet)
@@ -554,10 +562,12 @@ func (r *ClusterEngineRuntimeProfileReconciler) engineRuntimeProfileRequestsForR
 			if !oldOK || !newOK {
 				return
 			}
-			markEngineRuntimeLabelDrift(newRBGS.Labels, &newRBGS.Spec.GroupTemplate.Spec)
-			addProfileRequests(q,
-				profilesReferencedBy(&oldRBGS.Spec.GroupTemplate.Spec),
-				profilesReferencedBy(&newRBGS.Spec.GroupTemplate.Spec))
+			oldRequests := profilesReferencedBy(&oldRBGS.Spec.GroupTemplate.Spec)
+			newRequests := profilesReferencedBy(&newRBGS.Spec.GroupTemplate.Spec)
+			if len(oldRequests) > 0 || len(newRequests) > 0 {
+				markEngineRuntimeLabelDrift(newRBGS.Labels, &newRBGS.Spec.GroupTemplate.Spec)
+			}
+			addProfileRequests(q, oldRequests, newRequests)
 		},
 		DeleteFunc: func(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			rbgs, ok := e.Object.(*workloadsv1alpha2.RoleBasedGroupSet)
@@ -589,7 +599,9 @@ func addProfileRequests(
 
 // markEngineRuntimeLabelDrift un-converges the gate before the queued
 // profile reconcile runs, so a bypassed label-only write cannot hide behind
-// an already-converged gate.
+// an already-converged gate. Callers invoke it only for events that enqueue at
+// least one profile request; the startup scanner owns no-reference label
+// mismatches.
 func markEngineRuntimeLabelDrift(labels map[string]string, spec *workloadsv1alpha2.RoleBasedGroupSpec) {
 	if !workloadsv1alpha2.EngineRuntimeLabelMatchesSpec(labels, spec) {
 		workloadsv1alpha2.MarkEngineRuntimeLabelDrift()
