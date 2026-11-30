@@ -490,7 +490,7 @@ func (r *RoleBasedGroupReconciler) reportRoleReconcileOutcome(
 		// confirmed family is cleared by the successful retry instead of persisting.
 		// A conflict-only failure is not success: the optimistic-lock retry has
 		// not observed the operation outcome, so the entry blocker is retained.
-		return r.finalizeRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRolesRevisionHash, entryBlockers)
+		return r.finalizeRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRolesRevisionHash, entryBlockers.child)
 	}
 
 	roleFailure := stderrors.Join(roleFailures...)
