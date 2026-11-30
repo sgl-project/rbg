@@ -26,7 +26,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
-func TestInstanceUpdatePolicyFromStrategy(t *testing.T) {
+func TestRenderUpdatePolicy(t *testing.T) {
 	grace := int32(30)
 	tests := []struct {
 		name     string
@@ -83,7 +83,7 @@ func TestInstanceUpdatePolicyFromStrategy(t *testing.T) {
 	}
 }
 
-func TestSyncSetOwnedInstanceAnnotations(t *testing.T) {
+func TestSyncSetOwnedAnnotations(t *testing.T) {
 	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
 		Name:      "s-0",
 		Namespace: "default",

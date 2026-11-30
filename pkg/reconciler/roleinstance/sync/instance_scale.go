@@ -91,7 +91,8 @@ func previousIncarnationPod(pod *v1.Pod, instance *workloadsv1alpha2.RoleInstanc
 }
 
 func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision,
-	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
+	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod,
+	newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, time.Duration, error) {
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
 		if err != nil {
@@ -112,7 +113,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return false, diffRes.requeueAfter, nil
 	}
 	if diffRes.toDeleteNum > 0 {
-		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
+		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod, newStatus)
 		// A started wave counts as handled even when its first DELETE fails: the
 		// reconciler must propagate the restart tracking (RestartCount /
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
@@ -385,8 +386,9 @@ func (c *realControl) gangBatchRecreateDiff(
 			continue
 		}
 		if recreatesPods {
-			c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("gang-scheduled instance "+
-				"recreates all pods of instance at once: %v", klog.KObj(updateInstance)))
+			c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s is rebuilt by "+
+				"RecreatePod, gang-scheduled instance recreates all pods at once: %v",
+				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
 			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
 		}
 		oldRevision := currentRevision
@@ -397,8 +399,9 @@ func (c *realControl) gangBatchRecreateDiff(
 			}
 		}
 		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
-			c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("gang-scheduled instance "+
-				"recreates all pods of instance at once: %v", klog.KObj(updateInstance)))
+			c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't be updated "+
+				"in place, gang-scheduled instance recreates all pods at once: %v",
+				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
 			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
 		}
 	}
@@ -552,7 +555,7 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 
 // deletePods removes the given member Pods. Terminating and NotFound members count
 // as handled so the caller persists restart bookkeeping and skips the update path.
-func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod) (bool, error) {
+func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod, newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, error) {
 	var modified bool
 
 	for _, pod := range podsToDelete {
@@ -561,6 +564,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 		}
 		if pod.DeletionTimestamp != nil {
 			markWaveDeleteIssued(instance, pod)
+			dropInPlaceUpdateBaseline(newStatus, pod.Name)
 			modified = true
 			continue
 		}
@@ -578,6 +582,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 		if err := c.Delete(ctx, pod, opts); err != nil {
 			if apierrors.IsNotFound(err) {
 				markWaveDeleteIssued(instance, pod)
+				dropInPlaceUpdateBaseline(newStatus, pod.Name)
 				modified = true
 				continue
 			}
@@ -585,6 +590,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 			return modified, err
 		}
 		markWaveDeleteIssued(instance, pod)
+		dropInPlaceUpdateBaseline(newStatus, pod.Name)
 		modified = true
 		c.recorder.Event(instance, v1.EventTypeNormal, "SuccessfulDelete", fmt.Sprintf("succeed to delete pod %s", pod.Name))
 	}

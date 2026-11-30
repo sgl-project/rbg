@@ -212,7 +212,7 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	)
 
 	var scaleRequeue time.Duration
-	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
+	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods, newStatus)
 	// Remove a stale Restarting condition from the informer copy when the
 	// revision-patched copy (synced with the fresh API state) holds none:
 	// setInstanceConditions carries conditions not present in newStatus forward
