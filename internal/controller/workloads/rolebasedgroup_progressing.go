@@ -212,14 +212,17 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// blocker, because an incomplete read is not evidence that the child fact
 	// cleared; a lower-priority own blocker still loses the family race.
 	observations, readErr := r.collectRISObservations(ctx, rbg)
-	facts := r.observeRuntimeFacts(ctx, rbg)
+	var facts rbgRuntimeFacts
+	if readErr == nil {
+		facts = r.observeRuntimeFacts(ctx, rbg)
+	}
 	// Restart-budget facts are observed from RoleInstanceSets. A gang or
 	// dependency read failure must not preserve a child blocker that the
 	// successful RoleInstanceSet reads already show as cleared.
 	childBlocker := childDerivedBlockerForObservationFailure(entryBlockers.child, readErr)
 	if childBlocker != nil && rbgBlockerFamilyRank(childBlocker.Reason) < rbgBlockerFamilyRank(reason) {
 		condition = *childBlocker
-	} else if readErr == nil {
+	} else if readErr == nil && facts.observationError() == nil {
 		if computed := computeRBGProgressingCondition(
 			rbg, rbg.Status.RoleStatuses, observations, nil, facts,
 			entryBlockers.own, &rbgOwnBlocker{reason: reason, message: message},

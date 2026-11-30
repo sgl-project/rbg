@@ -352,7 +352,9 @@ On exhaustion, the controller first acquires the internal
 RI does not acquire this cleanup finalizer. The RI reports `Degraded=True`, reason
 `GroupRestartBudgetExceeded`, `RoleInstanceReady=False`, and
 `Progressing=True` with the same reason; RIS and RBG aggregate that fact as
-`RestartBudgetExceeded` instead of `Recovering`. The controller stops
+`RestartBudgetExceeded` instead of `Recovering` for RBGs whose roles all use
+RoleInstanceSet. Mixed-backend RBGs retain their legacy RBG status while their
+RoleInstanceSet roles still report the RI/RIS facts. The controller stops
 replacement creation and in-place updates, adds the same finalizer to **all owned
 Pods that can still receive it**, then requests deletion of the complete group. Pods
 already deleting cannot acquire a new finalizer. Suppression is persisted in RI

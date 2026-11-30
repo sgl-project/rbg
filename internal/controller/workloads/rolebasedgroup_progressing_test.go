@@ -776,6 +776,102 @@ func TestEntryChildBlockerSurvivesObservationIncompleteAndOwnFailure(t *testing.
 	}
 }
 
+func TestHigherPriorityOwnBlockerOutranksEntryChildBlocker(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	objects := make([]client.Object, 0, 1+len(rbg.Spec.Roles))
+	objects = append(objects, rbg)
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
+				Labels: map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: rbg.Generation,
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+					Status:             corev1.ConditionTrue,
+					Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+					ObservedGeneration: rbg.Generation,
+				}},
+			},
+		}
+		objects = append(objects, set)
+	}
+	failRISReads := false
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if failRISReads {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
+						return stderrors.New("observe RoleInstanceSet failed")
+					}
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	entryBlockers := newRBGEntryBlockers(rbg)
+	r.updateRBGProgressingCondition(ctx, rbg, readyRoleStatuses(), expectedRevisions(), r.observeRuntimeFacts(ctx, rbg), entryBlockers)
+	failRISReads = true
+	if err := r.reportRBGProgressingBlocker(
+		ctx, rbg, entryBlockers, workloadconstants.ProgressingReasonInvalidSpec, "invalid role spec",
+	); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonInvalidSpec {
+		t.Fatalf("configuration-family blocker must outrank a retained restart-budget blocker, got %+v", condition)
+	}
+	if strings.Contains(condition.Message, observationIncompleteSuffixSeparator) {
+		t.Fatalf("own blocker message must not inherit the observation-incomplete suffix, got %q", condition.Message)
+	}
+}
+
+func TestRISReadFailureSkipsRuntimeFactReads(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	coordinatedPolicyReads := 0
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rbg).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				switch obj.(type) {
+				case *workloadsv1alpha2.RoleInstanceSet:
+					return stderrors.New("observe RoleInstanceSet failed")
+				case *workloadsv1alpha2.CoordinatedPolicy:
+					coordinatedPolicyReads++
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	if err := r.reportRBGProgressingBlocker(
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if coordinatedPolicyReads != 0 {
+		t.Fatalf("RoleInstanceSet read failure must skip runtime fact reads, got %d CoordinatedPolicy reads", coordinatedPolicyReads)
+	}
+}
+
 func TestPodGroupWaitingPhase(t *testing.T) {
 	podGroup := func(phase string, unschedulable bool) *unstructured.Unstructured {
 		object := map[string]interface{}{

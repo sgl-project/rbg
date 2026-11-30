@@ -923,6 +923,34 @@ func TestEstablishmentSurvivesDominantBlocker(t *testing.T) {
 	}
 }
 
+func TestEstablishmentSurvivesRestartBudgetBlocker(t *testing.T) {
+	set := newTestSet(3)
+	set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+		Status: corev1.ConditionTrue,
+	}}
+	blockedStatus := &workloadsv1alpha2.RoleInstanceSetStatus{
+		Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 2,
+		CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 3,
+		Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+			Type:    workloadsv1alpha2.RoleInstanceSetProgressing,
+			Status:  corev1.ConditionTrue,
+			Reason:  workloadconstants.ProgressingReasonRestartBudgetExceeded,
+			Message: "restart budget exhausted",
+		}},
+	}
+	ApplySetProgressingCondition(set, blockedStatus, bareInstances(3))
+	var established *workloadsv1alpha2.RoleInstanceSetCondition
+	for i := range blockedStatus.Conditions {
+		if blockedStatus.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetEstablished {
+			established = &blockedStatus.Conditions[i]
+		}
+	}
+	if established == nil || established.Status != corev1.ConditionTrue {
+		t.Fatalf("restart budget must not erase Established, got %+v", blockedStatus.Conditions)
+	}
+}
+
 func TestFreshBlockedSetDoesNotUseEstablishmentFallback(t *testing.T) {
 	set := newTestSet(3)
 	set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
