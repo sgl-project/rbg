@@ -197,11 +197,12 @@ func (r *RoleBasedGroupReconciler) updateRBGProgressingCondition(
 
 	observations, readErr := r.collectRISObservations(ctx, rbg)
 	refreshEntryChildBlocker(rbg, observations, readErr, entryBlockers)
+	preserved := persistedMissingChildEvidence(rbg, observations)
 	if observationErr := stderrors.Join(readErr, facts.observationError()); observationErr != nil {
 		if entryBlockers.child != nil {
 			retained := childDerivedBlockerForObservationFailure(entryBlockers.child, observationErr)
 			apimeta.SetStatusCondition(&rbg.Status.Conditions, *retained)
-			return nil
+			return preserved
 		}
 		// An observation failure must not fabricate a converged verdict, a
 		// blocker, or a cleared waiting fact: report Unknown with
@@ -214,7 +215,7 @@ func (r *RoleBasedGroupReconciler) updateRBGProgressingCondition(
 			Message:            boundConditionMessage(observationErr.Error()),
 			ObservedGeneration: rbg.Generation,
 		})
-		return nil
+		return preserved
 	}
 
 	condition := computeRBGProgressingCondition(rbg, roleStatuses, observations, expectedRevisions, facts, entryBlockers.own, nil)
@@ -227,6 +228,10 @@ func (r *RoleBasedGroupReconciler) updateRBGProgressingCondition(
 		entryBlockers.child = nil
 	}
 
+	return preserved
+}
+
+func persistedMissingChildEvidence(rbg *workloadsv1alpha2.RoleBasedGroup, observations map[string]risObservation) map[string]bool {
 	_, recovering := missingChildRoles(rbg, observations)
 	preserved := make(map[string]bool, len(recovering))
 	for _, role := range recovering {

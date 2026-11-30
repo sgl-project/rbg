@@ -1100,6 +1100,106 @@ func TestMixedClaimabilityAndReadFailureKeepsRestartBudget(t *testing.T) {
 	}
 }
 
+func TestPartialObservationPreservesMissingChildEvidence(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Status.RoleStatuses = []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+		{Name: "decode", Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+	}
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	role := &rbg.Spec.Roles[1]
+	foreign := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleBasedGroup",
+				Name:       rbg.Name,
+				UID:        "foreign-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rbg, foreign).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill"},
+		{Name: "decode"},
+	}
+	if err := r.updateRBGStatus(ctx, rbg, roleStatuses, false, expectedRevisions(), newRBGEntryBlockers(rbg)); err != nil {
+		t.Fatal(err)
+	}
+	var prefill *workloadsv1alpha2.RoleStatus
+	for i := range rbg.Status.RoleStatuses {
+		if rbg.Status.RoleStatuses[i].Name == "prefill" {
+			prefill = &rbg.Status.RoleStatuses[i]
+		}
+	}
+	if prefill == nil || prefill.Replicas != 2 || prefill.ReadyReplicas != 0 || prefill.UpdatedReplicas != 2 {
+		t.Fatalf("partial observation must preserve missing-child evidence, got %+v", prefill)
+	}
+}
+
+func TestFinalizationKeepsPartialRestartBudgetWithSiblingReadFailure(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Status.Conditions = []metav1.Condition{{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		Message:            "restart budget affects roles prefill",
+		ObservedGeneration: rbg.Generation,
+	}}
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	role := &rbg.Spec.Roles[0]
+	exhausted := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
+			Labels: map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+		},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			ObservedGeneration: rbg.Generation,
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+				Status:             corev1.ConditionTrue,
+				Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+				ObservedGeneration: rbg.Generation,
+			}},
+		},
+	}
+	otherRole := &rbg.Spec.Roles[1]
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rbg, exhausted).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok && key.Name == rbg.GetWorkloadName(otherRole) {
+					return stderrors.New("read timed out")
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	entryBlockers := newRBGEntryBlockers(rbg)
+	r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers)
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded ||
+		!strings.Contains(condition.Message, observationIncompleteSuffixSeparator) {
+		t.Fatalf("partial restart budget must survive a sibling read failure, got %+v", condition)
+	}
+}
+
 func TestFinalizationKeepsChildBlockerOnFailedFinalRead(t *testing.T) {
 	ctx := context.Background()
 	rbg := newProgressingRBG()
@@ -1266,6 +1366,47 @@ func TestUnknownToRetainedChildTransitionTimeIsCurrent(t *testing.T) {
 	}
 }
 
+func TestRetainedChildBlockerPreservesTrueTransitionTime(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Status.Conditions = []metav1.Condition{{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(metav1.Now().Add(-time.Hour)),
+		Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		Message:            "restart budget affects roles prefill",
+		ObservedGeneration: rbg.Generation,
+	}}
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rbg).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
+					return stderrors.New("read timed out")
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	entryBlockers := newRBGEntryBlockers(rbg)
+	r.updateRBGProgressingCondition(ctx, rbg, readyRoleStatuses(), expectedRevisions(), rbgRuntimeFacts{}, entryBlockers)
+	first := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if first == nil || first.Status != metav1.ConditionTrue {
+		t.Fatalf("retained child blocker expected, got %+v", first)
+	}
+	r.updateRBGProgressingCondition(ctx, rbg, readyRoleStatuses(), expectedRevisions(), rbgRuntimeFacts{}, entryBlockers)
+	second := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if second == nil || !second.LastTransitionTime.Equal(&first.LastTransitionTime) {
+		t.Fatalf("repeated True observation failure must preserve transition time, first=%+v second=%+v", first, second)
+	}
+}
+
 func TestRetainedChildBlockerUsesCurrentTransitionTime(t *testing.T) {
 	old := metav1.NewTime(metav1.Now().Add(-time.Hour))
 	entryChildBlocker := &metav1.Condition{
@@ -1360,6 +1501,38 @@ func TestRBGProgressingMessagesAreByteBounded(t *testing.T) {
 	condition = apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonPermissionDenied || len(condition.Message) >= 32768 {
 		t.Fatalf("own blocker message must be byte bounded, got %+v", condition)
+	}
+}
+
+func TestComputedRBGProgressingMessageIsByteBounded(t *testing.T) {
+	ctx := context.Background()
+	replicas := int32(1)
+	longName := strings.Repeat("d", 400)
+	roles := make([]workloadsv1alpha2.RoleSpec, 101)
+	for i := range roles {
+		roles[i] = workloadsv1alpha2.RoleSpec{Name: fmt.Sprintf("%s-%d", longName, i), Replicas: &replicas}
+	}
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "inference", Generation: 6},
+		Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: roles},
+	}
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rbg).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	facts := rbgRuntimeFacts{depsNotReady: make([]string, len(roles))}
+	for i := range roles {
+		facts.depsNotReady[i] = roles[i].Name
+	}
+	r.updateRBGProgressingCondition(ctx, rbg, nil, nil, facts, newRBGEntryBlockers(rbg))
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonWaitingForDependencies || len(condition.Message) >= 32768 {
+		t.Fatalf("computed dependency message must be byte bounded, got %+v", condition)
 	}
 }
 
