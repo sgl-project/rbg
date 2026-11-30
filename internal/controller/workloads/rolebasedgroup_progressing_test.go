@@ -679,6 +679,13 @@ func TestGangObservationFailureDoesNotRetainClearedRestartBudget(t *testing.T) {
 func TestForeignRoleInstanceSetDoesNotSupplyRestartBudget(t *testing.T) {
 	ctx := context.Background()
 	rbg := newProgressingRBG()
+	rbg.Status.Conditions = []metav1.Condition{{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		Message:            "restart budget affects roles prefill",
+		ObservedGeneration: rbg.Generation,
+	}}
 	scheme := runtime.NewScheme()
 	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -711,6 +718,15 @@ func TestForeignRoleInstanceSetDoesNotSupplyRestartBudget(t *testing.T) {
 	_, err := r.collectRISObservations(ctx, rbg)
 	if err == nil || !strings.Contains(err.Error(), "not claimable") {
 		t.Fatalf("foreign RoleInstanceSet must not supply restart budget, got err=%v", err)
+	}
+	if reportErr := r.reportRBGProgressingBlocker(
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonUnclassifiedBlocker, "server timeout",
+	); reportErr != nil {
+		t.Fatal(reportErr)
+	}
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonUnclassifiedBlocker {
+		t.Fatalf("foreign RoleInstanceSet must not preserve a stale restart-budget blocker, got %+v", condition)
 	}
 }
 
@@ -869,6 +885,59 @@ func TestRISReadFailureSkipsRuntimeFactReads(t *testing.T) {
 	}
 	if coordinatedPolicyReads != 0 {
 		t.Fatalf("RoleInstanceSet read failure must skip runtime fact reads, got %d CoordinatedPolicy reads", coordinatedPolicyReads)
+	}
+}
+
+func TestRuntimeFactFailureKeepsFreshRestartBudget(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	objects := make([]client.Object, 0, 1+len(rbg.Spec.Roles))
+	objects = append(objects, rbg)
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
+				Labels: map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: rbg.Generation,
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+					Status:             corev1.ConditionTrue,
+					Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+					ObservedGeneration: rbg.Generation,
+				}},
+			},
+		}
+		objects = append(objects, set)
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.CoordinatedPolicy); ok {
+					return stderrors.New("coordinated policy read timed out")
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	if err := r.reportRBGProgressingBlocker(
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+	); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
+		t.Fatalf("runtime fact read failure must keep a fresh higher-priority restart budget, got %+v", condition)
 	}
 }
 

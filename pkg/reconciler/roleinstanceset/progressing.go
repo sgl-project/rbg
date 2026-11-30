@@ -19,6 +19,7 @@ limitations under the License.
 package roleinstanceset
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -43,6 +44,24 @@ var familyPriority = []string{
 	workloadconstants.ProgressingReasonWaitingForQuota,
 	workloadconstants.ProgressingReasonWaitingForResources,
 	workloadconstants.ProgressingReasonUnclassifiedBlocker,
+}
+
+// restartBudgetInstanceSampleLimit bounds the number of RoleInstance names
+// embedded in a status message. Kubernetes object names can be 253 characters,
+// so this keeps the message comfortably below the API condition-message limit.
+const restartBudgetInstanceSampleLimit = 100
+
+func restartBudgetMessage(instanceNames []string) string {
+	names := append([]string(nil), instanceNames...)
+	sort.Strings(names)
+	message := fmt.Sprintf("restart budget exhausted for %d RoleInstances", len(names))
+	if len(names) > restartBudgetInstanceSampleLimit {
+		message += " " + strings.Join(names[:restartBudgetInstanceSampleLimit], ", ")
+		message += fmt.Sprintf("; and %d more", len(names)-restartBudgetInstanceSampleLimit)
+	} else if len(names) > 0 {
+		message += " " + strings.Join(names, ", ")
+	}
+	return message + fmt.Sprintf("; annotate each with %s=true to recover", workloadconstants.RoleInstanceRecoverAnnotationKey)
 }
 
 // instanceReasonFamily maps operation-specific RI Progressing reasons to the RIS
@@ -381,12 +400,7 @@ func instancesBehindGeneration(instances []*workloadsv1alpha2.RoleInstance) bool
 // past initial establishment. Blocker reasons are excluded: a blocked fresh set is not
 // established, and Creating explicitly denies establishment.
 var setEstablishmentReasons = map[string]bool{
-	workloadconstants.ProgressingReasonConverged:           true,
-	workloadconstants.ProgressingReasonPaused:              true,
-	workloadconstants.ProgressingReasonScalingUp:           true,
-	workloadconstants.ProgressingReasonScalingDown:         true,
-	workloadconstants.ProgressingReasonRoleInstanceUpdated: true,
-	workloadconstants.ProgressingReasonRecovering:          true,
+	workloadconstants.ProgressingReasonConverged: true,
 }
 
 // persistedProgressingReason returns the persisted True-condition Progressing
@@ -474,8 +488,7 @@ func setEstablished(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloa
 	if !persistedBlocker && anyInstanceCompletedStartup(instances) {
 		return true
 	}
-	return set.Status.Replicas > 0 && set.Status.ReadyReplicas == set.Status.Replicas &&
-		set.Status.UpdatedReplicas == set.Status.ExpectedUpdatedReplicas
+	return false
 }
 
 // anyInstanceCompletedStartup reports whether any observed instance has a
@@ -626,9 +639,7 @@ func currentSetBlocker(ownBlocker, priorBlocker *SetBlocker, instances []*worklo
 	for _, family := range familyPriority {
 		if message, ok := candidates[family]; ok {
 			if family == workloadconstants.ProgressingReasonRestartBudgetExceeded && len(restartBudgetInstances) > 0 {
-				sort.Strings(restartBudgetInstances)
-				message = "restart budget exhausted for RoleInstances " + strings.Join(restartBudgetInstances, ", ") +
-					"; annotate each with rbg.workloads.x-k8s.io/recover=true to recover"
+				message = restartBudgetMessage(restartBudgetInstances)
 			}
 			return family, message
 		}

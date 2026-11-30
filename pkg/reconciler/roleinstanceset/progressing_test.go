@@ -18,6 +18,7 @@ package roleinstanceset
 
 import (
 	stderrors "errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -157,6 +158,10 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 				set.Spec.UpdateStrategy.Paused = true
 				set.Status.Replicas, set.Status.ReadyReplicas, set.Status.UpdatedReplicas = 2, 2, 2
 				set.Status.ExpectedUpdatedReplicas = 2
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
+				}}
 				return set
 			}(),
 			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
@@ -189,6 +194,10 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 				set := newTestSet(3)
 				set.Status.Replicas, set.Status.ReadyReplicas, set.Status.UpdatedReplicas = 2, 2, 2
 				set.Status.ExpectedUpdatedReplicas = 2
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
+				}}
 				return set
 			}(),
 			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
@@ -231,6 +240,9 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 					Status:             corev1.ConditionTrue,
 					Reason:             workloadconstants.ProgressingReasonRoleInstanceUpdated,
 					ObservedGeneration: set.Generation,
+				}, {
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
 				}}
 				return set
 			}(),
@@ -279,6 +291,9 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 					Status:             corev1.ConditionTrue,
 					Reason:             workloadconstants.ProgressingReasonRoleInstanceUpdated,
 					ObservedGeneration: set.Generation,
+				}, {
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
 				}}
 				return set
 			}(),
@@ -404,6 +419,9 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 					Status:             corev1.ConditionTrue,
 					Reason:             workloadconstants.ProgressingReasonRoleInstanceUpdated,
 					ObservedGeneration: set.Generation - 1,
+				}, {
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
 				}}
 				return set
 			}(),
@@ -459,6 +477,10 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 				set := newTestSet(3)
 				set.Status.Replicas, set.Status.ReadyReplicas, set.Status.UpdatedReplicas = 3, 3, 3
 				set.Status.ExpectedUpdatedReplicas = 3
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
+				}}
 				return set
 			}(),
 			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
@@ -555,6 +577,10 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 				set.Status.Replicas, set.Status.ReadyReplicas, set.Status.UpdatedReplicas = 3, 3, 3
 				set.Status.ExpectedUpdatedReplicas = 3
 				set.Status.CurrentRevision, set.Status.UpdateRevision = "rev", "rev"
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
+				}}
 				return set
 			}(),
 			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
@@ -593,6 +619,9 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 					Type:   workloadsv1alpha2.RoleInstanceSetProgressing,
 					Status: corev1.ConditionTrue,
 					Reason: workloadconstants.ProgressingReasonRecovering,
+				}, {
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
 				}}
 				return set
 			}(),
@@ -623,6 +652,10 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 				set.Status.Replicas, set.Status.ReadyReplicas, set.Status.UpdatedReplicas = 2, 2, 2
 				set.Status.ExpectedUpdatedReplicas = 2
 				set.Status.CurrentRevision, set.Status.UpdateRevision = "rev", "rev"
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
+				}}
 				return set
 			}(),
 			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
@@ -647,6 +680,9 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 					Status:             corev1.ConditionTrue,
 					Reason:             workloadconstants.ProgressingReasonRoleInstanceUpdated,
 					ObservedGeneration: set.Generation,
+				}, {
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
 				}}
 				return set
 			}(),
@@ -667,6 +703,9 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 					Status:             corev1.ConditionTrue,
 					Reason:             workloadconstants.ProgressingReasonRoleInstanceUpdated,
 					ObservedGeneration: set.Generation,
+				}, {
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
 				}}
 				return set
 			}(),
@@ -772,9 +811,32 @@ func TestRestartBudgetMessageSortsInstanceNames(t *testing.T) {
 	}
 	instances := []*workloadsv1alpha2.RoleInstance{instance("router-9"), instance("router-1"), instance("router-5")}
 	_, message := currentSetBlocker(nil, nil, instances)
-	want := "restart budget exhausted for RoleInstances router-1, router-5, router-9; annotate each with rbg.workloads.x-k8s.io/recover=true to recover"
+	want := "restart budget exhausted for 3 RoleInstances router-1, router-5, router-9; annotate each with rbg.workloads.x-k8s.io/recover=true to recover"
 	if message != want {
 		t.Fatalf("got %q, want %q", message, want)
+	}
+}
+
+func TestRestartBudgetMessageIsBounded(t *testing.T) {
+	instances := make([]*workloadsv1alpha2.RoleInstance, 0, restartBudgetInstanceSampleLimit+1)
+	name := strings.Repeat("r", 253)
+	for i := 0; i <= restartBudgetInstanceSampleLimit; i++ {
+		instance := instanceWithProgressing(workloadsv1alpha2.ReasonGroupRestartBudgetExceeded, workloadsv1alpha2.RoleInstancePhaseRecovering)
+		instance.Name = name
+		instance.Generation = 2
+		instance.Status.ObservedGeneration = 2
+		instance.Status.Conditions[0].ObservedGeneration = 2
+		instances = append(instances, instance)
+	}
+	_, message := currentSetBlocker(nil, nil, instances)
+	if len(message) >= 32768 {
+		t.Fatalf("restart budget message must be bounded, got length %d", len(message))
+	}
+	if !strings.Contains(message, fmt.Sprintf("restart budget exhausted for %d RoleInstances", len(instances))) {
+		t.Fatalf("message must retain the total count, got %q", message)
+	}
+	if !strings.Contains(message, "and 1 more") {
+		t.Fatalf("message must report omitted instances, got %q", message)
 	}
 }
 
@@ -1052,6 +1114,17 @@ func TestFirstActivityWriteDoesNotRecordEstablishment(t *testing.T) {
 		if condition.Type == workloadsv1alpha2.RoleInstanceSetEstablished {
 			t.Fatalf("persisted activity write must not record Established, got %+v", condition)
 		}
+	}
+
+	expanded := persisted.DeepCopy()
+	expanded.Spec.Replicas = ptr.To(int32(2))
+	expandedStatus := &workloadsv1alpha2.RoleInstanceSetStatus{
+		Replicas: 2, CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 2,
+	}
+	expandedInstances := append(bareInstances(1), instanceWithProgressing("", workloadsv1alpha2.RoleInstancePhaseCreating))
+	got := ComputeSetProgressingCondition(expanded, expandedStatus, expandedInstances, nil, nil)
+	if got.Status != corev1.ConditionTrue || got.Reason != workloadconstants.ProgressingReasonCreating {
+		t.Fatalf("later expansion must report Creating, got status=%s reason=%s", got.Status, got.Reason)
 	}
 }
 
