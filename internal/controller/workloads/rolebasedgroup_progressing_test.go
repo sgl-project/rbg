@@ -1145,6 +1145,15 @@ func TestPartialObservationPreservesMissingChildEvidence(t *testing.T) {
 	if prefill == nil || prefill.Replicas != 2 || prefill.ReadyReplicas != 0 || prefill.UpdatedReplicas != 2 {
 		t.Fatalf("partial observation must preserve missing-child evidence, got %+v", prefill)
 	}
+	var decode *workloadsv1alpha2.RoleStatus
+	for i := range rbg.Status.RoleStatuses {
+		if rbg.Status.RoleStatuses[i].Name == "decode" {
+			decode = &rbg.Status.RoleStatuses[i]
+		}
+	}
+	if decode == nil || decode.Replicas != 2 || decode.ReadyReplicas != 0 || decode.UpdatedReplicas != 2 {
+		t.Fatalf("partial observation must preserve unclaimable-child evidence, got %+v", decode)
+	}
 }
 
 func TestFinalizationKeepsPartialRestartBudgetWithSiblingReadFailure(t *testing.T) {
@@ -1154,7 +1163,7 @@ func TestFinalizationKeepsPartialRestartBudgetWithSiblingReadFailure(t *testing.
 		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
 		Status:             metav1.ConditionTrue,
 		Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
-		Message:            "restart budget affects roles prefill",
+		Message:            "restart budget affects roles prefill, decode",
 		ObservedGeneration: rbg.Generation,
 	}}
 	scheme := runtime.NewScheme()
@@ -1197,6 +1206,9 @@ func TestFinalizationKeepsPartialRestartBudgetWithSiblingReadFailure(t *testing.
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded ||
 		!strings.Contains(condition.Message, observationIncompleteSuffixSeparator) {
 		t.Fatalf("partial restart budget must survive a sibling read failure, got %+v", condition)
+	}
+	if !strings.Contains(condition.Message, "prefill") || !strings.Contains(condition.Message, "decode") {
+		t.Fatalf("partial restart budget must retain the previously confirmed role set, got %q", condition.Message)
 	}
 }
 
