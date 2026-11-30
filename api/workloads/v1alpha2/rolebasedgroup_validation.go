@@ -850,7 +850,7 @@ func groupSetRoleInstancePatternChangeWarnings(rbgs, oldRBGS *RoleBasedGroupSet)
 	warnings := make([]string, 0, len(changes))
 	for _, change := range changes {
 		warnings = append(warnings, fmt.Sprintf(
-			"spec.groupTemplate.spec.roles[%d] (role %q): %s in each child RoleBasedGroup the set updates in place, "+
+			"spec.groupTemplate.spec.roles[%d] (role %q): in each child RoleBasedGroup the set updates in place, %s, "+
 				"and creates new ones; %s",
 			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
 		))

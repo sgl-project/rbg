@@ -171,8 +171,8 @@ func TestRoleBasedGroupSetValidator_WarnsOnRoleInstancePatternChange(t *testing.
 			}
 			require.Len(t, warnings, 1)
 			assert.Equal(t,
-				`spec.groupTemplate.spec.roles[0] (role "worker"): `+tc.effect+` in each child RoleBasedGroup the set updates in place, `+
-					`and creates new ones; to switch patterns, remove the role, wait until its RoleInstances are deleted, `+
+				`spec.groupTemplate.spec.roles[0] (role "worker"): in each child RoleBasedGroup the set updates in place, `+tc.effect+
+					`, and creates new ones; to switch patterns, remove the role, wait until its RoleInstances are deleted, `+
 					`then add it back in a separate update`,
 				warnings[0])
 		})
