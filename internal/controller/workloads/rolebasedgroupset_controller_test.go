@@ -1095,6 +1095,67 @@ func TestRoleBasedGroupSetReconciler_updateExistingRBGs_NormalizesLegacyStrategy
 	}
 }
 
+// TestRoleBasedGroupSetReconciler_needsUpdate_HealsStoredLegacyStrategy proves
+// the update gate still fires when the only difference between child and template
+// is the stored legacy update-strategy spelling. KEP-576 made a missing
+// discovery-config annotation non-diverging, which removed the incidental write
+// that used to heal such children; without this gate a v0.7.0/v0.8.0 set child
+// keeps the pre-enum spelling forever and the recorded one-hop upgrade migration
+// never runs.
+func TestRoleBasedGroupSetReconciler_needsUpdate_HealsStoredLegacyStrategy(t *testing.T) {
+	legacyTemplate := &workloadsv1alpha2.RoleBasedGroupSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rbgset", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSetSpec{
+			GroupTemplate: workloadsv1alpha2.RoleBasedGroupTemplateSpec{
+				Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+					Roles: []workloadsv1alpha2.RoleSpec{
+						{
+							Name: "role-1",
+							RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+								RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+									Type: workloadsv1alpha2.LegacyRecreateUpdateStrategyType,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	newChild := func(strategyType workloadsv1alpha2.UpdateStrategyType) *workloadsv1alpha2.RoleBasedGroup {
+		return &workloadsv1alpha2.RoleBasedGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-rbgset-0",
+				Namespace: "default",
+				Labels: map[string]string{
+					constants.GroupSetNameLabelKey:  "test-rbgset",
+					constants.GroupSetIndexLabelKey: "0",
+				},
+			},
+			Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+				Roles: []workloadsv1alpha2.RoleSpec{
+					{
+						Name: "role-1",
+						RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+							RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+								Type: strategyType,
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+	r := &RoleBasedGroupSetReconciler{}
+
+	if !r.needsUpdate(legacyTemplate, newChild(workloadsv1alpha2.LegacyRecreateUpdateStrategyType)) {
+		t.Error("child with the stored legacy spelling was not selected for the one-time heal")
+	}
+	if r.needsUpdate(legacyTemplate, newChild(workloadsv1alpha2.RecreatePodUpdateStrategyType)) {
+		t.Error("child with the normalized spelling keeps being selected for updates")
+	}
+}
+
 // TestSyncRBGMetadata tests the syncRBGMetadata method.
 func TestSyncRBGMetadata(t *testing.T) {
 	tests := []struct {
