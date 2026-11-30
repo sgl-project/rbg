@@ -160,6 +160,11 @@ type risObservation struct {
 
 	// exists reports whether the RIS object was observed.
 	exists bool
+
+	// foreign reports that a same-name RIS exists but is controlled by another
+	// RBG. Its read still fails, but the foreign object is known not to be this
+	// RBG's child, so it can be treated as absent for durable role evidence.
+	foreign bool
 }
 
 // rbgEntryBlockers carries the blockers confirmed at reconcile entry. The own
@@ -655,7 +660,9 @@ func refreshEntryChildBlocker(
 	entryBlockers *rbgEntryBlockers,
 ) {
 	if fresh := restartBudgetBlockerFromObservations(rbg, observations); fresh != nil {
-		entryBlockers.child = fresh
+		if readErr == nil || allObservationErrorsAreClaimability(readErr) || entryBlockers.child == nil {
+			entryBlockers.child = fresh
+		}
 		return
 	}
 	if readErr == nil || allObservationErrorsAreClaimability(readErr) {
@@ -728,6 +735,9 @@ func (r *RoleBasedGroupReconciler) collectRISObservations(
 		observation, err := r.observeRoleInstanceSet(ctx, rbg, role)
 		if err != nil {
 			readErrs = append(readErrs, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err))
+			if observation.foreign {
+				result[role.Name] = observation
+			}
 			continue
 		}
 		result[role.Name] = observation
@@ -747,6 +757,12 @@ func (r *RoleBasedGroupReconciler) observeRoleInstanceSet(ctx context.Context, r
 	// An orphan belongs to the group only when it carries the group label, so
 	// observation follows the same claimability rule as role reconciliation.
 	if err := reconciler.CheckWorkloadClaimable(set, rbg); err != nil {
+		if ref := metav1.GetControllerOfNoCopy(set); ref != nil && ref.UID != rbg.UID {
+			// A same-name child controlled by another RBG is not this RBG's
+			// child. Treat it as absent for durable evidence while still
+			// reporting the ownership conflict.
+			return risObservation{exists: false, foreign: true}, fmt.Errorf("%s: %w", key, err)
+		}
 		return risObservation{}, fmt.Errorf("%s: %w", key, err)
 	}
 	observation := risObservation{
