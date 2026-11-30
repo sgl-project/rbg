@@ -59,6 +59,131 @@ func (f *fakeStatelessInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance,
 	return inplaceupdate.RefreshResult{}
 }
 
+func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+			// A controller annotation the set no longer carries: the spec move
+			// must remove it, and the grace annotation must be re-synced.
+			Annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "999",
+			},
+		},
+	}
+
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-set",
+			Namespace: "default",
+			Annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "30",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err != nil {
+		t.Fatalf("updateInstance() error = %v", err)
+	}
+	if inplaceControl.updateCalls != 1 {
+		t.Fatalf("expected the spec move to run once, got %d", inplaceControl.updateCalls)
+	}
+	if policy := instance.Spec.GetUpdatePolicy(); policy.Type != workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod {
+		t.Fatalf("expected RecreatePod policy stamped on the moved instance, got %+v", instance.Spec.UpdatePolicy)
+	}
+	if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "30" {
+		t.Fatalf("expected the set-owned grace annotation re-synced to 30, got %q", instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey])
+	}
+	if _, ok := instance.Labels[constants.RoleInstanceDeleteLabelKey]; ok {
+		t.Fatal("identity-preserving RecreatePod must not set the specified-delete label")
+	}
+}
+
+func TestUpdateInstanceRecreatePodWithLifecycleKeepsReplacement(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+		},
+	}
+
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+			Lifecycle: &workloadsv1alpha2.RoleInstanceSetLifecycle{},
+		},
+	}
+
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	// Even when the spec could move, a lifecycle set must keep replacement so
+	// its deletion hooks keep firing.
+	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err != nil {
+		t.Fatalf("updateInstance() error = %v", err)
+	}
+	if inplaceControl.canUpdateCalls != 0 || inplaceControl.updateCalls != 0 {
+		t.Fatalf("expected in-place control not called for a lifecycle set, got canUpdate=%d update=%d",
+			inplaceControl.canUpdateCalls, inplaceControl.updateCalls)
+	}
+	updated := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated); err != nil {
+		t.Fatalf("failed to get updated instance: %v", err)
+	}
+	if _, ok := updated.Labels[constants.RoleInstanceDeleteLabelKey]; !ok {
+		t.Fatal("expected specified-delete label to be set for a lifecycle set")
+	}
+}
+
 func TestUpdateInstanceRecreatePodSkipsInPlace(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)
@@ -103,8 +228,10 @@ func TestUpdateInstanceRecreatePodSkipsInPlace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("updateInstance() error = %v", err)
 	}
-	if inplaceControl.canUpdateCalls != 0 || inplaceControl.updateCalls != 0 {
-		t.Fatalf("expected in-place control not called, got canUpdate=%d update=%d",
+	// The shape check runs, but the spec cannot move, so the instance is
+	// replaced through specified-delete instead of being updated in place.
+	if inplaceControl.canUpdateCalls != 1 || inplaceControl.updateCalls != 0 {
+		t.Fatalf("expected only the shape check without a spec move, got canUpdate=%d update=%d",
 			inplaceControl.canUpdateCalls, inplaceControl.updateCalls)
 	}
 	// Verify specified-delete label was applied

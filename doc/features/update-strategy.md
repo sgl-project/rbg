@@ -38,19 +38,20 @@ rolloutStrategy:
     maxUnavailable: 1
 ```
 
-For stateful RoleInstanceSets without the legacy `spec.lifecycle` protocol, a
-`RecreatePod` rollout keeps each **RoleInstance** object and replaces its
-member Pods: the RoleInstanceSet moves the instance spec to the update
-revision and the RoleInstance controller deletes and recreates the member
-Pods. The RoleInstance UID and its controller-owned annotations survive; only
-the Pod identities change.
+For RoleInstanceSets without the legacy `spec.lifecycle` protocol — both the
+stateful and the stateless backend — a `RecreatePod` rollout keeps each
+**RoleInstance** object and replaces its member Pods: the RoleInstanceSet
+moves the instance spec to the update revision and the RoleInstance controller
+deletes and recreates the member Pods. The RoleInstance UID and its
+controller-owned annotations survive; only the Pod identities change.
 
 Two paths still replace the RoleInstance object itself:
 
-- Stateful sets that use the legacy `spec.lifecycle` protocol keep the
-  established delete-and-recreate behavior so the pre-delete hook — the only
-  lifecycle hook stateful mode historically honored — keeps its original
-  semantics.
+- Sets that use the legacy `spec.lifecycle` protocol keep the established
+  delete-and-recreate behavior so the deletion hooks keep their original
+  semantics: the pre-delete hook is the only lifecycle hook stateful mode
+  historically honored, and stateless RecreatePod users otherwise have no
+  hook that fires during an update.
 - Topology revisions — a changed component set or component replica count —
   keep the replacement path so a new size revision receives fresh per-group
   restart budgets and no member Pod runs with template state derived from the
@@ -65,14 +66,14 @@ strategy the field remains unset — unset means the default `InPlaceIfPossible`
 behavior — and any stale directly written value is cleared by the next
 propagated spec move.
 
-Stateless-pattern roles are not covered by this change: their `RecreatePod`
-rollouts still replace the RoleInstance objects through the specified-delete
-path. Aligning the two backends is a follow-up design decision.
+Under gang scheduling, a `RecreatePod` rollout rebuilds all member Pods of a
+podgroup in one batch instead of deleting them one by one, so the podgroup's
+subGroup size never drops below `subGroupSize` during the rebuild.
 
-Stateful RoleInstanceSet object-replacement paths — legacy-lifecycle recreate
-rollouts, topology revisions and scale-down — honor `spec.lifecycle.preDelete`.
-The identity-preserving `RecreatePod` path deletes member Pods directly and
-does not invoke the set-level pre-delete hook. To hold deletion, the consumer must add a label
+RoleInstanceSet object-replacement paths — legacy-lifecycle recreate rollouts,
+topology revisions and scale-down — honor `spec.lifecycle.preDelete`. The
+identity-preserving `RecreatePod` path deletes member Pods directly and does
+not invoke the set-level pre-delete hook. To hold deletion, the consumer must add a label
 matching `labelsHandler` or a finalizer listed in `finalizersHandler` to the
 RoleInstance before it enters `PreparingDelete`. The controller waits until
 the matching markers are removed before requesting deletion.
