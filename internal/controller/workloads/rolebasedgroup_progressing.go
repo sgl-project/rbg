@@ -33,6 +33,7 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler"
 	gangcommon "sigs.k8s.io/rbgs/pkg/scheduler/common"
 	"sigs.k8s.io/rbgs/pkg/utils"
 )
@@ -107,6 +108,21 @@ type risObservation struct {
 	exists bool
 }
 
+// rbgEntryBlockers carries the blockers confirmed at reconcile entry. The own
+// blocker is controller-owned evidence; the child blocker is a separately
+// tracked restart-budget fact that must survive later mutable status writes.
+type rbgEntryBlockers struct {
+	own   *metav1.Condition
+	child *metav1.Condition
+}
+
+func newRBGEntryBlockers(rbg *workloadsv1alpha2.RoleBasedGroup) *rbgEntryBlockers {
+	return &rbgEntryBlockers{
+		own:   rbgEntryOwnBlocker(rbg),
+		child: rbgEntryChildBlocker(rbg),
+	}
+}
+
 // updateRBGProgressingCondition computes the RBG Progressing condition and records it on
 // the live status object. apimeta.SetStatusCondition preserves LastTransitionTime when
 // the condition status is unchanged. RBG completion is derived from the RBG's own
@@ -120,8 +136,11 @@ func (r *RoleBasedGroupReconciler) updateRBGProgressingCondition(
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	expectedRevisions map[string]string,
 	facts rbgRuntimeFacts,
-	entryBlocker *metav1.Condition,
+	entryBlockers *rbgEntryBlockers,
 ) map[string]bool {
+	if entryBlockers == nil {
+		entryBlockers = &rbgEntryBlockers{}
+	}
 	if !allRolesUseRoleInstanceSet(rbg) {
 		return nil
 	}
@@ -142,8 +161,14 @@ func (r *RoleBasedGroupReconciler) updateRBGProgressingCondition(
 		return nil
 	}
 
-	condition := computeRBGProgressingCondition(rbg, roleStatuses, observations, expectedRevisions, facts, entryBlocker, nil)
+	condition := computeRBGProgressingCondition(rbg, roleStatuses, observations, expectedRevisions, facts, entryBlockers.own, nil)
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, condition)
+	if condition.Status == metav1.ConditionTrue &&
+		condition.Reason == constants.ProgressingReasonRestartBudgetExceeded {
+		entryBlockers.child = condition.DeepCopy()
+	} else {
+		entryBlockers.child = nil
+	}
 
 	_, recovering := missingChildRoles(rbg, observations)
 	preserved := make(map[string]bool, len(recovering))
@@ -159,14 +184,17 @@ func (r *RoleBasedGroupReconciler) updateRBGProgressingCondition(
 func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
-	entryBlocker *metav1.Condition,
+	entryBlockers *rbgEntryBlockers,
 	reason, message string,
 ) error {
+	if entryBlockers == nil {
+		entryBlockers = &rbgEntryBlockers{}
+	}
 	if !allRolesUseRoleInstanceSet(rbg) {
 		// Mixed-backend RBGs keep the legacy status behavior.
 		return nil
 	}
-	reason, message = retainRBGBlockerFamily(rbg, entryBlocker, reason, message)
+	reason, message = retainRBGBlockerFamily(rbg, entryBlockers.own, reason, message)
 	condition := metav1.Condition{
 		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
 		Status:             metav1.ConditionTrue,
@@ -188,13 +216,13 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// Restart-budget facts are observed from RoleInstanceSets. A gang or
 	// dependency read failure must not preserve a child blocker that the
 	// successful RoleInstanceSet reads already show as cleared.
-	childBlocker := childDerivedBlockerForObservationFailure(rbg, readErr)
+	childBlocker := childDerivedBlockerForObservationFailure(entryBlockers.child, readErr)
 	if childBlocker != nil && rbgBlockerFamilyRank(childBlocker.Reason) < rbgBlockerFamilyRank(reason) {
 		condition = *childBlocker
 	} else if readErr == nil {
 		if computed := computeRBGProgressingCondition(
 			rbg, rbg.Status.RoleStatuses, observations, nil, facts,
-			entryBlocker, &rbgOwnBlocker{reason: reason, message: message},
+			entryBlockers.own, &rbgOwnBlocker{reason: reason, message: message},
 		); isRBGBlockerFamily(computed.Reason) && computed.Status == metav1.ConditionTrue {
 			condition = computed
 		}
@@ -217,7 +245,7 @@ func (r *RoleBasedGroupReconciler) finalizeRBGProgressingCondition(
 	if !allRolesUseRoleInstanceSet(rbg) {
 		return nil
 	}
-	r.updateRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), nil)
+	r.updateRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), &rbgEntryBlockers{})
 	_, err := utils.ApplyObjectConfiguration(ctx, r.client, toRBGApplyConfigurationForStatus(rbg), utils.ApplyStatus)
 	return err
 }
@@ -352,6 +380,21 @@ func rbgEntryOwnBlocker(rbg *workloadsv1alpha2.RoleBasedGroup) *metav1.Condition
 	return condition.DeepCopy()
 }
 
+// rbgEntryChildBlocker returns a persisted restart-budget fact confirmed for
+// the RBG's current generation at reconcile entry. Unlike the own blocker, this
+// fact is child-derived and must be tracked separately from the mutable RBG
+// condition and controller-owned entry evidence.
+func rbgEntryChildBlocker(rbg *workloadsv1alpha2.RoleBasedGroup) *metav1.Condition {
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil ||
+		condition.Status != metav1.ConditionTrue ||
+		condition.ObservedGeneration != rbg.Generation ||
+		condition.Reason != constants.ProgressingReasonRestartBudgetExceeded {
+		return nil
+	}
+	return condition.DeepCopy()
+}
+
 // observationIncompleteSuffixSeparator separates a retained child-derived
 // blocker's base message from the latest observation error appended to it.
 const observationIncompleteSuffixSeparator = "; observation incomplete: "
@@ -372,20 +415,18 @@ func stripObservationIncompleteSuffix(message string) string {
 // blocker that must survive an incomplete observation. Unlike a controller-owned
 // entry blocker, this fact is re-observed from children on every successful
 // reconcile; a failed read is therefore not evidence that it cleared.
-func childDerivedBlockerForObservationFailure(rbg *workloadsv1alpha2.RoleBasedGroup, observationErr error) *metav1.Condition {
+func childDerivedBlockerForObservationFailure(entryChildBlocker *metav1.Condition, observationErr error) *metav1.Condition {
 	if observationErr == nil {
 		return nil
 	}
-	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
-	if condition == nil ||
-		condition.Status != metav1.ConditionTrue ||
-		condition.ObservedGeneration != rbg.Generation ||
-		condition.Reason != constants.ProgressingReasonRestartBudgetExceeded {
+	if entryChildBlocker == nil ||
+		entryChildBlocker.Status != metav1.ConditionTrue ||
+		entryChildBlocker.Reason != constants.ProgressingReasonRestartBudgetExceeded {
 		return nil
 	}
-	retained := condition.DeepCopy()
+	retained := entryChildBlocker.DeepCopy()
 	retained.Message = fmt.Sprintf("%s%s%v",
-		stripObservationIncompleteSuffix(condition.Message), observationIncompleteSuffixSeparator, observationErr)
+		stripObservationIncompleteSuffix(entryChildBlocker.Message), observationIncompleteSuffixSeparator, observationErr)
 	return retained
 }
 
@@ -405,6 +446,9 @@ func (r *RoleBasedGroupReconciler) collectRISObservations(
 				result[role.Name] = risObservation{exists: false}
 				continue
 			}
+			return nil, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err)
+		}
+		if err := reconciler.CheckWorkloadClaimable(set, rbg); err != nil {
 			return nil, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err)
 		}
 		observation := risObservation{

@@ -253,6 +253,9 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 					Type:   workloadsv1alpha2.RoleInstanceSetProgressing,
 					Status: corev1.ConditionTrue,
 					Reason: workloadconstants.ProgressingReasonScalingUp,
+				}, {
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
 				}}
 				return set
 			}(),
@@ -873,6 +876,9 @@ func TestEstablishmentSurvivesDominantBlocker(t *testing.T) {
 			Type:   workloadsv1alpha2.RoleInstanceSetProgressing,
 			Status: corev1.ConditionTrue,
 			Reason: workloadconstants.ProgressingReasonScalingUp,
+		}, {
+			Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+			Status: corev1.ConditionTrue,
 		}}
 		return set
 	}()
@@ -1002,6 +1008,21 @@ func TestFirstActivityWriteDoesNotRecordEstablishment(t *testing.T) {
 	for _, condition := range newStatus.Conditions {
 		if condition.Type == workloadsv1alpha2.RoleInstanceSetEstablished {
 			t.Fatalf("first activity write must not record Established, got %+v", condition)
+		}
+	}
+
+	// Persisting the activity reason must not create establishment evidence on
+	// a later reconcile either; only Converged proves completion of a target.
+	persisted := set.DeepCopy()
+	persisted.Status = *newStatus.DeepCopy()
+	reconciledStatus := &workloadsv1alpha2.RoleInstanceSetStatus{
+		Replicas: 2, ReadyReplicas: 2, AvailableReplicas: 2,
+		CurrentRevision: "rev", UpdateRevision: "rev", UpdatedReplicas: 2, ExpectedUpdatedReplicas: 2,
+	}
+	ApplySetProgressingCondition(persisted, reconciledStatus, instances)
+	for _, condition := range reconciledStatus.Conditions {
+		if condition.Type == workloadsv1alpha2.RoleInstanceSetEstablished {
+			t.Fatalf("persisted activity write must not record Established, got %+v", condition)
 		}
 	}
 }

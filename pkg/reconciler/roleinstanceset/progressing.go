@@ -174,7 +174,7 @@ func ApplySetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newSta
 		}
 	}
 	newStatus.Conditions = append(conditions, condition)
-	applyEstablishedCondition(set, newStatus, instances)
+	applyEstablishedCondition(set, newStatus)
 }
 
 // applyEstablishedCondition carries forward or records the durable
@@ -182,15 +182,7 @@ func ApplySetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newSta
 // previously proved establishment, and readiness counters drop during
 // scale-up; the separate condition keeps the classification stable across
 // such intermediate observations.
-func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
-	if !setEstablished(set, instances) && !newProgressingProvesEstablishment(newStatus, set.Generation) {
-		// Still establishing, or no durable evidence yet. setEstablished reads
-		// the persisted status, so a Progressing reason about to be replaced by
-		// this write is still visible here and is captured before the erasure.
-		// Only a fresh Converged write proves completion of this target; a first
-		// activity reason such as ScalingDown must not create a durable fact.
-		return
-	}
+func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus) {
 	var persisted *workloadsv1alpha2.RoleInstanceSetCondition
 	for i := range set.Status.Conditions {
 		if set.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetEstablished {
@@ -198,6 +190,13 @@ func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus
 		}
 	}
 	if persisted == nil || persisted.Status != v1.ConditionTrue {
+		if !newProgressingProvesEstablishment(newStatus, set.Generation) {
+			// A fresh set has no durable establishment evidence yet. Persisted
+			// activity reasons and legacy fallbacks classify the current workflow,
+			// but they must not mint the durable fact; only a current-generation
+			// Converged write proves completion of this target.
+			return
+		}
 		now := metav1.Now()
 		established := workloadsv1alpha2.RoleInstanceSetCondition{
 			Type:               workloadsv1alpha2.RoleInstanceSetEstablished,

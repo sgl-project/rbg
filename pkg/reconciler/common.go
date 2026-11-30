@@ -155,6 +155,12 @@ func checkWorkloadClaimable(obj v1.Object, rbg *workloadsv1alpha2.RoleBasedGroup
 	return nil
 }
 
+// CheckWorkloadClaimable exposes the workload ownership rule to callers that
+// observe an existing child before reconciling it.
+func CheckWorkloadClaimable(obj v1.Object, rbg *workloadsv1alpha2.RoleBasedGroup) error {
+	return checkWorkloadClaimable(obj, rbg)
+}
+
 func RecreateObj(ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, gvk schema.GroupVersionKind) error {
 	logger := log.FromContext(ctx)
 	if rbg == nil || role == nil {
