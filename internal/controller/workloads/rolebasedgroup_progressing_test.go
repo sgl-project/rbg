@@ -341,9 +341,12 @@ func TestDegradedUsesOnlyControlledRoleSets(t *testing.T) {
 	}
 	check(metav1.ConditionUnknown)
 	set.OwnerReferences = nil
+	// An unlabeled orphan is not claimable; a labeled orphan would be adopted.
+	set.Labels = nil
 	require.NoError(t, c.Update(ctx, set))
 	check(metav1.ConditionUnknown)
 	set.OwnerReferences = []metav1.OwnerReference{owner}
+	set.Labels = map[string]string{workloadconstants.GroupNameLabelKey: group.Name}
 	require.NoError(t, c.Update(ctx, set))
 	check(metav1.ConditionTrue)
 }
@@ -1013,7 +1016,7 @@ func TestReportRBGProgressingBlockerKeepsRestartBudgetOnObservationError(t *test
 	}
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
 	if err := r.reportRBGProgressingBlocker(
-		ctx, rbg, nil, workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1035,12 +1038,13 @@ func TestObservationIncompleteSuffixDoesNotGrow(t *testing.T) {
 		Message:            "restart budget affects roles prefill",
 		ObservedGeneration: rbg.Generation,
 	}}
-	first := childDerivedBlockerForObservationFailure(rbg, stderrors.New("first timeout"))
+	entryChildBlocker := rbgEntryChildBlocker(rbg)
+	first := childDerivedBlockerForObservationFailure(entryChildBlocker, stderrors.New("first timeout"))
 	if first == nil {
 		t.Fatal("first retention failed")
 	}
-	rbg.Status.Conditions[0].Message = first.Message
-	second := childDerivedBlockerForObservationFailure(rbg, stderrors.New("second timeout"))
+	entryChildBlocker.Message = first.Message
+	second := childDerivedBlockerForObservationFailure(entryChildBlocker, stderrors.New("second timeout"))
 	if second == nil {
 		t.Fatal("second retention failed")
 	}
@@ -1074,6 +1078,7 @@ func TestGangObservationFailureDoesNotRetainClearedRestartBudget(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
 				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))},
+				Labels:          map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
 			},
 			Status: workloadsv1alpha2.RoleInstanceSetStatus{
 				ObservedGeneration: rbg.Generation,
@@ -1102,13 +1107,113 @@ func TestGangObservationFailureDoesNotRetainClearedRestartBudget(t *testing.T) {
 		Build()
 	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
 	if err := r.reportRBGProgressingBlocker(
-		ctx, rbg, nil, workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
 	); err != nil {
 		t.Fatal(err)
 	}
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonPermissionDenied {
 		t.Fatalf("gang observation failure must not retain a cleared restart budget, got %+v", condition)
+	}
+}
+
+func TestForeignRoleInstanceSetDoesNotSupplyRestartBudget(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	role := &rbg.Spec.Roles[0]
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleBasedGroup",
+				Name:       rbg.Name,
+				UID:        "foreign-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type:   workloadsv1alpha2.RoleInstanceSetProgressing,
+				Status: corev1.ConditionTrue,
+				Reason: workloadconstants.ProgressingReasonRestartBudgetExceeded,
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rbg, set).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
+	_, err := r.collectRISObservations(ctx, rbg)
+	if err == nil || !strings.Contains(err.Error(), "not claimable") {
+		t.Fatalf("foreign RoleInstanceSet must not supply restart budget, got err=%v", err)
+	}
+}
+
+func TestEntryChildBlockerSurvivesObservationIncompleteAndOwnFailure(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	objects := make([]client.Object, 0, 1+len(rbg.Spec.Roles))
+	objects = append(objects, rbg)
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
+				Labels: map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: rbg.Generation,
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+					Status:             corev1.ConditionTrue,
+					Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+					ObservedGeneration: rbg.Generation,
+				}},
+			},
+		}
+		objects = append(objects, set)
+	}
+	failRISReads := false
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if failRISReads {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
+						return stderrors.New("observe RoleInstanceSet failed")
+					}
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	entryBlockers := newRBGEntryBlockers(rbg)
+	r.updateRBGWorkloadConditions(ctx, rbg, readyRoleStatuses(), expectedRevisions(), r.observeRuntimeFacts(ctx, rbg), entryBlockers)
+	if entryBlockers.child == nil {
+		t.Fatal("successful RoleInstanceSet observation must capture the child restart-budget blocker")
+	}
+	failRISReads = true
+	if err := r.reportRBGProgressingBlocker(
+		ctx, rbg, entryBlockers, workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+	); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
+		t.Fatalf("entry child blocker must survive ObservationIncomplete and a lower-priority own failure, got %+v", condition)
 	}
 }
 
@@ -1626,7 +1731,7 @@ func TestReportRoleObservationErrorRetainsConfirmedBlocker(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
 
-	err := r.reportRoleObservationError(ctx, rbg, &blocker, stderrors.New("transient rollout read error"))
+	err := r.reportRoleObservationError(ctx, rbg, &rbgEntryBlockers{own: &blocker}, stderrors.New("transient rollout read error"))
 	require.Error(t, err)
 
 	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
@@ -1662,7 +1767,7 @@ func TestUpdateRBGWorkloadConditionsRetainsConfirmedBlockerOnObservationError(t 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignPrefill).Build()
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
 
-	r.updateRBGWorkloadConditions(ctx, rbg, nil, nil, rbgRuntimeFacts{}, &blocker)
+	r.updateRBGWorkloadConditions(ctx, rbg, nil, nil, rbgRuntimeFacts{}, &rbgEntryBlockers{own: &blocker})
 
 	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	require.NotNil(t, progressing)
