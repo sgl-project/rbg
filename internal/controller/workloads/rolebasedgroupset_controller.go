@@ -530,6 +530,15 @@ func (r *RoleBasedGroupSetReconciler) needsUpdate(
 	if !r.rolesEqual(rbg.Spec.Roles, rbgset.Spec.GroupTemplate.Spec.Roles) {
 		return true
 	}
+	// A child that still stores a legacy or unset update-strategy type must be
+	// rewritten once even when the template compares equal after normalization:
+	// re-applying the child from the normalized template is the recorded one-hop
+	// heal of spellings stored before the CRD enum existed. KEP-576 stopped
+	// treating a missing discovery-config annotation as drift, so this heal needs
+	// its own trigger instead of riding on that write.
+	if r.needsUpdateStrategyTypeHeal(rbg) {
+		return true
+	}
 	if !roleTemplatesEqual(rbg.Spec.RoleTemplates, rbgset.Spec.GroupTemplate.Spec.RoleTemplates) {
 		return true
 	}
@@ -541,6 +550,26 @@ func (r *RoleBasedGroupSetReconciler) needsUpdate(
 
 	// Check if annotations from the template need to be propagated
 	return r.needsTemplateAnnotationUpdate(rbgset, rbg)
+}
+
+// needsUpdateStrategyTypeHeal reports whether any role stored on the child carries
+// an update-strategy type that NormalizeUpdateStrategyType would rewrite. The
+// rewrite happens through updateExistingRBGs, which replaces the child's roles
+// with the normalized template roles, so after one write the check is false and
+// the child stays untouched again.
+func (r *RoleBasedGroupSetReconciler) needsUpdateStrategyTypeHeal(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+) bool {
+	for i := range rbg.Spec.Roles {
+		ru := rbg.Spec.Roles[i].RolloutStrategy
+		if ru == nil || ru.RollingUpdate == nil {
+			continue
+		}
+		if t := ru.RollingUpdate.Type; t != workloadsv1alpha2.NormalizeUpdateStrategyType(t) {
+			return true
+		}
+	}
+	return false
 }
 
 // needsTemplateLabelUpdate checks if the RBG labels need to be updated to
