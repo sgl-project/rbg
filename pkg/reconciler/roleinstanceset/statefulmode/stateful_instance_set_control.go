@@ -42,6 +42,7 @@ import (
 	instancelifecycle "sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/utils"
 	historyutil "sigs.k8s.io/rbgs/pkg/utils/history"
 )
@@ -1388,13 +1389,13 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// port-allocator configuration) without disturbing ports already assigned
 	// to running Pods; an unfillable allocation aborts the move before the
 	// half-moved spec is persisted.
-	policy := instanceUpdatePolicyFromStrategy(&set.Spec.UpdateStrategy)
+	policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
 		updated.Spec.UpdatePolicy = policy.DeepCopy()
 		// The instance keeps its identity, so controller-owned annotations
 		// propagated from the set at creation time must be refreshed here
 		// rather than surviving until the object is replaced.
-		syncSetOwnedInstanceAnnotations(updated, set)
+		instancepolicy.SyncSetOwnedAnnotations(updated, set)
 		return portallocator.EnsurePortsForInstance(updated, set)
 	})
 

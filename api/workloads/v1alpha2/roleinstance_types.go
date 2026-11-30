@@ -51,14 +51,12 @@ type RoleInstanceSpec struct {
 	ReadinessGates []RoleInstanceReadinessGate `json:"readinessGates,omitempty"`
 
 	// UpdatePolicy is the update policy snapshot propagated to this RoleInstance
-	// by the owning stateful RoleInstanceSet controller. The RoleInstanceSet
-	// controller owns this field; writes made directly to a managed stateful
-	// RoleInstance are overwritten by the next propagated update. When unset,
-	// member Pods follow the default behavior: update in place when possible,
-	// and recreate only the Pods that cannot be updated in place.
-	// Stateless-pattern RoleInstances are not populated with this
-	// controller-owned snapshot: the set-level update strategy drives their
-	// rollouts, with RecreatePod using the specified-delete path.
+	// by the owning RoleInstanceSet controller (stateful and stateless
+	// backends alike, for sets without the legacy lifecycle protocol). The
+	// RoleInstanceSet controller owns this field; writes made directly to a
+	// managed RoleInstance are overwritten by the next propagated update. When
+	// unset, member Pods follow the default behavior: update in place when
+	// possible, and recreate only the Pods that cannot be updated in place.
 	// +optional
 	UpdatePolicy *RoleInstanceUpdatePolicy `json:"updatePolicy,omitempty"`
 }
@@ -79,11 +77,12 @@ const (
 	RoleInstanceUpdatePolicyRecreatePod RoleInstanceUpdatePolicyType = "RecreatePod"
 )
 
-// RoleInstanceUpdatePolicy is the update policy snapshot for a stateful
-// RoleInstance. It is rendered from the owning RoleInstanceSet update strategy,
-// not from the RoleInstanceSet template, so changing the update strategy does
-// not create a new RoleInstanceSet ControllerRevision. Stateless-pattern
-// RoleInstances are not populated with this snapshot by the controller.
+// RoleInstanceUpdatePolicy is the update policy snapshot for a RoleInstance.
+// It is rendered from the owning RoleInstanceSet update strategy, not from the
+// RoleInstanceSet template, so changing the update strategy does not create a
+// new RoleInstanceSet ControllerRevision. Instances of sets that use the
+// legacy lifecycle protocol are replaced instead of moved and never carry the
+// snapshot.
 type RoleInstanceUpdatePolicy struct {
 	// Type selects the Pod update behavior for this RoleInstance.
 	// Default is InPlaceIfPossible.

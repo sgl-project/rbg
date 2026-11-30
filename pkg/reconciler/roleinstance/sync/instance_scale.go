@@ -184,22 +184,8 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 
 	coreControl := instancecore.New(updateInstance)
 
-	if isGangSchedulingEnabled(updateInstance) {
-		for i := range pods {
-			oldRevision := currentRevision
-			for _, r := range revisions {
-				if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
-					oldRevision = r
-					break
-				}
-			}
-			if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
-				c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't inplace updated, "+
-					"recreate all pods of instance: %v", instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
-				return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
-			}
-
-		}
+	if gangDiff := c.gangBatchRecreateDiff(ctx, updateInstance, coreControl, currentRevision, updateRevision, revisions, pods); gangDiff != nil {
+		return gangDiff, nil
 	}
 
 	var (
@@ -373,6 +359,50 @@ func appendGatedOrphanComponentDeletions(
 		toDeletePods = append(toDeletePods, orphanPods...)
 	}
 	return toDeleteNum, toDeletePods
+}
+
+// gangBatchRecreateDiff returns a delete diff that removes every member Pod
+// of a gang-scheduled instance at once, or nil when the instance's Pods can be
+// updated without breaking the podgroup. A gang-scheduled podgroup must keep
+// its members in one batch: member Pods are all deleted and recreated
+// together, never one by one. RecreatePod rebuilds every outdated member Pod,
+// so it always selects the batch path while any Pod still waits for the target
+// revision; Pods already at the target revision select nothing.
+func (c *realControl) gangBatchRecreateDiff(
+	ctx context.Context,
+	updateInstance *workloadsv1alpha2.RoleInstance,
+	coreControl instancecore.Control,
+	currentRevision, updateRevision *apps.ControllerRevision,
+	revisions []*apps.ControllerRevision,
+	pods []*v1.Pod,
+) *expectationDiff {
+	if !isGangSchedulingEnabled(updateInstance) {
+		return nil
+	}
+	recreatesPods := updateInstance.Spec.GetUpdatePolicy().RecreatesPods()
+	for i := range pods {
+		if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
+			continue
+		}
+		if recreatesPods {
+			c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("gang-scheduled instance "+
+				"recreates all pods of instance at once: %v", klog.KObj(updateInstance)))
+			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
+		}
+		oldRevision := currentRevision
+		for _, r := range revisions {
+			if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
+				oldRevision = r
+				break
+			}
+		}
+		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
+			c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("gang-scheduled instance "+
+				"recreates all pods of instance at once: %v", klog.KObj(updateInstance)))
+			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
+		}
+	}
+	return nil
 }
 
 func (c *realControl) calculateRestartDiff(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, allPods, activePods, inactivePods []*v1.Pod, fresh *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision) (*expectationDiff, error) {

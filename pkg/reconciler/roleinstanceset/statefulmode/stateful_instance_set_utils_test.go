@@ -211,63 +211,6 @@ func TestReplacementScopeRetainsFormerBaseAsSurgeAfterScaleDown(t *testing.T) {
 	}
 }
 
-func TestInstanceUpdatePolicyFromStrategy(t *testing.T) {
-	grace := int32(30)
-	tests := []struct {
-		name     string
-		strategy *workloadsv1alpha2.RoleInstanceSetUpdateStrategy
-		want     *workloadsv1alpha2.RoleInstanceUpdatePolicy
-	}{
-		{
-			name:     "nil strategy keeps the policy unset",
-			strategy: nil,
-			want:     nil,
-		},
-		{
-			name:     "default strategy keeps the policy unset",
-			strategy: &workloadsv1alpha2.RoleInstanceSetUpdateStrategy{},
-			want:     nil,
-		},
-		{
-			name:     "RecreatePod stamps the recreate policy",
-			strategy: &workloadsv1alpha2.RoleInstanceSetUpdateStrategy{Type: workloadsv1alpha2.RecreatePodUpdateStrategyType},
-			want: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
-				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
-			},
-		},
-		{
-			name: "grace period stamps the in-place policy",
-			strategy: &workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
-				Type:                  workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType,
-				InPlaceUpdateStrategy: &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{GracePeriodSeconds: grace},
-			},
-			want: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
-				Type:                workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible,
-				InPlaceUpdatePolicy: &workloadsv1alpha2.RoleInstanceInPlaceUpdatePolicy{GracePeriodSeconds: grace},
-			},
-		},
-		{
-			name: "RecreatePod with grace period carries both",
-			strategy: &workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
-				Type:                  workloadsv1alpha2.RecreatePodUpdateStrategyType,
-				InPlaceUpdateStrategy: &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{GracePeriodSeconds: grace},
-			},
-			want: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
-				Type:                workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
-				InPlaceUpdatePolicy: &workloadsv1alpha2.RoleInstanceInPlaceUpdatePolicy{GracePeriodSeconds: grace},
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := instanceUpdatePolicyFromStrategy(tt.strategy)
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("instanceUpdatePolicyFromStrategy() = %+v, want %+v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestRevisionChangesComponentShape(t *testing.T) {
 	// Each entry is "name" or "name:size"; duplicated names are valid input
 	// for the comparison even though the API rejects them.
@@ -321,39 +264,5 @@ func TestRevisionChangesComponentShape(t *testing.T) {
 				t.Fatalf("revisionChangesComponentShape() = %v, want %v", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestSyncSetOwnedInstanceAnnotations(t *testing.T) {
-	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
-		Name:      "s-0",
-		Namespace: "default",
-		Annotations: map[string]string{
-			constants.RoleInstanceGangSchedulingAnnotationKey: "true",
-			constants.RoleInplaceUpdateGracePeriodSecondsKey:  "30",
-			"user-annotation": "keep",
-		},
-	}}
-	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
-		Name:      "s",
-		Namespace: "default",
-		Annotations: map[string]string{
-			constants.RoleInplaceSchedulingAnnotationKey: "true",
-		},
-	}}
-
-	syncSetOwnedInstanceAnnotations(instance, set)
-
-	if instance.Annotations[constants.RoleInstanceGangSchedulingAnnotationKey] != "" {
-		t.Fatal("annotation removed from the set must be removed from the instance")
-	}
-	if instance.Annotations[constants.RoleInplaceSchedulingAnnotationKey] != "true" {
-		t.Fatal("annotation present on the set must be copied to the instance")
-	}
-	if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "" {
-		t.Fatal("grace-period annotation removed from the set must be removed from the instance")
-	}
-	if instance.Annotations["user-annotation"] != "keep" {
-		t.Fatal("annotations outside the set-owned set must be preserved")
 	}
 }

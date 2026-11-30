@@ -1,0 +1,83 @@
+/*
+Copyright 2026 The RBG Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package instancepolicy carries the controller-owned RoleInstance state that
+// RoleInstanceSet backends propagate from the set to each managed instance:
+// the update-policy snapshot rendered from the set-level update strategy and
+// the set-owned annotations refreshed on every propagated spec move. It is
+// shared by the stateful and stateless backends so both render the fields
+// identically.
+package instancepolicy
+
+import (
+	"sigs.k8s.io/rbgs/api/workloads/constants"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+)
+
+// RenderUpdatePolicy renders the RoleInstance update-policy snapshot from the
+// RoleInstanceSet update strategy. It returns nil when the strategy is the
+// default and carries no grace period, so existing objects are not rewritten
+// on upgrade.
+func RenderUpdatePolicy(strategy *workloadsv1alpha2.RoleInstanceSetUpdateStrategy) *workloadsv1alpha2.RoleInstanceUpdatePolicy {
+	if strategy == nil {
+		return nil
+	}
+	policy := &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible,
+	}
+	stamp := false
+	if strategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType {
+		policy.Type = workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod
+		stamp = true
+	}
+	if strategy.InPlaceUpdateStrategy != nil && strategy.InPlaceUpdateStrategy.GracePeriodSeconds > 0 {
+		policy.InPlaceUpdatePolicy = &workloadsv1alpha2.RoleInstanceInPlaceUpdatePolicy{
+			GracePeriodSeconds: strategy.InPlaceUpdateStrategy.GracePeriodSeconds,
+		}
+		stamp = true
+	}
+	if !stamp {
+		return nil
+	}
+	return policy
+}
+
+// setOwnedAnnotations are the annotations the RoleInstanceSet controller
+// propagates from the set to each RoleInstance. They are synced on every
+// propagated spec move so an instance that keeps its identity no longer
+// carries controller configuration the set has removed.
+var setOwnedAnnotations = []string{
+	constants.RoleInstanceGangSchedulingAnnotationKey,
+	constants.RoleInplaceSchedulingAnnotationKey,
+	constants.RoleInplaceSchedulingGranularityAnnotationKey,
+	constants.RoleInplaceSchedulingAvoidAnnotationKey,
+	constants.RoleInplaceUpdateGracePeriodSecondsKey,
+}
+
+// SyncSetOwnedAnnotations copies the current values of the set-owned
+// annotations onto the instance and removes keys the set no longer carries.
+func SyncSetOwnedAnnotations(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet) {
+	if instance.Annotations == nil {
+		instance.Annotations = make(map[string]string)
+	}
+	for _, key := range setOwnedAnnotations {
+		if v, ok := set.Annotations[key]; ok {
+			instance.Annotations[key] = v
+		} else {
+			delete(instance.Annotations, key)
+		}
+	}
+}
