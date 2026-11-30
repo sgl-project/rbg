@@ -370,37 +370,3 @@ func TestRevisionChangesComponentShape(t *testing.T) {
 		})
 	}
 }
-
-func TestSyncSetOwnedInstanceAnnotations(t *testing.T) {
-	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
-		Name:      "s-0",
-		Namespace: "default",
-		Annotations: map[string]string{
-			constants.RoleInstanceGangSchedulingAnnotationKey: "true",
-			constants.RoleInplaceUpdateGracePeriodSecondsKey:  "30",
-			"user-annotation": "keep",
-		},
-	}}
-	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
-		Name:      "s",
-		Namespace: "default",
-		Annotations: map[string]string{
-			constants.RoleInplaceSchedulingAnnotationKey: "true",
-		},
-	}}
-
-	syncSetOwnedInstanceAnnotations(instance, set)
-
-	if instance.Annotations[constants.RoleInstanceGangSchedulingAnnotationKey] != "" {
-		t.Fatal("annotation removed from the set must be removed from the instance")
-	}
-	if instance.Annotations[constants.RoleInplaceSchedulingAnnotationKey] != "true" {
-		t.Fatal("annotation present on the set must be copied to the instance")
-	}
-	if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "" {
-		t.Fatal("grace-period annotation removed from the set must be removed from the instance")
-	}
-	if instance.Annotations["user-annotation"] != "keep" {
-		t.Fatal("annotations outside the set-owned set must be preserved")
-	}
-}

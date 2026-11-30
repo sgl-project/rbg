@@ -4356,6 +4356,100 @@ func TestDrainingWaveMembersMatchesDrainGate(t *testing.T) {
 	}
 }
 
+func TestScaleGangRecreatePodRebuildsInstancePodsAsOneBatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	newInstance := func(policy *workloadsv1alpha2.RoleInstanceUpdatePolicy) *workloadsv1alpha2.RoleInstance {
+		return &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "gang-0",
+				Namespace: "default",
+				UID:       "gang-instance-uid",
+				Annotations: map[string]string{
+					constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+				},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				UpdatePolicy: policy,
+				Components: []workloadsv1alpha2.RoleInstanceComponent{{
+					Name: "main",
+					Size: &size,
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+						},
+					},
+				}},
+			},
+		}
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       "gang-0",
+					UID:        "gang-instance-uid",
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+
+	oldPod := newOwnedPod("gang-0-main-0", "rev-old")
+	currentPod := newOwnedPod("gang-0-main-1", "rev-new")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(oldPod, currentPod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// RecreatePod rebuilds every outdated member Pod; under gang scheduling the
+	// whole podgroup is deleted in one batch, including the up-to-date Pod.
+	instance := newInstance(&workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+	})
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{oldPod, currentPod}, nil)
+	assert.NoError(t, err)
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Empty(t, podList.Items, "all member Pods must be deleted in one batch under gang scheduling")
+
+	// Pods already at the target revision select nothing: rebuilding again
+	// would loop, so the guard must stay closed.
+	rebuilt0 := newOwnedPod("gang-0-main-0", "rev-new")
+	rebuilt1 := newOwnedPod("gang-0-main-1", "rev-new")
+	fakeClient = fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rebuilt0, rebuilt1).
+		Build()
+	ctrl.Client = fakeClient
+	ctrl.apiReader = fakeClient
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{rebuilt0, rebuilt1}, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Len(t, podList.Items, 2, "pods at the target revision must not be batch-rebuilt again")
+}
+
 func TestScaleGatesOrphanComponentDeletionsOnDependents(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
