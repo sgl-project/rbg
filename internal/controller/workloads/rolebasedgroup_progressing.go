@@ -155,6 +155,11 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 	}
 
 	observations, readErr := r.collectRISObservations(ctx, rbg)
+	if readErr == nil {
+		entryBlockers.child = restartBudgetBlockerFromObservations(rbg, observations)
+	} else if stderrors.Is(readErr, reconciler.ErrWorkloadNotClaimable) {
+		entryBlockers.child = nil
+	}
 	r.updateRBGDegradedCondition(rbg, observations, facts)
 
 	_, recovering := missingChildRoles(rbg, observations)
@@ -333,6 +338,11 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// cleared; a lower-priority own blocker still loses the family race.
 	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	observations, readErr := r.collectRISObservations(ctx, rbg)
+	if readErr == nil {
+		entryBlockers.child = restartBudgetBlockerFromObservations(rbg, observations)
+	} else if stderrors.Is(readErr, reconciler.ErrWorkloadNotClaimable) {
+		entryBlockers.child = nil
+	}
 	var facts rbgRuntimeFacts
 	if readErr == nil {
 		facts = r.observeRuntimeFacts(ctx, rbg)
@@ -340,7 +350,10 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// Restart-budget facts are observed from RoleInstanceSets. A gang or
 	// dependency read failure must not preserve a child blocker that the
 	// successful RoleInstanceSet reads already show as cleared.
-	childBlocker := childDerivedBlockerForObservationFailure(entryBlockers.child, readErr)
+	childBlocker := entryBlockers.child
+	if readErr != nil {
+		childBlocker = childDerivedBlockerForObservationFailure(entryBlockers.child, readErr)
+	}
 	r.updateRBGDegradedCondition(rbg, observations, facts)
 	if childBlocker != nil && rbgBlockerFamilyRank(childBlocker.Reason) < rbgBlockerFamilyRank(reason) {
 		condition = *childBlocker
@@ -544,6 +557,37 @@ func rbgEntryChildBlocker(rbg *workloadsv1alpha2.RoleBasedGroup) *metav1.Conditi
 		return nil
 	}
 	return condition.DeepCopy()
+}
+
+// restartBudgetBlockerFromObservations returns a current child-derived
+// restart-budget blocker from successful RoleInstanceSet observations. It is
+// tracked separately from runtime facts so a gang or dependency read failure
+// cannot discard a child fact that the successful RoleInstanceSet reads confirm.
+func restartBudgetBlockerFromObservations(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	observations map[string]risObservation,
+) *metav1.Condition {
+	var roles []string
+	for roleName, observation := range observations {
+		if observation.progressing == nil ||
+			observation.progressing.Status != v1.ConditionTrue ||
+			observation.progressing.ObservedGeneration != observation.generation ||
+			observation.progressing.Reason != constants.ProgressingReasonRestartBudgetExceeded {
+			continue
+		}
+		roles = append(roles, roleName)
+	}
+	if len(roles) == 0 {
+		return nil
+	}
+	return &metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(),
+		Reason:             constants.ProgressingReasonRestartBudgetExceeded,
+		Message:            fmt.Sprintf("%s affects roles %s", constants.ProgressingReasonRestartBudgetExceeded, strings.Join(sortedCopy(roles), ", ")),
+		ObservedGeneration: rbg.Generation,
+	}
 }
 
 // observationIncompleteSuffixSeparator separates a retained child-derived
