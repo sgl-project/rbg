@@ -276,6 +276,10 @@ customComponentsPattern:
 
 **Start order**: leader/worker (parallel) → router  
 **Delete order**: router first → leader/worker (parallel)  
+Under gang scheduling, `RecreatePod` rebuilds all member Pods of an instance in
+one batch and intentionally bypasses this deletion ordering: podgroup integrity
+takes precedence over per-component gates.
+
 
 *This annotation is only meaningful within `CustomComponentsPattern` roles. It is ignored on `StandalonePattern` and `LeaderWorkerPattern`.*
 

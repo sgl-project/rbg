@@ -18,6 +18,8 @@ package sync
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	apps "k8s.io/api/apps/v1"
@@ -31,6 +33,7 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceupdate "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
+	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 )
 
 // fakeStatelessInplaceControl is a recording fake for the stateless inplace interface.
@@ -38,6 +41,7 @@ type fakeStatelessInplaceControl struct {
 	canUpdateCalls   int
 	updateCalls      int
 	canUpdateInPlace bool
+	updateErr        error
 }
 
 func (f *fakeStatelessInplaceControl) CanUpdateInPlace(_, _ *apps.ControllerRevision, _ *inplaceupdate.UpdateOptions) bool {
@@ -47,6 +51,12 @@ func (f *fakeStatelessInplaceControl) CanUpdateInPlace(_, _ *apps.ControllerRevi
 
 func (f *fakeStatelessInplaceControl) Update(instance *workloadsv1alpha2.RoleInstance, _, _ *apps.ControllerRevision, opts *inplaceupdate.UpdateOptions) inplaceupdate.UpdateResult {
 	f.updateCalls++
+	for _, fn := range opts.AdditionalFuncs {
+		fn(instance)
+	}
+	if f.updateErr != nil {
+		return inplaceupdate.UpdateResult{InPlaceUpdate: true, UpdateErr: f.updateErr}
+	}
 	for _, fn := range opts.PostPatchSpecFuncs {
 		if err := fn(instance); err != nil {
 			return inplaceupdate.UpdateResult{InPlaceUpdate: true, UpdateErr: err}
@@ -123,6 +133,107 @@ func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 	}
 	if _, ok := instance.Labels[constants.RoleInstanceDeleteLabelKey]; ok {
 		t.Fatal("identity-preserving RecreatePod must not set the specified-delete label")
+	}
+}
+
+func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey:        "old-rev",
+				constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStatePreparingUpdate),
+			},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	// The set dropped spec.lifecycle while the instance sat in PreparingUpdate;
+	// the spec move must normalize the state so the instance counts as
+	// available again instead of staying unavailable forever.
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err != nil {
+		t.Fatalf("updateInstance() error = %v", err)
+	}
+	if state := lifecycle.GetRoleInstanceLifecycleState(instance); state != constants.RoleInstanceLifecycleStateNormal {
+		t.Fatalf("stale PreparingUpdate state must be normalized, got %q", state)
+	}
+}
+
+func TestUpdateInstanceRecreatePodMoveErrorKeepsInstance(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	inplaceControl := &fakeStatelessInplaceControl{
+		canUpdateInPlace: true,
+		updateErr:        errors.New("transient update failure"),
+	}
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	// A transient spec-move failure must be retried, not turned into a
+	// replacement: the instance is kept without the specified-delete label.
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err == nil || !strings.Contains(err.Error(), "transient update failure") {
+		t.Fatalf("expected the move error to be returned, got %v", err)
+	}
+	updated := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated); err != nil {
+		t.Fatalf("failed to get updated instance: %v", err)
+	}
+	if _, ok := updated.Labels[constants.RoleInstanceDeleteLabelKey]; ok {
+		t.Fatal("a failed spec move must not fall back to specified-delete")
 	}
 }
 
@@ -268,7 +379,13 @@ func TestUpdateInstanceStripsTemplateUpdatePolicyOnInPlaceUpdate(t *testing.T) {
 	}
 
 	set := &workloadsv1alpha2.RoleInstanceSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-set",
+			Namespace: "default",
+			Annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "30",
+			},
+		},
 		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
 			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
 				Type: workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType,
@@ -298,6 +415,10 @@ func TestUpdateInstanceStripsTemplateUpdatePolicyOnInPlaceUpdate(t *testing.T) {
 	}
 	if instance.Spec.UpdatePolicy != nil {
 		t.Fatalf("stateless in-place update must strip the template updatePolicy, got %+v", instance.Spec.UpdatePolicy)
+	}
+	if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "30" {
+		t.Fatalf("the set-owned grace annotation must be re-synced on the in-place spec move, got %q",
+			instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey])
 	}
 }
 

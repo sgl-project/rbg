@@ -66,9 +66,10 @@ strategy the field remains unset — unset means the default `InPlaceIfPossible`
 behavior — and any stale directly written value is cleared by the next
 propagated spec move.
 
-Under gang scheduling, a `RecreatePod` rollout rebuilds all member Pods of a
-podgroup in one batch instead of deleting them one by one, so the podgroup's
-subGroup size never drops below `subGroupSize` during the rebuild.
+Under gang scheduling, a `RecreatePod` rollout selects all member Pods of an
+instance for replacement in the same rollout step instead of deleting them one
+by one, so the controller never leaves a partially rebuilt podgroup behind and
+the gang scheduler dispatches the replacement subGroup as a whole.
 
 RoleInstanceSet object-replacement paths — legacy-lifecycle recreate rollouts,
 topology revisions and scale-down — honor `spec.lifecycle.preDelete`. The

@@ -308,6 +308,15 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	}
 
 	opts := coreControl.GetUpdateOptions()
+	if lifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStatePreparingUpdate {
+		// The instance can be stuck in PreparingUpdate after a set dropped
+		// spec.lifecycle mid-state-machine: only the lifecycle state machine
+		// clears that state, and an instance in it counts as unavailable
+		// forever. The spec move is the transition point, so normalize the
+		// state with it.
+		opts.AdditionalFuncs = append(opts.AdditionalFuncs,
+			lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStateNormal))
+	}
 	policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
 		updated.Spec.UpdatePolicy = policy.DeepCopy()
