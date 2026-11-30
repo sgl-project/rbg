@@ -373,7 +373,7 @@ func (r *RoleBasedGroupReconciler) reportRoleReconcileOutcome(
 ) {
 	roleFailures := withoutConflicts(roleErr)
 	if len(roleFailures) == 0 {
-		if entryBlockers.own == nil || roleErr != nil {
+		if (entryBlockers.own == nil && entryBlockers.child == nil) || roleErr != nil {
 			return
 		}
 		// The previously blocked role operation succeeded: finalize the condition
