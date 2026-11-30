@@ -19,8 +19,10 @@ package workloads
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -938,6 +940,158 @@ func TestRuntimeFactFailureKeepsFreshRestartBudget(t *testing.T) {
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
 		t.Fatalf("runtime fact read failure must keep a fresh higher-priority restart budget, got %+v", condition)
+	}
+}
+
+func TestUpdateRuntimeFactFailureKeepsFreshRestartBudget(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	objects := make([]client.Object, 0, 1+len(rbg.Spec.Roles))
+	objects = append(objects, rbg)
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
+				Labels: map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: rbg.Generation,
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+					Status:             corev1.ConditionTrue,
+					Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+					ObservedGeneration: rbg.Generation,
+				}},
+			},
+		}
+		objects = append(objects, set)
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.CoordinatedPolicy); ok {
+					return stderrors.New("coordinated policy read timed out")
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+	entryBlockers := newRBGEntryBlockers(rbg)
+	r.updateRBGProgressingCondition(ctx, rbg, readyRoleStatuses(), expectedRevisions(), r.observeRuntimeFacts(ctx, rbg), entryBlockers)
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
+		t.Fatalf("normal status path must keep a fresh restart budget on runtime fact failure, got %+v", condition)
+	}
+}
+
+func TestForeignRoleInstanceSetDoesNotHideClaimableSiblingRestartBudget(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	objects := make([]client.Object, 0, 1+len(rbg.Spec.Roles))
+	objects = append(objects, rbg)
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: rbg.Generation,
+			},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: rbg.Generation,
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+					Status:             corev1.ConditionTrue,
+					Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+					ObservedGeneration: rbg.Generation,
+				}},
+			},
+		}
+		if i == 0 {
+			set.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleBasedGroup",
+				Name:       rbg.Name,
+				UID:        "foreign-uid",
+				Controller: ptr.To(true),
+			}}
+		} else {
+			set.Labels = map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name}
+		}
+		objects = append(objects, set)
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
+	if err := r.reportRBGProgressingBlocker(
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+	); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
+		t.Fatalf("claimable sibling restart budget must survive a foreign RoleInstanceSet, got %+v", condition)
+	}
+}
+
+func TestRetainedChildBlockerUsesCurrentTransitionTime(t *testing.T) {
+	old := metav1.NewTime(metav1.Now().Add(-time.Hour))
+	entryChildBlocker := &metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: old,
+		Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		Message:            "restart budget affects roles prefill",
+		ObservedGeneration: 6,
+	}
+	retained := childDerivedBlockerForObservationFailure(entryChildBlocker, stderrors.New("read failed"))
+	if retained == nil || !retained.LastTransitionTime.After(old.Time) {
+		t.Fatalf("retained child blocker must use a new transition time, got %+v", retained)
+	}
+}
+
+func TestRBGRestartBudgetMessageIsBounded(t *testing.T) {
+	rbg := newProgressingRBG()
+	observations := make(map[string]risObservation, rbgRoleSampleLimit+1)
+	name := strings.Repeat("r", 253)
+	for i := 0; i <= rbgRoleSampleLimit; i++ {
+		observations[fmt.Sprintf("%s-%d", name, i)] = risObservation{
+			progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+				Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+				Status:             corev1.ConditionTrue,
+				Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+				ObservedGeneration: rbg.Generation,
+			},
+			generation: rbg.Generation,
+			exists:     true,
+		}
+	}
+	blocker := restartBudgetBlockerFromObservations(rbg, observations)
+	if blocker == nil {
+		t.Fatal("restart budget blocker expected")
+	}
+	if len(blocker.Message) >= 32768 {
+		t.Fatalf("RBG restart budget message must be bounded, got length %d", len(blocker.Message))
+	}
+	if !strings.Contains(blocker.Message, fmt.Sprintf("affects %d roles", len(observations))) {
+		t.Fatalf("message must retain the total role count, got %q", blocker.Message)
+	}
+	if !strings.Contains(blocker.Message, "and 1 more") {
+		t.Fatalf("message must report omitted roles, got %q", blocker.Message)
 	}
 }
 

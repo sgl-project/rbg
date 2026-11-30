@@ -56,6 +56,23 @@ var rbgBlockerFamilyPriority = []string{
 	constants.ProgressingReasonUnclassifiedBlocker,
 }
 
+// rbgRoleSampleLimit bounds the number of role names embedded in a blocker
+// message. Kubernetes object names can be 253 characters, so this keeps the
+// message comfortably below the API condition-message limit.
+const rbgRoleSampleLimit = 100
+
+func rbgBlockerMessage(family string, roles []string) string {
+	sorted := sortedCopy(roles)
+	message := fmt.Sprintf("%s affects %d roles", family, len(sorted))
+	if len(sorted) > rbgRoleSampleLimit {
+		message += " " + strings.Join(sorted[:rbgRoleSampleLimit], ", ")
+		message += fmt.Sprintf("; and %d more", len(sorted)-rbgRoleSampleLimit)
+	} else if len(sorted) > 0 {
+		message += " " + strings.Join(sorted, ", ")
+	}
+	return message
+}
+
 // rbgActivityPriority is the RBG activity precedence from KEP-502.
 var rbgActivityPriority = []string{
 	constants.ProgressingReasonCreating,
@@ -146,12 +163,13 @@ func (r *RoleBasedGroupReconciler) updateRBGProgressingCondition(
 	}
 
 	observations, readErr := r.collectRISObservations(ctx, rbg)
-	if readErr == nil {
-		entryBlockers.child = restartBudgetBlockerFromObservations(rbg, observations)
-	} else if stderrors.Is(readErr, reconciler.ErrWorkloadNotClaimable) {
-		entryBlockers.child = nil
-	}
+	refreshEntryChildBlocker(rbg, observations, readErr, entryBlockers)
 	if observationErr := stderrors.Join(readErr, facts.observationError()); observationErr != nil {
+		if entryBlockers.child != nil {
+			retained := childDerivedBlockerForObservationFailure(entryBlockers.child, observationErr)
+			apimeta.SetStatusCondition(&rbg.Status.Conditions, *retained)
+			return nil
+		}
 		// An observation failure must not fabricate a converged verdict, a
 		// blocker, or a cleared waiting fact: report Unknown with
 		// ObservationIncomplete per KEP-502.
@@ -217,11 +235,7 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// blocker, because an incomplete read is not evidence that the child fact
 	// cleared; a lower-priority own blocker still loses the family race.
 	observations, readErr := r.collectRISObservations(ctx, rbg)
-	if readErr == nil {
-		entryBlockers.child = restartBudgetBlockerFromObservations(rbg, observations)
-	} else if stderrors.Is(readErr, reconciler.ErrWorkloadNotClaimable) {
-		entryBlockers.child = nil
-	}
+	refreshEntryChildBlocker(rbg, observations, readErr, entryBlockers)
 	var facts rbgRuntimeFacts
 	if readErr == nil {
 		facts = r.observeRuntimeFacts(ctx, rbg)
@@ -437,8 +451,29 @@ func restartBudgetBlockerFromObservations(
 		Status:             metav1.ConditionTrue,
 		LastTransitionTime: metav1.Now(),
 		Reason:             constants.ProgressingReasonRestartBudgetExceeded,
-		Message:            fmt.Sprintf("%s affects roles %s", constants.ProgressingReasonRestartBudgetExceeded, strings.Join(sortedCopy(roles), ", ")),
+		Message:            rbgBlockerMessage(constants.ProgressingReasonRestartBudgetExceeded, roles),
 		ObservedGeneration: rbg.Generation,
+	}
+}
+
+// refreshEntryChildBlocker updates the separately tracked child-derived blocker
+// from every RoleInstanceSet that could be observed. A claimability rejection is
+// evidence that the foreign child does not belong to this RBG, so it clears a
+// stale fact when no claimable sibling still reports restart-budget exhaustion.
+// A read failure leaves the prior fact intact because it is not evidence that
+// the unobserved child cleared.
+func refreshEntryChildBlocker(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	observations map[string]risObservation,
+	readErr error,
+	entryBlockers *rbgEntryBlockers,
+) {
+	if fresh := restartBudgetBlockerFromObservations(rbg, observations); fresh != nil {
+		entryBlockers.child = fresh
+		return
+	}
+	if readErr == nil || stderrors.Is(readErr, reconciler.ErrWorkloadNotClaimable) {
+		entryBlockers.child = nil
 	}
 }
 
@@ -472,6 +507,7 @@ func childDerivedBlockerForObservationFailure(entryChildBlocker *metav1.Conditio
 		return nil
 	}
 	retained := entryChildBlocker.DeepCopy()
+	retained.LastTransitionTime = metav1.Now()
 	retained.Message = fmt.Sprintf("%s%s%v",
 		stripObservationIncompleteSuffix(entryChildBlocker.Message), observationIncompleteSuffixSeparator, observationErr)
 	return retained
@@ -485,6 +521,7 @@ func (r *RoleBasedGroupReconciler) collectRISObservations(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 ) (map[string]risObservation, error) {
 	result := make(map[string]risObservation, len(rbg.Spec.Roles))
+	var errs []error
 	for i := range rbg.Spec.Roles {
 		role := &rbg.Spec.Roles[i]
 		set := &workloadsv1alpha2.RoleInstanceSet{}
@@ -493,10 +530,12 @@ func (r *RoleBasedGroupReconciler) collectRISObservations(
 				result[role.Name] = risObservation{exists: false}
 				continue
 			}
-			return nil, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err)
+			errs = append(errs, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err))
+			continue
 		}
 		if err := reconciler.CheckWorkloadClaimable(set, rbg); err != nil {
-			return nil, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err)
+			errs = append(errs, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err))
+			continue
 		}
 		observation := risObservation{
 			exists:        true,
@@ -511,7 +550,7 @@ func (r *RoleBasedGroupReconciler) collectRISObservations(
 		}
 		result[role.Name] = observation
 	}
-	return result, nil
+	return result, stderrors.Join(errs...)
 }
 
 // gangPodGroupGVKs covers both supported gang implementations.
@@ -825,7 +864,7 @@ func rbgCurrentBlocker(
 					return family, message
 				}
 			}
-			message := fmt.Sprintf("%s affects roles %s", family, strings.Join(sortedCopy(roles), ", "))
+			message := rbgBlockerMessage(family, roles)
 			if own := ownMessages[family]; own != "" {
 				return family, fmt.Sprintf("%s; %s", message, own)
 			}
