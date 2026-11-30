@@ -206,13 +206,8 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 
 	observations, readErr := r.collectRISObservations(ctx, rbg)
 	refreshEntryChildBlocker(rbg, observations, readErr, entryBlockers)
+	preserved := persistedMissingChildEvidence(rbg, observations)
 	r.updateRBGDegradedCondition(rbg, observations, facts)
-
-	_, recovering := missingChildRoles(rbg, observations)
-	preserved := make(map[string]bool, len(recovering))
-	for _, role := range recovering {
-		preserved[role] = true
-	}
 
 	if observationErr := stderrors.Join(readErr, facts.observationError()); observationErr != nil {
 		// A retained child-derived restart-budget blocker carries the failed-read
@@ -239,6 +234,15 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 		entryBlockers.child = condition.DeepCopy()
 	} else {
 		entryBlockers.child = nil
+	}
+	return preserved
+}
+
+func persistedMissingChildEvidence(rbg *workloadsv1alpha2.RoleBasedGroup, observations map[string]risObservation) map[string]bool {
+	_, recovering := missingChildRoles(rbg, observations)
+	preserved := make(map[string]bool, len(recovering))
+	for _, role := range recovering {
+		preserved[role] = true
 	}
 	return preserved
 }
