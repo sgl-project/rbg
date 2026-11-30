@@ -238,7 +238,7 @@ func (r *RoleBasedGroupSetReconciler) groupSetRevisions(
 			log.FromContext(ctx).Info("Current ControllerRevision not found, rebuilding it from the children",
 				"revision", set.Status.CurrentRevision)
 			return r.bootstrapGroupSetCurrentRevision(ctx, set,
-				groupSetChildrenAtRevision(children, set.Status.CurrentRevision), update)
+				groupSetChildrenAtRevision(set, children, set.Status.CurrentRevision), update)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -261,17 +261,21 @@ func (r *RoleBasedGroupSetReconciler) groupSetRevisions(
 	return r.bootstrapGroupSetCurrentRevision(ctx, set, children, update)
 }
 
-// groupSetChildrenAtRevision returns the children labeled with revision. The
-// lowest-ordinal child is not always one of them: an unready child is updated
-// whatever its ordinal. When no child carries the label, it returns all of
-// children.
+// groupSetChildrenAtRevision returns the children in range labeled with revision.
+// The lowest-ordinal child is not always one of them: an unready child is updated
+// whatever its ordinal. Children out of range do not count, since the bootstrap
+// skips them. When no child in range carries the label, it returns all of
+// children, so legacy children without the label are bootstrapped as on the
+// set's first rolling entry.
 func groupSetChildrenAtRevision(
-	children *workloadsv1alpha2.RoleBasedGroupList, revision string,
+	set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList, revision string,
 ) *workloadsv1alpha2.RoleBasedGroupList {
 	atRevision := &workloadsv1alpha2.RoleBasedGroupList{}
 	for i := range children.Items {
-		if children.Items[i].Labels[constants.GroupSetRevisionLabelKey] == revision {
-			atRevision.Items = append(atRevision.Items, children.Items[i])
+		child := &children.Items[i]
+		index, valid := groupSetOrdinal(set, child)
+		if valid && index < int(*set.Spec.Replicas) && child.Labels[constants.GroupSetRevisionLabelKey] == revision {
+			atRevision.Items = append(atRevision.Items, *child)
 		}
 	}
 	if len(atRevision.Items) == 0 {

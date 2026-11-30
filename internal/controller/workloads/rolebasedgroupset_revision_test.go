@@ -2852,3 +2852,131 @@ func TestGroupSetRevisions_RebuildsDeletedCurrentRevisionFromItsChildren(t *test
 	assert.Equal(t, current.name, loaded.name, "rebuilt from group 1, which still runs it")
 	assert.True(t, groupSetTemplatesEqual(current.template, loaded.template))
 }
+
+// When no child in range carries the deleted revision's label, the revision is
+// bootstrapped from all children, as on the set's first rolling entry: from the
+// lowest-ordinal child in range, or as the update revision when no child is in
+// range. No child is rolled in any of these cases.
+func TestGroupSetRevisions_RebuildsDeletedCurrentRevisionFallbacks(t *testing.T) {
+	ctx := context.Background()
+	updateChildren := func(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloadsv1alpha2.RoleBasedGroupSet,
+		update *groupSetRevision, indexes ...int,
+	) {
+		t.Helper()
+		for _, index := range indexes {
+			require.NoError(t, r.updateRollingGroupSetChild(ctx, set, revisionTestGetChild(t, r, set, index), update))
+		}
+	}
+	unlabelChildren := func(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloadsv1alpha2.RoleBasedGroupSet,
+		indexes ...int,
+	) {
+		t.Helper()
+		for _, index := range indexes {
+			child := revisionTestGetChild(t, r, set, index)
+			delete(child.Labels, constants.GroupSetRevisionLabelKey)
+			require.NoError(t, r.client.Update(ctx, child))
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		replicas int32
+		// prepare moves the children off the current revision. It returns the
+		// replicas to scale the set to and whether the update revision becomes
+		// current instead of the rebuilt one.
+		prepare func(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloadsv1alpha2.RoleBasedGroupSet,
+			update *groupSetRevision) (int32, bool)
+	}{
+		{
+			name: "no child carries the label: all children run the update revision", replicas: 2,
+			prepare: func(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloadsv1alpha2.RoleBasedGroupSet,
+				update *groupSetRevision) (int32, bool) {
+				updateChildren(t, r, set, update, 0, 1)
+				return 2, true
+			},
+		},
+		{
+			name: "no child carries the label: legacy children without one", replicas: 2,
+			prepare: func(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloadsv1alpha2.RoleBasedGroupSet,
+				_ *groupSetRevision) (int32, bool) {
+				set.Spec.RolloutStrategy.Partition = ptr.To(intstr.FromInt(2))
+				unlabelChildren(t, r, set, 0, 1)
+				return 2, false
+			},
+		},
+		{
+			name: "only children out of range carry the label: children in range run the update revision", replicas: 3,
+			prepare: func(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloadsv1alpha2.RoleBasedGroupSet,
+				update *groupSetRevision) (int32, bool) {
+				updateChildren(t, r, set, update, 0, 1)
+				return 2, true
+			},
+		},
+		{
+			name: "only children out of range carry the label: legacy children in range", replicas: 4,
+			prepare: func(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloadsv1alpha2.RoleBasedGroupSet,
+				_ *groupSetRevision) (int32, bool) {
+				set.Spec.RolloutStrategy.Partition = ptr.To(intstr.FromInt(2))
+				unlabelChildren(t, r, set, 0, 1)
+				return 2, false
+			},
+		},
+		{
+			name: "no child in range", replicas: 3,
+			prepare: func(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloadsv1alpha2.RoleBasedGroupSet,
+				_ *groupSetRevision) (int32, bool) {
+				for index := range 2 {
+					require.NoError(t, r.client.Delete(ctx, revisionTestGetChild(t, r, set, index)))
+				}
+				return 2, true
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, set, current := revisionTestPolicyFixture(t, tc.replicas, revisionTestTemplate(nil))
+			set.Spec.GroupTemplate.Spec.Roles[0].Replicas = ptr.To(int32(3))
+			require.NoError(t, r.client.Update(ctx, set))
+			children, err := r.listRollingGroupSetChildren(ctx, set)
+			require.NoError(t, err)
+			_, update, err := r.groupSetRevisions(ctx, set, children)
+			require.NoError(t, err)
+			require.NotEqual(t, current.name, update.name)
+			set.Status.UpdateRevision = update.name
+			require.NoError(t, r.client.Status().Update(ctx, set))
+
+			replicas, wantUpdate := tc.prepare(t, r, set, update)
+			set.Spec.Replicas = ptr.To(replicas)
+			require.NoError(t, r.client.Update(ctx, set))
+			require.NoError(t, r.client.Delete(ctx, revisionTestPolicySnapshot(t, r, set, current)))
+			children, err = r.listRollingGroupSetChildren(ctx, set)
+			require.NoError(t, err)
+			initial := map[int]*workloadsv1alpha2.RoleBasedGroup{}
+			for i := range children.Items {
+				if index, valid := groupSetOrdinal(set, &children.Items[i]); valid && index < int(replicas) {
+					initial[index] = children.Items[i].DeepCopy()
+				}
+			}
+
+			loaded, gotUpdate, err := r.groupSetRevisions(ctx, set, children)
+			require.NoError(t, err)
+			require.Equal(t, update.name, gotUpdate.name)
+			want := current
+			if wantUpdate {
+				want = update
+			}
+			assert.Equal(t, want.name, loaded.name)
+			assert.True(t, groupSetTemplatesEqual(want.template, loaded.template))
+
+			_, after := revisionTestSync(t, r, set, loaded, gotUpdate)
+			for index, child := range initial {
+				assert.Equal(t, child, revisionTestGetChild(t, r, set, index), "group %d must not be rolled", index)
+			}
+			for i := range after.Items {
+				child := &after.Items[i]
+				if index, valid := groupSetOrdinal(set, child); valid && index >= int(replicas) {
+					assert.Equal(t, current.name, child.Labels[constants.GroupSetRevisionLabelKey],
+						"group %d is out of range and must not be rolled", index)
+				}
+			}
+		})
+	}
+}
