@@ -3436,7 +3436,7 @@ func TestScaleErrorsAndCreatesAfterOrphanPodGC(t *testing.T) {
 	}
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaling, requeue, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaling, requeue, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, nil)
 	assert.ErrorContains(t, err, "is not controlled by RoleInstance")
 	assert.False(t, scaling)
 	assert.Zero(t, requeue,
@@ -3454,7 +3454,7 @@ func TestScaleErrorsAndCreatesAfterOrphanPodGC(t *testing.T) {
 	assert.Len(t, podList.Items, 1, "the foreign same-name Pod must not be adopted or replaced before GC")
 
 	assert.NoError(t, fakeClient.Delete(ctx, oldPod))
-	scaling, requeue, err = ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaling, requeue, err = ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, nil)
 	assert.NoError(t, err)
 	assert.True(t, scaling)
 	assert.Zero(t, requeue)
@@ -3519,7 +3519,7 @@ func TestScaleDeletesPodsOfRemovedComponents(t *testing.T) {
 	}
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{keepPod, orphanPod}, nil)
+	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{keepPod, orphanPod}, nil, nil)
 	assert.NoError(t, err)
 	assert.True(t, scaling)
 
@@ -3581,7 +3581,7 @@ func TestScaleCreatesNonCollidingSiblingsDuringNameCollision(t *testing.T) {
 	}
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, nil)
 	assert.ErrorContains(t, err, "is not controlled by RoleInstance")
 	assert.True(t, scaling, "non-colliding sibling pods should still be created")
 
@@ -3599,7 +3599,7 @@ func TestScaleCreatesNonCollidingSiblingsDuringNameCollision(t *testing.T) {
 	}
 
 	assert.NoError(t, fakeClient.Delete(ctx, oldPod))
-	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, nil)
 	assert.NoError(t, err)
 
 	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
@@ -3670,7 +3670,7 @@ func TestScaleDoesNotRecreateForTerminatingScaleInPod(t *testing.T) {
 			c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
 			t.Cleanup(func() { control.ClearRestarting(instance) })
 			revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-			handled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], pods[1:])
+			handled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], pods[1:], nil)
 			require.NoError(t, err)
 			require.False(t, handled)
 			require.Zero(t, instance.Status.RestartCount)
@@ -3728,7 +3728,7 @@ func TestScaleRetriesPendingWaveDeletions(t *testing.T) {
 
 	// First attempt: the DELETE fails transiently. The wave stays armed and the
 	// instance keeps its restart tracking.
-	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.ErrorContains(t, err, "transient conflict")
 	require.False(t, scaled, "the failed deletion is not handled; the reconcile requeues with the error")
 	require.Equal(t, int32(1), instance.Status.RestartCount, "a failed deletion must not start a new wave")
@@ -3738,7 +3738,7 @@ func TestScaleRetriesPendingWaveDeletions(t *testing.T) {
 
 	// Retry: the still-running wave member is deleted again. This is the same
 	// deletion, not a new wave: RestartCount is not incremented again.
-	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.Equal(t, 1, retriedDeletes, "the pending wave deletion must be retried")
@@ -3780,7 +3780,7 @@ func TestScaleRetriesPendingWaveDeletionsAfterControllerRestart(t *testing.T) {
 	})
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.Equal(t, 1, deletes, "only the pre-restart member must be deleted")
@@ -3849,14 +3849,14 @@ func TestWaveDeletionNotReissuedForLaggingInformer(t *testing.T) {
 	t.Cleanup(func() { control.ClearRestarting(instance) })
 
 	// Wave starts: both pre-restart Pods are deleted.
-	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.Equal(t, 2, deletes)
 
 	// The next reconcile still sees the stale informer view of both Pods (no
 	// DeletionTimestamp) even though the DELETEs already went through.
-	_, _, err = control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	_, _, err = control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, 2, deletes, "an already-accepted DELETE must not be re-issued")
 }
@@ -3880,7 +3880,7 @@ func TestDeletePodsTreatsGoneAndTerminatingMembersAsHandled(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				},
 			})
-			handled, err := control.deletePods(context.Background(), instance, pods[:1])
+			handled, err := control.deletePods(context.Background(), instance, pods[:1], nil)
 			require.NoError(t, err)
 			require.True(t, handled, "already deleting or absent members still count as handled")
 			if state == "terminating" {
@@ -4428,8 +4428,17 @@ func TestScaleGangRecreatePodRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	instance := newInstance(&workloadsv1alpha2.RoleInstanceUpdatePolicy{
 		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
 	})
-	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{oldPod, currentPod}, nil)
+	newStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		// Recorded by an earlier in-place update; the batch-recreated Pods are
+		// new incarnations and must not inherit the old baselines.
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			oldPod.Name:     {"main": {RestartCount: 0, ImageID: "registry/rbg:old"}},
+			currentPod.Name: {"main": {RestartCount: 0, ImageID: "registry/rbg:old"}},
+		},
+	}
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{oldPod, currentPod}, nil, newStatus)
 	assert.NoError(t, err)
+	assert.Empty(t, newStatus.InPlaceUpdateContainerBaselines, "batch-recreated Pods are new incarnations and must not inherit old baselines")
 	podList := &corev1.PodList{}
 	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
 	assert.Empty(t, podList.Items, "all member Pods must be deleted in one batch under gang scheduling")
@@ -4444,7 +4453,7 @@ func TestScaleGangRecreatePodRebuildsInstancePodsAsOneBatch(t *testing.T) {
 		Build()
 	ctrl.Client = fakeClient
 	ctrl.apiReader = fakeClient
-	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{rebuilt0, rebuilt1}, nil)
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{rebuilt0, rebuilt1}, nil, nil)
 	assert.NoError(t, err)
 	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
 	assert.Len(t, podList.Items, 2, "pods at the target revision must not be batch-rebuilt again")
@@ -4516,7 +4525,7 @@ func TestScaleGatesOrphanComponentDeletionsOnDependents(t *testing.T) {
 	}
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1, orphanLeader}, nil)
+	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1, orphanLeader}, nil, nil)
 	assert.NoError(t, err)
 
 	orphanLeaderErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{})
@@ -4525,7 +4534,7 @@ func TestScaleGatesOrphanComponentDeletionsOnDependents(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(excessWorkerErr), "the excess worker pod must be deleted first")
 
 	// Once the worker reached its target size, the leader orphan is released.
-	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, orphanLeader}, nil)
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, orphanLeader}, nil, nil)
 	assert.NoError(t, err)
 	orphanLeaderErr = fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{})
 	assert.True(t, apierrors.IsNotFound(orphanLeaderErr), "the removed leader pod must be deleted once the worker teardown completed")
@@ -4598,7 +4607,7 @@ func TestScaleGatesScaleInOnOrphanDeleteAfterDependencies(t *testing.T) {
 
 	// The orphan leader is released (nothing gates it), but the worker's
 	// scale-in must wait for the leader Pods to disappear first.
-	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1, orphanLeader}, nil)
+	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1, orphanLeader}, nil, nil)
 	assert.NoError(t, err)
 	orphanLeaderErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{})
 	assert.True(t, apierrors.IsNotFound(orphanLeaderErr), "the removed leader pod must be deleted")
@@ -4606,7 +4615,7 @@ func TestScaleGatesScaleInOnOrphanDeleteAfterDependencies(t *testing.T) {
 	assert.NoError(t, excessWorkerErr, "the worker's excess pod must survive while the orphan leader pod still exists")
 
 	// Once the leader orphan is gone, the worker's scale-in proceeds.
-	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1}, nil)
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1}, nil, nil)
 	assert.NoError(t, err)
 	excessWorkerErr = fakeClient.Get(ctx, client.ObjectKeyFromObject(worker1), &corev1.Pod{})
 	assert.True(t, apierrors.IsNotFound(excessWorkerErr), "the worker's excess pod must be deleted after the orphan leader is gone")
@@ -4672,7 +4681,7 @@ func TestScaleDeletesInactiveOrphanPodsOfRemovedComponents(t *testing.T) {
 	}
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{keepPod}, []*corev1.Pod{succeededOrphan, terminatingOrphan})
+	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{keepPod}, []*corev1.Pod{succeededOrphan, terminatingOrphan}, nil)
 	assert.NoError(t, err)
 
 	podList := &corev1.PodList{}

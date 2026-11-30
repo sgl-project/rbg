@@ -188,8 +188,8 @@ spec:
               updatePolicy:
                 description: |-
                   UpdatePolicy is the update policy snapshot propagated to this RoleInstance
-                  by the owning RoleInstanceSet controller (stateful and stateless
-                  backends alike, for sets without the legacy lifecycle...
+                  by the owning RoleInstanceSet controller: on creation and every
+                  propagated spec move for stateful instances, and on...
                 properties:
                   inPlaceUpdatePolicy:
                     description: InPlaceUpdatePolicy configures in-place Pod updates.
