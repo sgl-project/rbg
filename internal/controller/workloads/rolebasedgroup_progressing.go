@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -56,21 +57,53 @@ var rbgBlockerFamilyPriority = []string{
 	constants.ProgressingReasonUnclassifiedBlocker,
 }
 
-// rbgRoleSampleLimit bounds the number of role names embedded in a blocker
-// message. Kubernetes object names can be 253 characters, so this keeps the
-// message comfortably below the API condition-message limit.
-const rbgRoleSampleLimit = 100
+// rbgMessageByteLimit is comfortably below the generated CRD's 32,768-byte
+// condition-message limit and leaves room for truncation and diagnostic suffixes.
+const rbgMessageByteLimit = 32000
 
 func rbgBlockerMessage(family string, roles []string) string {
 	sorted := sortedCopy(roles)
 	message := fmt.Sprintf("%s affects %d roles", family, len(sorted))
-	if len(sorted) > rbgRoleSampleLimit {
-		message += " " + strings.Join(sorted[:rbgRoleSampleLimit], ", ")
-		message += fmt.Sprintf("; and %d more", len(sorted)-rbgRoleSampleLimit)
-	} else if len(sorted) > 0 {
-		message += " " + strings.Join(sorted, ", ")
+	budget := rbgMessageByteLimit - len(message) - 64
+	sampled := 0
+	used := 0
+	for sampled < len(sorted) {
+		candidate := sorted[sampled]
+		if sampled > 0 {
+			candidate = ", " + candidate
+		}
+		if used+len(candidate) > budget {
+			break
+		}
+		used += len(candidate)
+		sampled++
 	}
-	return message
+	if sampled > 0 {
+		message += " " + strings.Join(sorted[:sampled], ", ")
+	}
+	if sampled < len(sorted) {
+		message += fmt.Sprintf("; and %d more", len(sorted)-sampled)
+	}
+	return boundConditionMessage(message)
+}
+
+func boundConditionMessage(message string) string {
+	if len(message) <= rbgMessageByteLimit {
+		return message
+	}
+	limit := rbgMessageByteLimit - len("...")
+	runes := []rune(message)
+	used := 0
+	end := 0
+	for end < len(runes) {
+		size := utf8.RuneLen(runes[end])
+		if used+size > limit {
+			break
+		}
+		used += size
+		end++
+	}
+	return string(runes[:end]) + "..."
 }
 
 // rbgActivityPriority is the RBG activity precedence from KEP-502.
@@ -271,11 +304,12 @@ func (r *RoleBasedGroupReconciler) finalizeRBGProgressingCondition(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	expectedRevisions map[string]string,
+	entryChildBlocker *metav1.Condition,
 ) error {
 	if !allRolesUseRoleInstanceSet(rbg) {
 		return nil
 	}
-	r.updateRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), &rbgEntryBlockers{})
+	r.updateRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), &rbgEntryBlockers{child: entryChildBlocker})
 	_, err := utils.ApplyObjectConfiguration(ctx, r.client, toRBGApplyConfigurationForStatus(rbg), utils.ApplyStatus)
 	return err
 }
@@ -472,9 +506,24 @@ func refreshEntryChildBlocker(
 		entryBlockers.child = fresh
 		return
 	}
-	if readErr == nil || stderrors.Is(readErr, reconciler.ErrWorkloadNotClaimable) {
+	if readErr == nil || allObservationErrorsAreClaimability(readErr) {
 		entryBlockers.child = nil
 	}
+}
+
+func allObservationErrorsAreClaimability(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, constituent := range joined.Unwrap() {
+			if !allObservationErrorsAreClaimability(constituent) {
+				return false
+			}
+		}
+		return true
+	}
+	return stderrors.Is(err, reconciler.ErrWorkloadNotClaimable)
 }
 
 // observationIncompleteSuffixSeparator separates a retained child-derived
@@ -508,8 +557,8 @@ func childDerivedBlockerForObservationFailure(entryChildBlocker *metav1.Conditio
 	}
 	retained := entryChildBlocker.DeepCopy()
 	retained.LastTransitionTime = metav1.Now()
-	retained.Message = fmt.Sprintf("%s%s%v",
-		stripObservationIncompleteSuffix(entryChildBlocker.Message), observationIncompleteSuffixSeparator, observationErr)
+	retained.Message = boundConditionMessage(fmt.Sprintf("%s%s%v",
+		stripObservationIncompleteSuffix(entryChildBlocker.Message), observationIncompleteSuffixSeparator, observationErr))
 	return retained
 }
 
@@ -866,7 +915,7 @@ func rbgCurrentBlocker(
 			}
 			message := rbgBlockerMessage(family, roles)
 			if own := ownMessages[family]; own != "" {
-				return family, fmt.Sprintf("%s; %s", message, own)
+				return family, boundConditionMessage(fmt.Sprintf("%s; %s", message, own))
 			}
 			return family, message
 		}
