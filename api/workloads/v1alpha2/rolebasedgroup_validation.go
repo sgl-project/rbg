@@ -824,12 +824,18 @@ func isWorkloadSelector(wt string) bool {
 // switch by deleting all of the role's RoleInstances at once
 // (cleanupStaleInstances), with no rollout budget. The switch is still accepted:
 // this is the warning step before admission rejects it (#655).
+//
+// The API server may cut a warning to 256 characters: it does so to every warning
+// once a response's warnings pass 4096 characters (k8s.io/apiserver
+// pkg/endpoints/filters/warning.go). So each warning here, and the one for
+// RoleBasedGroupSets below, stays within 256 characters for role names of up to 32
+// characters, and leaves the longer rationale to #655.
 func roleInstancePatternChangeWarnings(rbg, oldRBG *RoleBasedGroup) []string {
 	changes := roleInstancePatternChanges(rbg.Spec.Roles, oldRBG.Spec.Roles)
 	warnings := make([]string, 0, len(changes))
 	for _, change := range changes {
 		warnings = append(warnings, fmt.Sprintf(
-			"spec.roles[%d] (role %q): %s, and creates new ones; a later release will reject this change, so %s",
+			"spec.roles[%d] (role %q): %s, and a later release will reject it; %s",
 			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
 		))
 	}
@@ -850,8 +856,7 @@ func groupSetRoleInstancePatternChangeWarnings(rbgs, oldRBGS *RoleBasedGroupSet)
 	warnings := make([]string, 0, len(changes))
 	for _, change := range changes {
 		warnings = append(warnings, fmt.Sprintf(
-			"spec.groupTemplate.spec.roles[%d] (role %q): in each child RoleBasedGroup the set updates in place, %s, "+
-				"and creates new ones; %s",
+			"spec.groupTemplate.spec.roles[%d] (role %q): %s in each child; %s",
 			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
 		))
 	}
@@ -861,8 +866,7 @@ func groupSetRoleInstancePatternChangeWarnings(rbgs, oldRBGS *RoleBasedGroupSet)
 // roleInstancePatternSwitchSteps is how to switch patterns on purpose. Removing and
 // re-adding the role in one update keeps its name, so it is matched as the same
 // role and is the same switch.
-const roleInstancePatternSwitchSteps = "to switch patterns, remove the role, wait until its RoleInstances are deleted, " +
-	"then add it back in a separate update"
+const roleInstancePatternSwitchSteps = "remove and re-add the role in separate updates instead"
 
 // roleInstancePatternChange is a role whose instance pattern an update switches.
 // from is the stored value when it is not a known pattern.
@@ -875,14 +879,15 @@ type roleInstancePatternChange struct {
 // effect says which RoleInstances the change deletes. The RoleInstanceSet
 // controller does not reconcile a role with an unknown pattern, so the role still
 // has the instances of the pattern it ran before, if any; cleanupStaleInstances
-// deletes those that the new pattern did not create.
+// deletes those that the new pattern did not create, which can be all of them.
+// The unknown value is not quoted, since an annotation value has no length limit.
 func (c roleInstancePatternChange) effect() string {
 	if isKnownInstancePattern(c.from) {
-		return fmt.Sprintf("changing %s from %s to %s deletes all RoleInstances of this role at once",
-			constants.RoleInstancePatternKey, c.from, c.to)
+		return fmt.Sprintf("switching the instance pattern from %s to %s deletes all its RoleInstances at once",
+			c.from, c.to)
 	}
-	return fmt.Sprintf("changing %s from the unknown value %q to %s deletes at once all RoleInstances of this role "+
-		"that the %s pattern did not create", constants.RoleInstancePatternKey, c.from, c.to, c.to)
+	return fmt.Sprintf("switching the instance pattern from an unknown value to %s can delete all its RoleInstances "+
+		"at once", c.to)
 }
 
 // roleInstancePatternChanges returns the roles in roles that oldRoles already has

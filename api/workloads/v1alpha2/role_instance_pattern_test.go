@@ -18,7 +18,9 @@ package v1alpha2
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,14 +59,12 @@ const (
 
 // switchEffect is the part of the warning that names a switch between the two patterns.
 func switchEffect(from, to string) string {
-	return "changing rbg.workloads.x-k8s.io/role-instance-pattern from " + from + " to " + to +
-		" deletes all RoleInstances of this role at once"
+	return "switching the instance pattern from " + from + " to " + to + " deletes all its RoleInstances at once"
 }
 
 // repairEffect is the part of the warning that names a change from an unknown value.
-func repairEffect(from, to string) string {
-	return `changing rbg.workloads.x-k8s.io/role-instance-pattern from the unknown value "` + from + `" to ` + to +
-		" deletes at once all RoleInstances of this role that the " + to + " pattern did not create"
+func repairEffect(to string) string {
+	return "switching the instance pattern from an unknown value to " + to + " can delete all its RoleInstances at once"
 }
 
 // patternChangeCases are the role updates both validators see. effect is empty
@@ -90,8 +90,8 @@ var patternChangeCases = []struct {
 		newRole: roleWithPattern("worker", ""),
 		effect:  switchEffect(stateless, stateful),
 	},
-	{name: "unknown to Stateless", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", stateless), effect: repairEffect("stateless", stateless)},
-	{name: "unknown to unset", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", ""), effect: repairEffect("stateless", stateful)},
+	{name: "unknown to Stateless", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", stateless), effect: repairEffect(stateless)},
+	{name: "unknown to unset", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", ""), effect: repairEffect(stateful)},
 	{name: "unset to Stateful keeps the pattern", oldRole: roleWithPattern("worker", ""), newRole: roleWithPattern("worker", stateful)},
 	{name: "Stateful to unset keeps the pattern", oldRole: roleWithPattern("worker", stateful), newRole: roleWithPattern("worker", "")},
 	{
@@ -121,8 +121,8 @@ func TestRoleBasedGroupValidator_WarnsOnRoleInstancePatternChange(t *testing.T) 
 			}
 			require.Len(t, warnings, 1)
 			assert.Equal(t,
-				`spec.roles[0] (role "worker"): `+tc.effect+`, and creates new ones; a later release will reject this change, `+
-					`so to switch patterns, remove the role, wait until its RoleInstances are deleted, then add it back in a separate update`,
+				`spec.roles[0] (role "worker"): `+tc.effect+`, and a later release will reject it; `+
+					`remove and re-add the role in separate updates instead`,
 				warnings[0])
 		})
 	}
@@ -171,9 +171,8 @@ func TestRoleBasedGroupSetValidator_WarnsOnRoleInstancePatternChange(t *testing.
 			}
 			require.Len(t, warnings, 1)
 			assert.Equal(t,
-				`spec.groupTemplate.spec.roles[0] (role "worker"): in each child RoleBasedGroup the set updates in place, `+tc.effect+
-					`, and creates new ones; to switch patterns, remove the role, wait until its RoleInstances are deleted, `+
-					`then add it back in a separate update`,
+				`spec.groupTemplate.spec.roles[0] (role "worker"): `+tc.effect+` in each child; `+
+					`remove and re-add the role in separate updates instead`,
 				warnings[0])
 		})
 	}
@@ -213,4 +212,45 @@ func TestRoleBasedGroupSetValidator_WarnsOnRoleInstancePatternChange(t *testing.
 		require.NoError(t, err)
 		assert.Empty(t, warnings)
 	})
+}
+
+// TestRoleInstancePatternChangeWarnings_FitTheWarningLimit checks every warning
+// variant against the 256 characters past which the API server may cut a warning,
+// with a 32-character role name at a two-digit index.
+func TestRoleInstancePatternChangeWarnings_FitTheWarningLimit(t *testing.T) {
+	ctx := context.Background()
+	const name = "prefill-decode-worker-gpu-pool-a"
+	require.Len(t, name, 32)
+	// rolesWith puts the role at index 10, after ten roles that keep their pattern.
+	rolesWith := func(role RoleSpec) []RoleSpec {
+		roles := make([]RoleSpec, 0, 11)
+		for i := range 10 {
+			roles = append(roles, roleWithPattern(fmt.Sprintf("r%d", i), ""))
+		}
+		return append(roles, role)
+	}
+	for _, tc := range []struct{ name, from, to string }{
+		{name: "Stateful to Stateless", from: stateful, to: stateless},
+		{name: "Stateless to Stateful", from: stateless, to: stateful},
+		{name: "unknown to Stateless", from: "stateless", to: stateless},
+		{name: "unknown to Stateful", from: "stateless", to: stateful},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldRoles, newRoles := rolesWith(roleWithPattern(name, tc.from)), rolesWith(roleWithPattern(name, tc.to))
+
+			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
+			warnings, err := v.ValidateUpdate(ctx, rbgWithRoles(oldRoles...), rbgWithRoles(newRoles...))
+			require.NoError(t, err)
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], `spec.roles[10] (role "`+name+`")`)
+			assert.LessOrEqual(t, utf8.RuneCountInString(warnings[0]), 256, warnings[0])
+
+			sv := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+			warnings, err = sv.ValidateUpdate(ctx, rbgSetWithRoles(oldRoles...), rbgSetWithRoles(newRoles...))
+			require.NoError(t, err)
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], `spec.groupTemplate.spec.roles[10] (role "`+name+`")`)
+			assert.LessOrEqual(t, utf8.RuneCountInString(warnings[0]), 256, warnings[0])
+		})
+	}
 }

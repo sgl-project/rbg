@@ -72,9 +72,10 @@ var _ = Describe("Role instance pattern change warnings", func() {
 		updated = getRBG(group.Name, namespace)
 		setPattern(&updated.Spec.Roles[0], constants.StatelessPattern)
 		Expect(c.Update(testutil.Ctx, updated)).To(Succeed())
-		Expect(warnings.All()).To(ConsistOf(ContainSubstring(
-			`spec.roles[0] (role "worker"): changing ` + constants.RoleInstancePatternKey +
-				` from Stateful to Stateless deletes all RoleInstances of this role at once`)))
+		Expect(warnings.All()).To(ConsistOf(Equal(
+			`spec.roles[0] (role "worker"): switching the instance pattern from Stateful to Stateless deletes all ` +
+				`its RoleInstances at once, and a later release will reject it; ` +
+				`remove and re-add the role in separate updates instead`)))
 		Expect(getRBG(group.Name, namespace).Spec.Roles[0].Annotations).
 			To(HaveKeyWithValue(constants.RoleInstancePatternKey, string(constants.StatelessPattern)))
 	})
@@ -89,10 +90,10 @@ var _ = Describe("Role instance pattern change warnings", func() {
 		updated := getRBG(group.Name, namespace)
 		setPattern(&updated.Spec.Roles[0], constants.StatelessPattern)
 		Expect(c.Update(testutil.Ctx, updated)).To(Succeed())
-		Expect(warnings.All()).To(ConsistOf(ContainSubstring(
-			`spec.roles[0] (role "worker"): changing ` + constants.RoleInstancePatternKey +
-				` from the unknown value "stateless" to Stateless deletes at once all RoleInstances of this role` +
-				` that the Stateless pattern did not create`)))
+		Expect(warnings.All()).To(ConsistOf(Equal(
+			`spec.roles[0] (role "worker"): switching the instance pattern from an unknown value to Stateless ` +
+				`can delete all its RoleInstances at once, and a later release will reject it; ` +
+				`remove and re-add the role in separate updates instead`)))
 	})
 
 	It("warns when a RoleBasedGroupSet template switches a role", func() {
@@ -113,8 +114,8 @@ var _ = Describe("Role instance pattern change warnings", func() {
 		Expect(c.Get(testutil.Ctx, client.ObjectKeyFromObject(set), updated)).To(Succeed())
 		delete(updated.Spec.GroupTemplate.Spec.Roles[0].Annotations, constants.RoleInstancePatternKey)
 		Expect(c.Update(testutil.Ctx, updated)).To(Succeed())
-		Expect(warnings.All()).To(ConsistOf(ContainSubstring(
-			`spec.groupTemplate.spec.roles[0] (role "worker"): in each child RoleBasedGroup the set updates in place, changing ` +
-				constants.RoleInstancePatternKey + ` from Stateless to Stateful deletes all RoleInstances of this role at once, and creates new ones`)))
+		Expect(warnings.All()).To(ConsistOf(Equal(
+			`spec.groupTemplate.spec.roles[0] (role "worker"): switching the instance pattern from Stateless to Stateful ` +
+				`deletes all its RoleInstances at once in each child; remove and re-add the role in separate updates instead`)))
 	})
 })
