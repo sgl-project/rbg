@@ -244,33 +244,7 @@ func revisionChangesComponentShape(oldRevision, newRevision *apps.ControllerRevi
 		// machinery reject it instead of guessing a shape change.
 		return false
 	}
-	return componentShapeChanges(newTemplate.Components, oldTemplate.Components)
-}
-
-func componentShapeChanges(newComponents, oldComponents []workloadsv1alpha2.RoleInstanceComponent) bool {
-	oldSizes := componentSizeMap(oldComponents)
-	newSizes := componentSizeMap(newComponents)
-	if len(oldSizes) != len(oldComponents) || len(newSizes) != len(newComponents) {
-		// A duplicated name on either side is not a valid topology.
-		return true
-	}
-	if len(oldSizes) != len(newSizes) {
-		return true
-	}
-	for name, size := range oldSizes {
-		if newSizes[name] != size {
-			return true
-		}
-	}
-	return false
-}
-
-func componentSizeMap(components []workloadsv1alpha2.RoleInstanceComponent) map[string]int32 {
-	sizes := make(map[string]int32, len(components))
-	for i := range components {
-		sizes[components[i].Name] = inplaceutil.GetComponentSize(&components[i])
-	}
-	return sizes
+	return instanceinplace.ComponentShapeChanges(newTemplate.Components, oldTemplate.Components)
 }
 
 // topology captures all the rolling-update sizing decisions for a single

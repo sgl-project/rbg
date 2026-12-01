@@ -1384,11 +1384,12 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// so the controller-owned snapshot must be re-stamped after every
 	// propagated spec replacement — including the legacy-lifecycle in-place
 	// path, whose template replacement would otherwise silently drop the
-	// snapshot. Every propagated spec move also fills ports whose annotations
-	// are missing (for example after a same-shape revision changed the
-	// port-allocator configuration) without disturbing ports already assigned
-	// to running Pods; an unfillable allocation aborts the move before the
-	// half-moved spec is persisted.
+	// snapshot. Every propagated spec replacement fills ports whose
+	// annotations are missing or stale relative to the set (for example after
+	// a same-shape revision changed the port-allocator configuration), on both
+	// the moveSpec path and the legacy in-place path, without disturbing
+	// pod-scoped ports already assigned to running Pods; an unfillable
+	// allocation aborts the move before the half-moved spec is persisted.
 	policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
 		updated.Spec.UpdatePolicy = policy.DeepCopy()

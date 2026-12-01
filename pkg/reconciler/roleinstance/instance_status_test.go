@@ -151,6 +151,19 @@ func TestInconsistentBaselines(t *testing.T) {
 			new:      map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{},
 			expected: false,
 		},
+		{
+			// A PodUID-only change must still write the status: the stale
+			// incarnation UID would otherwise stay persisted and defeat the
+			// foreign-baseline guard.
+			name: "different PodUIDs only",
+			old: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				"pod-0": {"main": {RestartCount: 1, ImageID: "img-v1", PodUID: "uid-old"}},
+			},
+			new: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				"pod-0": {"main": {RestartCount: 1, ImageID: "img-v1", PodUID: "uid-new"}},
+			},
+			expected: true,
+		},
 	}
 
 	for _, tt := range tests {

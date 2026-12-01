@@ -446,7 +446,8 @@ func inconsistentBaselines(old, new map[string]map[string]workloadsv1alpha2.Cont
 		}
 		for cName, oldBaseline := range oldContainers {
 			newBaseline, exists := newContainers[cName]
-			if !exists || oldBaseline.RestartCount != newBaseline.RestartCount || oldBaseline.ImageID != newBaseline.ImageID {
+			if !exists || oldBaseline.RestartCount != newBaseline.RestartCount ||
+				oldBaseline.ImageID != newBaseline.ImageID || oldBaseline.PodUID != newBaseline.PodUID {
 				return true
 			}
 		}

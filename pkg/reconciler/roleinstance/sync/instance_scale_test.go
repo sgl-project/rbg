@@ -3465,6 +3465,90 @@ func TestScaleErrorsAndCreatesAfterOrphanPodGC(t *testing.T) {
 	assert.True(t, metav1.IsControlledBy(&podList.Items[0], instance))
 }
 
+func TestScaleDropsForeignBaselineBeforeRestartDecision(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "restart-foreign-0",
+			Namespace:  "default",
+			UID:        "restart-foreign-uid",
+			Generation: 1,
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			RestartPolicyConfig: &workloadsv1alpha2.RestartPolicyConfig{
+				Type:          workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			ObservedGeneration: 1,
+			CurrentRevision:    "rev-1",
+			UpdateRevision:     "rev-1",
+			// The persisted baseline belongs to the previous incarnation: its
+			// status write was lost after the replacement was created.
+			InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				"restart-foreign-0-main-0": {"main": {RestartCount: 1, ImageID: "registry/rbg:v1", PodUID: "pod-uid-old"}},
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "restart-foreign-0-main-0",
+			Namespace: instance.Namespace,
+			UID:       "pod-uid-new",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-1",
+				constants.ComponentNameLabelKey:     "main",
+				constants.ComponentIDLabelKey:       "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		// The replacement crashed once; only the stale foreign baseline can
+		// make that restart look expected.
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "main", RestartCount: 1, ImageID: "registry/rbg:v1"}},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-1"}}
+
+	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{pod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.True(t, scaling, "the foreign baseline must not suppress the restart recreation in the same Scale pass")
+	assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})),
+		"the crashed replacement must trigger the recreation wave immediately")
+}
+
 func TestScaleDropsBaselineForForeignPodIncarnation(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

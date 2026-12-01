@@ -407,6 +407,7 @@ func TestDefaultCheckInPlaceUpdateCompletedWithGeneration(t *testing.T) {
 }
 
 func TestComponentSizeChanges(t *testing.T) {
+	s0 := int32(0)
 	s1 := int32(1)
 	s2 := int32(2)
 	old := []workloadsv1alpha2.RoleInstanceComponent{
@@ -455,13 +456,33 @@ func TestComponentSizeChanges(t *testing.T) {
 			newComponents: []workloadsv1alpha2.RoleInstanceComponent{},
 			expected:      true,
 		},
+		{
+			// A zero size is a real size: the rename must be detected through
+			// key membership, not by comparing against the map zero value.
+			name:          "zero-size component renamed",
+			oldComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s0}},
+			newComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "b", Size: &s0}},
+			expected:      true,
+		},
+		{
+			name:          "duplicated new names",
+			oldComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "b", Size: &s1}},
+			newComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "a", Size: &s2}},
+			expected:      true,
+		},
+		{
+			name:          "duplicated old names",
+			oldComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "a", Size: &s2}},
+			newComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "b", Size: &s1}},
+			expected:      true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := componentSizeChanges(tt.oldComponents, tt.newComponents)
+			result := ComponentShapeChanges(tt.newComponents, tt.oldComponents)
 			if result != tt.expected {
-				t.Errorf("componentSizeChanges() = %v, want %v", result, tt.expected)
+				t.Errorf("ComponentShapeChanges() = %v, want %v", result, tt.expected)
 			}
 		})
 	}
