@@ -530,7 +530,7 @@ func (r *RoleBasedGroupSetReconciler) needsUpdate(
 	if !r.rolesEqual(rbg.Spec.Roles, rbgset.Spec.GroupTemplate.Spec.Roles) {
 		return true
 	}
-	// A child that still stores a legacy or unset update-strategy type must be
+	// A child that still stores a legacy update-strategy type must be
 	// rewritten once even when the template compares equal after normalization:
 	// re-applying the child from the normalized template is the recorded one-hop
 	// heal of spellings stored before the CRD enum existed. KEP-576 stopped
@@ -553,7 +553,10 @@ func (r *RoleBasedGroupSetReconciler) needsUpdate(
 }
 
 // needsUpdateStrategyTypeHeal reports whether any role stored on the child carries
-// an update-strategy type that NormalizeUpdateStrategyType would rewrite. The
+// a legacy update-strategy type that NormalizeUpdateStrategyType would rewrite.
+// An unset type is not a legacy spelling: v0.7.0 and v0.8.0 stored typeless
+// rollingUpdate blocks and the v1alpha2 enum accepts an absent field, so such a
+// child has nothing to heal and must not be rewritten. The
 // rewrite happens through updateExistingRBGs, which replaces the child's roles
 // with the normalized template roles, so after one write the check is false and
 // the child stays untouched again.
@@ -565,7 +568,7 @@ func (r *RoleBasedGroupSetReconciler) needsUpdateStrategyTypeHeal(
 		if ru == nil || ru.RollingUpdate == nil {
 			continue
 		}
-		if t := ru.RollingUpdate.Type; t != workloadsv1alpha2.NormalizeUpdateStrategyType(t) {
+		if t := ru.RollingUpdate.Type; t != "" && t != workloadsv1alpha2.NormalizeUpdateStrategyType(t) {
 			return true
 		}
 	}

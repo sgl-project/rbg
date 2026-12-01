@@ -465,10 +465,18 @@ func buildComponent(name string) workloadsv1alpha2.InstanceComponent {
 // buildSetFixture covers the RoleBasedGroupSet -> RoleBasedGroup owner chain. Its
 // child RBG is picked up by captureAll like any other, since captureAll lists the
 // namespace rather than taking a fixture list.
+//
+// The role carries a rollingUpdate block without a type, the shape the v0.8.0
+// rolling-update guide shows and the v0.8.0 set controller copied verbatim into
+// the child. The upgrade must leave that child alone: an unset type is not a
+// legacy spelling, so the update-strategy heal has nothing to rewrite.
 func buildSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSet {
 	set := wrappersv2.BuildBasicRoleBasedGroupSet(fxSet, ns).WithReplicas(1).Obj()
 	set.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{
-		wrappersv2.BuildStandaloneRole("member").WithReplicas(1).Obj(),
+		wrappersv2.BuildStandaloneRole("member").
+			WithReplicas(1).
+			WithRollingUpdate(wrappersv2.BuildRollingUpdate(1, 0)).
+			Obj(),
 	}
 	return set
 }
