@@ -169,22 +169,9 @@ type rbgEntryBlockers struct {
 
 func newRBGEntryBlockers(rbg *workloadsv1alpha2.RoleBasedGroup) *rbgEntryBlockers {
 	return &rbgEntryBlockers{
-		own:        rbgEntryOwnBlocker(rbg),
-		child:      rbgEntryChildBlocker(rbg),
-		childRoles: allRoleNames(rbg),
+		own:   rbgEntryOwnBlocker(rbg),
+		child: rbgEntryChildBlocker(rbg),
 	}
-}
-
-func allRoleNames(rbg *workloadsv1alpha2.RoleBasedGroup) map[string]bool {
-	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
-	if condition == nil || condition.Reason != constants.ProgressingReasonRestartBudgetExceeded {
-		return nil
-	}
-	roles := make(map[string]bool, len(rbg.Spec.Roles))
-	for i := range rbg.Spec.Roles {
-		roles[rbg.Spec.Roles[i].Name] = true
-	}
-	return roles
 }
 
 // updateRBGProgressingCondition computes the RBG Progressing condition and records it on
@@ -566,14 +553,27 @@ func refreshEntryChildBlocker(
 		return
 	}
 	if entryBlockers.child != nil {
+		if entryBlockers.childRoles == nil {
+			// The persisted condition does not carry a machine-readable role set.
+			// Preserve its message rather than inferring affected roles from the spec.
+			return
+		}
+		observedRoles := make(map[string]bool, len(observations))
+		for role := range observations {
+			observedRoles[role] = true
+		}
 		union := make(map[string]bool, len(entryBlockers.childRoles)+len(freshRoles))
 		for role := range entryBlockers.childRoles {
-			union[role] = true
+			if !observedRoles[role] {
+				union[role] = true
+			}
 		}
 		for role := range freshRoles {
 			union[role] = true
 		}
 		if len(union) == 0 {
+			entryBlockers.child = nil
+			entryBlockers.childRoles = nil
 			return
 		}
 		entryBlockers.child = restartBudgetBlockerFromRoles(rbg, union)

@@ -1202,6 +1202,7 @@ func TestFinalizationKeepsPartialRestartBudgetWithSiblingReadFailure(t *testing.
 		Build()
 	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
 	entryBlockers := newRBGEntryBlockers(rbg)
+	entryBlockers.childRoles = map[string]bool{"prefill": true}
 	r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers)
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded ||
@@ -1258,11 +1259,71 @@ func TestFinalizationGrowsPartialRestartBudgetWithSiblingReadFailure(t *testing.
 		Build()
 	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
 	entryBlockers := newRBGEntryBlockers(rbg)
+	entryBlockers.childRoles = map[string]bool{"prefill": true}
 	r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers)
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded ||
 		!strings.Contains(condition.Message, "affects 2 roles") {
 		t.Fatalf("partial restart budget must retain prior and fresh affected roles, got %+v", condition)
+	}
+}
+
+func TestPartialObservationDoesNotInferUnaffectedRole(t *testing.T) {
+	rbg := newProgressingRBG()
+	router := workloadsv1alpha2.RoleSpec{Name: "router", Replicas: ptr.To[int32](1)}
+	rbg.Spec.Roles = append(rbg.Spec.Roles, router)
+	rbg.Status.Conditions = []metav1.Condition{{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		Message:            "restart budget affects roles prefill",
+		ObservedGeneration: rbg.Generation,
+	}}
+	entryBlockers := newRBGEntryBlockers(rbg)
+	if entryBlockers.child == nil {
+		t.Fatal("persisted restart budget expected")
+	}
+	observations := map[string]risObservation{
+		"decode": observationWithGeneration(
+			workloadconstants.ProgressingReasonRestartBudgetExceeded,
+			corev1.ConditionTrue,
+			"hash",
+			rbg.Generation,
+			rbg.Generation,
+		),
+	}
+	refreshEntryChildBlocker(rbg, observations, stderrors.New("router read timed out"), entryBlockers)
+	if entryBlockers.child == nil ||
+		strings.Contains(entryBlockers.child.Message, "router") ||
+		strings.Contains(entryBlockers.child.Message, "decode") {
+		t.Fatalf("unknown prior role set must be preserved without inferring affected roles, got %+v", entryBlockers.child)
+	}
+}
+
+func TestPartialObservationExcludesObservedClearedRole(t *testing.T) {
+	rbg := newProgressingRBG()
+	entryBlockers := &rbgEntryBlockers{
+		child: &metav1.Condition{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+			Status:             metav1.ConditionTrue,
+			Reason:             workloadconstants.ProgressingReasonRestartBudgetExceeded,
+			Message:            "restart budget affects roles prefill, decode",
+			ObservedGeneration: rbg.Generation,
+		},
+		childRoles: map[string]bool{"prefill": true, "decode": true},
+	}
+	observations := map[string]risObservation{
+		"prefill": observationWithGeneration(
+			workloadconstants.ProgressingReasonConverged,
+			corev1.ConditionFalse,
+			"hash",
+			rbg.Generation,
+			rbg.Generation,
+		),
+	}
+	refreshEntryChildBlocker(rbg, observations, stderrors.New("decode read timed out"), entryBlockers)
+	if entryBlockers.child == nil || !strings.Contains(entryBlockers.child.Message, "affects 1 roles decode") {
+		t.Fatalf("observed cleared role must be excluded from retained evidence, got %+v", entryBlockers.child)
 	}
 }
 
