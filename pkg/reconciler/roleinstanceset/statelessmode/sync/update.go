@@ -270,6 +270,7 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 				updated.Spec.UpdatePolicy = policy.DeepCopy()
 				instancepolicy.SyncUpdatePolicyAnnotation(updated, policy)
 				instancepolicy.SyncSetOwnedAnnotations(updated, set)
+				instancepolicy.SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
 				return portallocator.EnsurePortsForInstance(updated, set)
 			})
 			res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
@@ -381,6 +382,7 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 		updated.Spec.UpdatePolicy = policy.DeepCopy()
 		instancepolicy.SyncUpdatePolicyAnnotation(updated, policy)
 		instancepolicy.SyncSetOwnedAnnotations(updated, set)
+		instancepolicy.SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
 		return portallocator.EnsurePortsForInstance(updated, set)
 	})
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
