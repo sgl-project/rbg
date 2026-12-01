@@ -101,8 +101,11 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	// can clear baselines without shared mutable state.
 	ctx = WithStatusUnderConstruction(ctx, newStatus)
 	// Baselines are name-keyed: drop any that belong to a previous Pod
-	// incarnation before any other decision reads them.
+	// incarnation before any other decision reads them. The informer copy's
+	// status feeds the restart decisions in this same Scale pass, so it must
+	// consume the same cleaned view instead of the persisted stale baselines.
 	dropForeignInPlaceBaselines(newStatus, pods, inactivePods)
+	dropForeignInPlaceBaselines(&updateInstance.Status, pods, inactivePods)
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
 		if err != nil {
 			return true, 0, err
@@ -602,6 +605,11 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	waveOpen := c.releaseCompletedRestartWave(instance, fresh, allPods)
 	if delay := c.checkRestartBackoff(instance, fresh, activePods, inactivePods); delay > 0 {
 		return &expectationDiff{requeueAfter: delay}, nil
+	}
+	if fresh != nil {
+		// The fresh API copy may still carry a persisted stale baseline whose
+		// status write was lost; consume the same cleaned view.
+		dropForeignInPlaceBaselines(&fresh.Status, allPods, nil)
 	}
 	if c.shouldRecreateInstanceGuarded(ctx, instance, allPods, instance.Status.InPlaceUpdateContainerBaselines, fresh) {
 		if budgeted {

@@ -466,11 +466,17 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 }
 
 // EnsurePortsForInstance fills in missing port annotations for an existing
-// RoleInstance. Existing keys are never overwritten: pod-scoped ports are
-// stable per pod name, and re-allocating them would change the environment of
-// running Pods. It runs after every propagated spec move — for example when a
-// same-shape revision changed the port-allocator configuration or an earlier
-// assignment is missing — never when a topology revision replaces the object.
+// RoleInstance. Pod-scoped keys are never overwritten: they are stable per
+// pod name, and re-allocating them would change the environment of running
+// Pods. Requested role-scoped keys instead always copy the RoleInstanceSet
+// value, which is the role-wide allocation authority. It runs after every
+// propagated spec move — for example when a same-shape revision changed the
+// port-allocator configuration or an earlier assignment is missing — never
+// when a topology revision replaces the object. Convergence therefore happens
+// on the next propagated spec move: a remove/re-add cycle that returns to an
+// identical template can reuse the existing content-based ControllerRevision,
+// so surviving instances keep their previous values until the set controller
+// propagates a spec move again (or the revision changes).
 func EnsurePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) error {
 	if instance.Annotations == nil {
 		instance.Annotations = make(map[string]string)

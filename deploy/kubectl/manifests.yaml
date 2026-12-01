@@ -99074,9 +99074,8 @@ spec:
                     != ''None'')'
               updatePolicy:
                 description: |-
-                  UpdatePolicy is the update policy snapshot propagated by the owning
-                  RoleInstanceSet controller, which owns this field: writes made directly
-                  to a managed RoleInstance are overwritten by the next...
+                  UpdatePolicy is the controller-owned policy snapshot stamped by the
+                  owning RoleInstanceSet controller; direct writes are overwritten.
                 properties:
                   inPlaceUpdatePolicy:
                     description: InPlaceUpdatePolicy configures in-place Pod updates.
