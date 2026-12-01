@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+	"gomodules.xyz/jsonpatch/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -513,10 +514,11 @@ func (r *RoleBasedGroupScalingAdapterReconciler) updateRoleReplicas(
 	if index < 0 {
 		return fmt.Errorf("role %q not found in RoleBasedGroup %s", targetRoleName, klog.KObj(rbg))
 	}
-	patch, err := json.Marshal([]map[string]any{
-		{"op": "test", "path": "/metadata/uid", "value": rbg.UID},
-		{"op": "test", "path": fmt.Sprintf("/spec/roles/%d/name", index), "value": targetRoleName},
-		{"op": "add", "path": fmt.Sprintf("/spec/roles/%d/replicas", index), "value": newReplicas},
+	const opTest = "test"
+	patch, err := json.Marshal([]jsonpatch.Operation{
+		jsonpatch.NewOperation(opTest, "/metadata/uid", rbg.UID),
+		jsonpatch.NewOperation(opTest, fmt.Sprintf("/spec/roles/%d/name", index), targetRoleName),
+		jsonpatch.NewOperation("add", fmt.Sprintf("/spec/roles/%d/replicas", index), newReplicas),
 	})
 	if err != nil {
 		return err
