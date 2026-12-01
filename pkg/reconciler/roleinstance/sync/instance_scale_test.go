@@ -5055,6 +5055,83 @@ func TestScaleGatesOrphanDeletionOnUpdateWave(t *testing.T) {
 		"the removed leader pod must be deleted once the dependent reached the update revision")
 }
 
+func TestScaleGatesOrphanDeletionOnPodWithUnknownRevision(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: leader's deletion is gated by worker. The
+	// worker's Pod carries a revision hash that matches no known revision, so
+	// the member-Pod update path treats it as a guaranteed recreation
+	// (RevisionNotFound). The scale-side gate must hold the same evidence.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "unknown-rev-0",
+			Namespace: "default",
+			UID:       "unknown-rev-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	unknownRevisionPod := newOwnedPod("unknown-rev-0-worker-0", "rev-unknown")
+	orphanLeader := newOwnedPod("unknown-rev-0-leader-0", "rev-old")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(unknownRevisionPod, orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{unknownRevisionPod, orphanLeader}, nil, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{}),
+		"the removed leader pod must survive while its dependent still has a Pod on an unknown revision")
+}
+
 func TestScaleGatesScaleInOnUpdateWave(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

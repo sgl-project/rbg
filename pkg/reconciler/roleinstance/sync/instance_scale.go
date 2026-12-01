@@ -315,14 +315,12 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 		}
 
 		if hasDeps {
-			// The member-Pod update wave is a deletion producer too: RecreatePod
-			// deletes every outdated Pod, and InPlaceIfPossible falls back to
-			// deleting Pods that cannot be updated in place or are missing an
-			// assigned port. Dependency teardown must wait for those
-			// old-generation Pods to actually disappear, exactly as it waits
-			// for scale-in and orphan deletions, or a dependency could be
-			// deleted while its dependent's old generation still runs.
-			updateWaveDeletes := c.updateWaveDeletionComponents(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods)
+			// The member-Pod update wave is a deletion producer too: the update
+			// path gates a dependent's Pod deletion on every still-present
+			// outdated member Pod, so the scale side must use the same
+			// evidence. Otherwise a dependency could be scaled in or
+			// orphan-deleted while its dependent's old generation still runs.
+			updateWaveDeletes := updateWaveOutdatedComponents(updateRevision, pods, inactivePods)
 			// Build a name→group index for O(1) lookups (used by deletion gate check).
 			topoMap := make(map[string]*instancecore.ComponentPodGroup, len(prt.Topologies))
 			for i := range prt.Topologies {
@@ -453,52 +451,28 @@ func appendGatedOrphanComponentDeletions(
 	return toDeleteNum, toDeletePods
 }
 
-// updateWaveDeletionComponents returns the components whose old-generation
-// member Pods are still being torn down by the member-Pod update wave: under
-// RecreatePod every outdated Pod is deleted, and under InPlaceIfPossible the
-// Pods that cannot be updated in place or are missing a newly assigned port
-// fall back to deletion. A terminating outdated Pod counts too: its DELETE was
-// already issued, and the gate must stay closed until it actually disappears.
-func (c *realControl) updateWaveDeletionComponents(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance,
-	currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
-	pods, inactivePods []*v1.Pod) sets.Set[string] {
+// updateWaveOutdatedComponents returns the components that still have
+// old-generation member Pods in the update wave: every active outdated Pod,
+// plus terminating or Failed outdated Pods, exactly the evidence the
+// member-Pod update path records in gateUpdateComponentPods. The wave either
+// patches those Pods to the target revision or deletes and recreates them, so
+// a dependency's scale-in or orphan deletion must wait until they are gone,
+// mirroring updateDeletionGatesReleased. Pods already at the target revision
+// are the new generation and never hold the gate.
+func updateWaveOutdatedComponents(updateRevision *apps.ControllerRevision, pods, inactivePods []*v1.Pod) sets.Set[string] {
 	components := sets.New[string]()
-	recreatesPods := updateInstance.Spec.GetUpdatePolicy().RecreatesPods()
-	opts := instancecore.New(updateInstance).GetUpdateOptions()
 	for i := range pods {
 		pod := pods[i]
 		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
 			continue
 		}
-		componentName := instanceutil.GetPodComponentName(pod)
-		if componentName == "" {
-			continue
-		}
-		if recreatesPods {
-			components.Insert(componentName)
-			continue
-		}
-		if missingPorts, err := podMissingAllocatedPorts(updateInstance, pod); err != nil || missingPorts {
-			// An undecided port check is treated conservatively: the member
-			// update surfaces the error without deleting first, and a later
-			// reconcile re-evaluates the gate.
-			components.Insert(componentName)
-			continue
-		}
-		oldRevision := currentRevision
-		for _, r := range revisions {
-			if instanceutil.EqualToRevisionHash("", pod, r.Name) {
-				oldRevision = r
-				break
-			}
-		}
-		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, opts) {
+		if componentName := instanceutil.GetPodComponentName(pod); componentName != "" {
 			components.Insert(componentName)
 		}
 	}
 	for i := range inactivePods {
 		pod := inactivePods[i]
-		if pod.DeletionTimestamp == nil {
+		if pod.DeletionTimestamp == nil && pod.Status.Phase != v1.PodFailed {
 			continue
 		}
 		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
