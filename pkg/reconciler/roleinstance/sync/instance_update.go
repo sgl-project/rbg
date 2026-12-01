@@ -100,13 +100,23 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 		if pod.DeletionTimestamp == nil && pod.Status.Phase != v1.PodFailed {
 			continue
 		}
+		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
+			continue
+		}
+		// Baseline cleanup from observation: an accepted update-path delete is
+		// persisted only through the status under construction. If that write
+		// fails or the controller restarts, a still-terminating old
+		// incarnation must nevertheless lose its baseline here, or a
+		// same-name replacement would inherit a spurious expected-restart
+		// allowance once the Pod disappears.
+		if pod.DeletionTimestamp != nil {
+			dropInPlaceUpdateBaseline(newStatus, pod.Name)
+		}
 		componentName := instanceutil.GetPodComponentName(pod)
 		if componentName == "" {
 			continue
 		}
-		if !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
-			gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], pod)
-		}
+		gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], pod)
 	}
 	recreatesPods := instance.Spec.GetUpdatePolicy().RecreatesPods()
 	ordered, gates, err := orderedUpdateComponents(instance, waitUpdateComponentPods, gateUpdateComponentPods)

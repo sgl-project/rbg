@@ -99087,6 +99087,7 @@ spec:
                           not-ready and updating container images in the Pod spec. It is only used
                           when Pods are updated in place.
                         format: int32
+                        minimum: 0
                         type: integer
                     type: object
                   type:

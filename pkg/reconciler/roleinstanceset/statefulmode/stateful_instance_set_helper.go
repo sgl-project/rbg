@@ -37,6 +37,7 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	instancepolicy "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 )
 
 var patchCodec = scheme.Codecs.LegacyCodec(workloadsv1alpha2.SchemeGroupVersion)
@@ -115,6 +116,7 @@ func getPatch(set *workloadsv1alpha2.RoleInstanceSet) ([]byte, error) {
 		return nil, fmt.Errorf("instanceTemplate field is not a map[string]interface{}")
 	}
 
+	instancepolicy.StripTemplateUpdatePolicy(template)
 	specCopy["roleInstanceTemplate"] = template
 	template["$patch"] = "replace"
 	objCopy["spec"] = specCopy

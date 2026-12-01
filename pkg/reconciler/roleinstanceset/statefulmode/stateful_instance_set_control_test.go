@@ -25,10 +25,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
@@ -590,6 +594,52 @@ func (f *fakeInplaceControl) Update(instance *workloadsv1alpha2.RoleInstance, _,
 }
 func (f *fakeInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance, _ *instanceinplace.UpdateOptions) instanceinplace.RefreshResult {
 	return instanceinplace.RefreshResult{}
+}
+
+func TestApplyTargetUpdateShapeChangeFallsBackToReplacement(t *testing.T) {
+	oldSet := buildSet("shape-fallback", 1, nil, nil)
+	oldSet.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "worker",
+		Size: ptr.To(int32(1)),
+		Template: v1.PodTemplateSpec{Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "worker", Image: "rbg:v1"}},
+		}},
+	}}
+	updateSet := oldSet.DeepCopy()
+	updateSet.Spec.RoleInstanceTemplate.Components[0].Size = ptr.To(int32(2))
+	updateSet.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+
+	oldPatch, err := getPatch(oldSet)
+	require.NoError(t, err)
+	updatePatch, err := getPatch(updateSet)
+	require.NoError(t, err)
+	currentRevision := &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: testOldRev},
+		Data:       runtime.RawExtension{Raw: oldPatch},
+	}
+	updateRevision := &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: testUpdateRev},
+		Data:       runtime.RawExtension{Raw: updatePatch},
+	}
+
+	target := buildInst("shape-fallback", 0, testOldRev, true, true)
+	objectManager := &fakeInstanceObjectManager{}
+	inplaceControl := &fakeInplaceControl{canUpdateInPlace: true}
+	control := &defaultStatefulInstanceSetControl{
+		instanceControl: NewStatefulInstanceControlFromManager(objectManager, record.NewFakeRecorder(10)),
+		inplaceControl:  inplaceControl,
+	}
+
+	transitioned, err := control.applyTargetUpdate(
+		context.Background(), updateSet, &workloadsv1alpha2.RoleInstanceSetStatus{},
+		target, currentRevision, updateRevision,
+		[]*apps.ControllerRevision{currentRevision, updateRevision},
+		false, false,
+	)
+	require.NoError(t, err)
+	assert.True(t, transitioned, "a topology revision must transition through the replacement path")
+	assert.Zero(t, inplaceControl.updateCalls, "no spec move may run for a component-size change")
+	assert.Contains(t, objectManager.deleted, target.Name, "the target must be replaced through the delete path")
 }
 
 func TestApplyTargetUpdateRecreatePodMovesSpecInPlace(t *testing.T) {
