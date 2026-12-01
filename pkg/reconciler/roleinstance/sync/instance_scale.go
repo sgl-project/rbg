@@ -94,14 +94,15 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, time.Duration, error) {
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
-	c.statusForBaseline = newStatus
+	// Scope the status under construction to this reconcile so the wave path
+	// can clear baselines without shared mutable state.
+	ctx = WithStatusUnderConstruction(ctx, newStatus)
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
 		if err != nil {
 			return true, 0, err
 		}
 		return true, RestartBudgetRequeueAfter, nil
 	}
-	c.statusForBaseline = nil
 	// Record node bindings for in-place scheduling.
 	// Piggybacks on the already-fetched pods — no additional API calls.
 	RecordNodeBindings(c.bindings, updateInstance, pods)

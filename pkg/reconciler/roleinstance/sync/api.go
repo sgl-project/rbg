@@ -55,6 +55,22 @@ type budgetObservation struct {
 	err              error
 }
 
+// statusUnderConstructionKey scopes the status under construction to one
+// Scale -> Update reconcile so the restart-budget wave path can clear
+// in-place baselines without unscoped mutable state on the shared control.
+type statusUnderConstructionKey struct{}
+
+// WithStatusUnderConstruction attaches the status being built for this
+// reconcile. The restart-budget wave-resume path reads it to clear baselines.
+func WithStatusUnderConstruction(ctx context.Context, status *workloadsv1alpha2.RoleInstanceStatus) context.Context {
+	return context.WithValue(ctx, statusUnderConstructionKey{}, status)
+}
+
+func statusUnderConstructionFrom(ctx context.Context) *workloadsv1alpha2.RoleInstanceStatus {
+	status, _ := ctx.Value(statusUnderConstructionKey{}).(*workloadsv1alpha2.RoleInstanceStatus)
+	return status
+}
+
 // WithBudgetObservation scopes live budget reads to one Scale -> Update
 // reconcile. It deliberately carries no state across reconciles.
 func WithBudgetObservation(ctx context.Context) context.Context {
@@ -75,10 +91,6 @@ var restartingCache sync.Map
 var waveDeletesIssued sync.Map
 
 type realControl struct {
-	// statusForBaseline carries the status under construction into the
-	// restart-budget wave path so resumed wave deletions clear baselines.
-	// It is set by Scale/Update before calling reconcileRestartBudgetOnce.
-	statusForBaseline *workloadsv1alpha2.RoleInstanceStatus
 	client.Client
 	apiReader        client.Reader
 	inplaceControl   inplaceupdate.Interface
