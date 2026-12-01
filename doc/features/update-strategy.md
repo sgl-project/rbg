@@ -66,14 +66,15 @@ strategy the field remains unset — unset means the default `InPlaceIfPossible`
 behavior — and any stale directly written value is cleared by the next
 propagated spec move.
 
-Update the RoleInstance CRD together with the controller: an outdated CRD prunes
-the field on write, and the RoleInstance controller then falls back to the
-default in-place member updates, so a `RecreatePod` set silently loses the Pod
-rebuild behavior until the CRD is updated (the legacy grace-period annotation
-fallback still applies). The reverse skew matters too: an older controller
-performing read-modify-writes on the RoleInstance can drop a stored snapshot,
-which the next propagated spec move re-stamps. The field is optional and not
-part of any revision hash, so installing the CRD alone rolls nothing.
+Update the RoleInstance CRD together with the controller. An outdated CRD
+prunes the field on write, but the controller also stamps the policy type into
+the `rolebasedgroup.workloads.x-k8s.io/update-policy` annotation, which
+survives structural pruning, so a `RecreatePod` rollout still rebuilds the
+member Pods during a controller/CRD skew (the legacy grace-period annotation
+fallback applies the same way). The reverse skew matters too: an older
+controller performing read-modify-writes on the RoleInstance can drop a stored
+snapshot, which the next propagated spec move re-stamps. The field is optional
+and not part of any revision hash, so installing the CRD alone rolls nothing.
 
 Under gang scheduling, a `RecreatePod` rollout selects all member Pods of an
 instance for replacement in the same rollout step instead of deleting them one

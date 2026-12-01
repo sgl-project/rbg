@@ -116,3 +116,67 @@ func TestSyncSetOwnedAnnotations(t *testing.T) {
 		t.Fatal("annotations outside the set-owned set must be preserved")
 	}
 }
+
+func TestSyncUpdatePolicyAnnotation(t *testing.T) {
+	stamp := &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+	}
+	graceOnly := &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type:                workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible,
+		InPlaceUpdatePolicy: &workloadsv1alpha2.RoleInstanceInPlaceUpdatePolicy{GracePeriodSeconds: 30},
+	}
+
+	t.Run("recreate policy stamps the carrier", func(t *testing.T) {
+		instance := &workloadsv1alpha2.RoleInstance{}
+		SyncUpdatePolicyAnnotation(instance, stamp)
+		if got := instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey]; got != "RecreatePod" {
+			t.Fatalf("carrier annotation = %q, want RecreatePod", got)
+		}
+	})
+
+	t.Run("non-recreate policies remove the carrier", func(t *testing.T) {
+		for _, policy := range []*workloadsv1alpha2.RoleInstanceUpdatePolicy{graceOnly, nil} {
+			instance := &workloadsv1alpha2.RoleInstance{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+					constants.RoleInstanceUpdatePolicyAnnotationKey: "RecreatePod",
+				}},
+			}
+			SyncUpdatePolicyAnnotation(instance, policy)
+			if _, exists := instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey]; exists {
+				t.Fatalf("carrier annotation must be removed for policy %+v", policy)
+			}
+		}
+	})
+}
+
+func TestEffectiveUpdatePolicy(t *testing.T) {
+	specPolicy := &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type:                workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible,
+		InPlaceUpdatePolicy: &workloadsv1alpha2.RoleInstanceInPlaceUpdatePolicy{GracePeriodSeconds: 30},
+	}
+	carrierInstance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			constants.RoleInstanceUpdatePolicyAnnotationKey: "RecreatePod",
+		}},
+	}
+
+	t.Run("spec snapshot wins", func(t *testing.T) {
+		instance := carrierInstance.DeepCopy()
+		instance.Spec.UpdatePolicy = specPolicy
+		if got := EffectiveUpdatePolicy(instance); !reflect.DeepEqual(got, *specPolicy) {
+			t.Fatalf("effective policy = %+v, want %+v", got, *specPolicy)
+		}
+	})
+
+	t.Run("annotation carrier covers a pruned spec field", func(t *testing.T) {
+		if got := EffectiveUpdatePolicy(carrierInstance); !got.RecreatesPods() {
+			t.Fatalf("carrier must restore the RecreatePod behavior, got %+v", got)
+		}
+	})
+
+	t.Run("empty object keeps the default", func(t *testing.T) {
+		if got := EffectiveUpdatePolicy(&workloadsv1alpha2.RoleInstance{}); got.Type != "" && got.RecreatesPods() {
+			t.Fatalf("empty instance must keep the default behavior, got %+v", got)
+		}
+	})
+}

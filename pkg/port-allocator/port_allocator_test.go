@@ -432,6 +432,49 @@ func TestEnsurePortsForInstanceKeepsExistingAssignments(t *testing.T) {
 	}
 }
 
+func TestEnsurePortsForInstanceCopiesReAllocatedRoleScopedPort(t *testing.T) {
+	portAllocator = newTestAllocator(30000, 2768)
+
+	configJSON := `{"allocations":[{"name":"role-port","env":"ROLE_PORT","scope":"RoleScoped"}]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "re-add-0",
+			Namespace: "default",
+			// The stale value from before the allocation was removed and
+			// re-added at the set level with a new value.
+			Annotations: map[string]string{
+				FormatRoleScopedPortKey("comp", "role-port"): "31000",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "comp",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{PortAllocatorAnnotationKey: configJSON},
+					},
+				},
+			}},
+		},
+	}
+	instanceSet := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "re-add",
+			Namespace: "default",
+			Annotations: map[string]string{
+				FormatRoleScopedPortKey("comp", "role-port"): "32000",
+			},
+		},
+	}
+
+	require.NoError(t, EnsurePortsForInstance(instance, instanceSet))
+	if got := instance.Annotations[FormatRoleScopedPortKey("comp", "role-port")]; got != "32000" {
+		t.Fatalf("a requested role-scoped port must follow the RoleInstanceSet allocation, got %q, want 32000", got)
+	}
+}
+
 func TestParsePortAllocatorConfigFromAnnotations(t *testing.T) {
 	tests := []struct {
 		name        string
