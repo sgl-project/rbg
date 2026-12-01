@@ -800,14 +800,20 @@ func (c *realControl) isAlreadyRestarting(ctx context.Context, instance *workloa
 	if !isInstanceRestarting(fresh) {
 		return false
 	}
-	// Persisted wave whose marker was lost (controller restart): only Pods created
-	// strictly before the last restart belong to the pre-restart generation.
-	return hasPreRestartPods(fresh, pods)
+	// Persisted wave whose marker was lost (controller restart): Pods created
+	// strictly before the last restart belong to the pre-restart generation, and
+	// so may a terminating Pod created in the same second (see
+	// hasDrainingPreRestartPods). The guard and the drain check agree, so that
+	// Pod's deletion is absorbed instead of starting another wave.
+	return hasDrainingPreRestartPods(fresh, pods)
 }
 
 // restartWaveDrainRequeueAfter is the fallback requeue while replacement creation
-// waits for the pre-restart generation of a restart wave to be deleted.
-const restartWaveDrainRequeueAfter = time.Second
+// waits for the pre-restart generation of a restart wave to be deleted. Pod
+// deletion events requeue the instance as the generation drains, so this only
+// bounds a missed event; it matches RestartBudgetRequeueAfter so a slow or
+// finalizer-held drain does not turn every open wave into a frequent reconcile.
+const restartWaveDrainRequeueAfter = RestartBudgetRequeueAfter
 
 // releaseCompletedRestartWave completes the pre-restart deletion phase of a restart
 // wave once every pre-restart Pod is gone, and reports whether the wave is still
@@ -844,10 +850,36 @@ func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.Ro
 	if fresh != nil {
 		waveInstance = fresh
 	}
-	if hasPreRestartPods(waveInstance, pods) {
+	if hasDrainingPreRestartPods(waveInstance, pods) {
 		return true
 	}
 	completeRestartWave(instance, fresh)
+	return false
+}
+
+// hasDrainingPreRestartPods is the drain check of the marker-less fallback: it
+// keeps a persisted wave open while a desired member may still belong to the
+// pre-restart generation. Besides the members hasPreRestartPods finds (created
+// strictly before LastRestartTime), it counts a terminating member created in the
+// same second as LastRestartTime: CreationTimestamp has second granularity, so
+// such a Pod may be an old peer still shutting down. Waiting for it is bounded,
+// since it is already being deleted, whereas a live same-second Pod is taken to be
+// a replacement so the wave cannot stall on it.
+func hasDrainingPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
+	if hasPreRestartPods(instance, pods) {
+		return true
+	}
+	if instance.Status.LastRestartTime == nil {
+		return false
+	}
+	for _, pod := range pods {
+		if pod.DeletionTimestamp == nil || pod.CreationTimestamp.After(instance.Status.LastRestartTime.Time) {
+			continue
+		}
+		if isDesiredMember(instance, pod) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -970,10 +1002,9 @@ func restartWavePodKey(pod *v1.Pod) string {
 // restart and therefore belongs to the pre-restart generation. This is the fallback
 // for a persisted wave whose in-memory marker was lost (controller restart).
 // CreationTimestamp has second granularity, so a Pod created within the same second
-// as the restart counts as a replacement. That can release the guard while such a
-// Pod is still terminating: backoff delays the re-trigger, but a deletion that
-// outlasts the backoff window (finalizers, long grace periods) may allow one
-// extra recreation.
+// as the restart counts as a replacement here; the wave guard and drain check use
+// hasDrainingPreRestartPods, which also holds the wave for such a Pod while it is
+// terminating.
 func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
 	if instance.Status.LastRestartTime == nil {
 		return false
