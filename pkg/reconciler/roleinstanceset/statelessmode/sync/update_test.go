@@ -355,6 +355,55 @@ func TestUpdateInstanceRecreatePodSkipsInPlace(t *testing.T) {
 	}
 }
 
+func TestUpdateInstanceInPlaceStampsGracePolicy(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+		},
+	}
+
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type:                  workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType,
+				InPlaceUpdateStrategy: &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{GracePeriodSeconds: 30},
+			},
+		},
+	}
+
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err != nil {
+		t.Fatalf("updateInstance() error = %v", err)
+	}
+	policy := instance.Spec.GetUpdatePolicy()
+	if policy.InPlaceUpdatePolicy == nil || policy.InPlaceUpdatePolicy.GracePeriodSeconds != 30 {
+		t.Fatalf("expected grace period 30 to be stamped on the stateless in-place move, got %+v", instance.Spec.UpdatePolicy)
+	}
+}
+
 func TestUpdateInstanceStripsTemplateUpdatePolicyOnInPlaceUpdate(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)
@@ -413,8 +462,10 @@ func TestUpdateInstanceStripsTemplateUpdatePolicyOnInPlaceUpdate(t *testing.T) {
 	if inplaceControl.updateCalls != 1 {
 		t.Fatalf("expected in-place update called once, got %d", inplaceControl.updateCalls)
 	}
+	// A default strategy renders nil; a grace-period strategy stamps the
+	// controller-owned snapshot (spec-first at the RoleInstance controller).
 	if instance.Spec.UpdatePolicy != nil {
-		t.Fatalf("stateless in-place update must strip the template updatePolicy, got %+v", instance.Spec.UpdatePolicy)
+		t.Fatalf("default strategy must keep the policy unset, got %+v", instance.Spec.UpdatePolicy)
 	}
 	if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "30" {
 		t.Fatalf("the set-owned grace annotation must be re-synced on the in-place spec move, got %q",
