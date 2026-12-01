@@ -266,6 +266,80 @@ func TestProfilesReferencedBy(t *testing.T) {
 	assert.Empty(t, profilesReferencedBy(&workloadsv1alpha2.RoleBasedGroupSpec{}))
 }
 
+func TestEngineRuntimeLabelOrGenerationChanged(t *testing.T) {
+	t.Run("RoleBasedGroup", func(t *testing.T) {
+		base := controllerRBG("grp", "ns-a", "ik")
+		base.Generation = 1
+		base.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue}
+
+		generationChanged := base.DeepCopy()
+		generationChanged.Generation = 2
+
+		statusOnly := base.DeepCopy()
+		statusOnly.Status.ObservedGeneration = 1
+
+		labelOnly := base.DeepCopy()
+		delete(labelOnly.Labels, constants.HasEngineRuntimesLabelKey)
+
+		tests := []struct {
+			name string
+			old  *workloadsv1alpha2.RoleBasedGroup
+			new  *workloadsv1alpha2.RoleBasedGroup
+			want bool
+		}{
+			{name: "generation change", old: base, new: generationChanged, want: true},
+			{name: "status-only change", old: base, new: statusOnly, want: false},
+			{name: "label-only change", old: base, new: labelOnly, want: true},
+			{name: "no material change", old: base, new: base.DeepCopy(), want: false},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				got := engineRuntimeLabelOrGenerationChanged().Update(event.UpdateEvent{
+					ObjectOld: test.old,
+					ObjectNew: test.new,
+				})
+				assert.Equal(t, test.want, got)
+			})
+		}
+	})
+
+	t.Run("RoleBasedGroupSet", func(t *testing.T) {
+		base := controllerRBGSet("set", "ns-a", "ik")
+		base.Generation = 1
+		base.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue}
+
+		generationChanged := base.DeepCopy()
+		generationChanged.Generation = 2
+
+		statusOnly := base.DeepCopy()
+		statusOnly.Status.ReadyReplicas = 1
+
+		labelOnly := base.DeepCopy()
+		delete(labelOnly.Labels, constants.HasEngineRuntimesLabelKey)
+
+		tests := []struct {
+			name string
+			old  *workloadsv1alpha2.RoleBasedGroupSet
+			new  *workloadsv1alpha2.RoleBasedGroupSet
+			want bool
+		}{
+			{name: "generation change", old: base, new: generationChanged, want: true},
+			{name: "status-only change", old: base, new: statusOnly, want: false},
+			{name: "label-only change", old: base, new: labelOnly, want: true},
+			{name: "no material change", old: base, new: base.DeepCopy(), want: false},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				got := engineRuntimeLabelOrGenerationChanged().Update(event.UpdateEvent{
+					ObjectOld: test.old,
+					ObjectNew: test.new,
+				})
+				assert.Equal(t, test.want, got)
+			})
+		}
+	})
+}
+
 // The RoleBasedGroup watch handlers that SetupWithManager wires.
 func TestEngineRuntimeProfileWatchHandlersForRBG(t *testing.T) {
 	ctx := context.Background()
@@ -345,6 +419,54 @@ func TestEngineRuntimeProfileWatchHandlersForRBG(t *testing.T) {
 	h.Create(ctx, event.CreateEvent{Object: group("ik", false)}, q)
 	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
 		"an unlabeled referencing object must mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// A correctly labeled create enqueues the profile without marking drift.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	q = newProfileRequestQueue(t)
+	h.Create(ctx, event.CreateEvent{Object: group("ik", true)}, q)
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"a correctly labeled referencing object must not mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// An admitted write adds the first reference and maintains the label.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	addFirstRefOld := noRefs(false)
+	addFirstRefOld.Generation = 1
+	addFirstRefNew := group("ik", true)
+	addFirstRefNew.Generation = 2
+	addFirstRef := event.UpdateEvent{ObjectOld: addFirstRefOld, ObjectNew: addFirstRefNew}
+	assert.True(t, engineRuntimeLabelOrGenerationChanged().Update(addFirstRef),
+		"an admitted spec update must pass the watch predicate")
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, addFirstRef, q)
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"adding the first reference with the correct label must not mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// An admitted write removes the last reference and the label.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	removeLastRefOld := group("ik", true)
+	removeLastRefOld.Generation = 1
+	removeLastRefNew := noRefs(false)
+	removeLastRefNew.Generation = 2
+	removeLastRefClean := event.UpdateEvent{ObjectOld: removeLastRefOld, ObjectNew: removeLastRefNew}
+	assert.True(t, engineRuntimeLabelOrGenerationChanged().Update(removeLastRefClean),
+		"an admitted spec update must pass the watch predicate")
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, removeLastRefClean, q)
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"removing the last reference and its label must not mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// A wrong label value is still a bypassed write.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	wrongValue := group("ik", false)
+	wrongValue.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: "false"}
+	q = newProfileRequestQueue(t)
+	h.Create(ctx, event.CreateEvent{Object: wrongValue}, q)
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"a referencing object with the wrong label value must mark drift")
 	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
 
 	// A delete drops the object's backfill failure state.
@@ -438,6 +560,54 @@ func TestEngineRuntimeProfileWatchHandlersForRBGSet(t *testing.T) {
 		"an unlabeled referencing object must mark drift")
 	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
 
+	// A correctly labeled create enqueues the profile without marking drift.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	q = newProfileRequestQueue(t)
+	h.Create(ctx, event.CreateEvent{Object: set("ik", true)}, q)
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"a correctly labeled referencing object must not mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// An admitted write adds the first reference and maintains the label.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	addFirstRefOld := noRefs(false)
+	addFirstRefOld.Generation = 1
+	addFirstRefNew := set("ik", true)
+	addFirstRefNew.Generation = 2
+	addFirstRef := event.UpdateEvent{ObjectOld: addFirstRefOld, ObjectNew: addFirstRefNew}
+	assert.True(t, engineRuntimeLabelOrGenerationChanged().Update(addFirstRef),
+		"an admitted spec update must pass the watch predicate")
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, addFirstRef, q)
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"adding the first reference with the correct label must not mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// An admitted write removes the last reference and the label.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	removeLastRefOld := set("ik", true)
+	removeLastRefOld.Generation = 1
+	removeLastRefNew := noRefs(false)
+	removeLastRefNew.Generation = 2
+	removeLastRefClean := event.UpdateEvent{ObjectOld: removeLastRefOld, ObjectNew: removeLastRefNew}
+	assert.True(t, engineRuntimeLabelOrGenerationChanged().Update(removeLastRefClean),
+		"an admitted spec update must pass the watch predicate")
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, removeLastRefClean, q)
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"removing the last reference and its label must not mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
+	// A wrong label value is still a bypassed write.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	wrongValue := set("ik", false)
+	wrongValue.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: "false"}
+	q = newProfileRequestQueue(t)
+	h.Create(ctx, event.CreateEvent{Object: wrongValue}, q)
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"a referencing object with the wrong label value must mark drift")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q))
+
 	// A delete drops the object's backfill failure state.
 	gone := set("ik", false)
 	r.recordEngineRuntimeLabelBackfillFailure(gone, errors.New("webhook rejected the patch"), time.Now())
@@ -475,8 +645,10 @@ func TestClusterEngineRuntimeProfileLabelBackfill(t *testing.T) {
 	stale := controllerRBG("grp-stale", "ns-a", "ik")
 	stale.Spec.Roles[0].EngineRuntimes = nil
 	stale.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: "true"}
+	wrongValue := controllerRBG("grp-wrong", "ns-a", "ik")
+	wrongValue.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: "false"}
 
-	r, _, c := controllerHarness(t, referencing, stale, cerpFor("ik"))
+	r, _, c := controllerHarness(t, referencing, stale, wrongValue, cerpFor("ik"))
 	reconcileProfile(t, ctx, r, "ik")
 
 	got := &workloadsv1alpha2.RoleBasedGroup{}
@@ -487,6 +659,10 @@ func TestClusterEngineRuntimeProfileLabelBackfill(t *testing.T) {
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns-a", Name: "grp-stale"}, got))
 	assert.NotContains(t, got.Labels, constants.HasEngineRuntimesLabelKey,
 		"a stale label on an object that no longer references any profile must be removed")
+
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns-a", Name: "grp-wrong"}, got))
+	assert.Equal(t, constants.HasEngineRuntimesLabelValue, got.Labels[constants.HasEngineRuntimesLabelKey],
+		"a wrong label value must be repaired to the exact expected value")
 }
 
 func TestClusterEngineRuntimeProfileDriftWarningSurvivesBackfillFailure(t *testing.T) {

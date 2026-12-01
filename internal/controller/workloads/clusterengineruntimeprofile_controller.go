@@ -233,10 +233,9 @@ func (r *ClusterEngineRuntimeProfileReconciler) backfillHasEngineRuntimesLabels(
 
 func (r *ClusterEngineRuntimeProfileReconciler) runEngineRuntimeLabelBackfill(ctx context.Context) (ctrl.Result, error) {
 	if workloadsv1alpha2.EngineRuntimeLabelConverged() {
-		// Every admitted write maintains the label, so a converged process
-		// only re-scans on restart. Objects written with webhooks disabled
-		// (--enable-webhooks=none) can drift; that is a debugging mode and
-		// the admission fallback is irrelevant without webhooks anyway.
+		// Every admitted write maintains the label, so this controller
+		// short-circuits while the process-local gate is converged. Bypassed
+		// writes can un-converge the gate and trigger a rescan.
 		return ctrl.Result{}, nil
 	}
 	epoch := workloadsv1alpha2.BeginEngineRuntimeLabelScan()
@@ -279,7 +278,8 @@ func (r *ClusterEngineRuntimeProfileReconciler) runEngineRuntimeLabelBackfill(ct
 	if stuck {
 		return ctrl.Result{}, nil
 	}
-	// A clean full scan with no writes and no concurrent drift: the scoped
+	// A clean scan—possibly after successful label patches—with no errors,
+	// skipped objects, scheduled retries, or concurrent drift: the scoped
 	// admission lookup can take over from the unscoped fallback.
 	workloadsv1alpha2.CompleteEngineRuntimeLabelScan(epoch)
 	return ctrl.Result{}, nil

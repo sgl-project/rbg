@@ -109,8 +109,11 @@ func CompleteEngineRuntimeLabelScan(epoch uint64) {
 	engineRuntimeLabelConvergence.converged = true
 }
 
-// MarkEngineRuntimeLabelDrift records that a referencing object arrived
-// without the has-engine-runtimes label and invalidates any in-flight scan.
+// MarkEngineRuntimeLabelDrift records detected engine-runtime label drift and
+// invalidates any in-flight scan. Callers decide what constitutes drift; the
+// scanner uses the full label/spec predicate, so this includes a referencing
+// object missing the label, a wrong label value, or a stale label on an
+// object with no references.
 func MarkEngineRuntimeLabelDrift() {
 	engineRuntimeLabelConvergence.mu.Lock()
 	defer engineRuntimeLabelConvergence.mu.Unlock()
@@ -279,7 +282,7 @@ func scanEngineRuntimeLabelState(ctx context.Context, reader client.Reader) (boo
 // EngineRuntimeLabelMatchesSpec reports whether an object's top-level label
 // state agrees with whether its roles reference any engine runtime profile.
 func EngineRuntimeLabelMatchesSpec(labels map[string]string, spec *RoleBasedGroupSpec) bool {
-	if RoleSpecReferencesEngineRuntime(spec) {
+	if roleSpecReferencesEngineRuntime(spec) {
 		return labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue
 	}
 	_, present := labels[constants.HasEngineRuntimesLabelKey]
@@ -404,10 +407,10 @@ func roleSpecReferencesProfile(spec *RoleBasedGroupSpec, profileName string) boo
 // so the webhook's label-scoped reference lookup cannot miss a reference
 // created after the lookup's label maintenance shipped.
 func SetHasEngineRuntimesLabel(rbg *RoleBasedGroup) {
-	if rbg.Labels == nil && RoleSpecReferencesEngineRuntime(&rbg.Spec) {
+	if rbg.Labels == nil && roleSpecReferencesEngineRuntime(&rbg.Spec) {
 		rbg.Labels = make(map[string]string, 1)
 	}
-	setHasEngineRuntimesLabel(rbg.Labels, RoleSpecReferencesEngineRuntime(&rbg.Spec))
+	setHasEngineRuntimesLabel(rbg.Labels, roleSpecReferencesEngineRuntime(&rbg.Spec))
 }
 
 // SetRoleBasedGroupSetHasEngineRuntimesLabel is the RoleBasedGroupSet
@@ -415,10 +418,10 @@ func SetHasEngineRuntimesLabel(rbg *RoleBasedGroup) {
 // template: a set whose template references a profile counts as a live
 // reference even at zero replicas.
 func SetRoleBasedGroupSetHasEngineRuntimesLabel(rbgs *RoleBasedGroupSet) {
-	if rbgs.Labels == nil && RoleSpecReferencesEngineRuntime(&rbgs.Spec.GroupTemplate.Spec) {
+	if rbgs.Labels == nil && roleSpecReferencesEngineRuntime(&rbgs.Spec.GroupTemplate.Spec) {
 		rbgs.Labels = make(map[string]string, 1)
 	}
-	setHasEngineRuntimesLabel(rbgs.Labels, RoleSpecReferencesEngineRuntime(&rbgs.Spec.GroupTemplate.Spec))
+	setHasEngineRuntimesLabel(rbgs.Labels, roleSpecReferencesEngineRuntime(&rbgs.Spec.GroupTemplate.Spec))
 }
 
 // setHasEngineRuntimesLabel upserts or removes the label value in place.
@@ -432,9 +435,9 @@ func setHasEngineRuntimesLabel(labels map[string]string, references bool) {
 	delete(labels, constants.HasEngineRuntimesLabelKey)
 }
 
-// RoleSpecReferencesEngineRuntime reports whether any role of the spec
+// roleSpecReferencesEngineRuntime reports whether any role of the spec
 // carries an engineRuntimes entry with any profile name.
-func RoleSpecReferencesEngineRuntime(spec *RoleBasedGroupSpec) bool {
+func roleSpecReferencesEngineRuntime(spec *RoleBasedGroupSpec) bool {
 	for i := range spec.Roles {
 		if len(spec.Roles[i].EngineRuntimes) > 0 {
 			return true
