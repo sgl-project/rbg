@@ -295,6 +295,23 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 // and reports false so the caller falls back to the specified-delete
 // replacement. An in-place update failure returns the error so a transient
 // failure is retried instead of replacing the instance.
+// clearStalePreparingUpdate drives the normal lifecycle transition for an
+// instance whose set dropped spec.lifecycle while it sat in PreparingUpdate.
+// Passing markNotReady=true makes the transition remove the preUpdateHook
+// NotReady key from RoleInstanceCustomReady; without it the readiness gate
+// stays False forever even after the label is normalized.
+func (rc *realControl) clearStalePreparingUpdate(instance *workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+	updated, gotInstance, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(
+		instance, constants.RoleInstanceLifecycleStateNormal, true)
+	if err != nil {
+		return nil, err
+	}
+	if !updated {
+		return nil, nil
+	}
+	return gotInstance, nil
+}
+
 func (rc *realControl) moveInstanceSpecForRecreatePod(
 	set *workloadsv1alpha2.RoleInstanceSet,
 	coreControl core.Control,
@@ -315,8 +332,16 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 		// The instance can be stuck in PreparingUpdate after a set dropped
 		// spec.lifecycle mid-state-machine: only the lifecycle state machine
 		// clears that state, and an instance in it counts as unavailable
-		// forever. The spec move is the transition point, so normalize the
-		// state with it.
+		// forever. Clear it through the lifecycle transition first so the
+		// preUpdateHook NotReady key recorded by MarkNotReady is removed
+		// together with the state; a failure is retried before the move.
+		if gotInstance, err := rc.clearStalePreparingUpdate(instance); err != nil {
+			return false, err
+		} else if gotInstance != nil {
+			utils.ResourceVersionExpectations.Expect(gotInstance)
+		}
+		// The spec move is the transition point, so normalize the label with it
+		// as well: the lifecycle patch above may have been a no-op.
 		opts.AdditionalFuncs = append(opts.AdditionalFuncs,
 			lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStateNormal))
 	}

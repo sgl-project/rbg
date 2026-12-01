@@ -90,6 +90,13 @@ var restartingCache sync.Map
 // duplicate DELETEs while the Pod informer catches up. Cleared with the wave.
 var waveDeletesIssued sync.Map
 
+// gangBatchEventIssued tracks whether the batch-rebuild event was already
+// emitted for a gang-scheduled instance and its current target revision. The
+// gang diff is recomputed on every retry while an outdated member remains
+// (slow termination, informer lag, a failed DELETE), so without this guard the
+// same transition would emit a repeated Normal event.
+var gangBatchEventIssued sync.Map
+
 type realControl struct {
 	client.Client
 	apiReader        client.Reader
