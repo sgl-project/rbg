@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -93,7 +95,10 @@ func TestPodCacheAPI(t *testing.T) {
 					requests := &podCacheRequests{}
 					cacheConfig := rest.CopyConfig(cfg)
 					cacheConfig.Wrap(requests.wrap)
-					c, err := NewCacheForScope(tc.scope)(cacheConfig, cache.Options{Scheme: clientgoscheme.Scheme})
+					metrics := podcache.NewMetrics()
+					reg := prometheus.NewRegistry()
+					require.NoError(t, reg.Register(metrics))
+					c, err := newCacheForScope(tc.scope, metrics)(cacheConfig, cache.Options{Scheme: clientgoscheme.Scheme})
 					require.NoError(t, err)
 					require.NoError(t, c.IndexField(ctx, &corev1.Pod{}, "ownerUID", func(obj client.Object) []string {
 						values := make([]string, 0, len(obj.GetOwnerReferences()))
@@ -119,6 +124,7 @@ func TestPodCacheAPI(t *testing.T) {
 					require.True(t, c.WaitForCacheSync(syncCtx))
 					require.Equal(t, tc.stream, requests.watchList.Load(), "streaming list requested")
 					require.Equal(t, !tc.stream || !streamingServer, requests.list.Load(), "ordinary Pod List requested")
+					wantWhole, wantStub := assertInitialPodCacheMetrics(t, reg, tc.scope, len(podNames))
 					read := func(name string) *corev1.Pod {
 						p := &corev1.Pod{}
 						require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "cache-test", Name: name}, p))
@@ -148,6 +154,8 @@ func TestPodCacheAPI(t *testing.T) {
 					require.NoError(t, c.List(ctx, &v06Pods, client.InNamespace("cache-test"), client.MatchingLabels(v06Selector)))
 					require.Len(t, v06Pods.Items, 1)
 					require.True(t, utils.PodRunningAndReady(v06Pods.Items[0]), "the Pod matched by the v0.6 selector should retain readiness")
+					// Scoped Lists must not surface stubs.
+					assertStubReadMetrics(t, reg, 0)
 					unrelated := &corev1.Pod{}
 					key := types.NamespacedName{Namespace: "cache-test", Name: "unrelated"}
 					require.NoError(t, direct.Get(ctx, key, unrelated))
@@ -184,6 +192,11 @@ func TestPodCacheAPI(t *testing.T) {
 						}
 						require.ElementsMatch(t, podNames, names)
 					}
+					wantStubReads := float64(0)
+					if tc.scope == podcache.ScopeFiltered {
+						wantStubReads = 1
+					}
+					assertStubReadMetrics(t, reg, wantStubReads)
 					transient := unrelated.DeepCopy()
 					transient.Name = "delete-event"
 					transient.ResourceVersion = ""
@@ -193,10 +206,87 @@ func TestPodCacheAPI(t *testing.T) {
 					require.Eventually(t, func() bool { return c.Get(ctx, transientKey, &corev1.Pod{}) == nil }, 10*time.Second, 20*time.Millisecond)
 					require.NoError(t, direct.Delete(ctx, transient, client.GracePeriodSeconds(0)))
 					require.Eventually(t, func() bool { return apierrors.IsNotFound(c.Get(ctx, transientKey, &corev1.Pod{})) }, 10*time.Second, 20*time.Millisecond)
+					require.Eventually(t, func() bool {
+						w, _ := gatherPodCacheMetric(t, reg, "rbg_pod_cache_objects", map[string]string{"form": podcache.FormWhole})
+						s, _ := gatherPodCacheMetric(t, reg, "rbg_pod_cache_objects", map[string]string{"form": podcache.FormStub})
+						return w == wantWhole && s == wantStub
+					}, 10*time.Second, 20*time.Millisecond)
 				})
 			}
 		})
 	}
+}
+
+func assertInitialPodCacheMetrics(t *testing.T, reg prometheus.Gatherer, scope string, totalPods int) (float64, float64) {
+	t.Helper()
+	scopeVal, ok := gatherPodCacheMetric(t, reg, "rbg_pod_cache_scope", map[string]string{"scope": scope})
+	require.True(t, ok)
+	require.Equal(t, float64(1), scopeVal)
+	syncSec, ok := gatherPodCacheMetric(t, reg, "rbg_pod_cache_initial_sync_seconds", nil)
+	require.True(t, ok)
+	require.GreaterOrEqual(t, syncSec, float64(0))
+	wantWhole, wantStub := float64(totalPods), float64(0)
+	if scope == podcache.ScopeFiltered {
+		wantWhole, wantStub = 3, 1
+	}
+	wholeVal, ok := gatherPodCacheMetric(t, reg, "rbg_pod_cache_objects", map[string]string{"form": podcache.FormWhole})
+	require.True(t, ok)
+	require.Equal(t, wantWhole, wholeVal)
+	stubVal, ok := gatherPodCacheMetric(t, reg, "rbg_pod_cache_objects", map[string]string{"form": podcache.FormStub})
+	require.True(t, ok)
+	require.Equal(t, wantStub, stubVal)
+	if scope == podcache.ScopeFiltered {
+		wholeTrans, ok := gatherPodCacheMetric(t, reg, "rbg_pod_cache_transform_total", map[string]string{"result": podcache.FormWhole})
+		require.True(t, ok)
+		require.Equal(t, float64(3), wholeTrans)
+		stubTrans, ok := gatherPodCacheMetric(t, reg, "rbg_pod_cache_transform_total", map[string]string{"result": podcache.FormStub})
+		require.True(t, ok)
+		require.Equal(t, float64(1), stubTrans)
+	}
+	return wantWhole, wantStub
+}
+
+func assertStubReadMetrics(t *testing.T, reg prometheus.Gatherer, want float64) {
+	t.Helper()
+	for _, method := range []string{podcache.ListMethodCache, podcache.ListMethodNoDeepCopy} {
+		stubReads, ok := gatherPodCacheMetric(t, reg, "rbg_pod_cache_stub_reads_total", map[string]string{"method": method})
+		require.True(t, ok)
+		require.Equal(t, want, stubReads)
+	}
+}
+
+func gatherPodCacheMetric(t *testing.T, reg prometheus.Gatherer, name string, labels map[string]string) (float64, bool) {
+	t.Helper()
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			got := m.GetLabel()
+			if len(got) != len(labels) {
+				continue
+			}
+			matched := true
+			for _, lp := range got {
+				if v, ok := labels[lp.GetName()]; !ok || v != lp.GetValue() {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			switch mf.GetType() {
+			case dto.MetricType_GAUGE:
+				return m.GetGauge().GetValue(), true
+			case dto.MetricType_COUNTER:
+				return m.GetCounter().GetValue(), true
+			}
+		}
+	}
+	return 0, false
 }
 
 type podCacheRequests struct {

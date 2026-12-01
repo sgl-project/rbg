@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -32,16 +33,28 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// Configure sets the Pod transform for filtered scope, including watch events.
+// Configure sets the Pod transform for filtered scope, including watch events,
+// and wires the default Pod cache metrics collector.
 func Configure(opts *cache.Options, scope string) error {
+	return ConfigureWithMetrics(opts, scope, DefaultMetrics())
+}
+
+// ConfigureWithMetrics configures Pod cache scoping and records KEP-284 metrics
+// into m (when non-nil).
+func ConfigureWithMetrics(opts *cache.Options, scope string, m *Metrics) error {
 	if err := ValidateScope(scope); err != nil {
 		return err
 	}
-	if scope == ScopeAll {
-		return nil
+	if scope == ScopeFiltered {
+		if err := configureTransform(opts, m); err != nil {
+			return err
+		}
 	}
-	if err := configureTransform(opts); err != nil {
-		return err
+	if m != nil {
+		m.SetScope(scope)
+	}
+	if scope == ScopeAll && m == nil {
+		return nil
 	}
 	newInformer := opts.NewInformer
 	if newInformer == nil {
@@ -49,14 +62,25 @@ func Configure(opts *cache.Options, scope string) error {
 	}
 	opts.NewInformer = func(lw toolscache.ListerWatcher, obj runtime.Object, resync time.Duration, indexes toolscache.Indexers) toolscache.SharedIndexInformer {
 		if _, ok := obj.(*corev1.Pod); ok {
-			lw = &transformingListerWatcher{ListerWatcher: lw}
+			if scope == ScopeFiltered {
+				lw = &transformingListerWatcher{ListerWatcher: lw}
+			}
+			inf := newInformer(lw, obj, resync, indexes)
+			if m != nil {
+				m.registerPodStore(inf.GetStore())
+				return &observedPodInformer{
+					SharedIndexInformer: inf,
+					metrics:             m,
+				}
+			}
+			return inf
 		}
 		return newInformer(lw, obj, resync, indexes)
 	}
 	return nil
 }
 
-func configureTransform(opts *cache.Options) error {
+func configureTransform(opts *cache.Options, m *Metrics) error {
 	var podKey client.Object = &corev1.Pod{}
 	for key := range opts.ByObject {
 		if _, ok := key.(*corev1.Pod); ok {
@@ -77,13 +101,70 @@ func configureTransform(opts *cache.Options) error {
 			return fmt.Errorf("filtered Pod cache conflicts with the transform for namespace %q", namespace)
 		}
 	}
-	podOptions.Transform = Transform
+	if m != nil {
+		podOptions.Transform = func(obj interface{}) (interface{}, error) {
+			out, err := Transform(obj)
+			if err != nil {
+				return out, err
+			}
+			if pod, ok := out.(*corev1.Pod); ok && pod != nil {
+				m.recordTransform(Admitted(pod))
+			}
+			return out, nil
+		}
+	} else {
+		podOptions.Transform = Transform
+	}
 	opts.ByObject = maps.Clone(opts.ByObject)
 	if opts.ByObject == nil {
 		opts.ByObject = make(map[client.Object]cache.ByObject)
 	}
 	opts.ByObject[podKey] = podOptions
 	return nil
+}
+
+type observedPodInformer struct {
+	toolscache.SharedIndexInformer
+	metrics *Metrics
+
+	startOnce sync.Once
+	syncOnce  sync.Once
+	startTime atomic.Pointer[time.Time]
+}
+
+func (o *observedPodInformer) Run(stopCh <-chan struct{}) {
+	o.markStarted()
+	o.SharedIndexInformer.Run(stopCh)
+}
+
+func (o *observedPodInformer) RunWithContext(ctx context.Context) {
+	o.markStarted()
+	o.SharedIndexInformer.RunWithContext(ctx)
+}
+
+func (o *observedPodInformer) HasSynced() bool {
+	synced := o.SharedIndexInformer.HasSynced()
+	if synced {
+		o.recordSynced()
+	}
+	return synced
+}
+
+func (o *observedPodInformer) markStarted() {
+	o.startOnce.Do(func() {
+		now := time.Now()
+		o.startTime.Store(&now)
+	})
+}
+
+func (o *observedPodInformer) recordSynced() {
+	start := o.startTime.Load()
+	if start == nil {
+		return
+	}
+	o.syncOnce.Do(func() {
+		o.metrics.recordInitialSync(time.Since(*start))
+	})
 }
 
 type transformingListerWatcher struct {

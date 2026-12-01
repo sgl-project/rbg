@@ -38,6 +38,7 @@ func init() {
 type internalCache struct {
 	cache.Cache
 	noDeepCopyLister *noDeepCopyLister
+	metrics          *podcache.Metrics
 }
 
 func NewCache(config *rest.Config, opts cache.Options) (cache.Cache, error) {
@@ -45,8 +46,12 @@ func NewCache(config *rest.Config, opts cache.Options) (cache.Cache, error) {
 }
 
 func NewCacheForScope(scope string) cache.NewCacheFunc {
+	return newCacheForScope(scope, podcache.DefaultMetrics())
+}
+
+func newCacheForScope(scope string, m *podcache.Metrics) cache.NewCacheFunc {
 	return func(config *rest.Config, opts cache.Options) (cache.Cache, error) {
-		if err := podcache.Configure(&opts, scope); err != nil {
+		if err := podcache.ConfigureWithMetrics(&opts, scope, m); err != nil {
 			return nil, err
 		}
 		if opts.Scheme == nil {
@@ -59,15 +64,24 @@ func NewCacheForScope(scope string) cache.NewCacheFunc {
 		return &internalCache{
 			Cache:            c,
 			noDeepCopyLister: &noDeepCopyLister{cache: c, scheme: opts.Scheme},
+			metrics:          m,
 		}, nil
 	}
 }
 
 func (ic *internalCache) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
 	if !disableNoDeepCopy && isDisableDeepCopy(opts) {
-		return ic.noDeepCopyLister.List(ctx, list, opts...)
+		if err := ic.noDeepCopyLister.List(ctx, list, opts...); err != nil {
+			return err
+		}
+		ic.metrics.ObserveListedPods(list, podcache.ListMethodNoDeepCopy)
+		return nil
 	}
-	return ic.Cache.List(ctx, list, opts...)
+	if err := ic.Cache.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	ic.metrics.ObserveListedPods(list, podcache.ListMethodCache)
+	return nil
 }
 
 var DisableDeepCopy = disableDeepCopy{}

@@ -87,13 +87,26 @@ func TestTransform(t *testing.T) {
 func boolPtr(b bool) *bool { return &b }
 
 func TestConfigure(t *testing.T) {
+	var allNoMetrics cache.Options
+	require.NoError(t, ConfigureWithMetrics(&allNoMetrics, ScopeAll, nil))
+	require.Nil(t, allNoMetrics.NewInformer)
+	require.Nil(t, allNoMetrics.ByObject)
+
 	var all cache.Options
-	require.NoError(t, Configure(&all, ScopeAll))
-	require.Nil(t, all.NewInformer)
+	var received toolscache.ListerWatcher
+	all.NewInformer = func(lw toolscache.ListerWatcher, obj runtime.Object, resync time.Duration, indexes toolscache.Indexers) toolscache.SharedIndexInformer {
+		received = lw
+		return toolscache.NewSharedIndexInformer(lw, obj, resync, indexes)
+	}
+	require.NoError(t, ConfigureWithMetrics(&all, ScopeAll, NewMetrics()))
 	require.Nil(t, all.ByObject)
-	require.Error(t, Configure(&all, "typo"))
+	lw := &toolscache.ListWatch{}
+	all.NewInformer(lw, &corev1.Pod{}, 0, nil)
+	require.Same(t, lw, received)
+
+	require.Error(t, ConfigureWithMetrics(&all, "typo", NewMetrics()))
 	var filtered cache.Options
-	require.NoError(t, Configure(&filtered, ScopeFiltered))
+	require.NoError(t, ConfigureWithMetrics(&filtered, ScopeFiltered, NewMetrics()))
 	require.NotNil(t, filtered.NewInformer)
 	require.Len(t, filtered.ByObject, 1)
 }
