@@ -155,6 +155,17 @@ const (
 	// ProgressingReasonRecovering reports repair or replacement of an established
 	// resource is in progress.
 	ProgressingReasonRecovering = "Recovering"
+
+	// ProgressingReasonGroupRestartBudgetExceeded reports that automatic group
+	// recovery is blocked until explicit recovery or a new topology revision.
+	ProgressingReasonGroupRestartBudgetExceeded = "GroupRestartBudgetExceeded"
+
+	// DegradedReasonAsExpected reports that no degraded condition is currently active.
+	DegradedReasonAsExpected = "AsExpected"
+
+	// DegradedReasonObservationIncomplete reports that the degradation state of
+	// one or more children could not be confirmed from a current observation.
+	DegradedReasonObservationIncomplete = "ObservationIncomplete"
 )
 
 const (

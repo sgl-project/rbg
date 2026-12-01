@@ -147,7 +147,7 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 
 		// Seed only API state, as seen by a controller starting after the stale
 		// base was replaced. No process-local replacement signal is involved.
-		writer := statefulmode.NewRealStatefulInstanceSetStatusUpdater(testutil.K8sClient, nil)
+		writer := statefulmode.NewRealStatefulInstanceSetStatusUpdater(testutil.K8sClient, nil, nil)
 		Eventually(func() error {
 			if err := testutil.K8sClient.Get(testutil.Ctx, setKey, set); err != nil {
 				return err

@@ -19,6 +19,7 @@ package utils
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,6 +35,17 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
+
+func TestSummarizeNamesFitsWarningEvents(t *testing.T) {
+	names := []string{"ri-a", "ri-b", "ri-c", "ri-d", "ri-e", "ri-f"}
+	for i := range names {
+		names[i] += strings.Repeat("x", 253-len(names[i]))
+	}
+	summary := SummarizeNames(names)
+	require.Less(t, len(summary), 850) // leave room for the recovery instructions
+	require.Contains(t, summary, "(6 total)")
+	require.NotContains(t, summary, "ri-f")
+}
 
 func TestFilterSystemLabelsPreservesManagedMarker(t *testing.T) {
 	input := map[string]string{constants.ManagedLabelKey: "true", constants.GroupNameLabelKey: "group"}

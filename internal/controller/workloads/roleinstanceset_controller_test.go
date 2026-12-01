@@ -54,7 +54,10 @@ func TestValidateCommittedMembershipReplacesProgressing(t *testing.T) {
 			},
 			Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: &replicas},
 			Status: workloadsv1alpha2.RoleInstanceSetStatus{
-				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{prior},
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{prior, {
+					Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionFalse,
+					Reason: constants.DegradedReasonAsExpected, ObservedGeneration: 5,
+				}},
 			},
 		}
 	}
@@ -101,11 +104,23 @@ func TestValidateCommittedMembershipReplacesProgressing(t *testing.T) {
 			if patched == nil {
 				t.Fatal("status patch expected")
 			}
-			var progressing []workloadsv1alpha2.RoleInstanceSetCondition
+			var progressing, degraded []workloadsv1alpha2.RoleInstanceSetCondition
 			for _, condition := range patched.Status.Conditions {
-				if condition.Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+				switch condition.Type {
+				case workloadsv1alpha2.RoleInstanceSetProgressing:
 					progressing = append(progressing, condition)
+				case workloadsv1alpha2.RoleInstanceSetDegraded:
+					degraded = append(degraded, condition)
 				}
+			}
+			if len(degraded) != 1 || degraded[0].Status != corev1.ConditionUnknown ||
+				degraded[0].Reason != constants.DegradedReasonObservationIncomplete || degraded[0].ObservedGeneration != set.Generation {
+				t.Fatalf("invalid membership must invalidate the old healthy verdict, got %+v", degraded)
+			}
+			persisted := patched
+			patched = nil
+			if err := r.validateCommittedMembership(ctx, persisted); err == nil || patched != nil {
+				t.Fatal("repeated validation must return the blocker without rewriting status")
 			}
 			if len(progressing) != 1 {
 				t.Fatalf("exactly one Progressing condition expected, got %d", len(progressing))
@@ -119,8 +134,8 @@ func TestValidateCommittedMembershipReplacesProgressing(t *testing.T) {
 			}
 			// The preflight returns before the normal status path, so the
 			// overall observedGeneration must advance with the blocker.
-			if patched.Status.ObservedGeneration != set.Generation {
-				t.Fatalf("status observedGeneration = %d, want %d", patched.Status.ObservedGeneration, set.Generation)
+			if persisted.Status.ObservedGeneration != set.Generation {
+				t.Fatalf("status observedGeneration = %d, want %d", persisted.Status.ObservedGeneration, set.Generation)
 			}
 			if tc.wantLastTimeKept && !progressing[0].LastTransitionTime.Equal(&priorTime) {
 				t.Fatalf("lastTransitionTime must be preserved for a True→True transition, got %v", progressing[0].LastTransitionTime)

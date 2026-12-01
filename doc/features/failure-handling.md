@@ -361,6 +361,25 @@ Changing or removing the limit or tuning backoff on the same RI does **not**
 unfreeze it. Configuration changes through a RoleInstanceSet follow its normal
 rollout rules and may replace the RI, as noted above.
 
+The owning RoleInstanceSet exposes the same fact as `Degraded=True` with reason
+`GroupRestartBudgetExceeded` when any current RoleInstance has exhausted its budget.
+Current operation blockers take precedence in `Progressing`, followed by active
+creation, recovery, update and scaling. An exhausted instance waiting for recovery
+contributes no activity of its own. While its budget is exhausted, the RI reports
+`Progressing=True` with reason `GroupRestartBudgetExceeded`. When only readiness
+remains, the RIS reports `InstancesNotReady`. Instances being deleted are excluded
+from the exhaustion report.
+
+An RBG reports `Degraded=True` when any owned RoleInstanceSet confirms exhaustion,
+even if another role cannot be observed. Each RIS condition must describe its current generation. If no exhaustion is
+confirmed and any role is missing (unless deliberately not yet created because its dependencies are unmet), unreadable, awaiting adoption, or has no current
+clearing, the condition is `Unknown`. Large reports show up to five names and the
+total. Inspect the individual RoleInstances for the complete list. The RI emits a Warning after persisting exhaustion. The RIS and RBG each
+emit a Warning when their persisted `Degraded` condition turns `True`. After explicit recovery or a new topology or
+template revision clears the exhausted RI state, the RI removes its `Degraded`
+condition (so the `DEGRADED` column is empty for healthy RoleInstances), while the parent RIS and RBG report
+`Degraded=False` with reason `AsExpected`.
+
 Finalizers retain Pod **API objects and status**, not running containers. Kubelet's
 Kubernetes 1.27+ normal deletion flow transitions Pods to a terminal phase and
 releases scheduled resources (including GPUs); the controller never synthesizes

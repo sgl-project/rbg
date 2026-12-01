@@ -126,7 +126,7 @@ func newCachedRollbackReconciler(t *testing.T) *cachedRollbackReconciler {
 		core: &defaultStatefulInstanceSetControl{
 			instanceControl: NewStatefulInstanceControlFromManager(h.objects, recorder),
 			inplaceControl:  &fakeInplaceControl{},
-			statusUpdater:   NewRealStatefulInstanceSetStatusUpdater(h.api, setLister),
+			statusUpdater:   NewRealStatefulInstanceSetStatusUpdater(h.api, setLister, nil),
 			recorder:        recorder,
 		},
 	}

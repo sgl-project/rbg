@@ -34,7 +34,6 @@ import (
 	inplaceinstance "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	risutils "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
-	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
 // Metadata-only workload updates may emit no event to clear the pre-application rollout barrier.
@@ -63,8 +62,7 @@ func (r *RoleBasedGroupReconciler) finalizeRolloutStatus(
 	if request != "" {
 		rbg.Status.ObservedRolloutRequest = request
 	}
-	_, err := utils.ApplyObjectConfiguration(ctx, r.client, toRBGApplyConfigurationForStatus(rbg), utils.ApplyStatus)
-	return err
+	return r.applyGroupStatus(ctx, rbg, false)
 }
 
 // targetRoleWorkload uses uncached reads: cached capacity counts may describe the

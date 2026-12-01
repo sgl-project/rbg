@@ -29,11 +29,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	sigsclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	roleinstancelisters "sigs.k8s.io/rbgs/client-go/listers/workloads/v1alpha2"
+	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 )
 
 var errRolloutSpecChanged = errors.New("RoleInstanceSet changed while persisting rollout replacement state")
@@ -55,13 +57,15 @@ type StatusUpdaterInterface interface {
 // using the supplied client and setLister.
 func NewRealStatefulInstanceSetStatusUpdater(
 	client sigsclient.Client,
-	setLister roleinstancelisters.RoleInstanceSetLister) StatusUpdaterInterface {
-	return &realStatefulInstanceSetStatusUpdater{client, setLister}
+	setLister roleinstancelisters.RoleInstanceSetLister, recorder record.EventRecorder,
+) StatusUpdaterInterface {
+	return &realStatefulInstanceSetStatusUpdater{client: client, setLister: setLister, recorder: recorder}
 }
 
 type realStatefulInstanceSetStatusUpdater struct {
 	client    sigsclient.Client
 	setLister roleinstancelisters.RoleInstanceSetLister
+	recorder  record.EventRecorder
 }
 
 func (ssu *realStatefulInstanceSetStatusUpdater) UpdateInstanceSetStatus(
@@ -78,13 +82,16 @@ func (ssu *realStatefulInstanceSetStatusUpdater) UpdateInstanceSetStatus(
 	working := set.DeepCopy()
 	// don't wait due to limited number of clients, but backoff after the default number of steps
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		previousConditions := working.Status.Conditions
 		working.Status = *status.DeepCopy()
+		setprogressing.PreserveConditionTransitionTimes(previousConditions, &working.Status)
 		updateErr := ssu.client.Status().Update(ctx, working)
 		if updateErr == nil {
+			setprogressing.EmitSetDegradedEvent(ssu.recorder, working, previousConditions, &working.Status)
 			if !equality.Semantic.DeepEqual(expectedReplacementState, working.Status.RolloutReplacementState) {
 				rolloutStatusExpectations.Expect(working)
 			}
-			set.Status = *status.DeepCopy()
+			set.Status = *working.Status.DeepCopy()
 			set.ResourceVersion = working.ResourceVersion
 			return nil
 		}

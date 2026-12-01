@@ -62,12 +62,10 @@ type realStatusUpdater struct {
 }
 
 func (r *realStatusUpdater) UpdateInstanceStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) error {
-	conditions := make([]workloadsv1alpha2.RoleInstanceCondition, 0, len(newStatus.Conditions))
-	conditions = append(conditions, newStatus.Conditions...)
-	r.calculateStatus(instance, newStatus, conditions, pods)
+	observed := r.calculateStatus(instance, newStatus, newStatus.Conditions, pods)
 	var updateStatusErr error
 	if r.inconsistentStatus(instance, newStatus) {
-		updateStatusErr = r.updateStatus(ctx, instance, newStatus)
+		updateStatusErr = r.updateStatus(ctx, instance, newStatus, observed)
 	}
 	updatePodsConditionErr := r.updatePodsLifeCycle(ctx, instance, pods)
 	return utilerrors.NewAggregate([]error{updateStatusErr, updatePodsConditionErr})
@@ -129,8 +127,16 @@ func controllerFailureConditionTypes() sets.Set[workloadsv1alpha2.RoleInstanceCo
 	)
 }
 
+// Pod and operation observations stay fixed across status-write retries. The
+// budget and in-place readiness gate come from the RoleInstance being written.
+type instanceConditionInputs struct {
+	podsReady             *workloadsv1alpha2.RoleInstanceCondition
+	operationConditions   []workloadsv1alpha2.RoleInstanceCondition
+	insufficientResources string
+}
+
 func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
-	conditions []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) {
+	operations []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) instanceConditionInputs {
 	coreControl := instancecore.New(instance)
 	componentStatuses := make(map[string]workloadsv1alpha2.RoleInstanceComponentStatus)
 
@@ -186,13 +192,13 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 			}
 		}
 	}
-	r.setInstanceConditions(instance, newStatus, conditions, pods)
+	return r.setInstanceConditions(instance, newStatus, operations, pods)
 }
 
 func (r *realStatusUpdater) setInstanceConditions(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
-	newInnerConditions []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) {
+	operations []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) instanceConditionInputs {
 	conditions := make([]workloadsv1alpha2.RoleInstanceCondition, 0, len(instance.Status.Conditions)+1)
-	for _, condition := range newInnerConditions {
+	for _, condition := range operations {
 		// The blocker Progressing condition from this reconcile is finalized below;
 		// appending it here as well would duplicate the entry.
 		if condition.Type == workloadsv1alpha2.RoleInstanceProgressing {
@@ -216,15 +222,7 @@ func (r *realStatusUpdater) setInstanceConditions(instance *workloadsv1alpha2.Ro
 	if instance.Spec.ReadyPolicy == workloadsv1alpha2.RoleInstanceReadyOnAllPodReady && podsReadyCondition != nil {
 		conditions = append(conditions, *podsReadyCondition)
 	}
-	// Determine if the instance is now Ready — used to clear the Restarting condition
-	// and to latch the generation the instance was last stable at.
-	instanceReady := false
-	for _, c := range conditions {
-		if c.Type == workloadsv1alpha2.RoleInstanceReady && c.Status == v1.ConditionTrue {
-			instanceReady = true
-			break
-		}
-	}
+	instanceReady := instanceReadyCondition.Status == v1.ConditionTrue
 	// Latch readiness only after the target revision converges, not from old Pods.
 	// The latch keeps recovery armed if this generation later becomes NotReady.
 	if instanceReady && newStatus.UpdateRevision != "" && newStatus.CurrentRevision == newStatus.UpdateRevision {
@@ -247,7 +245,8 @@ func (r *realStatusUpdater) setInstanceConditions(instance *workloadsv1alpha2.Ro
 		conditions = filtered
 	}
 
-	progressing := computeInstanceProgressingCondition(instance, newStatus.Phase, instanceReady, newInnerConditions, insufficientResourcesMessage(pods))
+	resources := insufficientResourcesMessage(pods)
+	progressing := computeInstanceProgressingCondition(instance, newStatus.Phase, instanceReady, operations, resources)
 	progressing.LastTransitionTime = preserveConditionTransitionTime(
 		instance.Status.Conditions, workloadsv1alpha2.RoleInstanceProgressing, progressing.Status)
 	conditions = append(conditions, progressing)
@@ -276,6 +275,7 @@ func (r *realStatusUpdater) setInstanceConditions(instance *workloadsv1alpha2.Ro
 	}
 	conditions = append(conditions, customInstanceConditions...)
 	newStatus.Conditions = conditions
+	return instanceConditionInputs{podsReady: podsReadyCondition, operationConditions: operations, insufficientResources: resources}
 }
 
 func (r *realStatusUpdater) getInstancePodsReadyCondition(instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.RoleInstanceCondition {
@@ -501,14 +501,63 @@ func inconsistentCondition(oldConditions, newConditions []workloadsv1alpha2.Role
 		}
 		if old.Status != c.Status ||
 			old.Message != c.Message ||
-			old.Reason != c.Reason {
+			old.Reason != c.Reason ||
+			old.ObservedGeneration != c.ObservedGeneration {
 			return true
 		}
 	}
 	return false
 }
 
-func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) error {
+// A budget transaction can commit between Scale and a status write or retry.
+// Refresh the dependent conditions against that same persisted budget.
+func (r *realStatusUpdater) refreshBudgetDependentConditions(live *workloadsv1alpha2.RoleInstance, status *workloadsv1alpha2.RoleInstanceStatus,
+	observed instanceConditionInputs) {
+	ready := getInstanceReadyCondition(live, observed.podsReady, r.getInstanceInplaceUpdateReadyCondition(live))
+	isReady := ready.Status == v1.ConditionTrue
+	progressing := computeInstanceProgressingCondition(live, status.Phase, isReady, observed.operationConditions, observed.insufficientResources)
+	for i := range status.Conditions {
+		condition := &status.Conditions[i]
+		switch condition.Type {
+		case workloadsv1alpha2.RoleInstanceReady:
+			*condition = ready
+		case workloadsv1alpha2.RoleInstanceProgressing:
+			*condition = progressing
+		default:
+			continue
+		}
+		condition.LastTransitionTime = preserveConditionTransitionTime(live.Status.Conditions, condition.Type, condition.Status)
+	}
+	status.LastReadyGeneration = live.Status.LastReadyGeneration
+	if isReady && status.UpdateRevision != "" && status.CurrentRevision == status.UpdateRevision {
+		status.LastReadyGeneration = live.Generation
+	}
+	// Ready was computed using the live in-place gate. Keep that writer's
+	// fact rather than persisting the old snapshot's gate alongside it.
+	replaceConditionFrom(&status.Conditions, live.Status.Conditions, workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, nil)
+}
+
+// replaceConditionFrom removes all entries of typ from dst and appends the first
+// matching entry from src that satisfies keep (or any entry of typ when keep is nil).
+func replaceConditionFrom(
+	dst *[]workloadsv1alpha2.RoleInstanceCondition,
+	src []workloadsv1alpha2.RoleInstanceCondition,
+	typ workloadsv1alpha2.RoleInstanceConditionType,
+	keep func(workloadsv1alpha2.RoleInstanceCondition) bool,
+) {
+	*dst = slices.DeleteFunc(*dst, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return cond.Type == typ
+	})
+	for _, cond := range src {
+		if cond.Type == typ && (keep == nil || keep(cond)) {
+			*dst = append(*dst, cond)
+			return
+		}
+	}
+}
+
+func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
+	observed instanceConditionInputs) error {
 	ownedTypes := controllerOwnedConditionTypes()
 	budgetManaged := synccontrol.HasRestartBudgetLifecycle(instance)
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
@@ -543,85 +592,46 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 				liveCustomConditions = append(liveCustomConditions, c)
 			}
 		}
-		// Snapshot live restart tracking before overwriting clone.Status.
-		// The informer cache may be stale: a previous reconcile may have already
-		// persisted a different RestartCount/LastRestartTime. We use the live API
-		// value (clone) as the source of truth and only overwrite when this
-		// reconcile intentionally modified restart tracking (via updateRestartTracking).
-		liveRestartCount := clone.Status.RestartCount
-		liveLastRestartTime := clone.Status.LastRestartTime
-		liveLastReadyGeneration := clone.Status.LastReadyGeneration
-		liveLastPhaseCompleteGeneration := clone.Status.LastPhaseCompleteGeneration
-		// Detect whether updateRestartTracking ran this reconcile. It sets
-		// LastRestartTime = metav1.Now(), producing a timestamp that differs from
-		// BOTH the informer's value AND the live API value. In contrast,
-		// syncRestartTrackingFromAPI copies the API's timestamp, which equals the
-		// live value — so the double-check below correctly identifies that case as
-		// "not changed" and preserves the live (potentially reset) count.
-		restartTrackingModified := restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveLastRestartTime)
-		clone.Status = *newStatus
+		computed := newStatus.DeepCopy()
 		if budgetManaged {
-			clone.Status = *newStatus.DeepCopy()
+			if liveBudget.RestartBudgetExhausted != instance.Status.RestartBudgetExhausted {
+				r.refreshBudgetDependentConditions(clone, computed, observed)
+			}
 			// Degraded is owned by the budget lifecycle. Preserve its live message
 			// while exhausted (including drain progress), but discard stale copies
 			// after recovery has committed.
-			clone.Status.Conditions = slices.DeleteFunc(clone.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
-				return cond.Type == workloadsv1alpha2.RoleInstanceDegraded
+			replaceConditionFrom(&computed.Conditions, liveBudget.Conditions, workloadsv1alpha2.RoleInstanceDegraded, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+				return liveBudget.RestartBudgetExhausted && cond.Status == v1.ConditionTrue && cond.Reason == synccontrol.GroupRestartBudgetExceeded
 			})
-			if liveBudget.RestartBudgetExhausted {
-				for _, cond := range liveBudget.Conditions {
-					if cond.Type == workloadsv1alpha2.RoleInstanceDegraded && cond.Status == v1.ConditionTrue && cond.Reason == synccontrol.GroupRestartBudgetExceeded {
-						clone.Status.Conditions = append(clone.Status.Conditions, cond)
-						break
-					}
-				}
-			}
 			if liveBudget.GroupRestartRevision != "" {
 				// Budget acceptance and completion persist Restarting in their own
 				// status transaction. Even if its response was lost, computed status
 				// must not erase that guard or resurrect an already completed wave.
-				ready := slices.ContainsFunc(clone.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+				ready := slices.ContainsFunc(computed.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
 					return cond.Type == workloadsv1alpha2.RoleInstanceReady && cond.Status == v1.ConditionTrue
 				})
-				clone.Status.Conditions = slices.DeleteFunc(clone.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
-					return cond.Type == workloadsv1alpha2.RoleInstanceRestarting
+				replaceConditionFrom(&computed.Conditions, liveBudget.Conditions, workloadsv1alpha2.RoleInstanceRestarting, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+					return cond.Status == v1.ConditionTrue || !ready
 				})
-				for _, cond := range liveBudget.Conditions {
-					if cond.Type == workloadsv1alpha2.RoleInstanceRestarting && (cond.Status == v1.ConditionTrue || !ready) {
-						clone.Status.Conditions = append(clone.Status.Conditions, cond)
-					}
-				}
 			}
 		}
+		clone.Status = *computed
 		// These fields belong only to the budget lifecycle, including when the
 		// informer snapshot does not know that budgeting has been enabled yet.
 		clone.Status.GroupRestartCount = liveBudget.GroupRestartCount
 		clone.Status.GroupRestartRevision = liveBudget.GroupRestartRevision
 		clone.Status.RestartBudgetExhausted = liveBudget.RestartBudgetExhausted
 		clone.Status.Conditions = append(clone.Status.Conditions, liveCustomConditions...)
-		// The latch only advances. A stale informer snapshot must not move it back, and
-		// a generation already latched is never lost just because this reconcile did not
-		// re-observe the Ready condition.
-		if liveLastReadyGeneration > clone.Status.LastReadyGeneration {
-			clone.Status.LastReadyGeneration = liveLastReadyGeneration
-		}
+		// Latches only advance, including when Scale used an older snapshot.
+		clone.Status.LastReadyGeneration = max(clone.Status.LastReadyGeneration, liveBudget.LastReadyGeneration)
+		clone.Status.LastPhaseCompleteGeneration = max(clone.Status.LastPhaseCompleteGeneration, liveBudget.LastPhaseCompleteGeneration)
 		if budgetManaged {
 			synccontrol.EnforceRestartBudgetConditions(clone)
 		}
-		if liveLastPhaseCompleteGeneration > clone.Status.LastPhaseCompleteGeneration {
-			clone.Status.LastPhaseCompleteGeneration = liveLastPhaseCompleteGeneration
-		}
-		if restartTrackingModified {
-			// updateRestartTracking ran this reconcile — trust newStatus values.
-			// This covers both increments (count goes up) and resets (count goes
-			// down after a stable period). The timestamp is always brand-new.
-		} else {
-			// Restart tracking was NOT modified by updateRestartTracking this
-			// reconcile. Preserve the live API values to prevent a stale informer
-			// (or a syncRestartTrackingFromAPI pass-through) from clobbering a
-			// reset that was persisted by a prior reconcile.
-			clone.Status.RestartCount = liveRestartCount
-			clone.Status.LastRestartTime = liveLastRestartTime
+		// Preserve live restart tracking unless this reconcile intentionally changed it.
+		if !restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveBudget.LastRestartTime) {
+			clone.Status.RestartCount = liveBudget.RestartCount
+			clone.Status.LastRestartTime = liveBudget.LastRestartTime
 		}
 		return r.Status().Update(ctx, clone)
 	})

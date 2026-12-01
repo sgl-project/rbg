@@ -1233,7 +1233,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 					rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
 					"Failed to construct role %s status: %v", role.Name, err,
 				)
-				return nil, err
+				return nil, r.reportRoleObservationError(ctx, rbg, err)
 			}
 		}
 		roleStatuses = append(roleStatuses, roleStatus)
@@ -1242,7 +1242,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 		// to release rollout budget before Step 7 has applied the target workload.
 		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
 		if err != nil {
-			return nil, err
+			return nil, r.reportRoleObservationError(ctx, rbg, err)
 		}
 		rolloutComplete = rolloutComplete && complete
 	}
@@ -1365,7 +1365,7 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 
 	// Record the KEP-502 Progressing condition before the unchanged-status check so
 	// condition-only changes still produce an SSA patch.
-	preservedEvidence := r.updateRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRolesRevisionHash, r.observeRuntimeFacts(ctx, rbg), entryBlocker)
+	preservedEvidence := r.updateRBGWorkloadConditions(ctx, rbg, roleStatuses, expectedRolesRevisionHash, r.observeRuntimeFacts(ctx, rbg), entryBlocker)
 
 	// update role status
 	for i := range roleStatuses {
@@ -1407,10 +1407,7 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 		return nil
 	}
 
-	rbgApplyConfig := toRBGApplyConfigurationForStatus(rbg)
-	_, err := utils.ApplyObjectConfiguration(ctx, r.client, rbgApplyConfig, utils.ApplyStatus)
-	return err
-
+	return r.applyGroupStatus(ctx, rbg, !isRBGDegraded(oldStatus.Conditions))
 }
 
 // setGangConfiguredCondition records the outcome of the gang configuration on the RBG
@@ -1455,14 +1452,32 @@ func (r *RoleBasedGroupReconciler) setGangConfiguredCondition(
 		return nil
 	}
 
-	if _, err := utils.ApplyObjectConfiguration(
-		ctx, r.client, toRBGApplyConfigurationForStatus(rbg), utils.ApplyStatus); err != nil {
+	if err := r.applyGroupStatus(ctx, rbg, false); err != nil {
 		return err
 	}
 	// Emitted only after the condition is durably recorded, so a failed patch retries
 	// both together rather than leaving a warning whose condition never landed.
 	if cause != nil {
 		r.recorder.Event(rbg, corev1.EventTypeWarning, IncompatibleGangConfig, cause.Error())
+	}
+	return nil
+}
+
+// Guard the whole-status apply with the observed resource version so a stale
+// reconcile cannot replay a Degraded transition or clear one written concurrently.
+func (r *RoleBasedGroupReconciler) applyGroupStatus(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, warnOnExhaustion bool) error {
+	config := toRBGApplyConfigurationForStatus(rbg)
+	config.WithResourceVersion(rbg.ResourceVersion)
+	updated, err := utils.ApplyObjectConfiguration(ctx, r.client, config, utils.ApplyStatus)
+	if err != nil {
+		return err
+	}
+	rbg.ResourceVersion = updated.GetResourceVersion()
+	if warnOnExhaustion {
+		condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+		if condition != nil && condition.Status == metav1.ConditionTrue {
+			r.recorder.Event(rbg, corev1.EventTypeWarning, condition.Reason, condition.Message)
+		}
 	}
 	return nil
 }
@@ -2366,10 +2381,17 @@ func WorkloadPredicate() predicate.Funcs {
 				return false
 			}
 
-			// Check validity of OwnerReferences for both old and new objects
 			targetGVK := utils.GetRbgGVK()
-			if !hasValidOwnerRef(e.ObjectOld, targetGVK) ||
-				!hasValidOwnerRef(e.ObjectNew, targetGVK) {
+			oldOwned := hasValidOwnerRef(e.ObjectOld, targetGVK)
+			newOwned := hasValidOwnerRef(e.ObjectNew, targetGVK)
+			if _, ok := e.ObjectNew.(*workloadsv1alpha2.RoleInstanceSet); ok && (oldOwned || newOwned) {
+				// Ownership is an input to RBG's status aggregation. Enqueue
+				// adoption and release even if the RIS spec and status are unchanged.
+				if !reflect.DeepEqual(metav1.GetControllerOfNoCopy(e.ObjectOld), metav1.GetControllerOfNoCopy(e.ObjectNew)) {
+					return true
+				}
+			}
+			if !oldOwned || !newOwned {
 				return false
 			}
 

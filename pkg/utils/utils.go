@@ -36,6 +36,25 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
+// SummarizeNames formats a bounded list of names for degradation messages.
+func SummarizeNames(names []string) string {
+	const maxNames = 5
+	// Leave room for the recovery instructions when the summary is used in an Event.
+	const maxNameBytes = 160
+	sample := make([]string, 0, min(len(names), maxNames))
+	for _, name := range names[:min(len(names), maxNames)] {
+		if len(name) > maxNameBytes {
+			name = strings.ToValidUTF8(name[:maxNameBytes-3], "") + "..."
+		}
+		sample = append(sample, name)
+	}
+	summary := strings.Join(sample, ", ")
+	if len(names) > maxNames {
+		return fmt.Sprintf("%s (%d total)", summary, len(names))
+	}
+	return summary
+}
+
 const (
 	FieldManager = "rbg"
 

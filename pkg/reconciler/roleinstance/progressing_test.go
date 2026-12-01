@@ -29,6 +29,7 @@ import (
 
 	workloadconstants "sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 )
 
 func TestNextRoleInstancePhase(t *testing.T) {
@@ -191,6 +192,18 @@ func TestComputeInstanceProgressingCondition(t *testing.T) {
 		got := computeInstanceProgressingCondition(instance, workloadsv1alpha2.RoleInstancePhaseRecovering, false, nil, "")
 		if got.Reason != workloadsv1alpha2.ReasonInstanceRecovering {
 			t.Fatalf("got %+v", got)
+		}
+	})
+
+	t.Run("exhausted restart budget overrides recovering phase", func(t *testing.T) {
+		budgeted := instance.DeepCopy()
+		budgeted.Status.RestartBudgetExhausted = true
+		got := computeInstanceProgressingCondition(budgeted, workloadsv1alpha2.RoleInstancePhaseRecovering, false, nil, "")
+		if got.Status != corev1.ConditionTrue || got.Reason != synccontrol.GroupRestartBudgetExceeded {
+			t.Fatalf("got %+v", got)
+		}
+		if got.Message != synccontrol.GroupRestartBudgetMessage {
+			t.Fatalf("message = %q", got.Message)
 		}
 	})
 

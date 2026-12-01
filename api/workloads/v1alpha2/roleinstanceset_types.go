@@ -241,6 +241,10 @@ type RolloutReplacementState struct {
 type RoleInstanceSetConditionType string
 
 const (
+	// RoleInstanceSetDegraded indicates that automatic recovery is exhausted for
+	// one or more owned RoleInstances.
+	RoleInstanceSetDegraded RoleInstanceSetConditionType = "Degraded"
+
 	// RoleInstanceSetConditionFailedScale indicates RoleInstanceSet controller failed to create or delete RoleInstances.
 	RoleInstanceSetConditionFailedScale RoleInstanceSetConditionType = "FailedScale"
 
@@ -296,6 +300,7 @@ type RoleInstanceSetCondition struct {
 // +kubebuilder:printcolumn:name="UPDATED",type="integer",JSONPath=".status.updatedReplicas",description="The number of RoleInstances updated."
 // +kubebuilder:printcolumn:name="UPDATED_READY",type="integer",JSONPath=".status.updatedReadyReplicas",description="The number of RoleInstances updated and ready."
 // +kubebuilder:printcolumn:name="READY",type="integer",JSONPath=".status.readyReplicas",description="The number of RoleInstances ready."
+// +kubebuilder:printcolumn:name="DEGRADED",type="string",JSONPath=".status.conditions[?(@.type=='Degraded')].status",description="Whether automatic recovery is exhausted"
 // +kubebuilder:printcolumn:name="TOTAL",type="integer",JSONPath=".status.replicas",description="The number of currently all RoleInstances."
 // +kubebuilder:printcolumn:name="PROGRESSING",type="string",JSONPath=".status.conditions[?(@.type=='Progressing')].reason",description="Current progress or blocker reason"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp",description="CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC."

@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -293,7 +294,7 @@ func TestLastReadyGenerationIsWrittenAndMonotonic(t *testing.T) {
 	computed := cached.Status.DeepCopy()
 	computed.ObservedGeneration = cached.Generation
 	computed.LastReadyGeneration = 3
-	require.NoError(t, updater.updateStatus(context.Background(), cached, computed))
+	require.NoError(t, updater.updateStatus(context.Background(), cached, computed, instanceConditionInputs{}))
 
 	current := &workloadsv1alpha2.RoleInstance{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(live), current))
@@ -340,7 +341,7 @@ func TestRestartBookkeepingForAlreadyDeletingMembers(t *testing.T) {
 			require.True(t, slices.ContainsFunc(computed.Conditions, func(condition workloadsv1alpha2.RoleInstanceCondition) bool {
 				return condition.Type == workloadsv1alpha2.RoleInstanceRestarting && condition.Status == v1.ConditionTrue
 			}))
-			require.NoError(t, (&realStatusUpdater{Client: c}).updateStatus(ctx, instance, computed))
+			require.NoError(t, (&realStatusUpdater{Client: c}).updateStatus(ctx, instance, computed, instanceConditionInputs{}))
 			live := &workloadsv1alpha2.RoleInstance{}
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 			require.EqualValues(t, 1, live.Status.RestartCount)
@@ -400,7 +401,7 @@ func TestRestartBookkeepingWhenFirstDeleteFails(t *testing.T) {
 	require.True(t, slices.ContainsFunc(computed.Conditions, func(condition workloadsv1alpha2.RoleInstanceCondition) bool {
 		return condition.Type == workloadsv1alpha2.RoleInstanceRestarting && condition.Status == v1.ConditionTrue
 	}))
-	require.NoError(t, (&realStatusUpdater{Client: c}).updateStatus(ctx, instance, computed))
+	require.NoError(t, (&realStatusUpdater{Client: c}).updateStatus(ctx, instance, computed, instanceConditionInputs{}))
 	live := &workloadsv1alpha2.RoleInstance{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 	require.EqualValues(t, 1, live.Status.RestartCount,
@@ -764,7 +765,7 @@ func TestUpdateStatusPersistsRestartingCompletion(t *testing.T) {
 		Status: v1.ConditionFalse,
 		Reason: "RestartCompleted",
 	}
-	require.NoError(t, updater.updateStatus(ctx, instance, completed))
+	require.NoError(t, updater.updateStatus(ctx, instance, completed, instanceConditionInputs{}))
 
 	live := &workloadsv1alpha2.RoleInstance{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
@@ -945,8 +946,8 @@ func TestBudgetDrainStaleInformerStatusKeepsLiveGuard(t *testing.T) {
 	result := r.syncInstance(ctx, stale, computed, revision, revision, nil, pods[1:], pods[:1])
 	require.NoError(t, result.err)
 	updater := &realStatusUpdater{Client: c, apiReader: c}
-	updater.calculateStatus(stale, computed, slices.Clone(computed.Conditions), pods[1:])
-	require.NoError(t, updater.updateStatus(ctx, stale, computed))
+	observed := updater.calculateStatus(stale, computed, computed.Conditions, pods[1:])
+	require.NoError(t, updater.updateStatus(ctx, stale, computed, observed))
 	live := &workloadsv1alpha2.RoleInstance{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 	require.EqualValues(t, 1, live.Status.GroupRestartCount)
@@ -1300,7 +1301,7 @@ func TestBudgetRestartConditionUsesPersistedTransaction(t *testing.T) {
 				})
 			}
 			before := computed.DeepCopy()
-			require.NoError(t, (&realStatusUpdater{Client: cli, apiReader: cli}).updateStatus(ctx, instance, computed))
+			require.NoError(t, (&realStatusUpdater{Client: cli, apiReader: cli}).updateStatus(ctx, instance, computed, instanceConditionInputs{}))
 			require.Equal(t, before, computed, "merging persisted conditions must not mutate computed status")
 			live := &workloadsv1alpha2.RoleInstance{}
 			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(instance), live))
@@ -1364,7 +1365,7 @@ func TestStatusWithInformerPredatingBudget(t *testing.T) {
 			computed := stale.Status.DeepCopy()
 			computed.ObservedGeneration = stale.Generation
 			computed.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{Type: workloadsv1alpha2.RoleInstanceReady, Status: v1.ConditionTrue}}
-			err := newStatusUpdater(cache, base).(*realStatusUpdater).updateStatus(ctx, stale, computed)
+			err := newStatusUpdater(cache, base).(*realStatusUpdater).updateStatus(ctx, stale, computed, instanceConditionInputs{})
 			if lag == "reader-stays-stale" {
 				require.True(t, apierrors.IsConflict(err), "old cache revisions must never overwrite new live state")
 			} else {
@@ -1391,6 +1392,89 @@ func TestStatusWithInformerPredatingBudget(t *testing.T) {
 	}
 }
 
+func TestBudgetTransitionInReconcile(t *testing.T) {
+	for _, denyDelete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleteForbidden=%t", denyDelete), func(t *testing.T) {
+			ctx := context.Background()
+			instance := newReadinessTestInstance()
+			instance.Status.ObservedGeneration = instance.Generation
+			instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+				MaxGroupRestarts: ptr.To[int32](0),
+			}
+			pod := newReadinessTestPod(instance, "router")
+			pod.UID = "original-member"
+			pod.Labels = map[string]string{
+				constants.RoleInstanceNameLabelKey: instance.Name, constants.ComponentNameLabelKey: "router", constants.ComponentIDLabelKey: "0",
+			}
+			pod.Status.Phase = v1.PodFailed
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(instance, pod).WithObjects(instance, pod).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string {
+					return []string{string(metav1.GetControllerOf(obj).UID)}
+				}).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*v1.Pod); ok && denyDelete {
+						return apierrors.NewForbidden(v1.Resource("pods"), obj.GetName(), stderrors.New(`User "controller" cannot delete resource "pods"`))
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			events := record.NewFakeRecorder(24)
+			control := synccontrol.New(c, c, events, nil)
+			t.Cleanup(func() { control.ClearRestarting(instance) })
+			r := &reconciler{
+				Client: c, scheme: scheme, recorder: events, syncControl: control, revisionControl: revisioncontrol.NewRevisionControl(),
+				controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, c), revisionEqualityCache: lru.New(32),
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(instance)}
+			step := func() map[workloadsv1alpha2.RoleInstanceConditionType]workloadsv1alpha2.RoleInstanceCondition {
+				t.Helper()
+				_, err := r.Reconcile(ctx, req)
+				if denyDelete {
+					require.ErrorContains(t, err, "cannot delete")
+				} else {
+					require.NoError(t, err)
+				}
+				require.NoError(t, c.Get(ctx, req.NamespacedName, instance))
+				conditions := map[workloadsv1alpha2.RoleInstanceConditionType]workloadsv1alpha2.RoleInstanceCondition{}
+				for _, cond := range instance.Status.Conditions {
+					conditions[cond.Type] = cond
+				}
+				return conditions
+			}
+			checkExhaustion := func() {
+				t.Helper()
+				conditions := step()
+				require.True(t, instance.Status.RestartBudgetExhausted)
+				require.Equal(t, v1.ConditionFalse, conditions[workloadsv1alpha2.RoleInstanceReady].Status)
+				require.Equal(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceDegraded].Reason)
+				require.Equal(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceProgressing].Reason)
+			}
+			checkExhaustion()
+			checkExhaustion()
+			instance.Annotations = map[string]string{constants.RoleInstanceRecoverAnnotationKey: "true"}
+			require.NoError(t, c.Update(ctx, instance))
+			if denyDelete {
+				checkExhaustion()
+				return
+			}
+			// Recovery releases the old member first. On the first write that
+			// clears exhaustion, Progressing and Ready must also use the new budget.
+			conditions := step()
+			for remaining := 3; instance.Status.RestartBudgetExhausted && remaining > 0; remaining-- {
+				conditions = step()
+			}
+			require.False(t, instance.Status.RestartBudgetExhausted)
+			require.NotContains(t, conditions, workloadsv1alpha2.RoleInstanceDegraded)
+			require.Contains(t, conditions, workloadsv1alpha2.RoleInstanceProgressing)
+			require.NotEqual(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceProgressing].Reason)
+			require.NotEqual(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceReady].Reason)
+		})
+	}
+}
+
 func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	ctx := context.Background()
 	instance := newReadinessTestInstance()
@@ -1408,8 +1492,9 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	status := &workloadsv1alpha2.RoleInstanceStatus{ObservedGeneration: instance.Generation, Conditions: []workloadsv1alpha2.RoleInstanceCondition{
 		{Type: workloadsv1alpha2.RoleInstanceReady, Status: v1.ConditionTrue},
 		{Type: workloadsv1alpha2.RoleInstanceCustomReady, Status: v1.ConditionTrue, Reason: "StaleExternal"},
+		{Type: workloadsv1alpha2.RoleInstanceProgressing, Status: v1.ConditionFalse, Reason: workloadsv1alpha2.ReasonInstanceConverged},
 	}}
-	require.NoError(t, updater.updateStatus(ctx, stale, status))
+	require.NoError(t, updater.updateStatus(ctx, stale, status, instanceConditionInputs{}))
 	live := &workloadsv1alpha2.RoleInstance{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 	require.EqualValues(t, 2, live.Status.GroupRestartCount)
@@ -1421,23 +1506,33 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 		conditions[condition.Type] = condition
 	}
 	require.Equal(t, v1.ConditionFalse, conditions[workloadsv1alpha2.RoleInstanceReady].Status)
+	require.Equal(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceProgressing].Reason)
 	require.Equal(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceDegraded].Reason)
 	// CustomReady is projected into computed status by main's status model, so
 	// it follows that ownership rule; only budget state is merged from live here.
 	require.Equal(t, "StaleExternal", conditions[workloadsv1alpha2.RoleInstanceCustomReady].Reason)
 	// Nor can a stale exhausted snapshot resurrect state after explicit recovery.
 	stale = live.DeepCopy()
+	stale.Status.Conditions = append(stale.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{
+		Type: workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, Status: v1.ConditionTrue,
+	})
 	live.Status.RestartBudgetExhausted = false
 	live.Status.GroupRestartCount = 0
-	live.Status.Conditions = nil
+	live.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{
+		Type: workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, Status: v1.ConditionFalse,
+	}}
 	require.NoError(t, c.Status().Update(ctx, live))
 	staleStatus := stale.Status.DeepCopy()
-	require.NoError(t, updater.updateStatus(ctx, stale, staleStatus))
+	require.NoError(t, updater.updateStatus(ctx, stale, staleStatus, instanceConditionInputs{}))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 	require.False(t, live.Status.RestartBudgetExhausted)
 	require.Zero(t, live.Status.GroupRestartCount)
+	require.Contains(t, live.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{
+		Type: workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, Status: v1.ConditionFalse,
+	})
 	for _, cond := range live.Status.Conditions {
 		require.NotEqual(t, workloadsv1alpha2.RoleInstanceDegraded, cond.Type)
+		require.NotEqual(t, synccontrol.GroupRestartBudgetExceeded, cond.Reason)
 	}
 }
 
@@ -1491,13 +1586,27 @@ func TestStaleBudgetStatusDoesNotRollBackObservedGeneration(t *testing.T) {
 	instance.Status.ObservedGeneration = 5
 	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
 	updater := &realStatusUpdater{Client: c, apiReader: c}
-	require.NoError(t, updater.updateStatus(ctx, stale, &workloadsv1alpha2.RoleInstanceStatus{ObservedGeneration: 1}))
+	require.NoError(t, updater.updateStatus(ctx, stale, &workloadsv1alpha2.RoleInstanceStatus{ObservedGeneration: 1}, instanceConditionInputs{}))
 	live := &workloadsv1alpha2.RoleInstance{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 	require.EqualValues(t, 5, live.Status.ObservedGeneration)
 	// Different RI UID at the same name must never receive the old object's status.
 	stale.UID = "old-uid"
-	require.NoError(t, updater.updateStatus(ctx, stale, &workloadsv1alpha2.RoleInstanceStatus{ObservedGeneration: 9, LastRestartTime: &metav1.Time{}}))
+	require.NoError(t, updater.updateStatus(ctx, stale, &workloadsv1alpha2.RoleInstanceStatus{ObservedGeneration: 9, LastRestartTime: &metav1.Time{}}, instanceConditionInputs{}))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 	require.EqualValues(t, 5, live.Status.ObservedGeneration)
+}
+
+func TestInconsistentConditionDetectsObservedGenerationChange(t *testing.T) {
+	oldConds := []workloadsv1alpha2.RoleInstanceCondition{{
+		Type:               workloadsv1alpha2.RoleInstanceProgressing,
+		Status:             v1.ConditionFalse,
+		Reason:             workloadsv1alpha2.ReasonInstanceConverged,
+		ObservedGeneration: 1,
+	}}
+	sameConds := append([]workloadsv1alpha2.RoleInstanceCondition(nil), oldConds...)
+	require.False(t, inconsistentCondition(oldConds, sameConds))
+	newConds := append([]workloadsv1alpha2.RoleInstanceCondition(nil), oldConds...)
+	newConds[0].ObservedGeneration = 2
+	require.True(t, inconsistentCondition(oldConds, newConds))
 }

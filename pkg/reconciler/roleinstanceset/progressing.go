@@ -19,6 +19,8 @@ limitations under the License.
 package roleinstanceset
 
 import (
+	"fmt"
+	"sort"
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
@@ -157,7 +159,7 @@ type SetBlocker struct {
 // failure; it is replaced here by the finalized condition.
 func ApplySetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
 	condition := ComputeSetProgressingCondition(set, newStatus, instances, extractOwnSetBlocker(newStatus), priorSetBlocker(set))
-	condition.LastTransitionTime = preserveTransitionTime(set.Status.Conditions, condition.Status)
+	condition.LastTransitionTime = preserveSetConditionTransitionTime(set.Status.Conditions, condition.Type, condition.Status)
 	// A scale failure and an update failure in the same reconcile can both append a
 	// raw Progressing blocker. Remove every raw entry so exactly one finalized
 	// condition is persisted; duplicate type keys would make readers pick a stale
@@ -170,6 +172,99 @@ func ApplySetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newSta
 	}
 	newStatus.Conditions = append(conditions, condition)
 	applyEstablishedCondition(set, newStatus, instances)
+}
+
+// ApplySetDegradedCondition publishes whether any owned RoleInstance has
+// exhausted its automatic group-restart budget. The condition is always
+// present so kubectl and clients can distinguish a healthy set from one that
+// has not reported this fact yet.
+func ApplySetDegradedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
+	if message := exhaustedInstancesMessage(instances); message != "" {
+		SetDegradedCondition(set, newStatus, v1.ConditionTrue, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, message)
+		return
+	}
+	SetDegradedCondition(set, newStatus, v1.ConditionFalse, workloadconstants.DegradedReasonAsExpected, "all RoleInstances have automatic group recovery available")
+}
+
+// SetDegradedCondition keeps the transition time from the persisted verdict
+// when only the reason, message, or observed generation changes.
+func SetDegradedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, status v1.ConditionStatus, reason, message string) {
+	condition := workloadsv1alpha2.RoleInstanceSetCondition{
+		Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: set.Generation,
+		LastTransitionTime: preserveSetConditionTransitionTime(set.Status.Conditions, workloadsv1alpha2.RoleInstanceSetDegraded, status),
+	}
+	if current := findSetCondition(newStatus.Conditions, condition.Type); current != nil {
+		*current = condition
+		return
+	}
+	newStatus.Conditions = append(newStatus.Conditions, condition)
+}
+
+// EmitSetDegradedEvent emits one warning when automatic group recovery becomes
+// exhausted for a RoleInstanceSet.
+func EmitSetDegradedEvent(recorder record.EventRecorder, set *workloadsv1alpha2.RoleInstanceSet, previousConditions []workloadsv1alpha2.RoleInstanceSetCondition, newStatus *workloadsv1alpha2.RoleInstanceSetStatus) {
+	if recorder == nil {
+		return
+	}
+	current := findSetCondition(newStatus.Conditions, workloadsv1alpha2.RoleInstanceSetDegraded)
+	if current == nil || current.Status != v1.ConditionTrue {
+		return
+	}
+	previous := findSetCondition(previousConditions, workloadsv1alpha2.RoleInstanceSetDegraded)
+	if previous != nil && previous.Status == v1.ConditionTrue {
+		return
+	}
+	recorder.Event(set, v1.EventTypeWarning, current.Reason, current.Message)
+}
+
+// PreserveConditionTransitionTimes aligns LastTransitionTime on status with the
+// latest persisted conditions before a conflict-retry write so an unchanged
+// condition status does not overwrite an earlier transition timestamp.
+func PreserveConditionTransitionTimes(previous []workloadsv1alpha2.RoleInstanceSetCondition, status *workloadsv1alpha2.RoleInstanceSetStatus) {
+	if status == nil {
+		return
+	}
+	for i := range status.Conditions {
+		cond := &status.Conditions[i]
+		if prev := findSetCondition(previous, cond.Type); prev != nil && prev.Status == cond.Status && !prev.LastTransitionTime.IsZero() {
+			cond.LastTransitionTime = prev.LastTransitionTime
+		}
+	}
+}
+
+func findSetCondition(conditions []workloadsv1alpha2.RoleInstanceSetCondition, conditionType workloadsv1alpha2.RoleInstanceSetConditionType) *workloadsv1alpha2.RoleInstanceSetCondition {
+	for i := range conditions {
+		if conditions[i].Type == conditionType {
+			return &conditions[i]
+		}
+	}
+	return nil
+}
+
+func exhaustedInstanceNames(instances []*workloadsv1alpha2.RoleInstance) []string {
+	var exhausted []string
+	for _, instance := range instances {
+		if instance != nil && instance.DeletionTimestamp == nil && instance.Status.RestartBudgetExhausted {
+			exhausted = append(exhausted, instance.Name)
+		}
+	}
+	sort.Strings(exhausted)
+	return exhausted
+}
+
+// exhaustedInstancesMessage names the RoleInstances whose automatic group
+// recovery is exhausted and the annotation that recovers them. It is empty when
+// no instance has exhausted its budget.
+func exhaustedInstancesMessage(instances []*workloadsv1alpha2.RoleInstance) string {
+	exhausted := exhaustedInstanceNames(instances)
+	if len(exhausted) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("automatic group recovery exhausted for RoleInstances %s; annotate them with %s=true to recover", utils.SummarizeNames(exhausted), workloadconstants.RoleInstanceRecoverAnnotationKey)
 }
 
 // applyEstablishedCondition carries forward or records the durable
@@ -223,6 +318,11 @@ func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus
 // ComputeSetProgressingCondition builds the RIS Progressing condition. Blockers outrank
 // activity reasons; activity precedence is Creating, Recovering, RoleInstanceUpdated,
 // and ScalingUp / ScalingDown; child readiness applies only when no workflow remains.
+//
+// An exhausted automatic recovery budget is reported by the Degraded condition, not
+// here: it must not mask the workflow the set is executing. The exhausted instance
+// is not ready, so the readiness reason covers it, while an update, a recovery or a
+// scale that runs next to it keeps its own reason.
 func ComputeSetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance, ownBlocker, priorBlocker *SetBlocker) workloadsv1alpha2.RoleInstanceSetCondition {
 	condition := workloadsv1alpha2.RoleInstanceSetCondition{
 		Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
@@ -313,6 +413,10 @@ func ComputeSetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newS
 
 	if newStatus.ReadyReplicas < newStatus.Replicas {
 		condition.Reason = workloadconstants.ProgressingReasonInstancesNotReady
+		// An exhausted instance is not ready. Name it here so that the
+		// readiness reason stays actionable; the Degraded condition remains the
+		// canonical report of the exhaustion.
+		condition.Message = exhaustedInstancesMessage(instances)
 		return condition
 	}
 	if newStatus.AvailableReplicas < newStatus.Replicas {
@@ -385,19 +489,6 @@ func persistedProgressingReason(set *workloadsv1alpha2.RoleInstanceSet) string {
 		}
 	}
 	return ""
-}
-
-// anyInstanceStarting reports whether any observed instance is still in its
-// initial startup: its phase or fresh Progressing reason is Creating. Such an
-// instance keeps the workflow that created it active until it completes startup.
-func anyInstanceStarting(instances []*workloadsv1alpha2.RoleInstance) bool {
-	for _, instance := range instances {
-		if instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseCreating ||
-			instanceProgressingReason(instance) == workloadsv1alpha2.ReasonInstanceCreating {
-			return true
-		}
-	}
-	return false
 }
 
 // setEstablished reports whether the RoleInstanceSet has established the instances of
@@ -556,6 +647,9 @@ func currentSetBlocker(ownBlocker, priorBlocker *SetBlocker, instances []*worklo
 	}
 
 	for _, instance := range instances {
+		if instance == nil || instance.DeletionTimestamp != nil {
+			continue
+		}
 		for _, condition := range instance.Status.Conditions {
 			if condition.Type != workloadsv1alpha2.RoleInstanceProgressing || condition.Status != v1.ConditionTrue {
 				continue
@@ -586,27 +680,37 @@ func currentSetBlocker(ownBlocker, priorBlocker *SetBlocker, instances []*worklo
 	return "", ""
 }
 
-func anyInstanceRecovering(instances []*workloadsv1alpha2.RoleInstance) bool {
+// anyActiveInstanceIn reports whether any non-terminating, non-exhausted instance
+// is in the given lifecycle phase or reports the matching fresh Progressing reason.
+// Exhausted instances wait for explicit recovery and are reported via Degraded.
+func anyActiveInstanceIn(instances []*workloadsv1alpha2.RoleInstance, phase workloadsv1alpha2.RoleInstancePhase, reason string) bool {
 	for _, instance := range instances {
-		if instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering ||
-			instanceProgressingReason(instance) == workloadsv1alpha2.ReasonInstanceRecovering {
+		if instance == nil || instance.DeletionTimestamp != nil || instance.Status.RestartBudgetExhausted {
+			continue
+		}
+		if instance.Status.Phase == phase || instanceProgressingReason(instance) == reason {
 			return true
 		}
 	}
 	return false
 }
 
+func anyInstanceRecovering(instances []*workloadsv1alpha2.RoleInstance) bool {
+	return anyActiveInstanceIn(instances, workloadsv1alpha2.RoleInstancePhaseRecovering, workloadsv1alpha2.ReasonInstanceRecovering)
+}
+
 // anyInstanceUpdating reports whether an instance is executing its own update
 // workflow. Pausing the set does not stop work already dispatched to the RI
 // controller, so these in-flight updates keep the update workflow active.
 func anyInstanceUpdating(instances []*workloadsv1alpha2.RoleInstance) bool {
-	for _, instance := range instances {
-		if instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseUpdating ||
-			instanceProgressingReason(instance) == workloadsv1alpha2.ReasonInstanceUpdating {
-			return true
-		}
-	}
-	return false
+	return anyActiveInstanceIn(instances, workloadsv1alpha2.RoleInstancePhaseUpdating, workloadsv1alpha2.ReasonInstanceUpdating)
+}
+
+// anyInstanceStarting reports whether any observed instance is still in its
+// initial startup: its phase or fresh Progressing reason is Creating. Such an
+// instance keeps the workflow that created it active until it completes startup.
+func anyInstanceStarting(instances []*workloadsv1alpha2.RoleInstance) bool {
+	return anyActiveInstanceIn(instances, workloadsv1alpha2.RoleInstancePhaseCreating, workloadsv1alpha2.ReasonInstanceCreating)
 }
 
 // instanceProgressingReason returns the fresh RI Progressing reason for the
@@ -678,17 +782,19 @@ func updateActive(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1
 	return false
 }
 
-func preserveTransitionTime(live []workloadsv1alpha2.RoleInstanceSetCondition, status v1.ConditionStatus) metav1.Time {
-	for _, condition := range live {
-		if condition.Type == workloadsv1alpha2.RoleInstanceSetProgressing && condition.Status == status {
-			return condition.LastTransitionTime
-		}
+func preserveSetConditionTransitionTime(
+	live []workloadsv1alpha2.RoleInstanceSetCondition,
+	conditionType workloadsv1alpha2.RoleInstanceSetConditionType,
+	status v1.ConditionStatus,
+) metav1.Time {
+	if prev := findSetCondition(live, conditionType); prev != nil && prev.Status == status {
+		return prev.LastTransitionTime
 	}
 	return metav1.Now()
 }
 
 // InconsistentConditions reports whether two condition lists differ in status, reason,
-// or message, so condition-only changes still trigger a status write.
+// message, or observedGeneration, so condition-only changes still trigger a status write.
 func InconsistentConditions(oldConditions, newConditions []workloadsv1alpha2.RoleInstanceSetCondition) bool {
 	if len(oldConditions) != len(newConditions) {
 		return true
@@ -699,7 +805,8 @@ func InconsistentConditions(oldConditions, newConditions []workloadsv1alpha2.Rol
 	}
 	for _, condition := range newConditions {
 		old, ok := oldMap[condition.Type]
-		if !ok || old.Status != condition.Status || old.Reason != condition.Reason || old.Message != condition.Message {
+		if !ok || old.Status != condition.Status || old.Reason != condition.Reason ||
+			old.Message != condition.Message || old.ObservedGeneration != condition.ObservedGeneration {
 			return true
 		}
 	}

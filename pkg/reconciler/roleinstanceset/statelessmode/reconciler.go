@@ -55,7 +55,7 @@ func NewReconciler(mgr ctrl.Manager) reconcile.Reconciler {
 		scheme:                mgr.GetScheme(),
 		recorder:              recorder,
 		controllerHistory:     historyutil.NewHistory(c),
-		statusUpdater:         newStatusUpdater(c),
+		statusUpdater:         newStatusUpdater(c, recorder),
 		revisionControl:       revisioncontrol.NewRevisionControl(),
 		syncControl:           synccontrol.New(c, recorder),
 		revisionEqualityCache: lru.New(pkgutils.MaxRevisionEqualityCacheEntries),

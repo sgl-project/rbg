@@ -170,7 +170,7 @@ func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
 				recorder),
 			instanceinplace.New(utilclient.NewClientFromManager(mgr, "stateful-instanceset-controller"), revisionadapter.NewDefaultImpl()),
 			instancelifecycle.New(utilclient.NewClientFromManager(mgr, "stateful-instanceset-controller")),
-			NewRealStatefulInstanceSetStatusUpdater(sigsruntimeClient, roleInstanceSetLister),
+			NewRealStatefulInstanceSetStatusUpdater(sigsruntimeClient, roleInstanceSetLister, recorder),
 			utilhistory.NewHistory(sigsruntimeClient),
 			recorder,
 		),
