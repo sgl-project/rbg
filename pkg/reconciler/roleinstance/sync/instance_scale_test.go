@@ -4460,6 +4460,86 @@ func TestScaleGangRecreatePodRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	assert.Len(t, podList.Items, 2, "pods at the target revision must not be batch-rebuilt again")
 }
 
+func TestScaleGangMissingPortsRebuildsInstancePodsAsOneBatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-port-0",
+			Namespace: "default",
+			UID:       "gang-port-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+				// The new revision added a role-scoped allocation; the set
+				// controller filled the assignment on this instance.
+				"main.http": "32000",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						"rolebasedgroup.workloads.x-k8s.io/port-allocator": `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP_PORT","protocol":"TCP"}]}`,
+					}},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}}},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			// Both Pods predate the port allocation: neither carries the
+			// injected env, containerPort, or annotation.
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	outdatedPod := newOwnedPod("gang-port-0-main-0", "rev-old")
+	currentPod := newOwnedPod("gang-port-0-main-1", "rev-new")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(outdatedPod, currentPod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// In-place updates are possible, but the missing ports still require Pod
+	// recreation. Gang scheduling must rebuild the whole podgroup as one batch.
+	handled, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod, currentPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.True(t, handled)
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Empty(t, podList.Items, "all member Pods must be recreated in one batch when ports are missing")
+}
+
 func TestScaleGangBatchEventEmittedOnlyOnTransition(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
@@ -4566,6 +4646,13 @@ func TestScaleGangBatchEventEmittedOnlyOnTransition(t *testing.T) {
 	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 	assert.NoError(t, err)
 	assert.Equal(t, 1, countEvents(), "a new batch transition emits again")
+
+	// Deleting the instance clears its event state, so a later instance with
+	// the same name emits its own transition instead of staying suppressed.
+	ctrl.ClearGangBatchEvents(instance)
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "clearing the instance's event state re-arms the transition event")
 }
 
 func TestScaleGangBatchDeleteFailureSkipsPerPodPath(t *testing.T) {

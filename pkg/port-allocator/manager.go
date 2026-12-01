@@ -221,9 +221,15 @@ func podDeclaresContainerPort(pod *corev1.Pod, port int32, protocol corev1.Proto
 	for ci := range pod.Spec.Containers {
 		for pi := range pod.Spec.Containers[ci].Ports {
 			existing := &pod.Spec.Containers[ci].Ports[pi]
-			if normalizeProtocol(existing.Protocol) == normalizeProtocol(protocol) && existing.ContainerPort == port {
-				return true
+			if normalizeProtocol(existing.Protocol) != normalizeProtocol(protocol) || existing.ContainerPort != port {
+				continue
 			}
+			// Host-network Pods reserve the allocated port through HostPort;
+			// a matching declaration without it has not converged.
+			if pod.Spec.HostNetwork && existing.HostPort != port {
+				continue
+			}
+			return true
 		}
 	}
 	return false

@@ -463,6 +463,17 @@ func (c *realControl) gangBatchRecreateDiff(
 		if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
 			continue
 		}
+		// An outdated member missing a newly assigned port must be recreated to
+		// inject it. That recreation must also keep the podgroup batch: a
+		// per-Pod deletion would break the gang scheduling invariant. Errors
+		// fall through: the member-Pod update path surfaces them without
+		// deleting anything first.
+		if missingPorts, err := podMissingAllocatedPorts(updateInstance, pods[i]); err == nil && missingPorts {
+			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is missing allocated ports, "+
+				"gang-scheduled instance recreates all pods at once: %v",
+				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
+			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
+		}
 		if recreatesPods {
 			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is rebuilt by "+
 				"RecreatePod, gang-scheduled instance recreates all pods at once: %v",
@@ -485,23 +496,30 @@ func (c *realControl) gangBatchRecreateDiff(
 	}
 	// No member waits for the target revision any more: the batch state ended,
 	// so a later rollout of the same instance emits its own transition event.
-	gangBatchEventIssued.Delete(gangBatchEventKey(updateInstance, updateRevision))
+	gangBatchEventIssued.Delete(instanceKey(updateInstance))
 	return nil
 }
 
 // emitGangBatchEventOnce emits the gang batch-rebuild event only for the
 // transition into the batch state. The key is kept until the diff recomputes
-// with no outdated member, so retries and informer lag do not repeat it.
+// with no outdated member, so retries and informer lag do not repeat it. A
+// different target revision overwrites the key and emits its own transition.
 func (c *realControl) emitGangBatchEventOnce(instance *workloadsv1alpha2.RoleInstance, updateRevision *apps.ControllerRevision, messageFormat string, args ...interface{}) {
-	key := gangBatchEventKey(instance, updateRevision)
-	if _, alreadyEmitted := gangBatchEventIssued.LoadOrStore(key, struct{}{}); alreadyEmitted {
-		return
+	key := instanceKey(instance)
+	if stored, exists := gangBatchEventIssued.Load(key); exists {
+		if revision, valid := stored.(string); valid && revision == updateRevision.Name {
+			return
+		}
 	}
+	gangBatchEventIssued.Store(key, updateRevision.Name)
 	c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance", messageFormat, args...)
 }
 
-func gangBatchEventKey(instance *workloadsv1alpha2.RoleInstance, updateRevision *apps.ControllerRevision) string {
-	return instanceKey(instance) + "/" + updateRevision.Name
+// ClearGangBatchEvents removes the instance's in-memory gang batch-event state.
+// Called when the instance is deleted so a later instance with the same name
+// emits its own transition events and no state is retained forever.
+func (c *realControl) ClearGangBatchEvents(instance *workloadsv1alpha2.RoleInstance) {
+	gangBatchEventIssued.Delete(instanceKey(instance))
 }
 
 func (c *realControl) calculateRestartDiff(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, allPods, activePods, inactivePods []*v1.Pod, fresh *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision) (*expectationDiff, error) {
