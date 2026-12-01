@@ -33,10 +33,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	constants "sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	podinplaceupdate "sigs.k8s.io/rbgs/pkg/inplace/pod/inplaceupdate"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
 
@@ -897,6 +899,80 @@ func TestUpdateRecreatesPodMissingAllocatedPorts(t *testing.T) {
 	}
 	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{})) {
 		t.Fatal("pod missing its allocated ports must be recreated, not updated in place")
+	}
+}
+
+func TestUpdateGangInvalidPortConfigSurfacesErrorWithoutDeletion(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-bad-port-0",
+			Namespace: "default",
+			UID:       "gang-bad-port-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{invalid json}`,
+					}},
+				},
+			}},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-bad-port-0-main-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	// The gang diff cannot decide whether ports are missing, so it must not
+	// start a batch; the member update then surfaces the invalid config error
+	// before deleting anything.
+	gangDiff := ctrl.gangBatchRecreateDiff(context.Background(), instance, instancecore.New(instance),
+		revisions[0], updateRevision, revisions, []*v1.Pod{pod})
+	if gangDiff != nil {
+		t.Fatalf("an undecidable port check must not start a gang batch, got %+v", gangDiff)
+	}
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{pod}, nil)
+	if err == nil {
+		t.Fatal("the invalid port-allocator config must surface an error")
+	}
+	if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+		t.Fatalf("no member Pod may be deleted while the port config is invalid: %v", getErr)
 	}
 }
 
