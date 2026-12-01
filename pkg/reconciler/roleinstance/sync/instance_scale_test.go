@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -4457,6 +4458,87 @@ func TestScaleGangRecreatePodRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
 	assert.Len(t, podList.Items, 2, "pods at the target revision must not be batch-rebuilt again")
+}
+
+func TestScaleGangBatchDeleteFailureSkipsPerPodPath(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-fail-0",
+			Namespace: "default",
+			UID:       "gang-fail-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-fail-0-main-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// The first DELETE fails; the batch must still be reported as handled so
+	// syncInstance skips the per-Pod Update path.
+	deleteCalls := 0
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				deleteCalls++
+				return apierrors.NewConflict(corev1.Resource("pods"), obj.GetName(), errors.New("transient"))
+			},
+		}).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	newStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			pod.Name: {"main": {RestartCount: 0, ImageID: "old"}},
+		},
+	}
+
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	scaling, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{pod}, nil, newStatus)
+	assert.Error(t, err, "the transient DELETE failure should be surfaced")
+	assert.True(t, scaling, "a failed gang batch DELETE must still report scaled=true so the per-Pod Update path is skipped")
+	assert.Equal(t, 1, deleteCalls, "the batch delete was attempted once")
+	// The pod still exists (delete failed) — the next reconcile retries the batch.
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}))
 }
 
 func TestScaleGatesOrphanComponentDeletionsOnDependents(t *testing.T) {
