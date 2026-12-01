@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1260,7 +1261,7 @@ func TestFinalizationGrowsPartialRestartBudgetWithSiblingReadFailure(t *testing.
 	r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers)
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded ||
-		!strings.Contains(condition.Message, "prefill") || !strings.Contains(condition.Message, "decode") {
+		!strings.Contains(condition.Message, "affects 2 roles") {
 		t.Fatalf("partial restart budget must retain prior and fresh affected roles, got %+v", condition)
 	}
 }
@@ -1292,7 +1293,8 @@ func TestFinalizationKeepsChildBlockerOnFailedFinalRead(t *testing.T) {
 		Message:            "restart budget affects roles prefill",
 		ObservedGeneration: rbg.Generation,
 	}
-	if err := r.finalizeRBGProgressingCondition(ctx, rbg, readyRoleStatuses(), expectedRevisions(), entryChildBlocker); err != nil {
+	entryBlockers := &rbgEntryBlockers{child: entryChildBlocker, childRoles: map[string]bool{"prefill": true, "decode": true}}
+	if err := r.finalizeRBGProgressingCondition(ctx, rbg, readyRoleStatuses(), expectedRevisions(), entryBlockers); err != nil {
 		t.Fatal(err)
 	}
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
@@ -1521,6 +1523,25 @@ func TestRBGRestartBudgetMessageIsBounded(t *testing.T) {
 	retained := childDerivedBlockerForObservationFailure(blocker, stderrors.New(strings.Repeat("e", 40000)))
 	if retained == nil || len(retained.Message) >= 32768 {
 		t.Fatalf("retained restart budget message must remain bounded, got length %d", len(retained.Message))
+	}
+}
+
+func TestRBGMessageFormattingIsDeterministicAndUTF8Safe(t *testing.T) {
+	message := rbgBlockerMessage("Blocker", []string{"zulu", "alpha", "mike"})
+	if message != "Blocker affects 3 roles alpha, mike, zulu" {
+		t.Fatalf("message must sort roles deterministically, got %q", message)
+	}
+
+	longRoles := []string{strings.Repeat("r", 40000), strings.Repeat("r", 40000)}
+	message = rbgBlockerMessage("Blocker", longRoles)
+	if !strings.Contains(message, "affects 2 roles") || !strings.Contains(message, "; and 2 more") {
+		t.Fatalf("message must retain the exact total and omitted counts, got %q", message)
+	}
+
+	multibyte := strings.Repeat("中", 20000)
+	message = boundConditionMessage(multibyte)
+	if len(message) > rbgMessageByteLimit || !utf8.ValidString(message) || !strings.HasSuffix(message, "...") {
+		t.Fatalf("message must be byte-bounded, UTF-8 safe, and marked truncated, got length=%d valid=%v", len(message), utf8.ValidString(message))
 	}
 }
 

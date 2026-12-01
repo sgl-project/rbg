@@ -325,12 +325,16 @@ func (r *RoleBasedGroupReconciler) finalizeRBGProgressingCondition(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	expectedRevisions map[string]string,
-	entryChildBlocker *metav1.Condition,
+	entryBlockers *rbgEntryBlockers,
 ) error {
 	if !allRolesUseRoleInstanceSet(rbg) {
 		return nil
 	}
-	r.updateRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), &rbgEntryBlockers{child: entryChildBlocker})
+	childEvidence := &rbgEntryBlockers{
+		child:      entryBlockers.child,
+		childRoles: entryBlockers.childRoles,
+	}
+	r.updateRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), childEvidence)
 	_, err := utils.ApplyObjectConfiguration(ctx, r.client, toRBGApplyConfigurationForStatus(rbg), utils.ApplyStatus)
 	return err
 }
