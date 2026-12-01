@@ -1341,6 +1341,13 @@ func TestStaleRestartBudgetObservationDoesNotCreateChildBlocker(t *testing.T) {
 	if blocker := restartBudgetBlockerFromObservations(rbg, observations); blocker != nil {
 		t.Fatalf("stale restart-budget observation must not create a child blocker, got %+v", blocker)
 	}
+	condition := computeRBGProgressingCondition(
+		rbg, readyRoleStatuses(), observations, expectedRevisions(), rbgRuntimeFacts{},
+		nil, &rbgOwnBlocker{reason: workloadconstants.ProgressingReasonPermissionDenied, message: "rbac denied"},
+	)
+	if condition.Reason != workloadconstants.ProgressingReasonPermissionDenied {
+		t.Fatalf("own permission blocker must win after stale restart-budget evidence is ignored, got %+v", condition)
+	}
 }
 
 func TestStaleRestartBudgetConditionDoesNotBecomeEntryChildBlocker(t *testing.T) {
