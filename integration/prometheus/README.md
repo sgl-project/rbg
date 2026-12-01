@@ -20,7 +20,7 @@ HTTPS. The shipped Helm chart and Kustomize manifests set
 disables the metrics server. Unlike a plain HTTP metrics endpoint, every request is
 authenticated with `TokenReview` and authorized with `SubjectAccessReview`
 against the Kubernetes API server, and the `role: pod` service discovery
-needs its own permissions. Three consequences:
+needs its own permissions. Four consequences:
 
 1. Prometheus must send its own service account token
    (`authorization.credentials_file` in `scrape-config.yaml`).
@@ -40,6 +40,29 @@ needs its own permissions. Three consequences:
    kube-prometheus (jsonnet) Prometheus, whose service account the default
    subject matches, can list pods only in a few namespaces, so it needs the
    discovery Role; without it the job silently discovers no targets.
+4. The controller's own service account must be allowed to `create`
+   `tokenreviews` and `subjectaccessreviews`. The chart and manifests grant
+   this since #645, but releases up to v0.9.0-alpha.5 don't: their
+   controller ClusterRole has neither rule, so every scrape returns `500`.
+   For those releases, bind the built-in `system:auth-delegator`
+   ClusterRole, which grants exactly these two rules, to the controller's
+   service account (`rbgs-controller-sa` in the chart and kubectl manifests;
+   adjust the namespace to where the controller runs):
+
+   ```yaml
+   apiVersion: rbac.authorization.k8s.io/v1
+   kind: ClusterRoleBinding
+   metadata:
+     name: rbgs-controller-auth-delegator
+   roleRef:
+     apiGroup: rbac.authorization.k8s.io
+     kind: ClusterRole
+     name: system:auth-delegator
+   subjects:
+     - kind: ServiceAccount
+       name: rbgs-controller-sa
+       namespace: rbgs-system
+   ```
 
 The scrape config discovers controller pods by the `control-plane:
 rbgs-controller` label, adds `namespace` and `pod` labels to every series, and
@@ -62,9 +85,8 @@ send the service-account token in cleartext to the pod IP on every scrape.
 1. Adjust `rbac.yaml` to bind the service account your Prometheus runs as,
    then apply it. The default subject matches a kube-prometheus (jsonnet)
    install (`prometheus-k8s` in `monitoring`); with kube-prometheus-stack the
-   name comes from the Helm fullname (typically
-   `<release>-kube-prometheus-stack-prometheus`; check the
-   `serviceAccountName` of your Prometheus pod), and its default ClusterRole already
+   name depends on the release name (check the `serviceAccountName` of your
+   Prometheus pod), and its default ClusterRole already
    grants both discovery and `/metrics`, so kube-prometheus-stack users can
    skip this file entirely. Also adjust the `rbgs-prometheus-discovery` Role
    and RoleBinding to the controller's namespace, and the `namespaces`
@@ -88,7 +110,9 @@ send the service-account token in cleartext to the pod IP on every scrape.
      `scrape_configs`.
 
 3. Import `rbgs-prometheus-grafana-monitor.json` into Grafana (Dashboards ->
-   New -> Import), select your Prometheus data source, and pick the
+   New -> Import). The dashboard declares no import inputs, so the import
+   dialog doesn't ask for a data source. After the import, pick your
+   Prometheus data source in the `datasource` variable, and then the
    controller namespace.
 
 ## Troubleshooting
@@ -103,7 +127,8 @@ controller pod.
   The target's last error distinguishes the failure mode: `401`/`403` means
   the Prometheus token or its `get /metrics` RBAC is wrong, `500` usually
   means the controller cannot create `TokenReview` or `SubjectAccessReview`
-  (check the controller RBAC), `x509` errors mean TLS, and
+  (check the controller RBAC; see point 4 above for releases up to
+  v0.9.0-alpha.5), `x509` errors mean TLS, and
   `connection refused` usually means the port.
 - Query `up{job="rbgs-controller"}` (or your renamed job) in Prometheus:
   `1` is a healthy scrape, `0` is a failed one.
