@@ -461,7 +461,7 @@ func (r *RoleBasedGroupReconciler) finalizeRBGProgressingCondition(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	expectedRevisions map[string]string,
-	entryChildBlocker *metav1.Condition,
+	entryBlockers *rbgEntryBlockers,
 ) error {
 	if !allRolesUseRoleInstanceSet(rbg) {
 		return nil
@@ -469,7 +469,10 @@ func (r *RoleBasedGroupReconciler) finalizeRBGProgressingCondition(
 	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	// Only the child-derived restart-budget fact is carried: the own entry
 	// blocker must be cleared by this successful retry.
-	childEvidence := &rbgEntryBlockers{child: entryChildBlocker}
+	childEvidence := &rbgEntryBlockers{
+		child:      entryBlockers.child,
+		childRoles: entryBlockers.childRoles,
+	}
 	r.updateRBGWorkloadConditions(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), childEvidence)
 	return r.applyGroupStatus(ctx, rbg, warnOnDegraded)
 }
