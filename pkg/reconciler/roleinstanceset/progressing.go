@@ -488,7 +488,14 @@ func setEstablished(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloa
 	if !persistedBlocker && anyInstanceCompletedStartup(instances) {
 		return true
 	}
-	return false
+	// Legacy sets written before the durable `Established` condition may have
+	// counters but no RI completion latches. Counters classify the historical
+	// workflow as a scale-up or replacement, but `applyEstablishedCondition`
+	// still does not mint the durable marker from this fallback.
+	return !persistedBlocker &&
+		set.Status.Replicas > 0 &&
+		set.Status.ReadyReplicas == set.Status.Replicas &&
+		set.Status.UpdatedReplicas == set.Status.ExpectedUpdatedReplicas
 }
 
 // anyInstanceCompletedStartup reports whether any observed instance has a

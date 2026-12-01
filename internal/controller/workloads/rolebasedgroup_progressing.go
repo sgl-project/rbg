@@ -592,12 +592,10 @@ func (r *RoleBasedGroupReconciler) collectRISObservations(
 		}
 		if err := reconciler.CheckWorkloadClaimable(set, rbg); err != nil {
 			errs = append(errs, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err))
-			if ref := metav1.GetControllerOfNoCopy(set); ref != nil && ref.UID != rbg.UID {
-				// A same-name child controlled by another RBG is not this
-				// RBG's child. Treat it as absent for durable evidence while
-				// still reporting the ownership conflict.
-				result[role.Name] = risObservation{exists: false}
-			}
+			// A deterministic claimability rejection proves that this object is not
+			// the RBG's child. Treat it as absent for durable evidence while still
+			// reporting the ownership conflict.
+			result[role.Name] = risObservation{exists: false}
 			continue
 		}
 		observation := risObservation{

@@ -868,6 +868,26 @@ func TestCurrentSetBlockerRetainsPriorFamily(t *testing.T) {
 	}
 }
 
+func TestStaleRestartBudgetInstanceDoesNotMapToRISBlocker(t *testing.T) {
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Generation: 2},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			ObservedGeneration: 1,
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:               workloadsv1alpha2.RoleInstanceProgressing,
+				Status:             corev1.ConditionTrue,
+				Reason:             workloadsv1alpha2.ReasonGroupRestartBudgetExceeded,
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+	reason, message := currentSetBlocker(nil, nil, []*workloadsv1alpha2.RoleInstance{instance})
+	if reason == workloadconstants.ProgressingReasonRestartBudgetExceeded ||
+		strings.Contains(message, "restart budget") {
+		t.Fatalf("stale restart-budget condition must not map to the RIS blocker, got reason=%s message=%q", reason, message)
+	}
+}
+
 func TestPriorSetBlockerRequiresCurrentGeneration(t *testing.T) {
 	set := newTestSet(3)
 	set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
@@ -1123,8 +1143,8 @@ func TestFirstActivityWriteDoesNotRecordEstablishment(t *testing.T) {
 	}
 	expandedInstances := append(bareInstances(1), instanceWithProgressing("", workloadsv1alpha2.RoleInstancePhaseCreating))
 	got := ComputeSetProgressingCondition(expanded, expandedStatus, expandedInstances, nil, nil)
-	if got.Status != corev1.ConditionTrue || got.Reason != workloadconstants.ProgressingReasonCreating {
-		t.Fatalf("later expansion must report Creating, got status=%s reason=%s", got.Status, got.Reason)
+	if got.Status != corev1.ConditionTrue || got.Reason != workloadconstants.ProgressingReasonScalingUp {
+		t.Fatalf("later expansion must report ScalingUp, got status=%s reason=%s", got.Status, got.Reason)
 	}
 }
 
@@ -1151,6 +1171,31 @@ func TestStaleConvergedDoesNotMintEstablishment(t *testing.T) {
 	for _, condition := range newStatus.Conditions {
 		if condition.Type == workloadsv1alpha2.RoleInstanceSetEstablished {
 			t.Fatalf("stale previous-generation Converged must not mint Established, got %+v", condition)
+		}
+	}
+}
+
+func TestLegacyCountersKeepScaleUpClassification(t *testing.T) {
+	set := newTestSet(3)
+	set.Status.Replicas = 2
+	set.Status.ReadyReplicas = 2
+	set.Status.UpdatedReplicas = 2
+	set.Status.ExpectedUpdatedReplicas = 2
+	set.Status.CurrentRevision = "rev"
+	set.Status.UpdateRevision = "rev"
+	newStatus := &workloadsv1alpha2.RoleInstanceSetStatus{
+		Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2,
+		CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 3,
+	}
+	instances := append(bareInstances(2), instanceWithProgressing("", workloadsv1alpha2.RoleInstancePhaseCreating))
+	got := ComputeSetProgressingCondition(set, newStatus, instances, nil, nil)
+	if got.Status != corev1.ConditionTrue || got.Reason != workloadconstants.ProgressingReasonScalingUp {
+		t.Fatalf("legacy counters must classify a scale-up as ScalingUp, got status=%s reason=%s", got.Status, got.Reason)
+	}
+	ApplySetProgressingCondition(set, newStatus, instances)
+	for _, condition := range newStatus.Conditions {
+		if condition.Type == workloadsv1alpha2.RoleInstanceSetEstablished {
+			t.Fatalf("legacy counter fallback must not mint Established, got %+v", condition)
 		}
 	}
 }
