@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -140,6 +141,9 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)
 
+	// MarkNotReady recorded the preUpdateHook key on the custom-ready gate while
+	// the set still had a lifecycle. After the set dropped spec.lifecycle the
+	// instance sat in PreparingUpdate with the gate stuck False.
 	instance := &workloadsv1alpha2.RoleInstance{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "inst-0",
@@ -150,6 +154,18 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 				apps.ControllerRevisionHashLabelKey:        "old-rev",
 				constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStatePreparingUpdate),
 			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			ReadinessGates: []workloadsv1alpha2.RoleInstanceReadinessGate{
+				{ConditionType: workloadsv1alpha2.RoleInstanceCustomReady},
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:    workloadsv1alpha2.RoleInstanceCustomReady,
+				Status:  "False",
+				Message: `[{"userAgent":"Lifecycle","key":"preUpdateHook"}]`,
+			}},
 		},
 	}
 	set := &workloadsv1alpha2.RoleInstanceSet{
@@ -163,12 +179,17 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
 
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
 	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
 	rc := &realControl{
-		Client:         fakeClient,
-		inplaceControl: inplaceControl,
-		recorder:       record.NewFakeRecorder(10),
+		Client:           fakeClient,
+		inplaceControl:   inplaceControl,
+		lifecycleControl: lifecycle.New(fakeClient),
+		recorder:         record.NewFakeRecorder(10),
 	}
 	coreCtrl := &fakeStatelessCoreControl{}
 
@@ -181,6 +202,25 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 	}
 	if state := lifecycle.GetRoleInstanceLifecycleState(instance); state != constants.RoleInstanceLifecycleStateNormal {
 		t.Fatalf("stale PreparingUpdate state must be normalized, got %q", state)
+	}
+
+	// The transition must also remove the stale preUpdateHook NotReady key;
+	// otherwise RoleInstanceCustomReady stays False forever even though the
+	// state label says Normal.
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatalf("failed to read the live instance: %v", err)
+	}
+	for _, cond := range live.Status.Conditions {
+		if cond.Type != workloadsv1alpha2.RoleInstanceCustomReady {
+			continue
+		}
+		if cond.Status != "True" {
+			t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
+		}
+		if strings.Contains(cond.Message, "preUpdateHook") {
+			t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
+		}
 	}
 }
 

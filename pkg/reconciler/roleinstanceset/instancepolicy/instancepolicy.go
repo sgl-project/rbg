@@ -19,7 +19,9 @@ limitations under the License.
 // the update-policy snapshot rendered from the set-level update strategy and
 // the set-owned annotations refreshed on every propagated spec move. It is
 // shared by the stateful and stateless backends so both render the fields
-// identically.
+// identically. Only the stateful backend stamps the snapshot on creation; the
+// stateless backend strips it from newly created instances and re-stamps it on
+// the first propagated spec move.
 package instancepolicy
 
 import (

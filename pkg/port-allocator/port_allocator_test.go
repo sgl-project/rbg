@@ -521,3 +521,90 @@ func TestEnsurePortsForInstanceFailsWhenAllocatorUnavailable(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to allocate pod-scoped ports")
 }
+
+func TestPodMissingAllocatedPorts(t *testing.T) {
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ri-0",
+			Namespace: "default",
+			Annotations: map[string]string{
+				FormatRoleScopedPortKey("worker", "http"):      "32000",
+				FormatPodScopedPortKey("ri-0-worker-0", "rpc"): "32001",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{},
+	}
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{
+			{Name: "http", Scope: RoleScoped, Env: "HTTP_PORT", Protocol: "TCP", AnnotationKey: "rbg.io/http-port"},
+			{Name: "rpc", Scope: PodScoped, Env: "RPC_PORT", Protocol: "TCP"},
+		},
+	}
+	basePod := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ri-0-worker-0",
+				Namespace: "default",
+				Annotations: map[string]string{
+					"rbg.io/http-port": "32000",
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "worker",
+				Ports: []corev1.ContainerPort{
+					{ContainerPort: 32000, Protocol: corev1.ProtocolTCP},
+					{ContainerPort: 32001, Protocol: corev1.ProtocolTCP},
+				},
+				Env: []corev1.EnvVar{
+					{Name: "HTTP_PORT", Value: "32000"},
+					{Name: "RPC_PORT", Value: "32001"},
+				},
+			}}},
+		}
+	}
+
+	t.Run("fully injected pod matches", func(t *testing.T) {
+		missing, err := PodMissingAllocatedPorts(basePod(), instance, config, "worker")
+		require.NoError(t, err)
+		assert.False(t, missing)
+	})
+
+	t.Run("missing env forces recreation", func(t *testing.T) {
+		pod := basePod()
+		pod.Spec.Containers[0].Env = pod.Spec.Containers[0].Env[:1]
+		missing, err := PodMissingAllocatedPorts(pod, instance, config, "worker")
+		require.NoError(t, err)
+		assert.True(t, missing)
+	})
+
+	t.Run("missing container port forces recreation", func(t *testing.T) {
+		pod := basePod()
+		pod.Spec.Containers[0].Ports = pod.Spec.Containers[0].Ports[:1]
+		missing, err := PodMissingAllocatedPorts(pod, instance, config, "worker")
+		require.NoError(t, err)
+		assert.True(t, missing)
+	})
+
+	t.Run("stale annotation forces recreation", func(t *testing.T) {
+		pod := basePod()
+		pod.Annotations["rbg.io/http-port"] = "31000"
+		missing, err := PodMissingAllocatedPorts(pod, instance, config, "worker")
+		require.NoError(t, err)
+		assert.True(t, missing)
+	})
+
+	t.Run("unassigned allocation fails instead of recreating", func(t *testing.T) {
+		bare := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Name: "ri-0", Namespace: "default"}}
+		_, err := PodMissingAllocatedPorts(basePod(), bare, config, "worker")
+		require.Error(t, err)
+	})
+
+	t.Run("reference mismatch forces recreation", func(t *testing.T) {
+		refConfig := &PortAllocatorConfig{References: []PortReference{{From: "ri-0.worker.rpc", Env: "RPC_PORT"}}}
+		pod := basePod()
+		pod.Spec.Containers[0].Env = nil
+		missing, err := PodMissingAllocatedPorts(pod, instance, refConfig, "worker")
+		require.NoError(t, err)
+		assert.True(t, missing)
+	})
+}
