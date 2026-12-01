@@ -818,6 +818,123 @@ func isWorkloadSelector(wt string) bool {
 	return strings.LastIndex(wt, "/") > 0
 }
 
+// roleInstancePatternChangeWarnings warns about every role of a RoleBasedGroup
+// update that keeps its name and its RoleInstanceSet workload but switches between
+// the Stateful and Stateless patterns. The RoleInstanceSet controller handles that
+// switch by deleting all of the role's RoleInstances at once
+// (cleanupStaleInstances), with no rollout budget. The switch is still accepted:
+// this is the warning step before admission rejects it (#655).
+//
+// The API server may cut a warning to 256 characters: it does so to every warning
+// once a response's warnings pass 4096 characters (k8s.io/apiserver
+// pkg/endpoints/filters/warning.go). So each warning here, and the one for
+// RoleBasedGroupSets below, stays within 256 characters for role names of up to 32
+// characters, and leaves the longer rationale to #655.
+func roleInstancePatternChangeWarnings(rbg, oldRBG *RoleBasedGroup) []string {
+	changes := roleInstancePatternChanges(rbg.Spec.Roles, oldRBG.Spec.Roles)
+	warnings := make([]string, 0, len(changes))
+	for _, change := range changes {
+		warnings = append(warnings, fmt.Sprintf(
+			"spec.roles[%d] (role %q): %s, and a later release will reject it; %s",
+			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
+		))
+	}
+	return warnings
+}
+
+// groupSetRoleInstancePatternChangeWarnings does the same for a RoleBasedGroupSet
+// template. A set that updates its children in place (any rollout strategy but
+// Recreate) copies the template onto each child, so every child's role loses all of
+// its RoleInstances at once. A Recreate set rebuilds the whole child anyway, so
+// the switch costs nothing extra there. Whether a set should reject the switch or
+// recreate the children is still open in #655, so this warning promises neither.
+func groupSetRoleInstancePatternChangeWarnings(rbgs, oldRBGS *RoleBasedGroupSet) []string {
+	if strategy := rbgs.Spec.RolloutStrategy; strategy != nil && strategy.Type == RecreateStrategyType {
+		return nil
+	}
+	changes := roleInstancePatternChanges(rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles)
+	warnings := make([]string, 0, len(changes))
+	for _, change := range changes {
+		warnings = append(warnings, fmt.Sprintf(
+			"spec.groupTemplate.spec.roles[%d] (role %q): %s in each child; %s",
+			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
+		))
+	}
+	return warnings
+}
+
+// roleInstancePatternSwitchSteps is how to switch patterns on purpose. Removing and
+// re-adding the role in one update keeps its name, so it is matched as the same
+// role and is the same switch.
+const roleInstancePatternSwitchSteps = "remove and re-add the role in separate updates instead"
+
+// roleInstancePatternChange is a role whose instance pattern an update switches.
+// from is the stored value when it is not a known pattern.
+type roleInstancePatternChange struct {
+	index    int
+	name     string
+	from, to constants.InstancePatternType
+}
+
+// effect says which RoleInstances the change deletes. The RoleInstanceSet
+// controller does not reconcile a role with an unknown pattern, so the role still
+// has the instances of the pattern it ran before, if any; cleanupStaleInstances
+// deletes those that the new pattern did not create, which can be all of them.
+// The unknown value is not quoted, since an annotation value has no length limit.
+func (c roleInstancePatternChange) effect() string {
+	if isKnownInstancePattern(c.from) {
+		return fmt.Sprintf("switching the instance pattern from %s to %s deletes all its RoleInstances at once",
+			c.from, c.to)
+	}
+	return fmt.Sprintf("switching the instance pattern from an unknown value to %s can delete all its RoleInstances "+
+		"at once", c.to)
+}
+
+// roleInstancePatternChanges returns the roles in roles that oldRoles already has
+// under the same name, that run as RoleInstanceSet roles in both, and whose
+// pattern changes to a known one: from the other known pattern, or from a stored
+// unknown value. Added roles, roles changing their workload type and changes to
+// an unknown value are left out.
+func roleInstancePatternChanges(roles, oldRoles []RoleSpec) []roleInstancePatternChange {
+	oldPatterns := make(map[string]constants.InstancePatternType, len(oldRoles))
+	for i := range oldRoles {
+		if pattern, ok := roleInstancePattern(&oldRoles[i]); ok {
+			oldPatterns[oldRoles[i].Name] = pattern
+		}
+	}
+	var changes []roleInstancePatternChange
+	for i := range roles {
+		oldPattern, existed := oldPatterns[roles[i].Name]
+		pattern, ok := roleInstancePattern(&roles[i])
+		if existed && ok && isKnownInstancePattern(pattern) && pattern != oldPattern {
+			changes = append(changes, roleInstancePatternChange{index: i, name: roles[i].Name, from: oldPattern, to: pattern})
+		}
+	}
+	return changes
+}
+
+// roleInstancePattern returns the pattern a RoleInstanceSet role has, with an
+// unset annotation as Stateful, the way the RoleInstanceSet reconciler renders it.
+// An unknown value is returned as is. It returns false for a role the controller
+// does not run as a RoleInstanceSet. The controller picks the reconciler from
+// GetWorkloadSpec, which also runs a stored value that is not in apiVersion/kind
+// form as RoleInstanceSet, so the check uses it rather than GetWorkloadType.
+func roleInstancePattern(role *RoleSpec) (constants.InstancePatternType, bool) {
+	if workload := role.GetWorkloadSpec(); workload.String() != constants.RoleInstanceSetWorkloadType {
+		return "", false
+	}
+	if pattern := constants.InstancePatternType(role.Annotations[constants.RoleInstancePatternKey]); pattern != "" {
+		return pattern, true
+	}
+	return constants.StatefulPattern, true
+}
+
+// isKnownInstancePattern reports whether the RoleInstanceSet controller reconciles
+// pattern; it refuses any other value.
+func isKnownInstancePattern(pattern constants.InstancePatternType) bool {
+	return pattern == constants.StatefulPattern || pattern == constants.StatelessPattern
+}
+
 // validateDiscoveryConfigVersion checks the KEP-576 content-version
 // annotation. A missing value is the historical v1alpha1 content. The compact
 // v1 format supports the native RoleInstanceSet backend only; deprecated
