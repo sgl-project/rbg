@@ -109,8 +109,9 @@
           },
           "editorMode": "code",
           "expr": "up{rbgs_controller=\"true\", job=~\"$job\", namespace=~\"$namespace\"}",
+          "instant": true,
           "legendFormat": "{{namespace}}/{{pod}}",
-          "range": true,
+          "range": false,
           "refId": "A"
         }
       ],
