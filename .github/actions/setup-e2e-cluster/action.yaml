@@ -64,6 +64,10 @@ inputs:
       the later steps of the job.
     required: false
     default: docker.io
+  dependencies_dir:
+    description: Directory containing pre-downloaded external dependencies
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -101,6 +105,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        dependencies_dir="${{ inputs.dependencies_dir }}"
         lws_image="registry.k8s.io/lws/lws:${{ inputs.lws_version }}"
         # LWS release tags are v-prefixed, but the published image tag omits
         # the v (for example, release v0.7.0 uses image tag 0.7.0).
@@ -109,28 +114,35 @@ runs:
         # Several matrix jobs start concurrently and registry.k8s.io can return
         # HTTP 429 while the in-cluster pull is racing. Pull outside Kind with
         # retries, then load the image so the LWS controller starts immediately.
-        pulled=false
-        for attempt in $(seq 1 6); do
-          if docker pull "$lws_image"; then
-            pulled=true
-            break
+        if [ -n "$dependencies_dir" ] &&
+           [ -f "$dependencies_dir/lws-image.tar" ] &&
+           [ -f "$dependencies_dir/lws-manifests.yaml" ]; then
+          kind load image-archive "$dependencies_dir/lws-image.tar" --name "${{ inputs.cluster_name }}"
+          kubectl apply --server-side -f "$dependencies_dir/lws-manifests.yaml"
+        else
+          pulled=false
+          for attempt in $(seq 1 6); do
+            if docker pull "$lws_image"; then
+              pulled=true
+              break
+            fi
+            echo "LWS image pull attempt $attempt failed; retrying in 15s"
+            sleep 15
+          done
+          if [ "$pulled" != true ]; then
+            echo "::error::failed to pull $lws_image"
+            exit 1
           fi
-          echo "LWS image pull attempt $attempt failed; retrying in 15s"
-          sleep 15
-        done
-        if [ "$pulled" != true ]; then
-          echo "::error::failed to pull $lws_image"
-          exit 1
-        fi
-        # Docker's containerd image store can retain an index for platforms that
-        # were not pulled. Export only the platform used by these CI Kind nodes
-        # so Kind's --all-platforms import does not require missing manifests.
-        image_archive=$(mktemp "${RUNNER_TEMP}/lws-image.XXXXXX")
-        trap 'rm -f "$image_archive"' EXIT
-        docker image save --platform linux/amd64 --output "$image_archive" "$lws_image"
-        kind load image-archive "$image_archive" --name "${{ inputs.cluster_name }}"
+          # Docker's containerd image store can retain an index for platforms that
+          # were not pulled. Export only the platform used by these CI Kind nodes
+          # so Kind's --all-platforms import does not require missing manifests.
+          image_archive=$(mktemp "${RUNNER_TEMP}/lws-image.XXXXXX")
+          trap 'rm -f "$image_archive"' EXIT
+          docker image save --platform linux/amd64 --output "$image_archive" "$lws_image"
+          kind load image-archive "$image_archive" --name "${{ inputs.cluster_name }}"
 
-        kubectl apply --server-side -f "https://github.com/kubernetes-sigs/lws/releases/download/${{ inputs.lws_version }}/manifests.yaml"
+          kubectl apply --server-side -f "https://github.com/kubernetes-sigs/lws/releases/download/${{ inputs.lws_version }}/manifests.yaml"
+        fi
         kubectl get crd leaderworkersets.leaderworkerset.x-k8s.io
         kubectl -n lws-system wait --for=condition=available deployment/lws-controller-manager --timeout=300s
 
@@ -138,7 +150,12 @@ runs:
       if: ${{ inputs.scheduler == 'volcano' }}
       shell: bash
       run: |
-        kubectl apply -f "https://raw.githubusercontent.com/volcano-sh/volcano/${{ inputs.volcano_version }}/installer/volcano-development.yaml"
+        dependencies_dir="${{ inputs.dependencies_dir }}"
+        if [ -n "$dependencies_dir" ] && [ -f "$dependencies_dir/volcano-development.yaml" ]; then
+          kubectl apply -f "$dependencies_dir/volcano-development.yaml"
+        else
+          kubectl apply -f "https://raw.githubusercontent.com/volcano-sh/volcano/${{ inputs.volcano_version }}/installer/volcano-development.yaml"
+        fi
         kubectl wait --for=condition=ready pod -l app=volcano-scheduler -n volcano-system --timeout=300s
         kubectl wait --for=condition=ready pod -l app=volcano-admission -n volcano-system --timeout=300s
         kubectl wait --for=condition=ready pod -l app=volcano-controller -n volcano-system --timeout=300s
@@ -149,8 +166,16 @@ runs:
       shell: bash
       run: |
         chart_version="${{ inputs.scheduler_plugins_version }}"
+        dependencies_dir="${{ inputs.dependencies_dir }}"
+        chart_url="https://github.com/kubernetes-sigs/scheduler-plugins/releases/download/${chart_version}/scheduler-plugins-${chart_version#v}.tgz"
+        chart_file="$dependencies_dir/scheduler-plugins.tgz"
+        if [ -n "$dependencies_dir" ] && [ -f "$chart_file" ]; then
+          chart_source="$chart_file"
+        else
+          chart_source="$chart_url"
+        fi
         helm install scheduler-plugins \
-          "https://github.com/kubernetes-sigs/scheduler-plugins/releases/download/${chart_version}/scheduler-plugins-${chart_version#v}.tgz" \
+          "$chart_source" \
           --create-namespace \
           --namespace scheduler-plugins \
           --wait \
