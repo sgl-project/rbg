@@ -1128,6 +1128,33 @@ func TestFirstActivityWriteDoesNotRecordEstablishment(t *testing.T) {
 	}
 }
 
+func TestStaleConvergedDoesNotMintEstablishment(t *testing.T) {
+	set := newTestSet(3)
+	set.Generation = 5
+	set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+		Status:             corev1.ConditionFalse,
+		Reason:             workloadconstants.ProgressingReasonConverged,
+		ObservedGeneration: set.Generation - 1,
+	}}
+	newStatus := &workloadsv1alpha2.RoleInstanceSetStatus{
+		Replicas: 2, CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 3,
+		Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+			Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+			Status:             corev1.ConditionTrue,
+			Reason:             workloadconstants.ProgressingReasonScalingUp,
+			ObservedGeneration: set.Generation,
+		}},
+	}
+	instances := append(bareInstances(2), instanceWithProgressing("", workloadsv1alpha2.RoleInstancePhaseCreating))
+	ApplySetProgressingCondition(set, newStatus, instances)
+	for _, condition := range newStatus.Conditions {
+		if condition.Type == workloadsv1alpha2.RoleInstanceSetEstablished {
+			t.Fatalf("stale previous-generation Converged must not mint Established, got %+v", condition)
+		}
+	}
+}
+
 func TestStaleBlockerStillPreventsEstablishmentFallbackAfterSpecChange(t *testing.T) {
 	set := newTestSet(3)
 	set.Generation = 5
