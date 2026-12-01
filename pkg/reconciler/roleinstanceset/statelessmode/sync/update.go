@@ -247,12 +247,15 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 			opts.AdditionalFuncs = append(opts.AdditionalFuncs, lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStateUpdating))
 			// The revision template embeds the user-editable RoleInstanceSpec,
 			// so a template-provided spec.updatePolicy would be restored by the
-			// spec replacement. Stateless in-place updates keep the default
-			// policy, so the value is stripped before persisting. The instance
-			// keeps its identity, so the set-owned annotations are refreshed and
-			// missing port annotations are filled, mirroring the stateful path.
+			// spec replacement. The controller-owned snapshot is re-stamped from
+			// the set-level strategy, so a template value cannot silently
+			// change the rollout behavior. A default strategy still renders nil
+			// (upgrading does not rewrite existing objects), and stateless
+			// in-place updates do not consume the snapshot — the RoleInstance
+			// controller only reads it for RecreatePod member rebuilding.
+			policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
-				updated.Spec.UpdatePolicy = nil
+				updated.Spec.UpdatePolicy = policy.DeepCopy()
 				instancepolicy.SyncSetOwnedAnnotations(updated, set)
 				return portallocator.EnsurePortsForInstance(updated, set)
 			})

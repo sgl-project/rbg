@@ -75,6 +75,10 @@ var restartingCache sync.Map
 var waveDeletesIssued sync.Map
 
 type realControl struct {
+	// statusForBaseline carries the status under construction into the
+	// restart-budget wave path so resumed wave deletions clear baselines.
+	// It is set by Scale/Update before calling reconcileRestartBudgetOnce.
+	statusForBaseline *workloadsv1alpha2.RoleInstanceStatus
 	client.Client
 	apiReader        client.Reader
 	inplaceControl   inplaceupdate.Interface

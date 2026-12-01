@@ -71,6 +71,15 @@ instance for replacement in the same rollout step instead of deleting them one
 by one, so the controller never leaves a partially rebuilt podgroup behind and
 the gang scheduler dispatches the replacement subGroup as a whole.
 
+With a stateless `maxSurge`, the final set keeps `replicas - maxSurge`
+original identities plus `maxSurge` new ones: when the number of instances at
+the update revision (including not-yet-ready ones) reaches `replicas`, the
+last `maxSurge` old instances that were never updated are deleted without
+replacement and the instances created at the update revision take their place.
+With `maxSurge = 0` every stateless instance is moved and all identities are
+preserved. Stateful rollouts preserve all base identities and recycle the
+surge.
+
 RoleInstanceSet object-replacement paths — legacy-lifecycle recreate rollouts,
 topology revisions and scale-down — honor `spec.lifecycle.preDelete`. The
 identity-preserving `RecreatePod` path deletes member Pods directly and does
