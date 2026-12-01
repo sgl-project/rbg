@@ -210,10 +210,10 @@ func GenInstanceFromTemplate(template *workloadsv1alpha2.RoleInstanceTemplate, s
 	}
 	instance.Spec = *template.RoleInstanceSpec.DeepCopy()
 	// spec.updatePolicy is a controller-owned snapshot rendered from the
-	// set-level update strategy; the set controller stamps it only on the
-	// supported identity-preserving RecreatePod move. A value copied from the
-	// user-editable template must not silently control the rollout, so it is
-	// stripped here.
+	// set-level update strategy; the set controller stamps it on the
+	// identity-preserving RecreatePod move and on propagated in-place spec
+	// moves. A value copied from the user-editable template must not silently
+	// control the rollout, so it is stripped here.
 	instance.Spec.UpdatePolicy = nil
 	// Propagate selected role-level annotations from RoleInstanceSet to RoleInstance so that
 	// instance-level controllers can act on them without access to the parent RBG.

@@ -431,6 +431,7 @@ func (c *realControl) reconcileRestartBudgetAtLimit(ctx context.Context, instanc
 	if err != nil {
 		return true, err
 	}
+	dropForeignInPlaceBaselines(&fresh.Status, pods, nil)
 	if !shouldRecreateInstance(fresh, pods, fresh.Status.GetRestartContainerBaselines()) {
 		return false, nil
 	}
@@ -539,6 +540,7 @@ func (c *realControl) exhaustRestartBudget(ctx context.Context, fresh *workloads
 	if err := c.patchBudgetStatus(ctx, fresh, base); err != nil {
 		return err
 	}
+	dropForeignInPlaceBaselines(&fresh.Status, pods, nil)
 	reason, podName := recreateTriggerReason(fresh, pods, fresh.Status.GetRestartContainerBaselines())
 	c.recorder.Eventf(fresh, v1.EventTypeWarning, GroupRestartBudgetExceeded,
 		"Automatic group recovery exhausted (reason=%s, pod=%s, count=%d, limit=%d); annotate the RoleInstance with %s=true to recover",
@@ -589,6 +591,7 @@ func (c *realControl) acceptBudgetRestart(ctx context.Context, instance *workloa
 	if err != nil {
 		return nil, false, err
 	}
+	dropForeignInPlaceBaselines(&fresh.Status, pods, nil)
 	if !shouldRecreateInstance(fresh, pods, fresh.Status.GetRestartContainerBaselines()) {
 		return nil, false, nil
 	}
