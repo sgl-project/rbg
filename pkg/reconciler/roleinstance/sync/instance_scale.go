@@ -313,7 +313,7 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 		}
 	}
 	// Release the guard against actual Pod state, never the pending synthetic list.
-	c.releaseCompletedRestartWave(instance, fresh, allPods)
+	waveOpen := c.releaseCompletedRestartWave(instance, fresh, allPods)
 	if delay := c.checkRestartBackoff(instance, fresh, activePods, inactivePods); delay > 0 {
 		return &expectationDiff{requeueAfter: delay}, nil
 	}
@@ -342,6 +342,14 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	}
 	if pending := pendingWaveDeletions(instance, allPods); len(pending) > 0 {
 		return &expectationDiff{toDeleteNum: len(pending), toDeletePod: pending}, nil
+	}
+	// Delete-all completes before any replacement is created (#582). While a
+	// pre-restart member is still present, creating the replacement of an
+	// ordinal whose old Pod is already gone would let a new member dial a
+	// terminating peer of the old generation and join a doomed ring. Pod
+	// deletion events requeue the instance; the delay is only a fallback.
+	if waveOpen {
+		return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, nil
 	}
 	return nil, nil
 }
@@ -797,26 +805,31 @@ func (c *realControl) isAlreadyRestarting(ctx context.Context, instance *workloa
 	return hasPreRestartPods(fresh, pods)
 }
 
+// restartWaveDrainRequeueAfter is the fallback requeue while replacement creation
+// waits for the pre-restart generation of a restart wave to be deleted.
+const restartWaveDrainRequeueAfter = time.Second
+
 // releaseCompletedRestartWave completes the pre-restart deletion phase of a restart
-// wave once every pre-restart Pod is gone. Completion is independent of readiness
+// wave once every pre-restart Pod is gone, and reports whether the wave is still
+// open, i.e. a pre-restart desired member is still present. Completion is independent of readiness
 // and does not imply that replacement creation has finished; the guard must stop
 // absorbing the pre-restart deletion triggers at this point. It removes
 // the in-memory marker and flips the Restarting condition to False (reason
 // RestartCompleted) on the revision-patched copy and the fresh API copy. The same
 // reconcile's backoff and recreation decisions observe the flip immediately, and
 // syncInstance propagates the completed condition into the persisted status.
-func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.RoleInstance, fresh *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
+func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.RoleInstance, fresh *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
 	if v, ok := restartingCache.Load(instanceKey(instance)); ok {
 		oldPods, valid := v.(sets.Set[string])
 		if !valid {
 			// Unknown marker value: leave it to the Ready/deletion cleanup paths.
-			return
+			return false
 		}
 		if wavePodsRemaining(instance, oldPods, pods) {
-			return
+			return true
 		}
 		completeRestartWave(instance, fresh)
-		return
+		return false
 	}
 	// No in-memory marker (controller restart mid-wave): use the persisted
 	// Restarting condition plus the creation-time heuristic.
@@ -825,16 +838,17 @@ func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.Ro
 		restarting = isInstanceRestarting(fresh)
 	}
 	if !restarting {
-		return
+		return false
 	}
 	waveInstance := instance
 	if fresh != nil {
 		waveInstance = fresh
 	}
 	if hasPreRestartPods(waveInstance, pods) {
-		return
+		return true
 	}
 	completeRestartWave(instance, fresh)
+	return false
 }
 
 // completeRestartWave marks a restart wave complete: forget the in-memory marker
