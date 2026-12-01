@@ -277,3 +277,57 @@ func TestReconcileScalingAdapter_RecreateUsesUIDPrecondition(t *testing.T) {
 	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: adapterName, Namespace: rbg.Namespace}, after))
 	assert.True(t, after.ContainsRBGOwner(rbg), "adapter must be recreated and owned by the current RBG")
 }
+
+func TestUpdateRoleReplicas_RejectsStaleRoleBasedGroup(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	newRBG := func(uid types.UID, roleNames ...string) *workloadsv1alpha2.RoleBasedGroup {
+		rbg := &workloadsv1alpha2.RoleBasedGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default", UID: uid},
+		}
+		for _, name := range roleNames {
+			rbg.Spec.Roles = append(rbg.Spec.Roles, workloadsv1alpha2.RoleSpec{Name: name, Replicas: ptr.To[int32](1)})
+		}
+		return rbg
+	}
+	replicasByRole := func(t *testing.T, c client.Client) map[string]int32 {
+		got := &workloadsv1alpha2.RoleBasedGroup{}
+		require.NoError(t, c.Get(context.TODO(), client.ObjectKey{Namespace: "default", Name: "pd"}, got))
+		replicas := map[string]int32{}
+		for _, role := range got.Spec.Roles {
+			replicas[role.Name] = *role.Replicas
+		}
+		return replicas
+	}
+
+	tests := []struct {
+		name   string
+		stored *workloadsv1alpha2.RoleBasedGroup
+	}{
+		{
+			name:   "same-name replacement",
+			stored: newRBG("new-rbg-uid", "prefill", "decode"),
+		},
+		{
+			name:   "roles reordered",
+			stored: newRBG("old-rbg-uid", "decode", "prefill"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.stored).Build()
+			r := &RoleBasedGroupScalingAdapterReconciler{client: c}
+
+			stale := newRBG("old-rbg-uid", "prefill", "decode")
+			require.Error(t, r.updateRoleReplicas(context.TODO(), stale, "prefill", ptr.To[int32](2)))
+			assert.Equal(t, map[string]int32{"prefill": 1, "decode": 1}, replicasByRole(t, c))
+
+			fresh := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, c.Get(context.TODO(), client.ObjectKeyFromObject(tt.stored), fresh))
+			require.NoError(t, r.updateRoleReplicas(context.TODO(), fresh, "prefill", ptr.To[int32](2)))
+			assert.Equal(t, map[string]int32{"prefill": 2, "decode": 1}, replicasByRole(t, c))
+		})
+	}
+}
