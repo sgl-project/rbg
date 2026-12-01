@@ -96,12 +96,14 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, time.Duration, error) {
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
+	c.statusForBaseline = newStatus
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
 		if err != nil {
 			return true, 0, err
 		}
 		return true, RestartBudgetRequeueAfter, nil
 	}
+	c.statusForBaseline = nil
 	// Record node bindings for in-place scheduling.
 	// Piggybacks on the already-fetched pods — no additional API calls.
 	RecordNodeBindings(c.bindings, updateInstance, pods)
@@ -116,6 +118,12 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	}
 	if diffRes.toDeleteNum > 0 {
 		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod, newStatus)
+		// A gang-scheduled batch must never fall back to deleting one member
+		// Pod at a time: report the scale as handled so syncInstance skips the
+		// per-Pod update path even when the first batch DELETE fails.
+		if diffRes.batchDeleteStarted {
+			scaled = true
+		}
 		// A started wave counts as handled even when its first DELETE fails: the
 		// reconciler must propagate the restart tracking (RestartCount /
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
@@ -150,6 +158,11 @@ type expectationDiff struct {
 	// wave: updateRestartTracking ran, so the restart accounting must be
 	// propagated even when the deletion itself fails.
 	waveStarted bool
+
+	// batchDeleteStarted reports that this diff selected all member Pods for
+	// a gang-scheduled batch rebuild. Even when the first DELETE fails, the
+	// per-Pod update path must not run: podgroup integrity requires the batch.
+	batchDeleteStarted bool
 }
 
 func (c *realControl) restartTrackingObservation(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.RoleInstance {
@@ -208,6 +221,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// below. The decision is re-evaluated once the wave releases.
 	if holdCreations == 0 {
 		if gangDiff := c.gangBatchRecreateDiff(ctx, updateInstance, coreControl, currentRevision, updateRevision, revisions, pods); gangDiff != nil {
+			gangDiff.batchDeleteStarted = true
 			return gangDiff, nil
 		}
 	}
