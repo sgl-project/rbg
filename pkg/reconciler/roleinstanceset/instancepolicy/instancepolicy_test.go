@@ -180,3 +180,35 @@ func TestEffectiveUpdatePolicy(t *testing.T) {
 		}
 	})
 }
+
+func TestSyncStrategyGraceAnnotation(t *testing.T) {
+	grace := int32(30)
+
+	t.Run("stamps the strategy grace period", func(t *testing.T) {
+		instance := &workloadsv1alpha2.RoleInstance{}
+		SyncStrategyGraceAnnotation(instance, &workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+			InPlaceUpdateStrategy: &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{GracePeriodSeconds: grace},
+		})
+		if got := instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey]; got != "30" {
+			t.Fatalf("grace annotation = %q, want 30", got)
+		}
+	})
+
+	t.Run("direct set without strategy grace keeps the set-owned value", func(t *testing.T) {
+		instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			constants.RoleInplaceUpdateGracePeriodSecondsKey: "45",
+		}}}
+		SyncStrategyGraceAnnotation(instance, &workloadsv1alpha2.RoleInstanceSetUpdateStrategy{})
+		if got := instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey]; got != "45" {
+			t.Fatalf("an RBG-rendered set annotation must never be removed, got %q", got)
+		}
+	})
+
+	t.Run("nil strategy is a no-op", func(t *testing.T) {
+		instance := &workloadsv1alpha2.RoleInstance{}
+		SyncStrategyGraceAnnotation(instance, nil)
+		if len(instance.Annotations) != 0 {
+			t.Fatalf("nil strategy must not stamp anything, got %v", instance.Annotations)
+		}
+	})
+}
