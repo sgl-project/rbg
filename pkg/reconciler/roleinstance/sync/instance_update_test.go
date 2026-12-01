@@ -42,12 +42,13 @@ import (
 
 // fakeInplaceControl implements inplaceupdate.Interface for testing.
 type fakeInplaceControl struct {
+	canUpdateInPlace        bool
 	updateFn                func(ctx context.Context, pod *v1.Pod, oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) podinplaceupdate.UpdateResult
 	updatedContainerNamesFn func(ctx context.Context, pod *v1.Pod, oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) []string
 }
 
 func (f *fakeInplaceControl) CanUpdateInPlace(_ context.Context, _, _ *apps.ControllerRevision, _ *podinplaceupdate.UpdateOptions) bool {
-	return false
+	return f.canUpdateInPlace
 }
 
 func (f *fakeInplaceControl) Refresh(_ context.Context, _ *v1.Pod, _ *podinplaceupdate.UpdateOptions) podinplaceupdate.RefreshResult {
