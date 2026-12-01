@@ -183,7 +183,9 @@ deprecation webhooks (#556) are both in the release before tagging.
 The release notes for the first non-prerelease version that contains #572, expected to be `v0.9.0`,
 must explicitly state that the status model introduced a zero compatibility window for `FailedScale`
 and `FailedUpdate`, and that this behavior already shipped in the `v0.9.0` alpha series. The
-controller stops writing both conditions and drops persisted entries on the first status write.
+normal status write stops writing both conditions and drops persisted entries through wholesale
+status replacement. The committed-ordinals preflight path drops only the legacy
+`FailedScale/InvalidCommittedOrdinals` marker before that normal write.
 Clients must migrate to the edge-triggered Warning Events and the `Progressing` blocker reason.
 Record the concrete release target in `keps/502-workload-status-model/kep.yaml` before publishing
 that note.

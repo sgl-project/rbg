@@ -165,10 +165,10 @@ type risObservation struct {
 	// exists reports whether the RIS object was observed.
 	exists bool
 
-	// foreign reports that a same-name RIS exists but is controlled by another
-	// RBG. Its read still fails, but the foreign object is known not to be this
-	// RBG's child, so it can be treated as absent for durable role evidence.
-	foreign bool
+	// claimabilityFailure reports that the RIS read failed a deterministic
+	// ownership check. The object is known not to be this RBG's child, so it can
+	// still be treated as absent for durable role evidence.
+	claimabilityFailure bool
 }
 
 // rbgEntryBlockers carries the blockers confirmed at reconcile entry. The own
@@ -731,7 +731,10 @@ func (r *RoleBasedGroupReconciler) collectRISObservations(
 		observation, err := r.observeRoleInstanceSet(ctx, rbg, role)
 		if err != nil {
 			readErrs = append(readErrs, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err))
-			if observation.foreign {
+			// A deterministic claimability rejection proves that this object is not
+			// the RBG's child. Treat it as absent for durable evidence while still
+			// reporting the ownership conflict.
+			if observation.claimabilityFailure {
 				result[role.Name] = observation
 			}
 			continue
@@ -753,13 +756,7 @@ func (r *RoleBasedGroupReconciler) observeRoleInstanceSet(ctx context.Context, r
 	// An orphan belongs to the group only when it carries the group label, so
 	// observation follows the same claimability rule as role reconciliation.
 	if err := reconciler.CheckWorkloadClaimable(set, rbg); err != nil {
-		if ref := metav1.GetControllerOfNoCopy(set); ref != nil && ref.UID != rbg.UID {
-			// A same-name child controlled by another RBG is not this RBG's
-			// child. Treat it as absent for durable evidence while still
-			// reporting the ownership conflict.
-			return risObservation{exists: false, foreign: true}, fmt.Errorf("%s: %w", key, err)
-		}
-		return risObservation{}, fmt.Errorf("%s: %w", key, err)
+		return risObservation{exists: false, claimabilityFailure: true}, fmt.Errorf("%s: %w", key, err)
 	}
 	observation := risObservation{
 		exists:        true,

@@ -42,7 +42,8 @@ import (
 const (
 	GroupRestartBudgetExceeded = workloadsv1alpha2.ReasonGroupRestartBudgetExceeded
 	// GroupRestartBudgetMessage is shared by computed and persisted conditions.
-	GroupRestartBudgetMessage = "Automatic group recovery exhausted; annotate this RoleInstance with rbg.workloads.x-k8s.io/recover=true to recover"
+	GroupRestartBudgetMessage = "Automatic group recovery exhausted; annotate this RoleInstance with " +
+		constants.RoleInstanceRecoverAnnotationKey + "=true to recover"
 	// GroupRestartBudgetRecovered is emitted after an exhausted budget is reset.
 	GroupRestartBudgetRecovered = "GroupRestartBudgetRecovered"
 	// RestartBudgetRequeueAfter is a safety backstop; RI/Pod watches drive normal progress.
