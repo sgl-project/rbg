@@ -1392,6 +1392,7 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
 		updated.Spec.UpdatePolicy = policy.DeepCopy()
+		instancepolicy.SyncUpdatePolicyAnnotation(updated, policy)
 		// The instance keeps its identity, so controller-owned annotations
 		// propagated from the set at creation time must be refreshed here
 		// rather than surviving until the object is replaced.

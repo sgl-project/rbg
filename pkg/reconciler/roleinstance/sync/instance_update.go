@@ -27,6 +27,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,6 +38,7 @@ import (
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
+	instancepolicy "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 )
 
 func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, _, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (time.Duration, error) {
@@ -118,7 +120,7 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 		}
 		gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], pod)
 	}
-	recreatesPods := instance.Spec.GetUpdatePolicy().RecreatesPods()
+	recreatesPods := instancepolicy.EffectiveUpdatePolicy(instance).RecreatesPods()
 	ordered, gates, err := orderedUpdateComponents(instance, waitUpdateComponentPods, gateUpdateComponentPods)
 	if err != nil {
 		return requeueDuration.Get(), err
@@ -147,6 +149,14 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
 	gates map[string][]string, gatePods map[string][]*v1.Pod, pod *v1.Pod) (time.Duration, error) {
 	logger := log.FromContext(ctx)
+	// Validate the port configuration before any deletion path: an invalid
+	// config or a missing assignment must fail the update while the old Pod is
+	// still present, otherwise the replacement cannot be created either and
+	// the member Pod is lost.
+	missingPorts, err := podMissingAllocatedPorts(instance, pod)
+	if err != nil {
+		return 0, err
+	}
 	var oldRevision *apps.ControllerRevision
 	for _, r := range revisions {
 		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
@@ -162,15 +172,11 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 			"no matching revision found for pod %s, falling back to recreate", pod.Name)
 		return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
 	}
-	if instance.Spec.GetUpdatePolicy().RecreatesPods() {
+	if instancepolicy.EffectiveUpdatePolicy(instance).RecreatesPods() {
 		// RecreatePod policy: replace the Pod instead of updating it in place,
 		// even when an in-place update would be possible.
 		logger.Info("Instance update policy is RecreatePod, so it will back off to ReCreate", "pod", klog.KObj(pod))
 		return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
-	}
-	missingPorts, err := podMissingAllocatedPorts(instance, pod)
-	if err != nil {
-		return 0, err
 	}
 	if missingPorts {
 		// Port allocations are injected only when a Pod is created. An
@@ -288,6 +294,38 @@ func dropInPlaceUpdateBaseline(newStatus *workloadsv1alpha2.RoleInstanceStatus, 
 	}
 }
 
+// dropForeignInPlaceBaselines removes name-keyed baselines that no longer
+// belong to the observed Pod incarnation. A lost status write or a controller
+// restart after a replacement was created leaves the old incarnation's
+// baseline behind; without this check the replacement would inherit a spurious
+// expected-restart allowance. A baseline recorded before PodUID existed (empty
+// value) keeps the legacy behavior, and names with no observed Pod are left to
+// the creation-time drop.
+func dropForeignInPlaceBaselines(newStatus *workloadsv1alpha2.RoleInstanceStatus, pods, inactivePods []*v1.Pod) {
+	if newStatus == nil || len(newStatus.InPlaceUpdateContainerBaselines) == 0 {
+		return
+	}
+	podUIDs := make(map[string]types.UID, len(pods)+len(inactivePods))
+	for i := range pods {
+		podUIDs[pods[i].Name] = pods[i].UID
+	}
+	for i := range inactivePods {
+		podUIDs[inactivePods[i].Name] = inactivePods[i].UID
+	}
+	for podName, baselines := range newStatus.InPlaceUpdateContainerBaselines {
+		observedUID, observed := podUIDs[podName]
+		if !observed {
+			continue
+		}
+		for _, baseline := range baselines {
+			if baseline.PodUID != "" && baseline.PodUID != observedUID {
+				dropInPlaceUpdateBaseline(newStatus, podName)
+				break
+			}
+		}
+	}
+}
+
 // orderedUpdateComponents returns the components holding outdated active Pods
 // in the component-depends-on deletion order together with the deletion gates.
 // A component is only handed to the update path after the components that gate
@@ -400,6 +438,7 @@ func recordInPlaceUpdateBaselines(pod *v1.Pod, newStatus *workloadsv1alpha2.Role
 			existing[cs.Name] = workloadsv1alpha2.ContainerUpdateBaseline{
 				RestartCount: cs.RestartCount,
 				ImageID:      cs.ImageID,
+				PodUID:       pod.UID,
 			}
 		}
 	}

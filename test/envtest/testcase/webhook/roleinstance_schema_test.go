@@ -22,6 +22,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,12 +44,24 @@ var _ = Describe("RoleInstance CRD schema", func() {
 	})
 
 	It("rejects a negative in-place update grace period", func() {
+		size := int32(1)
 		instance := &workloadsv1alpha2.RoleInstance{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "negative-grace",
 				Namespace: testNs,
 			},
+			// A minimal valid component so the object can only be rejected for
+			// the negative grace period, not for a missing spec.components.
 			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				Components: []workloadsv1alpha2.RoleInstanceComponent{{
+					Name: "worker",
+					Size: &size,
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "worker", Image: "rbg:latest"}},
+						},
+					},
+				}},
 				UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
 					Type: workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible,
 					InPlaceUpdatePolicy: &workloadsv1alpha2.RoleInstanceInPlaceUpdatePolicy{
@@ -59,9 +72,15 @@ var _ = Describe("RoleInstance CRD schema", func() {
 		}
 		err := testutil.K8sClient.Create(testutil.Ctx, instance)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("gracePeriodSeconds"), "%v", err)
 
 		stored := &workloadsv1alpha2.RoleInstance{}
 		err = testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(instance), stored)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the rejected object must not be stored: %v", err)
+
+		// Positive control: the same object with zero passes the schema.
+		valid := instance.DeepCopy()
+		valid.Spec.UpdatePolicy.InPlaceUpdatePolicy.GracePeriodSeconds = 0
+		Expect(testutil.K8sClient.Create(testutil.Ctx, valid)).To(Succeed())
 	})
 })

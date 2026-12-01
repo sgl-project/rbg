@@ -902,6 +902,155 @@ func TestUpdateRecreatesPodMissingAllocatedPorts(t *testing.T) {
 	}
 }
 
+func TestUpdateRecreatePodInvalidPortConfigKeepsOldPod(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "recreate-bad-port-0", Namespace: "default", UID: "recreate-bad-port-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{invalid json}`,
+					}},
+				},
+			}},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "recreate-bad-port-0-main-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		inplaceControl: &fakeInplaceControl{},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	// The port configuration is invalid: the RecreatePod policy must fail the
+	// update before deleting the old Pod, because the replacement could not be
+	// created either.
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{pod}, nil)
+	if err == nil {
+		t.Fatal("the invalid port-allocator config must fail the update")
+	}
+	if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+		t.Fatalf("the old Pod must survive while the port config is invalid: %v", getErr)
+	}
+}
+
+func TestScaleGangInvalidPortConfigKeepsAllPods(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(2)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-bad-config-0",
+			Namespace: "default",
+			UID:       "gang-bad-config-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{invalid json}`,
+					}},
+					Spec: v1.PodSpec{Containers: []v1.Container{{Name: "main", Image: "rbg:latest"}}},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Spec:   v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+			Status: v1.PodStatus{Phase: v1.PodRunning},
+		}
+	}
+	pod0 := newOwnedPod("gang-bad-config-0-main-0", "rev-old")
+	pod1 := newOwnedPod("gang-bad-config-0-main-1", "rev-old")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod0, pod1).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// The port configuration is invalid: the gang batch must fail before
+	// deleting any member Pod, because the replacements could not be created.
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*v1.Pod{pod0, pod1}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	if err == nil {
+		t.Fatal("the invalid port-allocator config must fail the gang batch before any deletion")
+	}
+	podList := &v1.PodList{}
+	if listErr := fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)); listErr != nil {
+		t.Fatalf("failed to list pods: %v", listErr)
+	}
+	if len(podList.Items) != 2 {
+		t.Fatalf("no member Pod may be deleted while the port config is invalid, got %d pods", len(podList.Items))
+	}
+}
+
 func TestUpdateGangInvalidPortConfigSurfacesErrorWithoutDeletion(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = v1.AddToScheme(scheme)
@@ -959,13 +1108,15 @@ func TestUpdateGangInvalidPortConfigSurfacesErrorWithoutDeletion(t *testing.T) {
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
 
-	// The gang diff cannot decide whether ports are missing, so it must not
-	// start a batch; the member update then surfaces the invalid config error
-	// before deleting anything.
-	gangDiff := ctrl.gangBatchRecreateDiff(context.Background(), instance, instancecore.New(instance),
+	// The gang diff fails on the invalid port config before selecting any
+	// batch, so no member Pod is deleted.
+	gangDiff, gangErr := ctrl.gangBatchRecreateDiff(context.Background(), instance, instancecore.New(instance),
 		revisions[0], updateRevision, revisions, []*v1.Pod{pod})
+	if gangErr == nil {
+		t.Fatal("the invalid port-allocator config must fail the gang diff before any deletion")
+	}
 	if gangDiff != nil {
-		t.Fatalf("an undecidable port check must not start a gang batch, got %+v", gangDiff)
+		t.Fatalf("an invalid port config must not start a gang batch, got %+v", gangDiff)
 	}
 	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{pod}, nil)
 	if err == nil {
