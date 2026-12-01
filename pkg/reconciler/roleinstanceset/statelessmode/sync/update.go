@@ -250,9 +250,9 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 			// spec replacement. The controller-owned snapshot is re-stamped from
 			// the set-level strategy, so a template value cannot silently
 			// change the rollout behavior. A default strategy still renders nil
-			// (upgrading does not rewrite existing objects), and stateless
-			// in-place updates do not consume the snapshot — the RoleInstance
-			// controller only reads it for RecreatePod member rebuilding.
+			// (upgrading does not rewrite existing objects). The RoleInstance
+			// controller consumes the snapshot for both Pod rebuilding and
+			// in-place grace periods.
 			policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
 				updated.Spec.UpdatePolicy = policy.DeepCopy()

@@ -51,13 +51,13 @@ type RoleInstanceSpec struct {
 	ReadinessGates []RoleInstanceReadinessGate `json:"readinessGates,omitempty"`
 
 	// UpdatePolicy is the update policy snapshot propagated to this RoleInstance
-	// by the owning RoleInstanceSet controller: on creation and every
-	// propagated spec move for stateful instances, and on identity-preserving
-	// RecreatePod moves for stateless instances. The RoleInstanceSet
-	// controller owns this field; writes made directly to a managed
-	// RoleInstance are overwritten by the next propagated update. When unset,
-	// member Pods follow the default behavior: update in place when possible,
-	// and recreate only the Pods that cannot be updated in place.
+	// by the owning RoleInstanceSet controller on creation and every
+	// propagated spec move (stateful and stateless backends alike). The
+	// RoleInstanceSet controller owns this field; writes made directly to a
+	// managed RoleInstance are overwritten by the next propagated update.
+	// When unset, member Pods follow the default behavior: update in place
+	// when possible, and recreate only the Pods that cannot be updated in
+	// place.
 	// +optional
 	UpdatePolicy *RoleInstanceUpdatePolicy `json:"updatePolicy,omitempty"`
 }
