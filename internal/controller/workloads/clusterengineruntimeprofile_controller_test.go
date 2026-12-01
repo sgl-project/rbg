@@ -328,6 +328,17 @@ func TestEngineRuntimeProfileWatchHandlersForRBG(t *testing.T) {
 		"a no-reference stale label must not mark controller drift")
 	assert.Empty(t, drainProfileRequests(q))
 
+	// Removing the last profile reference leaves a stale label; the controller
+	// must un-converge the gate and enqueue the old profile for repair.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	removeLastRef := event.UpdateEvent{ObjectOld: group("ik", true), ObjectNew: noRefs(true)}
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, removeLastRef, q)
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"removing the last reference must mark drift when the label becomes stale")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q),
+		"only the removed reference must be enqueued")
+
 	// A create that skipped the defaulter marks drift and enqueues the profile.
 	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
 	q = newProfileRequestQueue(t)
@@ -407,6 +418,17 @@ func TestEngineRuntimeProfileWatchHandlersForRBGSet(t *testing.T) {
 	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
 		"a no-reference stale label must not mark controller drift")
 	assert.Empty(t, drainProfileRequests(q))
+
+	// Removing the last profile reference leaves a stale label; the controller
+	// must un-converge the gate and enqueue the old profile for repair.
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
+	removeLastRef := event.UpdateEvent{ObjectOld: set("ik", true), ObjectNew: noRefs(true)}
+	q = newProfileRequestQueue(t)
+	h.Update(ctx, removeLastRef, q)
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+		"removing the last reference must mark drift when the label becomes stale")
+	assert.Equal(t, []string{"ik"}, drainProfileRequests(q),
+		"only the removed reference must be enqueued")
 
 	// A create that skipped the defaulter marks drift and enqueues the profile.
 	workloadsv1alpha2.SetEngineRuntimeLabelConverged(true)
