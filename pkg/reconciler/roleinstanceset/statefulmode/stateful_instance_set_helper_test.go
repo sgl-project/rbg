@@ -155,6 +155,30 @@ func TestSetMatchesRevision(t *testing.T) {
 	})
 }
 
+func TestGetPatchExcludesTemplateUpdatePolicy(t *testing.T) {
+	base := buildSet("revision-template-policy", 1, nil, nil)
+	base.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "worker",
+		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "worker", Image: "rbg:v1"}},
+		}},
+	}}
+	patchDefault, err := getPatch(base)
+	require.NoError(t, err)
+	assert.NotContains(t, string(patchDefault), "updatePolicy",
+		"the controller-owned snapshot must not enter the set revision patch even when absent from the template")
+
+	templatePolicy := base.DeepCopy()
+	templatePolicy.Spec.RoleInstanceTemplate.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+	}
+	patchTemplatePolicy, err := getPatch(templatePolicy)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(patchDefault), string(patchTemplatePolicy),
+		"a template-provided updatePolicy is a no-op: it must not cut a new RoleInstanceSet ControllerRevision or roll member Pods")
+}
+
 func TestGetPatchIgnoresUpdateStrategy(t *testing.T) {
 	base := buildSet("revision-policy", 1, nil, nil)
 	patchDefault, err := getPatch(base)

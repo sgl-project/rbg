@@ -68,6 +68,23 @@ func newRevisionTestSet(image string) *workloadsv1alpha2.RoleInstanceSet {
 	}
 }
 
+func TestNewRevisionIgnoresTemplateUpdatePolicy(t *testing.T) {
+	control := NewRevisionControl()
+	set := newRevisionTestSet("nginx:1.0")
+	withoutPolicy, err := control.NewRevision(set, 1, ptr.To(int32(0)))
+	require.NoError(t, err)
+	assert.NotContains(t, string(withoutPolicy.Data.Raw), "updatePolicy")
+
+	withPolicy := set.DeepCopy()
+	withPolicy.Spec.RoleInstanceTemplate.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+	}
+	withRevision, err := control.NewRevision(withPolicy, 1, ptr.To(int32(0)))
+	require.NoError(t, err)
+	assert.Equal(t, string(withoutPolicy.Data.Raw), string(withRevision.Data.Raw),
+		"a template-provided updatePolicy is a no-op and must not cut a new set revision")
+}
+
 func TestSetMatchesRevision(t *testing.T) {
 	control := NewRevisionControl()
 	set := newRevisionTestSet("nginx:1.0")

@@ -29,6 +29,16 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
+// StripTemplateUpdatePolicy removes the controller-owned updatePolicy
+// snapshot from a raw roleInstanceTemplate map before it is recorded in a
+// RoleInstanceSet ControllerRevision. The field is rendered from the set-level
+// update strategy when instances are created or moved, so a template-provided
+// value has no effect; keeping it out of the revision patch prevents a no-op
+// template edit from cutting a new revision and rolling member Pods.
+func StripTemplateUpdatePolicy(template map[string]interface{}) {
+	delete(template, "updatePolicy")
+}
+
 // RenderUpdatePolicy renders the RoleInstance update-policy snapshot from the
 // RoleInstanceSet update strategy. It returns nil when the strategy is the
 // default and carries no grace period, so existing objects are not rewritten
