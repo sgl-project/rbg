@@ -599,6 +599,29 @@ func TestPodMissingAllocatedPorts(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("host network pod without host port forces recreation", func(t *testing.T) {
+		pod := basePod()
+		pod.Spec.HostNetwork = true
+		pod.Spec.Containers[0].Ports = []corev1.ContainerPort{
+			{ContainerPort: 32000, Protocol: corev1.ProtocolTCP, HostPort: 0},
+		}
+		missing, err := PodMissingAllocatedPorts(pod, instance, config, "worker")
+		require.NoError(t, err)
+		assert.True(t, missing)
+	})
+
+	t.Run("host network pod with host port matches", func(t *testing.T) {
+		pod := basePod()
+		pod.Spec.HostNetwork = true
+		pod.Spec.Containers[0].Ports = []corev1.ContainerPort{
+			{ContainerPort: 32000, Protocol: corev1.ProtocolTCP, HostPort: 32000},
+			{ContainerPort: 32001, Protocol: corev1.ProtocolTCP, HostPort: 32001},
+		}
+		missing, err := PodMissingAllocatedPorts(pod, instance, config, "worker")
+		require.NoError(t, err)
+		assert.False(t, missing)
+	})
+
 	t.Run("reference mismatch forces recreation", func(t *testing.T) {
 		refConfig := &PortAllocatorConfig{References: []PortReference{{From: "ri-0.worker.rpc", Env: "RPC_PORT"}}}
 		pod := basePod()

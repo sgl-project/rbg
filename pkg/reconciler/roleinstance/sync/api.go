@@ -39,6 +39,9 @@ type Interface interface {
 	// Called when the instance transitions to Ready with no wave in progress,
 	// or when it is deleted.
 	ClearRestarting(instance *workloadsv1alpha2.RoleInstance)
+	// ClearGangBatchEvents removes the instance's in-memory gang batch-event
+	// state. Called when the instance is deleted or no longer exists.
+	ClearGangBatchEvents(instance *workloadsv1alpha2.RoleInstance)
 	// CleanupRestartBudget releases retained Pod objects during RI teardown.
 	CleanupRestartBudget(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) error
 }
