@@ -34,6 +34,7 @@ import (
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
@@ -56,37 +57,43 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 	for _, component := range instance.Spec.Components {
 		componentNames.Insert(component.Name)
 	}
+	// gateUpdateComponentPods holds every owned Pod that still occupies a
+	// deletion-gate slot: active outdated Pods — including Pods of components
+	// the spec no longer lists, which a deleteAfter reference may still gate
+	// on —, terminating (inactive) outdated Pods, and Failed non-terminating
+	// outdated Pods, which the scale diff owns deleting. Without this map a
+	// deletion gate would release as soon as the gate component's DELETE was
+	// accepted instead of when its Pods have actually disappeared. Succeeded
+	// non-terminating Pods are deliberately treated as logically gone: nothing
+	// guarantees they will ever disappear, and gating on them could wedge the
+	// rollout.
+	gateUpdateComponentPods := make(map[string][]*v1.Pod)
 	for i := range pods {
-		componentName := instanceutil.GetPodComponentName(pods[i])
+		pod := pods[i]
+		componentName := instanceutil.GetPodComponentName(pod)
 		if componentName != "" && !componentNames.Has(componentName) {
 			// The component no longer exists in the spec; the scale diff owns
 			// deleting these pods. Refreshing or updating them would act on
-			// pods that are already scheduled for deletion.
+			// pods that are already scheduled for deletion. An outdated orphan
+			// Pod still holds the deletion gate of any dependent that declared
+			// deleteAfter on it, so record it as a gate holder.
+			if !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
+				gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], pod)
+			}
 			continue
 		}
-		if res := c.inplaceControl.Refresh(ctx, pods[i], coreControl.GetUpdateOptions()); res.RefreshErr != nil {
-			logger.Error(res.RefreshErr, "Instance failed to update pod condition for inplace", "pod", pods[i].Name)
+		if res := c.inplaceControl.Refresh(ctx, pod, coreControl.GetUpdateOptions()); res.RefreshErr != nil {
+			logger.Error(res.RefreshErr, "Instance failed to update pod condition for inplace", "pod", pod.Name)
 			return requeueDuration.Get(), res.RefreshErr
 		} else if res.DelayDuration > 0 {
 			requeueDuration.Update(res.DelayDuration)
 		}
-		if !instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
-			waitUpdateComponentPods[componentName] = append(waitUpdateComponentPods[componentName], pods[i])
+		if !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
+			waitUpdateComponentPods[componentName] = append(waitUpdateComponentPods[componentName], pod)
 		}
 	}
-	// gateUpdateComponentPods holds every owned update-wave Pod that still
-	// occupies a deletion-gate slot: active outdated Pods, terminating
-	// (inactive) outdated Pods — including Pods of components the spec no
-	// longer lists, which a deleteAfter reference may still gate on — and
-	// Failed non-terminating outdated Pods, which the scale diff owns deleting.
-	// Without this map a deletion gate would release as soon as the gate
-	// component's DELETE was accepted instead of when its Pods have actually
-	// disappeared. Succeeded non-terminating Pods are deliberately treated as
-	// logically gone: nothing guarantees they will ever disappear, and gating
-	// on them could wedge the rollout.
-	gateUpdateComponentPods := make(map[string][]*v1.Pod, len(waitUpdateComponentPods))
 	for componentName, componentPods := range waitUpdateComponentPods {
-		gateUpdateComponentPods[componentName] = append([]*v1.Pod(nil), componentPods...)
+		gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], componentPods...)
 	}
 	for i := range inactivePods {
 		pod := inactivePods[i]
@@ -115,7 +122,7 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 			continue
 		}
 		for i := range componentPods {
-			if duration, err := c.updatePod(ctx, instance, newStatus, updateRevision, revisions, componentPods[i]); err != nil {
+			if duration, err := c.updatePod(ctx, instance, newStatus, updateRevision, revisions, gates, gateUpdateComponentPods, componentPods[i]); err != nil {
 				return requeueDuration.Get(), err
 			} else if duration > 0 {
 				requeueDuration.Update(duration)
@@ -127,7 +134,8 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 
 func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus,
-	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pod *v1.Pod) (time.Duration, error) {
+	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
+	gates map[string][]string, gatePods map[string][]*v1.Pod, pod *v1.Pod) (time.Duration, error) {
 	logger := log.FromContext(ctx)
 	var oldRevision *apps.ControllerRevision
 	for _, r := range revisions {
@@ -142,13 +150,27 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 			"revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
 			"no matching revision found for pod %s, falling back to recreate", pod.Name)
-		return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
+		return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
 	}
 	if instance.Spec.GetUpdatePolicy().RecreatesPods() {
 		// RecreatePod policy: replace the Pod instead of updating it in place,
 		// even when an in-place update would be possible.
 		logger.Info("Instance update policy is RecreatePod, so it will back off to ReCreate", "pod", klog.KObj(pod))
-		return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
+		return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
+	}
+	missingPorts, err := podMissingAllocatedPorts(instance, pod)
+	if err != nil {
+		return 0, err
+	}
+	if missingPorts {
+		// Port allocations are injected only when a Pod is created. An
+		// in-place Pod update would patch at most pod metadata, so the new
+		// env, containerPort, or annotation never reaches the running
+		// container. Recreate the Pod to converge the allocation.
+		logger.Info("Pod is missing its allocated ports, so it will back off to ReCreate", "pod", klog.KObj(pod))
+		c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance",
+			"pod %s is missing allocated ports, recreate it to inject the ports", pod.Name)
+		return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
 	}
 	coreControl := instancecore.New(instance)
 	opts := coreControl.GetUpdateOptions()
@@ -171,7 +193,50 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		return res.DelayDuration, res.UpdateErr
 	}
 	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))
-	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
+	return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
+}
+
+// deletePodForUpdateWhenGatesReleased applies the component-depends-on
+// deletion gates to every update-path Pod replacement, not only the
+// RecreatePod policy. Under InPlaceIfPossible the Pod is still deleted when an
+// in-place update is impossible or its revision is missing; those deletions
+// must honor the same ordering as RecreatePod. When a gate still holds, the
+// delete is deferred to the reconcile triggered by the gate Pods disappearing.
+func (c *realControl) deletePodForUpdateWhenGatesReleased(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod,
+	gates map[string][]string, gatePods map[string][]*v1.Pod) error {
+	componentName := instanceutil.GetPodComponentName(pod)
+	if !updateDeletionGatesReleased(gates[componentName], gatePods) {
+		log.FromContext(ctx).V(2).Info("Deferring Pod recreation until its component deletion gates are released",
+			"pod", klog.KObj(pod), "component", componentName)
+		return nil
+	}
+	return c.deletePodForUpdate(ctx, instance, newStatus, pod)
+}
+
+// podMissingAllocatedPorts reports whether the Pod lacks a port allocation or
+// reference that its component's port-allocator config now assigns. Such a Pod
+// predates the allocation and can only be converged by recreation.
+func podMissingAllocatedPorts(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) (bool, error) {
+	componentName := instanceutil.GetPodComponentName(pod)
+	if componentName == "" {
+		return false, nil
+	}
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		if component.Name != componentName {
+			continue
+		}
+		if !portallocator.HasPortAllocatorConfig(&component.Template) {
+			return false, nil
+		}
+		config, err := portallocator.ParsePortAllocatorConfigFromTemplate(&component.Template)
+		if err != nil {
+			return false, fmt.Errorf("component %s has an invalid port-allocator config: %w", componentName, err)
+		}
+		return portallocator.PodMissingAllocatedPorts(pod, instance, config, componentName)
+	}
+	return false, nil
 }
 
 // deletePodForUpdate removes one member Pod so it is recreated from the

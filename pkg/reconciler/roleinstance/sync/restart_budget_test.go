@@ -1657,6 +1657,48 @@ func TestRestartBudgetUpgradeFromLegacyRevisionFormat(t *testing.T) {
 	}
 }
 
+func TestScaleResumeBudgetWaveDropsInPlaceBaselines(t *testing.T) {
+	ctx := context.Background()
+	c, instance, pods := budgetFixture(t, ptr.To[int32](1))
+	selected := budgetTemplateRevision(t, instance)
+	plainClient := c.Client
+
+	baselinesFor := func() *workloadsv1alpha2.RoleInstanceStatus {
+		return &workloadsv1alpha2.RoleInstanceStatus{
+			InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				pods[0].Name: {"worker": {RestartCount: 0, ImageID: "registry/rbg:v1"}},
+				pods[1].Name: {"worker": {RestartCount: 0, ImageID: "registry/rbg:v1"}},
+			},
+		}
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: selected}}
+
+	// The wave is accepted, but the first DELETE fails: the old Pod incarnation
+	// still runs, so its baseline must survive for correct crash classification.
+	c.Client = interceptor.NewClient(plainClient.(client.WithWatch), interceptor.Funcs{
+		Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+			return fmt.Errorf("injected delete failure")
+		},
+	})
+	newStatus := baselinesFor()
+	handled, _, err := c.Scale(ctx, instance, nil, updateRevision, nil, pods, nil, newStatus)
+	require.Error(t, err)
+	require.True(t, handled, "a started wave counts as handled even when its first DELETE fails")
+	require.Contains(t, newStatus.InPlaceUpdateContainerBaselines, pods[0].Name, "a failed delete must keep the old incarnation's baseline")
+
+	// The resumed wave deletion runs through deletePods with the status under
+	// construction taken from this reconcile's context. A successful delete
+	// drops the baseline so the replacement Pod does not inherit an expected
+	// restart allowance.
+	c.Client = plainClient
+	resumeStatus := baselinesFor()
+	handled, _, err = c.Scale(ctx, instance, nil, updateRevision, nil, pods, nil, resumeStatus)
+	require.NoError(t, err)
+	require.True(t, handled, "the resume path owns the reconcile while the wave drains")
+	require.NotContains(t, resumeStatus.InPlaceUpdateContainerBaselines, pods[0].Name, "the resumed wave delete must drop the old incarnation's baseline")
+	require.NotContains(t, resumeStatus.InPlaceUpdateContainerBaselines, pods[1].Name, "every wave Pod deleted by the resume pass drops its baseline")
+}
+
 func TestRestartBudgetDrainSkipsRedundantPodReads(t *testing.T) {
 	ctx := context.Background()
 	c, instance, pods := budgetFixture(t, ptr.To[int32](0))

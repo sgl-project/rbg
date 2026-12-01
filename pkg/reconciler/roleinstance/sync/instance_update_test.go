@@ -36,6 +36,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	podinplaceupdate "sigs.k8s.io/rbgs/pkg/inplace/pod/inplaceupdate"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
 
@@ -180,7 +181,7 @@ func TestUpdatePod(t *testing.T) {
 			}
 
 			newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
-			_, err := ctrl.updatePod(context.Background(), instance, newStatus, updateRevision, revisions, pod)
+			_, err := ctrl.updatePod(context.Background(), instance, newStatus, updateRevision, revisions, nil, nil, pod)
 			if err != nil {
 				t.Fatalf("updatePod returned unexpected error: %v", err)
 			}
@@ -248,7 +249,7 @@ func TestUpdatePodRecreatePolicyRecreates(t *testing.T) {
 		lifecycleControl: &fakeLifecycleControl{},
 	}
 
-	_, err := ctrl.updatePod(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, updateRevision, revisions, pod)
+	_, err := ctrl.updatePod(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, updateRevision, revisions, nil, nil, pod)
 	if err != nil {
 		t.Fatalf("updatePod returned unexpected error: %v", err)
 	}
@@ -440,7 +441,7 @@ func TestUpdatePodRecordsBaselines(t *testing.T) {
 	}
 
 	newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
-	_, err := ctrl.updatePod(context.Background(), instance, newStatus, updateRevision, revisions, pod)
+	_, err := ctrl.updatePod(context.Background(), instance, newStatus, updateRevision, revisions, nil, nil, pod)
 	if err != nil {
 		t.Fatalf("updatePod returned unexpected error: %v", err)
 	}
@@ -662,6 +663,239 @@ func TestUpdateRecreatePodWaitsForOrphanGateComponents(t *testing.T) {
 	}
 	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(leaderPod), &v1.Pod{})) {
 		t.Fatal("leader pod should be deleted after its orphan gate is released")
+	}
+}
+
+func TestUpdateRecreatePodWaitsForActiveOrphanGateComponents(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// leader declares deleteAfter on router, and the router component was
+	// removed from the spec while its old Pod is still active (for example the
+	// gated orphan deletion is waiting for another blocked scale-in).
+	dependsOn := `{"deleteAfter":["router"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "active-orphan-gate", Namespace: "default", UID: "active-orphan-gate-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "leader", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+					}},
+				}},
+			},
+		},
+	}
+	newPod := func(name string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: "rev-old",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+		}
+	}
+	leaderPod := newPod("active-orphan-gate-leader-0")
+	activeRouter := newPod("active-orphan-gate-router-0")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(leaderPod, activeRouter).
+		Build()
+	ctrl := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeInplaceControl{},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	// The router Pod is active but its component no longer exists in the spec;
+	// it must still hold leader's deletion gate.
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{leaderPod, activeRouter}, nil)
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(leaderPod), &v1.Pod{}); getErr != nil {
+		t.Fatalf("leader pod must survive while the removed router component still has an active Pod: %v", getErr)
+	}
+
+	// Once the orphan router Pod is gone, the leader is released.
+	_, err = ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{leaderPod}, nil)
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(leaderPod), &v1.Pod{})) {
+		t.Fatal("leader pod should be deleted after its orphan gate is released")
+	}
+}
+
+func TestUpdateInPlaceFallbackHonorsDeletionGates(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// router depends on leader, so leader's deletion is gated by router. Both
+	// Pods cannot be updated in place, so both fall back to Pod recreation.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "inplace-gate", Namespace: "default", UID: "inplace-gate-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "leader", Size: &size},
+				{Name: "router", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+					}},
+				}},
+			},
+		},
+	}
+	newPod := func(name string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: "rev-old",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+		}
+	}
+	routerPod := newPod("inplace-gate-router-0")
+	leaderPod := newPod("inplace-gate-leader-0")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(routerPod, leaderPod).
+		Build()
+	ctrl := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeInplaceControl{},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{routerPod, leaderPod}, nil)
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+
+	// The router fallback deletion is allowed; the leader must wait until the
+	// router Pod actually disappears, exactly as under the RecreatePod policy.
+	routerGone := apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(routerPod), &v1.Pod{}))
+	if !routerGone {
+		t.Fatal("router pod should fall back to recreation")
+	}
+	if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(leaderPod), &v1.Pod{}); getErr != nil {
+		t.Fatalf("leader pod must survive while its deletion gate is held by the in-place fallback: %v", getErr)
+	}
+
+	_, err = ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{leaderPod}, nil)
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(leaderPod), &v1.Pod{})) {
+		t.Fatal("leader pod should be deleted after its gate is released")
+	}
+}
+
+func TestUpdateRecreatesPodMissingAllocatedPorts(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "port-0",
+			Namespace: "default",
+			UID:       "port-0-uid",
+			// The new revision added a role-scoped allocation; the set
+			// controller filled the assignment on this instance.
+			Annotations: map[string]string{
+				portallocator.FormatRoleScopedPortKey("worker", "http"): "32000",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "worker", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP_PORT","protocol":"TCP"}]}`,
+					}},
+				}},
+			},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "port-0-worker-0",
+			Namespace: "default",
+			UID:       "port-pod-uid",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: v1.PodSpec{Containers: []v1.Container{{Name: "worker"}}},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client: fakeClient,
+		inplaceControl: &fakeInplaceControl{updateFn: func(_ context.Context, _ *v1.Pod, _, _ *apps.ControllerRevision, _ *podinplaceupdate.UpdateOptions) podinplaceupdate.UpdateResult {
+			t.Fatal("an in-place update must not run for a Pod missing its allocated ports")
+			return podinplaceupdate.UpdateResult{}
+		}},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{pod}, nil)
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{})) {
+		t.Fatal("pod missing its allocated ports must be recreated, not updated in place")
 	}
 }
 

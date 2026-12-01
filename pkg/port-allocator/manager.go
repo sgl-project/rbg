@@ -154,6 +154,105 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 	return nil
 }
 
+// PodMissingAllocatedPorts reports whether the running Pod lacks any port
+// allocation or reference that InjectPortsIntoPod would inject with the values
+// currently assigned to the RoleInstance. A Pod created before an allocation
+// was added (or before a missing key was filled) does not carry the env,
+// containerPort, or annotation; the member-Pod in-place updater only patches
+// pod metadata, so such a Pod must be recreated to converge. Missing RoleInstance
+// keys are reported as an error: the Pod cannot be created or validated against
+// an unassigned allocation.
+func PodMissingAllocatedPorts(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstance, config *PortAllocatorConfig, componentName string) (bool, error) {
+	if config == nil || pod == nil || instance == nil {
+		return false, nil
+	}
+	if len(pod.Spec.Containers) == 0 {
+		return true, nil
+	}
+	for _, alloc := range config.Allocations {
+		var key string
+		if alloc.Scope == PodScoped {
+			key = FormatPodScopedPortKey(pod.Name, alloc.Name)
+		} else {
+			key = FormatRoleScopedPortKey(componentName, alloc.Name)
+		}
+		portValue, exists := instance.Annotations[key]
+		if !exists {
+			return false, fmt.Errorf("port not found for allocation %s (key: %s)", alloc.Name, key)
+		}
+		port, err := strconv.ParseUint(portValue, 10, 16)
+		if err != nil || port == 0 {
+			return false, fmt.Errorf("invalid port value for allocation %s (key: %s): %q", alloc.Name, key, portValue)
+		}
+		if !podDeclaresContainerPort(pod, int32(port), alloc.Protocol) {
+			return true, nil
+		}
+		if alloc.Env != "" && !allContainersHaveEnv(pod, alloc.Env, portValue) {
+			return true, nil
+		}
+		if alloc.AnnotationKey != "" && pod.Annotations[alloc.AnnotationKey] != portValue {
+			return true, nil
+		}
+	}
+	for _, ref := range config.References {
+		_, refComponentName, portName, err := ParseReference(ref.From)
+		if err != nil {
+			return false, fmt.Errorf("invalid reference %s: %w", ref.From, err)
+		}
+		refPodName := GetReferencePodName(instance, refComponentName)
+		if refPodName == "" {
+			return false, fmt.Errorf("cannot determine pod name for reference %s", ref.From)
+		}
+		key := FormatPodScopedPortKey(refPodName, portName)
+		portValue, exists := instance.Annotations[key]
+		if !exists {
+			return false, fmt.Errorf("referenced port not found: %s (key: %s)", ref.From, key)
+		}
+		if ref.Env != "" && !allContainersHaveEnv(pod, ref.Env, portValue) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// podDeclaresContainerPort mirrors injectContainerPort's reuse rule: the port
+// may be declared by any regular container.
+func podDeclaresContainerPort(pod *corev1.Pod, port int32, protocol corev1.Protocol) bool {
+	for ci := range pod.Spec.Containers {
+		for pi := range pod.Spec.Containers[ci].Ports {
+			existing := &pod.Spec.Containers[ci].Ports[pi]
+			if normalizeProtocol(existing.Protocol) == normalizeProtocol(protocol) && existing.ContainerPort == port {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// allContainersHaveEnv mirrors injectEnvVar's injection rule: the variable is
+// present with the assigned value in every regular and init container.
+func allContainersHaveEnv(pod *corev1.Pod, envName, value string) bool {
+	hasEnv := func(envs []corev1.EnvVar) bool {
+		for i := range envs {
+			if envs[i].Name == envName {
+				return envs[i].Value == value
+			}
+		}
+		return false
+	}
+	for ci := range pod.Spec.Containers {
+		if !hasEnv(pod.Spec.Containers[ci].Env) {
+			return false
+		}
+	}
+	for ci := range pod.Spec.InitContainers {
+		if !hasEnv(pod.Spec.InitContainers[ci].Env) {
+			return false
+		}
+	}
+	return len(pod.Spec.Containers) > 0
+}
+
 // injectContainerPort declares the allocated port on the first regular container.
 // For host-network Pods, hostPort is set to the allocated port so the scheduler's
 // NodePorts plugin can account for it. For regular Pods, hostPort remains unset;

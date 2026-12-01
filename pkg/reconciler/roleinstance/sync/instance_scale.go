@@ -401,9 +401,9 @@ func (c *realControl) gangBatchRecreateDiff(
 			continue
 		}
 		if recreatesPods {
-			c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s is rebuilt by "+
+			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is rebuilt by "+
 				"RecreatePod, gang-scheduled instance recreates all pods at once: %v",
-				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
+				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
 			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
 		}
 		oldRevision := currentRevision
@@ -414,13 +414,31 @@ func (c *realControl) gangBatchRecreateDiff(
 			}
 		}
 		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
-			c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't be updated "+
+			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s can't be updated "+
 				"in place, gang-scheduled instance recreates all pods at once: %v",
-				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
+				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
 			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
 		}
 	}
+	// No member waits for the target revision any more: the batch state ended,
+	// so a later rollout of the same instance emits its own transition event.
+	gangBatchEventIssued.Delete(gangBatchEventKey(updateInstance, updateRevision))
 	return nil
+}
+
+// emitGangBatchEventOnce emits the gang batch-rebuild event only for the
+// transition into the batch state. The key is kept until the diff recomputes
+// with no outdated member, so retries and informer lag do not repeat it.
+func (c *realControl) emitGangBatchEventOnce(instance *workloadsv1alpha2.RoleInstance, updateRevision *apps.ControllerRevision, messageFormat string, args ...interface{}) {
+	key := gangBatchEventKey(instance, updateRevision)
+	if _, alreadyEmitted := gangBatchEventIssued.LoadOrStore(key, struct{}{}); alreadyEmitted {
+		return
+	}
+	c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance", messageFormat, args...)
+}
+
+func gangBatchEventKey(instance *workloadsv1alpha2.RoleInstance, updateRevision *apps.ControllerRevision) string {
+	return instanceKey(instance) + "/" + updateRevision.Name
 }
 
 func (c *realControl) calculateRestartDiff(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, allPods, activePods, inactivePods []*v1.Pod, fresh *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision) (*expectationDiff, error) {
