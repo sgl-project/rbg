@@ -54,9 +54,10 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
-	It("keeps rebuilding member Pods through the annotation carrier", func() {
-		// Simulate an outdated RoleInstance CRD: structural pruning drops
-		// spec.updatePolicy on every write, while annotations survive.
+	// pruneUpdatePolicyFromRoleInstanceCRD simulates an outdated RoleInstance
+	// CRD: structural pruning drops spec.updatePolicy on every write, while
+	// annotations survive. The returned function restores the schema.
+	pruneUpdatePolicyFromRoleInstanceCRD := func() func() {
 		roleInstanceCRD := &apiextensionsv1.CustomResourceDefinition{}
 		roleInstanceCRDKey := types.NamespacedName{Name: "roleinstances.workloads.x-k8s.io"}
 		Expect(testutil.K8sClient.Get(testutil.Ctx, roleInstanceCRDKey, roleInstanceCRD)).To(Succeed())
@@ -67,7 +68,7 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 			delete(properties, "updatePolicy")
 		}
 		Expect(testutil.K8sClient.Update(testutil.Ctx, roleInstanceCRD)).To(Succeed())
-		DeferCleanup(func() {
+		return func() {
 			restored := &apiextensionsv1.CustomResourceDefinition{}
 			Expect(testutil.K8sClient.Get(testutil.Ctx, roleInstanceCRDKey, restored)).To(Succeed())
 			for i := range restored.Spec.Versions {
@@ -75,7 +76,12 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 				properties["updatePolicy"] = updatePolicyProperty
 			}
 			Expect(testutil.K8sClient.Update(testutil.Ctx, restored)).To(Succeed())
-		})
+		}
+	}
+
+	It("keeps rebuilding member Pods through the annotation carrier", func() {
+		restoreCRD := pruneUpdatePolicyFromRoleInstanceCRD()
+		DeferCleanup(restoreCRD)
 
 		setName := "old-crd-recreate"
 		setKey := types.NamespacedName{Name: setName, Namespace: testNs}
@@ -225,5 +231,102 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 				return nil
 			}, timeout, interval).Should(Succeed())
 		}
+	})
+
+	It("keeps the stateful backend rebuilding member Pods through the annotation carrier", func() {
+		restoreCRD := pruneUpdatePolicyFromRoleInstanceCRD()
+		DeferCleanup(restoreCRD)
+
+		setName := "old-crd-stateful"
+		setKey := types.NamespacedName{Name: setName, Namespace: testNs}
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      setName,
+				Namespace: testNs,
+				Labels:    map[string]string{"app": setName},
+				Annotations: map[string]string{
+					constants.RoleInstancePatternKey: string(constants.StatefulPattern),
+				},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+				Replicas:            ptr.To[int32](1),
+				PodManagementPolicy: constants.ParallelPodManagement,
+				Selector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"app": setName},
+				},
+				RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+					RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+						Components: []workloadsv1alpha2.RoleInstanceComponent{
+							{
+								Name: "worker",
+								Size: ptr.To[int32](1),
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{{Name: "nginx", Image: "nginx:1.0"}},
+									},
+								},
+							},
+						},
+					},
+				},
+				UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+					Type:           workloadsv1alpha2.RecreatePodUpdateStrategyType,
+					MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+					MaxSurge:       ptr.To(intstr.FromInt32(0)),
+				},
+			},
+		}
+		Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
+
+		instanceKey := types.NamespacedName{Name: setName + "-0", Namespace: testNs}
+		podKey := types.NamespacedName{Name: setName + "-0-worker-0", Namespace: testNs}
+		initialInstance := &workloadsv1alpha2.RoleInstance{}
+		Eventually(func() error {
+			return testutil.K8sClient.Get(testutil.Ctx, instanceKey, initialInstance)
+		}, timeout, interval).Should(Succeed(), "the stateful RoleInstance should be created")
+		initialUID := initialInstance.UID
+		initialPod := &corev1.Pod{}
+		Eventually(func() error {
+			return testutil.K8sClient.Get(testutil.Ctx, podKey, initialPod)
+		}, timeout, interval).Should(Succeed(), "the initial member Pod should be created")
+		Expect(setPodReady(podKey, true)).To(Succeed())
+		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
+			return current.Status.ReadyReplicas == 1 && current.Status.CurrentRevision == current.Status.UpdateRevision
+		})
+		initialRevision := initialSet.Status.CurrentRevision
+
+		By("rolling out a same-shape revision while the CRD prunes spec.updatePolicy")
+		updateRolloutSpec(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) {
+			current.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+		})
+		Eventually(func() error {
+			instance := &workloadsv1alpha2.RoleInstance{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, instanceKey, instance); err != nil {
+				return err
+			}
+			if instance.UID != initialUID {
+				return fmt.Errorf("instance was replaced")
+			}
+			if instance.Labels["controller-revision-hash"] == initialRevision {
+				return fmt.Errorf("instance has not moved to the update revision")
+			}
+			if instance.Spec.UpdatePolicy != nil {
+				return fmt.Errorf("instance unexpectedly carries a pruned spec snapshot")
+			}
+			if instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey] != "RecreatePod" {
+				return fmt.Errorf("instance is missing the update-policy annotation carrier")
+			}
+			pod := &corev1.Pod{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, podKey, pod); err != nil {
+				return err
+			}
+			if pod.Spec.Containers[0].Image != "nginx:2.0" {
+				return fmt.Errorf("member pod is still at the old image")
+			}
+			if pod.UID == initialPod.UID {
+				return fmt.Errorf("member pod was not rebuilt")
+			}
+			return nil
+		}, timeout, interval).Should(Succeed())
 	})
 })

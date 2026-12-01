@@ -1398,6 +1398,7 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 		// propagated from the set at creation time must be refreshed here
 		// rather than surviving until the object is replaced.
 		instancepolicy.SyncSetOwnedAnnotations(updated, set)
+		instancepolicy.SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
 		return portallocator.EnsurePortsForInstance(updated, set)
 	})
 

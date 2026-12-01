@@ -25,6 +25,8 @@ limitations under the License.
 package instancepolicy
 
 import (
+	"strconv"
+
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
@@ -81,6 +83,26 @@ func SyncUpdatePolicyAnnotation(instance *workloadsv1alpha2.RoleInstance, policy
 		return
 	}
 	delete(instance.Annotations, constants.RoleInstanceUpdatePolicyAnnotationKey)
+}
+
+// SyncStrategyGraceAnnotation stamps the set-level in-place update grace
+// period into the legacy annotation carrier. The spec snapshot takes
+// precedence, but the annotation keeps the grace period available when an
+// outdated RoleInstance CRD prunes the spec field — including for directly
+// created RoleInstanceSets, whose grace period has no RBG-rendered set
+// annotation to fall back to. It never removes the annotation: an
+// RBG-rendered set can carry a grace annotation that its own
+// spec.updateStrategy does not express, and removal stays owned by
+// SyncSetOwnedAnnotations when the set no longer carries the key.
+func SyncStrategyGraceAnnotation(instance *workloadsv1alpha2.RoleInstance, strategy *workloadsv1alpha2.RoleInstanceSetUpdateStrategy) {
+	if strategy == nil || strategy.InPlaceUpdateStrategy == nil || strategy.InPlaceUpdateStrategy.GracePeriodSeconds <= 0 {
+		return
+	}
+	if instance.Annotations == nil {
+		instance.Annotations = make(map[string]string)
+	}
+	instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] =
+		strconv.Itoa(int(strategy.InPlaceUpdateStrategy.GracePeriodSeconds))
 }
 
 // EffectiveUpdatePolicy returns the instance's update policy: the spec
