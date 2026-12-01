@@ -83,6 +83,32 @@ func validateRBGStaticSpec(rbg *RoleBasedGroup) []error {
 	return errs
 }
 
+// submittedThroughV1alpha2 reports whether the admission request was made
+// through the v1alpha2 API. With the webhooks' default matchPolicy Equivalent,
+// the v1alpha2 validators also see v1alpha1 requests: a cluster with the
+// conversion webhook delivers those converted, so every role carries its
+// v1alpha2 pattern, but the conversion-less CRDs of envtest deliver the raw
+// v1alpha1 shape, whose template/workload fields the typed decode drops and a
+// role that does carry its template looks pattern-less. The pattern-less role
+// check guards writes submitted through v1alpha2 -- the path where
+// v1alpha1-dialect fields are neither pruned nor converted -- so it runs only
+// for those. A context without an admission request (direct validator use in
+// unit tests) counts as v1alpha2 so the check still runs.
+func submittedThroughV1alpha2(ctx context.Context) bool {
+	request, err := admission.RequestFromContext(ctx)
+	if err != nil {
+		return true
+	}
+	// Resource is the webhook rule's version; RequestResource is the version
+	// the request was actually made through, which the API server sets for the
+	// Equivalent matches that reach this v1alpha2 webhook.
+	requested := request.Resource
+	if request.RequestResource != nil {
+		requested = *request.RequestResource
+	}
+	return requested.Version == GroupVersion.Version
+}
+
 // ValidateCreate validates a RoleBasedGroup on creation.
 func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
 	rbg, ok := obj.(*RoleBasedGroup)
@@ -111,6 +137,11 @@ func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtim
 	allErrs = append(allErrs, validateRBGStaticSpec(rbg)...)
 	if err := validateNoNewEngineRuntimeViolations(rbg.Spec.Roles, nil); err != nil {
 		allErrs = append(allErrs, err)
+	}
+	if submittedThroughV1alpha2(ctx) {
+		if err := validateNoNewPatternlessRoles("spec.roles", rbg.Spec.Roles, nil); err != nil {
+			allErrs = append(allErrs, err)
+		}
 	}
 	// A RoleBasedGroupSet controller replaces deleted children by re-creating
 	// them from its own template. Those children are not new user-facing uses:
@@ -341,6 +372,11 @@ func (v *RoleBasedGroupValidator) ValidateUpdate(ctx context.Context, oldObj, ne
 	}
 	if err := validateNoNewEngineRuntimeViolations(rbg.Spec.Roles, oldRBG.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)
+	}
+	if submittedThroughV1alpha2(ctx) {
+		if err := validateNoNewPatternlessRoles("spec.roles", rbg.Spec.Roles, oldRBG.Spec.Roles); err != nil {
+			allErrs = append(allErrs, err)
+		}
 	}
 	if err := validateNoNewUnsupportedWorkloadTypes("spec.roles", rbg.Spec.Roles, oldRBG.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)

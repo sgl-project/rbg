@@ -122,12 +122,11 @@ func TestRatchetValidatesOldSnapshotWithItsOwnOwnership(t *testing.T) {
 	owner := metav1.OwnerReference{APIVersion: GroupVersion.String(), Kind: "RoleBasedGroupSet", Name: "set", UID: "set-uid", Controller: &controller}
 
 	standaloneWithExclusions := func() *RoleBasedGroup {
+		role := patternedRole("worker")
+		role.Annotations = map[string]string{constants.ExcludedOrdinalsAnnotationKey: "1"}
 		return &RoleBasedGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "group"},
-			Spec: RoleBasedGroupSpec{Roles: []RoleSpec{{
-				Name:        "worker",
-				Annotations: map[string]string{constants.ExcludedOrdinalsAnnotationKey: "1"},
-			}}},
+			Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{role}},
 		}
 	}
 

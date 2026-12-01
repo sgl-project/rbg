@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -44,7 +45,21 @@ var unsupportedWorkloadTypes = []string{
 }
 
 func roleWithWorkloadType(name, workloadType string) RoleSpec {
-	role := RoleSpec{Name: name, Replicas: ptr.To(int32(1))}
+	// The role carries a standalone pattern: every role a real write stores has
+	// one, and the workload-type exemption below is what these tests vary.
+	role := RoleSpec{
+		Name:     name,
+		Replicas: ptr.To(int32(1)),
+		Pattern: Pattern{
+			StandalonePattern: &StandalonePattern{
+				TemplateSource: TemplateSource{
+					Template: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "nginx"}}},
+					},
+				},
+			},
+		},
+	}
 	if workloadType != "" {
 		role.Annotations = map[string]string{constants.RoleWorkloadTypeAnnotationKey: workloadType}
 	}
