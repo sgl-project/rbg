@@ -131,7 +131,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return scaled || diffRes.waveStarted, 0, scaleErr
 	}
 	if diffRes.toScaleNum > 0 {
-		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name)
+		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name, newStatus)
 		return scaled, 0, scaleErr
 	}
 	return false, 0, nil
@@ -511,7 +511,7 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	return nil, nil
 }
 
-func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, expectedCreations map[string]sets.Set[int32], updateRevision string) (bool, error) {
+func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, expectedCreations map[string]sets.Set[int32], updateRevision string, newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, error) {
 	coreControl := instancecore.New(updateInstance)
 	var newPods []*v1.Pod
 	componentPortConfigs := make(map[string]*portallocator.PortAllocatorConfig)
@@ -592,6 +592,12 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 			return createErr
 		}
 		atomic.AddInt64(&created, 1)
+		// A newly created Pod incarnation must not inherit an in-place update
+		// baseline recorded for the same name's previous incarnation. The
+		// creation success is authoritative observation, so this also repairs a
+		// baseline whose deletion was lost to a failed status write or a
+		// controller restart after the old Pod's DELETE was accepted.
+		dropInPlaceUpdateBaseline(newStatus, pod.Name)
 		return nil
 	})
 	if len(foreignPodErrs) > 0 {

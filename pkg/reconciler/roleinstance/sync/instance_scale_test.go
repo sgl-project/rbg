@@ -3465,6 +3465,58 @@ func TestScaleErrorsAndCreatesAfterOrphanPodGC(t *testing.T) {
 	assert.True(t, metav1.IsControlledBy(&podList.Items[0], instance))
 }
 
+func TestScaleCreateDropsStaleBaselineForReplacedPodName(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "create-baseline-0",
+			Namespace: "default",
+			UID:       "create-baseline-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: ptr.To(int32(1)),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		Build()
+	ctrl := &realControl{
+		Client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	// The old incarnation was deleted before a controller restart lost the
+	// baseline drop; the replacement is created now, and its name must not
+	// inherit the old incarnation's in-place update baseline.
+	podName := "create-baseline-0-main-0"
+	newStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			podName: {"main": {RestartCount: 0, ImageID: "registry/rbg:old"}},
+		},
+	}
+	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, newStatus)
+	assert.NoError(t, err)
+	assert.True(t, scaling)
+	assert.NotContains(t, newStatus.InPlaceUpdateContainerBaselines, podName, "a newly created Pod incarnation must not inherit the old baseline")
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Len(t, podList.Items, 1, "the replacement Pod must be created")
+}
+
 func TestScaleDeletesPodsOfRemovedComponents(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

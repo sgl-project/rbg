@@ -102,6 +102,7 @@ type RoleInstanceInPlaceUpdatePolicy struct {
 	// not-ready and updating container images in the Pod spec. It is only used
 	// when Pods are updated in place.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	GracePeriodSeconds int32 `json:"gracePeriodSeconds,omitempty"`
 }
 
