@@ -247,6 +247,14 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		}
 
 		if hasDeps {
+			// The member-Pod update wave is a deletion producer too: RecreatePod
+			// deletes every outdated Pod, and InPlaceIfPossible falls back to
+			// deleting Pods that cannot be updated in place or are missing an
+			// assigned port. Dependency teardown must wait for those
+			// old-generation Pods to actually disappear, exactly as it waits
+			// for scale-in and orphan deletions, or a dependency could be
+			// deleted while its dependent's old generation still runs.
+			updateWaveDeletes := c.updateWaveDeletionComponents(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods)
 			// Build a name→group index for O(1) lookups (used by deletion gate check).
 			topoMap := make(map[string]*instancecore.ComponentPodGroup, len(prt.Topologies))
 			for i := range prt.Topologies {
@@ -270,7 +278,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			// removed from the spec must still hold the gate until its Pods are gone.
 			for _, rg := range prt.Topologies {
 				if rg.ToDeleteIDs.Len() > 0 {
-					if allDependentsDeleted(deletionGates[rg.Name], topoMap, orphanComponentPods) {
+					if allDependentsDeleted(deletionGates[rg.Name], topoMap, orphanComponentPods, updateWaveDeletes) {
 						toDeleteNum += rg.ToDeleteIDs.Len()
 						toDeletePods = append(toDeletePods, rg.ToDeletePod...)
 					}
@@ -282,7 +290,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			// dependents are torn down, so a startAfter ordering cannot be
 			// inverted by removing the component from the spec.
 			toDeleteNum, toDeletePods = appendGatedOrphanComponentDeletions(
-				toDeleteNum, toDeletePods, orphanComponentPods, deletionGates, topoMap)
+				toDeleteNum, toDeletePods, orphanComponentPods, deletionGates, topoMap, updateWaveDeletes)
 		}
 	}
 
@@ -355,11 +363,16 @@ func appendGatedOrphanComponentDeletions(
 	orphaned map[string][]*v1.Pod,
 	deletionGates map[string][]string,
 	topoMap map[string]*instancecore.ComponentPodGroup,
+	updateWaveDeletes sets.Set[string],
 ) (int, []*v1.Pod) {
 	for componentName, orphanPods := range orphaned {
 		blocked := false
 		for _, dependent := range deletionGates[componentName] {
 			if len(orphaned[dependent]) > 0 {
+				blocked = true
+				break
+			}
+			if updateWaveDeletes.Has(dependent) {
 				blocked = true
 				break
 			}
@@ -375,6 +388,64 @@ func appendGatedOrphanComponentDeletions(
 		toDeletePods = append(toDeletePods, orphanPods...)
 	}
 	return toDeleteNum, toDeletePods
+}
+
+// updateWaveDeletionComponents returns the components whose old-generation
+// member Pods are still being torn down by the member-Pod update wave: under
+// RecreatePod every outdated Pod is deleted, and under InPlaceIfPossible the
+// Pods that cannot be updated in place or are missing a newly assigned port
+// fall back to deletion. A terminating outdated Pod counts too: its DELETE was
+// already issued, and the gate must stay closed until it actually disappears.
+func (c *realControl) updateWaveDeletionComponents(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance,
+	currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
+	pods, inactivePods []*v1.Pod) sets.Set[string] {
+	components := sets.New[string]()
+	recreatesPods := updateInstance.Spec.GetUpdatePolicy().RecreatesPods()
+	opts := instancecore.New(updateInstance).GetUpdateOptions()
+	for i := range pods {
+		pod := pods[i]
+		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
+			continue
+		}
+		componentName := instanceutil.GetPodComponentName(pod)
+		if componentName == "" {
+			continue
+		}
+		if recreatesPods {
+			components.Insert(componentName)
+			continue
+		}
+		if missingPorts, err := podMissingAllocatedPorts(updateInstance, pod); err != nil || missingPorts {
+			// An undecided port check is treated conservatively: the member
+			// update surfaces the error without deleting first, and a later
+			// reconcile re-evaluates the gate.
+			components.Insert(componentName)
+			continue
+		}
+		oldRevision := currentRevision
+		for _, r := range revisions {
+			if instanceutil.EqualToRevisionHash("", pod, r.Name) {
+				oldRevision = r
+				break
+			}
+		}
+		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, opts) {
+			components.Insert(componentName)
+		}
+	}
+	for i := range inactivePods {
+		pod := inactivePods[i]
+		if pod.DeletionTimestamp == nil {
+			continue
+		}
+		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
+			continue
+		}
+		if componentName := instanceutil.GetPodComponentName(pod); componentName != "" {
+			components.Insert(componentName)
+		}
+	}
+	return components
 }
 
 // gangBatchRecreateDiff returns a delete diff that removes every member Pod
@@ -586,20 +657,28 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 		podsCreationChan <- p
 	}
 	var created int64
+	// DoItSlowly runs the create closure concurrently, so the shared status map
+	// must not be touched from inside it: collect the created names and drop
+	// their stale baselines on this goroutine after the batches complete.
+	createdNames := make(chan string, toCreatePodNum)
 	_, err := instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
 		pod := <-podsCreationChan
 		if createErr := c.createOnePod(ctx, updateInstance, pod); createErr != nil {
 			return createErr
 		}
 		atomic.AddInt64(&created, 1)
-		// A newly created Pod incarnation must not inherit an in-place update
-		// baseline recorded for the same name's previous incarnation. The
-		// creation success is authoritative observation, so this also repairs a
-		// baseline whose deletion was lost to a failed status write or a
-		// controller restart after the old Pod's DELETE was accepted.
-		dropInPlaceUpdateBaseline(newStatus, pod.Name)
+		createdNames <- pod.Name
 		return nil
 	})
+	close(createdNames)
+	// A newly created Pod incarnation must not inherit an in-place update
+	// baseline recorded for the same name's previous incarnation. The creation
+	// success is authoritative observation, so this also repairs a baseline
+	// whose deletion was lost to a failed status write or a controller restart
+	// after the old Pod's DELETE was accepted.
+	for podName := range createdNames {
+		dropInPlaceUpdateBaseline(newStatus, podName)
+	}
 	if len(foreignPodErrs) > 0 {
 		errs := append([]error{}, foreignPodErrs...)
 		if err != nil {
@@ -1509,8 +1588,11 @@ func allNamedComponentsReady(depNames []string, componentStatuses []workloadsv1a
 // excess pods remaining to delete (ToDeleteIDs is empty), meaning all components
 // that depend on the current one have already been torn down or reached their
 // target size. It is used during scale-in to gate deletion of a dependency's pods.
-func allDependentsDeleted(dependentNames []string, topoMap map[string]*instancecore.ComponentPodGroup, orphaned map[string][]*v1.Pod) bool {
+func allDependentsDeleted(dependentNames []string, topoMap map[string]*instancecore.ComponentPodGroup, orphaned map[string][]*v1.Pod, updateWaveDeletes sets.Set[string]) bool {
 	for _, name := range dependentNames {
+		if updateWaveDeletes.Has(name) {
+			return false
+		}
 		if len(orphaned[name]) > 0 {
 			return false
 		}
