@@ -328,15 +328,18 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	}
 
 	opts := coreControl.GetUpdateOptions()
-	if lifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStatePreparingUpdate ||
-		lifecycle.HasPreparingUpdateNotReadyKey(instance) {
+	staleState := lifecycle.GetRoleInstanceLifecycleState(instance)
+	if staleState == constants.RoleInstanceLifecycleStatePreparingUpdate ||
+		(staleState != constants.RoleInstanceLifecycleStatePreparingDelete && lifecycle.HasPreparingUpdateNotReadyKey(instance)) {
 		// The instance can be stuck in PreparingUpdate after a set dropped
 		// spec.lifecycle mid-state-machine: only the lifecycle state machine
 		// clears that state, and an instance in it counts as unavailable
 		// forever. A crash between the readiness write and the label write can
 		// also leave only the preUpdateHook NotReady key behind. Clear both
 		// through the lifecycle transition first so the preUpdateHook key is
-		// removed together with the state; a failure is retried before the move.
+		// removed together with the state; a failure is retried before the
+		// move. A PreparingDelete label is left to its own rescue path: the
+		// transition would otherwise remove the preDeleteHook key instead.
 		if gotInstance, err := rc.clearStalePreparingUpdate(instance); err != nil {
 			return false, err
 		} else if gotInstance != nil {
