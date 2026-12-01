@@ -196,7 +196,7 @@ func ApplySetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newSta
 		}
 	}
 	newStatus.Conditions = append(conditions, condition)
-	applyEstablishedCondition(set, newStatus)
+	applyEstablishedCondition(set, newStatus, instances)
 }
 
 // ApplySetDegradedCondition reports exhaustion from a complete observation of
@@ -326,7 +326,7 @@ func exhaustedInstancesMessage(instances []*workloadsv1alpha2.RoleInstance) stri
 // previously proved establishment, and readiness counters drop during
 // scale-up; the separate condition keeps the classification stable across
 // such intermediate observations.
-func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus) {
+func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
 	var persisted *workloadsv1alpha2.RoleInstanceSetCondition
 	for i := range set.Status.Conditions {
 		if set.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetEstablished {
@@ -334,7 +334,8 @@ func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus
 		}
 	}
 	if persisted == nil || persisted.Status != v1.ConditionTrue {
-		if !newProgressingProvesEstablishment(newStatus, set.Generation) {
+		if !newProgressingProvesEstablishment(newStatus, set.Generation) &&
+			!legacyEvidenceProvesEstablishment(set, instances) {
 			// A fresh set has no durable establishment evidence yet. Persisted
 			// activity reasons and legacy fallbacks classify the current workflow,
 			// but they must not mint the durable fact; only a current-generation
@@ -369,6 +370,25 @@ func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus
 		}
 	}
 	newStatus.Conditions = append(newStatus.Conditions, *persisted)
+}
+
+// legacyEvidenceProvesEstablishment reports whether a set with no persisted
+// Progressing classification carries durable historical evidence: RI completion
+// latches or fully ready legacy counters. Once any Progressing reason exists,
+// the new controller has classified this target and legacy fallback must not
+// mint the durable marker.
+func legacyEvidenceProvesEstablishment(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) bool {
+	for _, condition := range set.Status.Conditions {
+		if condition.Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+			return false
+		}
+	}
+	if anyInstanceCompletedStartup(instances) {
+		return true
+	}
+	return set.Status.Replicas > 0 &&
+		set.Status.ReadyReplicas == set.Status.Replicas &&
+		set.Status.UpdatedReplicas == set.Status.ExpectedUpdatedReplicas
 }
 
 // newProgressingProvesEstablishment reports whether the status about to be
@@ -626,8 +646,8 @@ func setEstablished(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloa
 	}
 	// Legacy sets written before the durable `Established` condition may have
 	// counters but no RI completion latches. Counters classify the historical
-	// workflow as a scale-up or replacement, but `applyEstablishedCondition`
-	// still does not mint the durable marker from this fallback.
+	// workflow as a scale-up or replacement, and the durable marker is migrated
+	// on the first write so the classification survives counter decay.
 	return !persistedBlocker &&
 		set.Status.Replicas > 0 &&
 		set.Status.ReadyReplicas == set.Status.Replicas &&

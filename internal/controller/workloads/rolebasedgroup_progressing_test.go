@@ -1811,6 +1811,13 @@ func TestStaleRestartBudgetObservationDoesNotCreateChildBlocker(t *testing.T) {
 	if blocker := restartBudgetBlockerFromObservations(rbg, observations); blocker != nil {
 		t.Fatalf("stale restart-budget observation must not create a child blocker, got %+v", blocker)
 	}
+	condition := computeRBGProgressingCondition(
+		rbg, readyRoleStatuses(), observations, expectedRevisions(), rbgRuntimeFacts{},
+		nil, &rbgOwnBlocker{reason: workloadconstants.ProgressingReasonPermissionDenied, message: "rbac denied"},
+	)
+	if condition.Reason != workloadconstants.ProgressingReasonPermissionDenied {
+		t.Fatalf("own permission blocker must win after stale restart-budget evidence is ignored, got %+v", condition)
+	}
 }
 
 func TestStaleRestartBudgetConditionDoesNotBecomeEntryChildBlocker(t *testing.T) {
@@ -1871,7 +1878,9 @@ func TestFinalizationKeepsPartialRestartBudgetWithSiblingReadFailure(t *testing.
 		Build()
 	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
 	entryBlockers := newRBGEntryBlockers(rbg)
-	r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers)
+	if err := r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers); err != nil {
+		t.Fatal(err)
+	}
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded ||
 		!strings.Contains(condition.Message, observationIncompleteSuffixSeparator) {
@@ -1970,7 +1979,9 @@ func TestReportRoleReconcileOutcomeKeepsChildBlockerOnFailedFinalRead(t *testing
 		Message:            "restart budget affects roles prefill",
 		ObservedGeneration: rbg.Generation,
 	}}
-	r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers)
+	if err := r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers); err != nil {
+		t.Fatal(err)
+	}
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
 		t.Fatalf("production finalization must retain the captured child blocker, got %+v", condition)
@@ -2021,7 +2032,9 @@ func TestReportRoleReconcileOutcomeClearsChildBlockerAfterSuccessfulFinalRead(t 
 		Message:            "restart budget affects roles prefill",
 		ObservedGeneration: rbg.Generation,
 	}}
-	r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers)
+	if err := r.reportRoleReconcileOutcome(ctx, rbg, nil, readyRoleStatuses(), expectedRevisions(), entryBlockers); err != nil {
+		t.Fatal(err)
+	}
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	if condition == nil || condition.Reason == workloadconstants.ProgressingReasonRestartBudgetExceeded {
 		t.Fatalf("successful final observation must clear the captured child blocker, got %+v", condition)
