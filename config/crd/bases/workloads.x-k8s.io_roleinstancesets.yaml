@@ -369,20 +369,23 @@ spec:
                   partition:
                     description: |-
                       Partition is the inclusive lower ordinal bound of the recorded scope.
-                      It starts at the resolved partition and can decrease for additional replacements.
+                      It starts at the resolved partition and can decrease for additional
+                      transition work.
                     format: int32
                     minimum: 0
                     type: integer
                   replicas:
                     description: |-
                       Replicas is the exclusive upper ordinal bound of the recorded scope.
-                      It starts at the desired replica count and can increase for additional replacements.
+                      It starts at the desired replica count and can increase for additional
+                      transition work.
                     format: int32
                     minimum: 0
                     type: integer
                   updateRevision:
-                    description: UpdateRevision is the revision that the replacements
-                      must reach.
+                    description: |-
+                      UpdateRevision is the revision that the protected base transitions must
+                      reach, whether they are in-place spec moves or replacements.
                     minLength: 1
                     type: string
                 required:

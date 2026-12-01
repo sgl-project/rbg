@@ -37,6 +37,7 @@ import (
 	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	podinplace "sigs.k8s.io/rbgs/pkg/inplace/pod"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	instancepolicy "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
@@ -97,6 +98,9 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	// Scope the status under construction to this reconcile so the wave path
 	// can clear baselines without shared mutable state.
 	ctx = WithStatusUnderConstruction(ctx, newStatus)
+	// Baselines are name-keyed: drop any that belong to a previous Pod
+	// incarnation before any other decision reads them.
+	dropForeignInPlaceBaselines(newStatus, pods, inactivePods)
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
 		if err != nil {
 			return true, 0, err
@@ -199,7 +203,11 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 
 	coreControl := instancecore.New(updateInstance)
 
-	if gangDiff := c.gangBatchRecreateDiff(ctx, updateInstance, coreControl, currentRevision, updateRevision, revisions, pods); gangDiff != nil {
+	gangDiff, err := c.gangBatchRecreateDiff(ctx, updateInstance, coreControl, currentRevision, updateRevision, revisions, pods)
+	if err != nil {
+		return nil, err
+	}
+	if gangDiff != nil {
 		gangDiff.batchDeleteStarted = true
 		return gangDiff, nil
 	}
@@ -436,31 +444,36 @@ func (c *realControl) gangBatchRecreateDiff(
 	currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision,
 	pods []*v1.Pod,
-) *expectationDiff {
+) (*expectationDiff, error) {
 	if !isGangSchedulingEnabled(updateInstance) {
-		return nil
+		return nil, nil
 	}
-	recreatesPods := updateInstance.Spec.GetUpdatePolicy().RecreatesPods()
+	recreatesPods := instancepolicy.EffectiveUpdatePolicy(updateInstance).RecreatesPods()
 	for i := range pods {
 		if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
 			continue
 		}
 		// An outdated member missing a newly assigned port must be recreated to
 		// inject it. That recreation must also keep the podgroup batch: a
-		// per-Pod deletion would break the gang scheduling invariant. Errors
-		// fall through: the member-Pod update path surfaces them without
-		// deleting anything first.
-		if missingPorts, err := podMissingAllocatedPorts(updateInstance, pods[i]); err == nil && missingPorts {
+		// per-Pod deletion would break the gang scheduling invariant. An
+		// invalid or unassignable port configuration fails the whole Scale
+		// before any deletion: the batch would delete every member Pod and the
+		// replacements could not be created either.
+		missingPorts, err := podMissingAllocatedPorts(updateInstance, pods[i])
+		if err != nil {
+			return nil, err
+		}
+		if missingPorts {
 			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is missing allocated ports, "+
 				"gang-scheduled instance recreates all pods at once: %v",
 				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
-			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
+			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
 		}
 		if recreatesPods {
 			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is rebuilt by "+
 				"RecreatePod, gang-scheduled instance recreates all pods at once: %v",
 				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
-			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
+			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
 		}
 		oldRevision := currentRevision
 		for _, r := range revisions {
@@ -473,13 +486,13 @@ func (c *realControl) gangBatchRecreateDiff(
 			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s can't be updated "+
 				"in place, gang-scheduled instance recreates all pods at once: %v",
 				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
-			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}
+			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
 		}
 	}
 	// No member waits for the target revision any more: the batch state ended,
 	// so a later rollout of the same instance emits its own transition event.
 	gangBatchEventIssued.Delete(instanceKey(updateInstance))
-	return nil
+	return nil, nil
 }
 
 // emitGangBatchEventOnce emits the gang batch-rebuild event only for the

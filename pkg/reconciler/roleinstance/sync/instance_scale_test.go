@@ -3465,6 +3465,95 @@ func TestScaleErrorsAndCreatesAfterOrphanPodGC(t *testing.T) {
 	assert.True(t, metav1.IsControlledBy(&podList.Items[0], instance))
 }
 
+func TestScaleDropsBaselineForForeignPodIncarnation(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "uid-baseline-0",
+			Namespace: "default",
+			UID:       "uid-baseline-instance-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: ptr.To(int32(2)),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	podName := "uid-baseline-0-main-0"
+	sameUIDPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      podName,
+			Namespace: instance.Namespace,
+			UID:       "pod-uid-current",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "revision-1",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(sameUIDPod).
+		Build()
+	ctrl := &realControl{
+		Client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	// The status write carrying the baseline deletion was lost after the
+	// replacement (a different incarnation of the same name) already existed.
+	newStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			podName: {"main": {RestartCount: 0, ImageID: "registry/rbg:old", PodUID: "pod-uid-old"}},
+		},
+	}
+	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{sameUIDPod}, nil, newStatus)
+	assert.NoError(t, err)
+	assert.NotContains(t, newStatus.InPlaceUpdateContainerBaselines, podName,
+		"a baseline from a previous Pod incarnation must be dropped once the replacement is observed")
+
+	// The current incarnation's own baseline survives.
+	ownStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			podName: {"main": {RestartCount: 0, ImageID: "registry/rbg:old", PodUID: "pod-uid-current"}},
+		},
+	}
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{sameUIDPod}, nil, ownStatus)
+	assert.NoError(t, err)
+	assert.Contains(t, ownStatus.InPlaceUpdateContainerBaselines, podName,
+		"the observed incarnation's baseline must survive")
+
+	// A legacy baseline recorded before PodUID existed keeps the old behavior.
+	legacyStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			podName: {"main": {RestartCount: 0, ImageID: "registry/rbg:old"}},
+		},
+	}
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{sameUIDPod}, nil, legacyStatus)
+	assert.NoError(t, err)
+	assert.Contains(t, legacyStatus.InPlaceUpdateContainerBaselines, podName,
+		"a legacy baseline without a PodUID must be kept")
+}
+
 func TestScaleCreateDropsStaleBaselineForReplacedPodName(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

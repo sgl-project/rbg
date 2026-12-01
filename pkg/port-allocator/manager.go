@@ -485,13 +485,15 @@ func EnsurePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSe
 			return fmt.Errorf("component %s has an invalid port-allocator config: %w", component.Name, err)
 		}
 
-		// RoleScoped ports are shared across the role and copied from the
-		// InstanceSet annotations, so filling a missing key is deterministic.
+		// RoleScoped ports are shared across the whole role, so the
+		// InstanceSet annotation is the allocation authority: copy the set
+		// value for every requested key, including when the instance already
+		// carries one. A remove/re-add cycle can re-allocate a different value
+		// at the set level; keeping the stale instance value would split the
+		// role-wide port between old and newly created instances. A changed
+		// value converges through the member-Pod recreation path.
 		for _, alloc := range config.GetRoleScopedAllocations() {
 			key := FormatRoleScopedPortKey(component.Name, alloc.Name)
-			if _, alreadySet := instance.Annotations[key]; alreadySet {
-				continue
-			}
 			port, exists := instanceSet.Annotations[key]
 			if !exists {
 				return fmt.Errorf("role-scoped port %s for component %s is not allocated on the RoleInstanceSet", alloc.Name, component.Name)

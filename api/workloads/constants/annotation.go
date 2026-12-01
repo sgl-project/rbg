@@ -198,6 +198,13 @@ const (
 	// Example: rbg.workloads.x-k8s.io/inplace-update-grace-period-seconds: "30"
 	RoleInplaceUpdateGracePeriodSecondsKey = RBGPrefix + "inplace-update-grace-period-seconds"
 
+	// RoleInstanceUpdatePolicyAnnotationKey carries the RoleInstance update
+	// policy type on RoleInstance. It is the old-schema-compatible carrier for
+	// spec.updatePolicy: an outdated RoleInstance CRD prunes the spec field,
+	// while annotations survive, so a RecreatePod rollout still rebuilds the
+	// member Pods after a controller/CRD skew.
+	RoleInstanceUpdatePolicyAnnotationKey = RBGPrefix + "update-policy"
+
 	// RuntimeContainerMetaKey is a key in pod annotations. Some inplace update scene should report the
 	// states of runtime containers into its value, which is a structure JSON of RuntimeContainerMetaSet type.
 	RuntimeContainerMetaKey = "workloads.x-k8s.io/runtime-containers-meta"

@@ -131,6 +131,18 @@ func (rc *realControl) Update(
 }
 
 func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSet, coreControl core.Control, instance *workloadsv1alpha2.RoleInstance) (bool, time.Duration, error) {
+	// Recover a stale PreparingUpdate state and its preUpdateHook NotReady key
+	// before any short-circuit (paused sets, empty update diffs, ordinary
+	// rollouts): only the lifecycle state machine clears them, and an instance
+	// carrying them counts as unavailable forever. No-op for sets that still
+	// own a lifecycle and for clean instances.
+	rescued, err := rc.rescueStalePreparingUpdate(gs, instance)
+	if err != nil {
+		return false, 0, err
+	}
+	if rescued {
+		return true, 0, nil
+	}
 	opts := coreControl.GetUpdateOptions()
 	opts = inplaceupdate.SetOptionsDefaults(opts)
 
@@ -206,9 +218,6 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 		}
 
 		if rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
-			if err := rc.rescueStalePreparingUpdate(set, instance); err != nil {
-				return 0, err
-			}
 			switch state := lifecycle.GetRoleInstanceLifecycleState(instance); state {
 			case "", constants.RoleInstanceLifecycleStateNormal:
 				var err error
@@ -259,6 +268,7 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 			policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
 				updated.Spec.UpdatePolicy = policy.DeepCopy()
+				instancepolicy.SyncUpdatePolicyAnnotation(updated, policy)
 				instancepolicy.SyncSetOwnedAnnotations(updated, set)
 				return portallocator.EnsurePortsForInstance(updated, set)
 			})
@@ -305,23 +315,25 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 // label write can leave only the key behind. A PreparingDelete label stays on
 // its own rescue path: the transition would otherwise remove the preDeleteHook
 // key instead.
-func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) error {
+func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) (bool, error) {
 	if set.Spec.Lifecycle != nil {
-		return nil
+		return false, nil
 	}
 	state := lifecycle.GetRoleInstanceLifecycleState(instance)
 	if state != constants.RoleInstanceLifecycleStatePreparingUpdate &&
 		(state == constants.RoleInstanceLifecycleStatePreparingDelete || !lifecycle.HasPreparingUpdateNotReadyKey(instance)) {
-		return nil
+		return false, nil
 	}
 	gotInstance, err := rc.clearStalePreparingUpdate(instance)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if gotInstance != nil {
 		utils.ResourceVersionExpectations.Expect(gotInstance)
 	}
-	return nil
+	// The transition ran even when only the NotReady key was removed with the
+	// label already Normal: the instance state changed on the API server.
+	return true, nil
 }
 
 // clearStalePreparingUpdate drives the normal lifecycle transition for an
@@ -357,18 +369,17 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	}
 
 	opts := coreControl.GetUpdateOptions()
-	if err := rc.rescueStalePreparingUpdate(set, instance); err != nil {
-		return false, err
-	}
 	if lifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStatePreparingUpdate {
-		// The spec move is the transition point, so normalize the label with it
-		// as well: the lifecycle patch above may have been a no-op.
+		// refreshInstanceState already recovered the stale state; normalize the
+		// label on the moved object as well in case the informer copy still
+		// reports the pre-recovery value.
 		opts.AdditionalFuncs = append(opts.AdditionalFuncs,
 			lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStateNormal))
 	}
 	policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
 		updated.Spec.UpdatePolicy = policy.DeepCopy()
+		instancepolicy.SyncUpdatePolicyAnnotation(updated, policy)
 		instancepolicy.SyncSetOwnedAnnotations(updated, set)
 		return portallocator.EnsurePortsForInstance(updated, set)
 	})

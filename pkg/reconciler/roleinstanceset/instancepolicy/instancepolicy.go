@@ -67,6 +67,41 @@ func RenderUpdatePolicy(strategy *workloadsv1alpha2.RoleInstanceSetUpdateStrateg
 	return policy
 }
 
+// SyncUpdatePolicyAnnotation stamps the policy type into the annotation
+// carrier alongside spec.updatePolicy. The carrier survives structural pruning
+// on an outdated RoleInstance CRD, so a RecreatePod rollout keeps rebuilding
+// member Pods during a controller/CRD skew. Only a Pod-rebuilding policy is
+// stamped, so default-strategy sets are not rewritten on upgrade.
+func SyncUpdatePolicyAnnotation(instance *workloadsv1alpha2.RoleInstance, policy *workloadsv1alpha2.RoleInstanceUpdatePolicy) {
+	if instance.Annotations == nil {
+		instance.Annotations = make(map[string]string)
+	}
+	if policy != nil && policy.Type == workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod {
+		instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey] = string(workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod)
+		return
+	}
+	delete(instance.Annotations, constants.RoleInstanceUpdatePolicyAnnotationKey)
+}
+
+// EffectiveUpdatePolicy returns the instance's update policy: the spec
+// snapshot when present, otherwise the annotation carrier left behind by an
+// outdated RoleInstance CRD that pruned the spec field. An empty result keeps
+// the default behavior.
+func EffectiveUpdatePolicy(instance *workloadsv1alpha2.RoleInstance) workloadsv1alpha2.RoleInstanceUpdatePolicy {
+	if instance == nil {
+		return workloadsv1alpha2.RoleInstanceUpdatePolicy{}
+	}
+	if instance.Spec.UpdatePolicy != nil {
+		return *instance.Spec.UpdatePolicy
+	}
+	if instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey] == string(workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod) {
+		return workloadsv1alpha2.RoleInstanceUpdatePolicy{
+			Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+		}
+	}
+	return workloadsv1alpha2.RoleInstanceUpdatePolicy{}
+}
+
 // setOwnedAnnotations are the annotations the RoleInstanceSet controller
 // propagates from the set to each RoleInstance. They are synced on every
 // propagated spec move so an instance that keeps its identity no longer

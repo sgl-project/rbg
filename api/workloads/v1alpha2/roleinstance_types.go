@@ -19,6 +19,7 @@ package v1alpha2
 import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // RoleInstanceSpec defines the desired state of RoleInstance
@@ -50,15 +51,13 @@ type RoleInstanceSpec struct {
 	// ReadinessGates is an optional list of PodReadinessGates for the whole RoleInstance.
 	ReadinessGates []RoleInstanceReadinessGate `json:"readinessGates,omitempty"`
 
-	// UpdatePolicy is the update policy snapshot propagated to this RoleInstance
-	// by the owning RoleInstanceSet controller: the stateful backend stamps it
-	// on creation, and both backends re-stamp it on every propagated spec move.
-	// The
-	// RoleInstanceSet controller owns this field; writes made directly to a
-	// managed RoleInstance are overwritten by the next propagated update.
+	// UpdatePolicy is the update policy snapshot propagated by the owning
+	// RoleInstanceSet controller, which owns this field: writes made directly
+	// to a managed RoleInstance are overwritten by the next propagated update.
 	// When unset, member Pods follow the default behavior: update in place
 	// when possible, and recreate only the Pods that cannot be updated in
-	// place.
+	// place. The stateful backend stamps it on creation, and both backends
+	// re-stamp it on every propagated spec move.
 	// +optional
 	UpdatePolicy *RoleInstanceUpdatePolicy `json:"updatePolicy,omitempty"`
 }
@@ -322,6 +321,13 @@ type ContainerUpdateBaseline struct {
 	// ImageID is the container's ImageID before the in-place update.
 	// Used to determine if the image actually changed for this container.
 	ImageID string `json:"imageID,omitempty"`
+	// PodUID identifies the Pod incarnation the baseline was recorded for. The
+	// baseline is name-keyed, so a recreated Pod with the same name must not
+	// inherit the previous incarnation's expected-restart allowance; an empty
+	// value marks a baseline recorded before this field existed and keeps the
+	// legacy keep behavior.
+	// +optional
+	PodUID types.UID `json:"podUID,omitempty"`
 }
 
 type RoleInstanceComponentStatus struct {

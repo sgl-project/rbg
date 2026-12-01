@@ -226,15 +226,18 @@ type RoleInstanceSetStatus struct {
 // The state is cleared when that overlap is empty, every instance in it has
 // converged, or the target revision changes. Pausing retains the protection.
 type RolloutReplacementState struct {
-	// UpdateRevision is the revision that the replacements must reach.
+	// UpdateRevision is the revision that the protected base transitions must
+	// reach, whether they are in-place spec moves or replacements.
 	// +kubebuilder:validation:MinLength=1
 	UpdateRevision string `json:"updateRevision"`
 	// Replicas is the exclusive upper ordinal bound of the recorded scope.
-	// It starts at the desired replica count and can increase for additional replacements.
+	// It starts at the desired replica count and can increase for additional
+	// transition work.
 	// +kubebuilder:validation:Minimum=0
 	Replicas int32 `json:"replicas"`
 	// Partition is the inclusive lower ordinal bound of the recorded scope.
-	// It starts at the resolved partition and can decrease for additional replacements.
+	// It starts at the resolved partition and can decrease for additional
+	// transition work.
 	// +kubebuilder:validation:Minimum=0
 	Partition int32 `json:"partition"`
 }

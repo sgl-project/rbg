@@ -161,7 +161,9 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 	// of the revision template: changing the strategy must not cut a new
 	// ControllerRevision. It is stamped only when it changes Pod behavior, so
 	// default-strategy sets render exactly as before.
-	instance.Spec.UpdatePolicy = instancepolicy.RenderUpdatePolicy(&setToUse.Spec.UpdateStrategy)
+	policy := instancepolicy.RenderUpdatePolicy(&setToUse.Spec.UpdateStrategy)
+	instance.Spec.UpdatePolicy = policy
+	instancepolicy.SyncUpdatePolicyAnnotation(instance, policy)
 
 	// Set basic identity
 	instance.Name = getInstanceName(currentSet, ordinal)
