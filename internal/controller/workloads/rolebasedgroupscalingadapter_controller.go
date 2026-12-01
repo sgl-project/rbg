@@ -501,8 +501,9 @@ func (r *RoleBasedGroupScalingAdapterReconciler) GetTargetRbgFromAdapter(
 // updateRoleReplicas writes only the target role's replicas. A full Update would send
 // every role back through the typed struct, which turns an inline template stored
 // without a spec into "spec: {containers: null}" and fails validation on a role that
-// is not being scaled (#627). The test operation rejects the patch if the role moved to
-// another index since rbg was read; the next reconcile then reads it again.
+// is not being scaled (#627). The test operations reject the patch if rbg was replaced
+// by a new object with the same name, or if the role moved to another index, since rbg
+// was read; the reconcile then fails and the retry reads the RoleBasedGroup again.
 func (r *RoleBasedGroupScalingAdapterReconciler) updateRoleReplicas(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, targetRoleName string, newReplicas *int32,
 ) error {
@@ -513,6 +514,7 @@ func (r *RoleBasedGroupScalingAdapterReconciler) updateRoleReplicas(
 		return fmt.Errorf("role %q not found in RoleBasedGroup %s", targetRoleName, klog.KObj(rbg))
 	}
 	patch, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": rbg.UID},
 		{"op": "test", "path": fmt.Sprintf("/spec/roles/%d/name", index), "value": targetRoleName},
 		{"op": "add", "path": fmt.Sprintf("/spec/roles/%d/replicas", index), "value": newReplicas},
 	})
