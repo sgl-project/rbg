@@ -118,11 +118,77 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  prepare-e2e-dependencies:
+    name: Prepare E2E external dependencies
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Pull and save LWS image
+        run: |
+          set -euo pipefail
+          mkdir -p _artifacts/e2e-dependencies
+          lws_image="registry.k8s.io/lws/lws:${{ env.LWS_VERSION }}"
+          lws_image="${lws_image/:v/:}"
+
+          pulled=false
+          for attempt in $(seq 1 6); do
+            if docker pull "$lws_image"; then
+              pulled=true
+              break
+            fi
+            echo "LWS image pull attempt $attempt failed; retrying in 15s"
+            sleep 15
+          done
+          if [ "$pulled" != true ]; then
+            echo "::error::failed to pull $lws_image"
+            exit 1
+          fi
+
+          docker image save --platform linux/amd64 \
+            --output _artifacts/e2e-dependencies/lws-image.tar \
+            "$lws_image"
+
+      - name: Download external dependency manifests and charts
+        run: |
+          set -euo pipefail
+          curl --fail --location \
+            --retry 6 \
+            --retry-all-errors \
+            --retry-delay 10 \
+            --output _artifacts/e2e-dependencies/lws-manifests.yaml \
+            "https://github.com/kubernetes-sigs/lws/releases/download/${{ env.LWS_VERSION }}/manifests.yaml"
+
+          scheduler_plugins_version="${{ env.SCHEDULER_PLUGINS_VERSION }}"
+          curl --fail --location \
+            --retry 6 \
+            --retry-all-errors \
+            --retry-delay 10 \
+            --output _artifacts/e2e-dependencies/scheduler-plugins.tgz \
+            "https://github.com/kubernetes-sigs/scheduler-plugins/releases/download/${scheduler_plugins_version}/scheduler-plugins-${scheduler_plugins_version#v}.tgz"
+
+          curl --fail --location \
+            --retry 6 \
+            --retry-all-errors \
+            --retry-delay 10 \
+            --output _artifacts/e2e-dependencies/volcano-development.yaml \
+            "https://raw.githubusercontent.com/volcano-sh/volcano/${{ env.VOLCANO_VERSION }}/installer/volcano-development.yaml"
+
+      - name: Upload E2E dependencies
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-dependencies
+          path: _artifacts/e2e-dependencies
+          retention-days: 7
+          if-no-files-found: error
+
   e2e-matrix:
     name: E2E ${{ matrix.group }}
     needs:
       - check-changes
       - build-images
+      - prepare-e2e-dependencies
     if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.job_timeout_minutes }}
@@ -172,6 +238,12 @@ jobs:
           name: e2e-images
           path: _artifacts/e2e-images
 
+      - name: Download E2E dependencies
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-dependencies
+          path: _artifacts/e2e-dependencies
+
       - name: Setup Kind and RBGS
         uses: ./.github/actions/setup-e2e-cluster
         with:
@@ -183,7 +255,7 @@ jobs:
           port_allocator_enabled: "true"
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
+          dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run E2E ${{ matrix.group }} slice
         run: |
@@ -230,6 +302,7 @@ jobs:
     needs:
       - check-changes
       - build-images
+      - prepare-e2e-dependencies
     if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -243,6 +316,12 @@ jobs:
           name: e2e-images
           path: _artifacts/e2e-images
 
+      - name: Download E2E dependencies
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-dependencies
+          path: _artifacts/e2e-dependencies
+
       - name: Setup Kind and RBGS from committed manifests
         uses: ./.github/actions/setup-e2e-cluster
         with:
@@ -254,7 +333,7 @@ jobs:
           port_allocator_enabled: "true"
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
+          dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run manifest installation e2e
         run: |
@@ -301,6 +380,7 @@ jobs:
     needs:
       - check-changes
       - build-images
+      - prepare-e2e-dependencies
     if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -314,6 +394,12 @@ jobs:
           name: e2e-images
           path: _artifacts/e2e-images
 
+      - name: Download E2E dependencies
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-dependencies
+          path: _artifacts/e2e-dependencies
+
       - name: Setup Kind and RBGS with deprecated workloads disabled
         uses: ./.github/actions/setup-e2e-cluster
         with:
@@ -325,7 +411,7 @@ jobs:
           deprecated_workload_types_disabled: "true"
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
+          dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run deprecated-disabled e2e
         run: make test-e2e-deprecated-disabled
@@ -368,6 +454,7 @@ jobs:
     needs:
       - check-changes
       - build-images
+      - prepare-e2e-dependencies
     if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -381,6 +468,12 @@ jobs:
           name: e2e-images
           path: _artifacts/e2e-images
 
+      - name: Download E2E dependencies
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-dependencies
+          path: _artifacts/e2e-dependencies
+
       - name: Setup Kind, Volcano, and RBGS
         uses: ./.github/actions/setup-e2e-cluster
         with:
@@ -391,8 +484,7 @@ jobs:
           scheduler: volcano
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
-          volcano_version: ${{ env.VOLCANO_VERSION }}
+          dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run Volcano gang scheduling e2e
         run: |
@@ -438,6 +530,7 @@ jobs:
     needs:
       - check-changes
       - build-images
+      - prepare-e2e-dependencies
     if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -451,6 +544,12 @@ jobs:
           name: e2e-images
           path: _artifacts/e2e-images
 
+      - name: Download E2E dependencies
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-dependencies
+          path: _artifacts/e2e-dependencies
+
       - name: Setup Kind, scheduler-plugins, and RBGS
         uses: ./.github/actions/setup-e2e-cluster
         with:
@@ -462,8 +561,7 @@ jobs:
           scheduler_profile_name: scheduler-plugins-scheduler
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
-          scheduler_plugins_version: ${{ env.SCHEDULER_PLUGINS_VERSION }}
+          dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run scheduler-plugins gang scheduling e2e
         run: |

@@ -45,18 +45,6 @@ inputs:
     description: Kind release version
     required: false
     default: v0.31.0
-  lws_version:
-    description: LeaderWorkerSet release version
-    required: false
-    default: v0.7.0
-  volcano_version:
-    description: Volcano release version
-    required: false
-    default: v1.15.1
-  scheduler_plugins_version:
-    description: scheduler-plugins release version
-    required: false
-    default: v0.32.7
   image_registry:
     description: >-
       Registry used to pull e2e workload images (docker.io or aliyun). It also
@@ -64,10 +52,40 @@ inputs:
       the later steps of the job.
     required: false
     default: docker.io
+  dependencies_dir:
+    description: >-
+      Directory containing the pre-downloaded external dependencies produced by
+      the prepare-e2e-dependencies job. Required files fail fast if missing.
+    required: true
 
 runs:
   using: composite
   steps:
+    - name: Validate pre-downloaded dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        dependencies_dir="${{ inputs.dependencies_dir }}"
+
+        # The prepare job pulls and archives the LWS image once for all E2E
+        # jobs, avoiding concurrent registry pulls that trigger HTTP 429. Fail
+        # fast on an incomplete artifact instead of silently falling back to
+        # the per-job network path, which would reintroduce that flakiness.
+        # Check before the expensive Go/Kind/Helm setup and cluster creation.
+        required_files=(lws-image.tar lws-manifests.yaml)
+        if [ "${{ inputs.scheduler }}" = "volcano" ]; then
+          required_files+=(volcano-development.yaml)
+        fi
+        if [ "${{ inputs.scheduler }}" = "scheduler-plugins" ]; then
+          required_files+=(scheduler-plugins.tgz)
+        fi
+        for required_file in "${required_files[@]}"; do
+          if [ ! -f "$dependencies_dir/$required_file" ]; then
+            echo "::error::missing pre-downloaded dependency: $dependencies_dir/$required_file (expected from the prepare-e2e-dependencies artifact)"
+            exit 1
+          fi
+        done
+
     - name: Set up Go
       uses: actions/setup-go@v5.5.0
       with:
@@ -101,36 +119,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        lws_image="registry.k8s.io/lws/lws:${{ inputs.lws_version }}"
-        # LWS release tags are v-prefixed, but the published image tag omits
-        # the v (for example, release v0.7.0 uses image tag 0.7.0).
-        lws_image="${lws_image/:v/:}"
-
-        # Several matrix jobs start concurrently and registry.k8s.io can return
-        # HTTP 429 while the in-cluster pull is racing. Pull outside Kind with
-        # retries, then load the image so the LWS controller starts immediately.
-        pulled=false
-        for attempt in $(seq 1 6); do
-          if docker pull "$lws_image"; then
-            pulled=true
-            break
-          fi
-          echo "LWS image pull attempt $attempt failed; retrying in 15s"
-          sleep 15
-        done
-        if [ "$pulled" != true ]; then
-          echo "::error::failed to pull $lws_image"
-          exit 1
-        fi
-        # Docker's containerd image store can retain an index for platforms that
-        # were not pulled. Export only the platform used by these CI Kind nodes
-        # so Kind's --all-platforms import does not require missing manifests.
-        image_archive=$(mktemp "${RUNNER_TEMP}/lws-image.XXXXXX")
-        trap 'rm -f "$image_archive"' EXIT
-        docker image save --platform linux/amd64 --output "$image_archive" "$lws_image"
-        kind load image-archive "$image_archive" --name "${{ inputs.cluster_name }}"
-
-        kubectl apply --server-side -f "https://github.com/kubernetes-sigs/lws/releases/download/${{ inputs.lws_version }}/manifests.yaml"
+        dependencies_dir="${{ inputs.dependencies_dir }}"
+        kind load image-archive "$dependencies_dir/lws-image.tar" --name "${{ inputs.cluster_name }}"
+        kubectl apply --server-side -f "$dependencies_dir/lws-manifests.yaml"
         kubectl get crd leaderworkersets.leaderworkerset.x-k8s.io
         kubectl -n lws-system wait --for=condition=available deployment/lws-controller-manager --timeout=300s
 
@@ -138,7 +129,9 @@ runs:
       if: ${{ inputs.scheduler == 'volcano' }}
       shell: bash
       run: |
-        kubectl apply -f "https://raw.githubusercontent.com/volcano-sh/volcano/${{ inputs.volcano_version }}/installer/volcano-development.yaml"
+        set -euo pipefail
+        dependencies_dir="${{ inputs.dependencies_dir }}"
+        kubectl apply -f "$dependencies_dir/volcano-development.yaml"
         kubectl wait --for=condition=ready pod -l app=volcano-scheduler -n volcano-system --timeout=300s
         kubectl wait --for=condition=ready pod -l app=volcano-admission -n volcano-system --timeout=300s
         kubectl wait --for=condition=ready pod -l app=volcano-controller -n volcano-system --timeout=300s
@@ -148,9 +141,9 @@ runs:
       if: ${{ inputs.scheduler == 'scheduler-plugins' }}
       shell: bash
       run: |
-        chart_version="${{ inputs.scheduler_plugins_version }}"
+        set -euo pipefail
         helm install scheduler-plugins \
-          "https://github.com/kubernetes-sigs/scheduler-plugins/releases/download/${chart_version}/scheduler-plugins-${chart_version#v}.tgz" \
+          "${{ inputs.dependencies_dir }}/scheduler-plugins.tgz" \
           --create-namespace \
           --namespace scheduler-plugins \
           --wait \
