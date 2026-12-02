@@ -283,6 +283,11 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 					Type:           workloadsv1alpha2.RecreatePodUpdateStrategyType,
 					MaxUnavailable: ptr.To(intstr.FromInt32(1)),
 					MaxSurge:       ptr.To(intstr.FromInt32(0)),
+					// The grace period must also survive the pruned-spec move
+					// on the stateful backend's stamp path.
+					InPlaceUpdateStrategy: &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{
+						GracePeriodSeconds: 30,
+					},
 				},
 			},
 		}
@@ -325,6 +330,10 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 			}
 			if instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey] != "RecreatePod" {
 				return fmt.Errorf("instance is missing the update-policy annotation carrier")
+			}
+			if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "30" {
+				return fmt.Errorf("instance is missing the strategy-derived grace carrier, got %q",
+					instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey])
 			}
 			pod := &corev1.Pod{}
 			if err := testutil.K8sClient.Get(testutil.Ctx, podKey, pod); err != nil {

@@ -315,6 +315,12 @@ func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleIns
 		return false, nil
 	}
 	state := lifecycle.GetRoleInstanceLifecycleState(instance)
+	// A PreparingDelete label is left to its own rescue path: the Normal
+	// transition would remove the preDeleteHook key instead of the stale
+	// preUpdateHook key, and would prematurely flip a hook-held deletion.
+	if state == constants.RoleInstanceLifecycleStatePreparingDelete {
+		return false, nil
+	}
 	keyPresent := lifecycle.HasPreparingUpdateNotReadyKey(instance)
 	if state != constants.RoleInstanceLifecycleStatePreparingUpdate && !keyPresent {
 		return false, nil
