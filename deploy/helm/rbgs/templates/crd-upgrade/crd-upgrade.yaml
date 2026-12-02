@@ -72,6 +72,28 @@ rules:
       - rolebasedgroupwarmups.workloads.x-k8s.io
       - roleinstances.workloads.x-k8s.io
       - roleinstancesets.workloads.x-k8s.io
+  # Deleting an RBG CRD cascades to every object. Restrict delete to the
+  # v1alpha1-only CRDs, and only after the preflight count is zero.
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["delete"]
+    resourceNames:
+      - instances.workloads.x-k8s.io
+      - instancesets.workloads.x-k8s.io
+  # v0.10.0 preflight reads existing objects before changing CRDs. The v1alpha1-only
+  # CRDs are deleted only after their object count is zero.
+  - apiGroups: ["workloads.x-k8s.io"]
+    resources: ["rolebasedgroups", "rolebasedgroupsets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["workloads.x-k8s.io"]
+    resources: ["instances", "instancesets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["leaderworkerset.x-k8s.io"]
+    resources: ["leaderworkersets"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

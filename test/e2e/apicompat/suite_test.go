@@ -14,16 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package apicompat is a standalone e2e suite for a cluster where the rbgs chart was
-// installed with controller.deprecatedWorkloadTypes.enabled=false.
+// Package apicompat is a standalone e2e suite for a cluster where the rbgs chart
+// renders the no-op --enable-deprecated-workload-types=false argument.
 //
 // It cannot live in the main test/e2e suite: most of those specs create Deployment /
 // StatefulSet / LeaderWorkerSet workloads, which this configuration deliberately
 // rejects. So this is its own go-test entrypoint with its own Kind cluster in CI.
 //
-// Because the toggle is a process-wide controller flag plus a cluster-scoped
-// validating webhook (both un-namespaced), the assertions only make sense against a
-// release actually installed with the toggle off. A BeforeSuite preflight fails fast
+// Because the validating webhook is cluster-scoped, the assertions only make sense
+// against a release actually enforcing the cutoff. A BeforeSuite preflight fails fast
 // with setup instructions when that precondition does not hold, rather than letting
 // every spec fail with a confusing "webhook accepted a Deployment" error.
 package apicompat
@@ -133,10 +132,9 @@ deprecated workload types DISABLED, but the precondition was not met:
 Prepare the environment before running this suite (adjust names/tags as needed):
 
   # 1. a cluster with the RBG CRDs + LeaderWorkerSet CRDs installed
-  # 2. install the chart with the toggle OFF:
+  # 2. install the chart (it renders the no-op flag as false by default):
   helm upgrade --install rbgs deploy/helm/rbgs \
     --create-namespace --namespace %s \
-    --set controller.deprecatedWorkloadTypes.enabled=false \
     --wait
 
   # 3. point KUBECONFIG at that cluster and run:
@@ -144,8 +142,7 @@ Prepare the environment before running this suite (adjust names/tags as needed):
 
 If the controller runs in a different namespace, set RBGS_NAMESPACE to it.
 
-NOTE: this is a fresh-install-only configuration. Do NOT flip an existing enabled
-release to disabled just to run this suite — use a throwaway cluster.`,
+NOTE: this is a fresh-install-only configuration. Use a throwaway cluster.`,
 		reason, controllerNamespace())
 }
 

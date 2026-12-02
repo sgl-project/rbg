@@ -69,13 +69,9 @@ spec:
             {{- with $gangScheduling.schedulerProfileName }}
             - --scheduler-profile-name={{ . }}
             {{- end }}
-            {{- $deprecatedWorkloadTypes := .Values.controller.deprecatedWorkloadTypes | default dict }}
-            {{- $deprecatedEnabled := or (not (hasKey $deprecatedWorkloadTypes "enabled")) $deprecatedWorkloadTypes.enabled }}
-            {{- if $deprecatedEnabled }}
-            - --enable-deprecated-workload-types=true
-            {{- else }}
+            # Retained as a no-op so existing values files and command lines keep
+            # working. Deprecated workload types were removed in v0.10.0.
             - --enable-deprecated-workload-types=false
-            {{- end }}
             {{- if $pprof.enabled }}
             - --enable-pprof=true
             - --pprof-bind-address={{ $pprof.bindAddress | default ":6060" }}

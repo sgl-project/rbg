@@ -32,7 +32,6 @@ import (
 	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
-	wrappersv1 "sigs.k8s.io/rbgs/test/wrappers/v1alpha1"
 )
 
 var _ = Describe("Mutating webhook defaulters", func() {
@@ -301,40 +300,16 @@ var _ = Describe("Mutating webhook defaulters", func() {
 		})
 	})
 
-	Context("v1alpha1 write", func() {
-		It("heals the legacy Recreate spelling before the object is stored", func() {
-			// envtest installs the CRDs from config/crd/bases, whose conversion strategy
-			// is None, so no conversion webhook runs and a v1alpha1 object is stored and
-			// read back as-is. The v1alpha2 mutating rule below still matches this
-			// request because the webhook config omits matchPolicy (default Equivalent)
-			// and both versions are served by the same CRD -- so a v1alpha1 write with
-			// the legacy spelling exercises the same admission heal a production
-			// v1alpha1 write goes through. In production, with the conversion webhook,
-			// a v1alpha1 read of the stored value round-trips to "Recreate" again; the
-			// value this spec sees here (RecreatePod) is the envtest view of the healed
-			// storage.
-			rbg := wrappersv1.BuildBasicRoleBasedGroup("v1a1-heal", testNs).
-				WithRoles([]workloadsv1alpha1.RoleSpec{
-					func() workloadsv1alpha1.RoleSpec {
-						role := wrappersv1.BuildBasicRole("worker").Obj()
-						role.RolloutStrategy = &workloadsv1alpha1.RolloutStrategy{
-							Type: workloadsv1alpha1.RollingUpdateStrategyType,
-							RollingUpdate: &workloadsv1alpha1.RollingUpdate{
-								Type: workloadsv1alpha1.UpdateStrategyType("Recreate"),
-							},
-						}
-						return role
-					}(),
-				}).Obj()
-			Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).To(Succeed())
-
-			stored := &workloadsv1alpha1.RoleBasedGroup{}
-			Expect(testutil.K8sClient.Get(
-				testutil.Ctx, types.NamespacedName{Name: "v1a1-heal", Namespace: testNs}, stored,
-			)).To(Succeed())
-			Expect(stored.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				Equal(workloadsv1alpha1.UpdateStrategyType("RecreatePod")),
-			)
+	Context("v1alpha1 cutoff", func() {
+		It("does not serve the v1alpha1 RoleBasedGroup endpoint", func() {
+			rbg := &workloadsv1alpha1.RoleBasedGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "v1a1-unserved", Namespace: testNs},
+			}
+			err := testutil.K8sClient.Create(testutil.Ctx, rbg)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(
+				"no matches for kind \"RoleBasedGroup\" in version \"workloads.x-k8s.io/v1alpha1\"",
+			))
 		})
 	})
 })

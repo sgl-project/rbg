@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,6 +50,48 @@ func ConstructRoleStatue(rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv
 		}
 	}
 	return status
+}
+
+func keyOfRbg(rbg *workloadsv1alpha2.RoleBasedGroup) string {
+	return fmt.Sprintf("%s/%s", rbg.Namespace, rbg.Name)
+}
+
+func validateRolloutStrategy(
+	rollingStrategy *workloadsv1alpha2.RolloutStrategy, replicas int,
+) (*workloadsv1alpha2.RolloutStrategy, error) {
+	if rollingStrategy == nil || rollingStrategy.RollingUpdate == nil {
+		return &workloadsv1alpha2.RolloutStrategy{
+			Type: workloadsv1alpha2.RollingUpdateStrategyType,
+			RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+				MaxSurge:       ptr.To(intstr.FromInt32(0)),
+				Partition:      ptr.To(intstr.FromInt32(0)),
+			},
+		}, nil
+	}
+
+	if rollingStrategy.RollingUpdate.Partition == nil {
+		rollingStrategy.RollingUpdate.Partition = ptr.To(intstr.FromInt32(0))
+	}
+
+	maxSurge, err := intstr.GetScaledValueFromIntOrPercent(rollingStrategy.RollingUpdate.MaxSurge, replicas, true)
+	if err != nil {
+		return nil, err
+	}
+	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(
+		rollingStrategy.RollingUpdate.MaxUnavailable, replicas, maxSurge == 0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if replicas > 0 && maxUnavailable == 0 && maxSurge == 0 {
+		return nil, fmt.Errorf(
+			"RollingUpdate is invalid: " +
+				"rolloutStrategy.rollingUpdate.maxUnavailable may not be 0 when maxSurge is 0",
+		)
+	}
+
+	return rollingStrategy, nil
 }
 
 // ConstructWorkloadRoleStatus handles the common pattern of constructing a role status

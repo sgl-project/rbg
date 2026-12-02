@@ -667,10 +667,8 @@ func TestRoleBasedGroupValidator_ValidateUpdateScalingAdapterReplicas(t *testing
 	)
 
 	makeRBG := func(replicas int32, enableScalingAdapter bool) *RoleBasedGroup {
-		role := RoleSpec{
-			Name:     roleName,
-			Replicas: ptr.To(replicas),
-		}
+		role := patternedRole(roleName)
+		role.Replicas = ptr.To(replicas)
 		if enableScalingAdapter {
 			role.ScalingAdapter = &ScalingAdapter{Enable: true}
 		}

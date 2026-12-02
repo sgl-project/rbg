@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -31,7 +30,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
@@ -246,7 +244,6 @@ func TestDefaultDependencyManager_SortRoles_EmptyRoles(t *testing.T) {
 
 func TestDefaultDependencyManager_CheckDependencyReady(t *testing.T) {
 	scheme := runtime.NewScheme()
-	_ = appsv1.AddToScheme(scheme)
 	_ = workloadsv1alpha2.AddToScheme(scheme)
 
 	// The dependency's workload is one the RBG below already controls.
@@ -274,23 +271,23 @@ func TestDefaultDependencyManager_CheckDependencyReady(t *testing.T) {
 
 	tests := []struct {
 		name        string
-		sts         *appsv1.StatefulSet
+		set         *workloadsv1alpha2.RoleInstanceSet
 		policy      *workloadsv1alpha2.CoordinatedPolicy
 		wantErr     bool
 		expectReady bool
 	}{
 		{
 			name: "dependency ready",
-			sts: &appsv1.StatefulSet{
+			set: &workloadsv1alpha2.RoleInstanceSet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            "test-rbg-role2",
 					Namespace:       "default",
 					OwnerReferences: []metav1.OwnerReference{ownerRef},
 				},
-				Spec: appsv1.StatefulSetSpec{
+				Spec: workloadsv1alpha2.RoleInstanceSetSpec{
 					Replicas: ptr.To(int32(2)),
 				},
-				Status: appsv1.StatefulSetStatus{
+				Status: workloadsv1alpha2.RoleInstanceSetStatus{
 					ReadyReplicas: 2,
 					Replicas:      2,
 				},
@@ -300,16 +297,16 @@ func TestDefaultDependencyManager_CheckDependencyReady(t *testing.T) {
 		},
 		{
 			name: "dependency not ready",
-			sts: &appsv1.StatefulSet{
+			set: &workloadsv1alpha2.RoleInstanceSet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            "test-rbg-role2",
 					Namespace:       "default",
 					OwnerReferences: []metav1.OwnerReference{ownerRef},
 				},
-				Spec: appsv1.StatefulSetSpec{
+				Spec: workloadsv1alpha2.RoleInstanceSetSpec{
 					Replicas: ptr.To(int32(2)),
 				},
-				Status: appsv1.StatefulSetStatus{
+				Status: workloadsv1alpha2.RoleInstanceSetStatus{
 					ReadyReplicas: 1,
 					Replicas:      2,
 				},
@@ -319,29 +316,38 @@ func TestDefaultDependencyManager_CheckDependencyReady(t *testing.T) {
 		},
 		{
 			name: "dependency rolling without maxSkew blocks downstream",
-			sts: &appsv1.StatefulSet{
+			set: &workloadsv1alpha2.RoleInstanceSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg-role2", Namespace: "default", OwnerReferences: []metav1.OwnerReference{ownerRef}},
-				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(2))},
-				Status:     appsv1.StatefulSetStatus{ReadyReplicas: 1, Replicas: 2, CurrentRevision: "r1", UpdateRevision: "r2"},
+				Spec:       workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To(int32(2))},
+				Status: workloadsv1alpha2.RoleInstanceSetStatus{
+					ReadyReplicas: 1, Replicas: 2, CurrentRevision: "r1", UpdateRevision: "r2",
+					UpdatedReplicas: 1, ExpectedUpdatedReplicas: 2,
+				},
 			},
 			expectReady: false,
 		},
 		{
 			name: "dependency rolling with maxSkew and readyReplicas 0 blocks downstream",
-			sts: &appsv1.StatefulSet{
+			set: &workloadsv1alpha2.RoleInstanceSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg-role2", Namespace: "default", OwnerReferences: []metav1.OwnerReference{ownerRef}},
-				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(2))},
-				Status:     appsv1.StatefulSetStatus{ReadyReplicas: 0, Replicas: 2, CurrentRevision: "r1", UpdateRevision: "r2"},
+				Spec:       workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To(int32(2))},
+				Status: workloadsv1alpha2.RoleInstanceSetStatus{
+					ReadyReplicas: 0, Replicas: 2, CurrentRevision: "r1", UpdateRevision: "r2",
+					UpdatedReplicas: 1, ExpectedUpdatedReplicas: 2,
+				},
 			},
 			policy:      maxSkewPolicy,
 			expectReady: false,
 		},
 		{
 			name: "dependency rolling with maxSkew unblocks downstream",
-			sts: &appsv1.StatefulSet{
+			set: &workloadsv1alpha2.RoleInstanceSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg-role2", Namespace: "default", OwnerReferences: []metav1.OwnerReference{ownerRef}},
-				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(2))},
-				Status:     appsv1.StatefulSetStatus{ReadyReplicas: 1, Replicas: 2, CurrentRevision: "r1", UpdateRevision: "r2"},
+				Spec:       workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To(int32(2))},
+				Status: workloadsv1alpha2.RoleInstanceSetStatus{
+					ReadyReplicas: 1, Replicas: 2, CurrentRevision: "r1", UpdateRevision: "r2",
+					UpdatedReplicas: 1, ExpectedUpdatedReplicas: 2,
+				},
 			},
 			policy:      maxSkewPolicy,
 			expectReady: true,
@@ -363,9 +369,6 @@ func TestDefaultDependencyManager_CheckDependencyReady(t *testing.T) {
 				{
 					Name:     "role2",
 					Replicas: ptr.To(int32(2)),
-					Annotations: map[string]string{
-						constants.RoleWorkloadTypeAnnotationKey: "apps/v1/StatefulSet",
-					},
 				},
 			},
 		},
@@ -374,7 +377,7 @@ func TestDefaultDependencyManager_CheckDependencyReady(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(
 			tt.name, func(t *testing.T) {
-				builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.sts)
+				builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.set)
 				if tt.policy != nil {
 					builder = builder.WithObjects(tt.policy)
 				}

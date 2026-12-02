@@ -1,6 +1,6 @@
 # Manually migrating from v1alpha1 to v1alpha2
 
-This guide applies to RBG `0.9.0`. In this release, `v1alpha1` is still served so existing objects remain readable and writable, every `v1alpha1` request returns a CRD deprecation warning, and new uses of the deprecated workload types are rejected. `v1alpha1` will stop being served in `0.10.0`.
+This guide applies to the RBG `0.9.0` migration window. Complete it before upgrading to `0.10.0`. In `0.9.0`, `v1alpha1` is still served so existing objects remain readable and writable, every `v1alpha1` request returns a CRD deprecation warning, and new uses of the deprecated workload types are rejected. `v0.10.0` stops serving `v1alpha1` and removes deprecated workload reconciliation.
 
 The storage-version rewrite below applies to the four CRDs that serve both versions: `RoleBasedGroup`, `RoleBasedGroupSet`, `RoleBasedGroupScalingAdapter`, and `ClusterEngineRuntimeProfile`. `RoleBasedGroup` and `RoleBasedGroupSet` use conversion webhooks; the other two use `None` conversion, and their v1alpha1 and v1alpha2 schemas are identical. The workload migration also covers the special v1alpha1 `InstanceSet` role selector. For other v1alpha1 kinds, use the replacement named by the CRD deprecation warning and review the v1alpha2 schema before changing manifests or clients.
 
@@ -249,13 +249,19 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
 5. Move manifests, clients, and automation to `v1alpha2`.
 6. Retire the saved migration artifacts only after the recovery window agreed with the business owner has elapsed.
 
+Only then upgrade to `0.10.0`. The CRD upgrade hook and controller startup repeat the cutoff checks:
+`status.storedVersions` must be `["v1alpha2"]`, the role inventory must be empty, no RBG-owned legacy
+workload may remain, and the v1alpha1-only `Instance` / `InstanceSet` CRDs must have no objects. The
+check is deliberately fail-closed. A failed check means migration is incomplete, not an instruction to
+bypass the gate.
+
 ## Risks and failure modes
 
 - **Pod recreation:** changing the workload Kind is destructive for the selected role. All Pods for that role can be recreated during migration.
 - **Zero capacity during cutover:** the old workload is deleted in the same reconcile pass that creates the `RoleInstanceSet`, even if that creation fails. The role has zero Pods until the replacement is Ready; there is no surge or overlap period.
 - **Partial readiness:** migrate one role at a time. Do not automate the full set of roles.
 - **Business state:** readiness alone may not be sufficient. Databases, caches, session state, traffic draining, and scheduler behavior must be reviewed by the service owner.
-- **Stale old workloads:** while compatibility is enabled, orphan cleanup removes an old Deployment, StatefulSet, or LeaderWorkerSet after its role moves to `RoleInstanceSet`. Verify that cleanup completed before the final cutoff. Do not manually delete one unless the controller cannot.
+- **Stale old workloads:** in `0.9.0`, compatibility-mode orphan cleanup removes an old Deployment, StatefulSet, or LeaderWorkerSet after its role moves to `RoleInstanceSet`. Verify that cleanup completed before upgrading: `0.10.0` no longer reconciles or cleans up those workloads, and its preflight refuses to start while any RBG-owned instance remains.
 - **InstanceSet residue:** orphan cleanup does not remove old v1alpha1 InstanceSets. Their Pods continue running until the operator deletes the old object after the replacement is ready.
 - **Storage ghosts:** `status.storedVersions` records storage versions that have been used. Confirm a complete object rewrite before removing `v1alpha1` from that list; if old-encoded objects remain when the API version is removed, they can become unreadable.
 - **Silent type fallback:** deleting the workload-type annotation without completing the content migration changes the role to `RoleInstanceSet`. Make that change only after the Pattern and business impact have been reviewed.
