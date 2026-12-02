@@ -248,12 +248,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 
 	// Delete inactive (Failed) pods so that replacements can be created on a later
 	// reconcile. Same-name foreign pods are handled separately by createPods.
-	for _, p := range inactivePods {
-		if p.Status.Phase == v1.PodFailed && p.DeletionTimestamp == nil {
-			toDeleteNum++
-			toDeletePods = append(toDeletePods, p)
-		}
-	}
+	toDeleteNum, toDeletePods = collectFailedPodDeletions(inactivePods, toDeleteNum, toDeletePods)
 
 	prt, err := coreControl.GetComponentsTopology(pods)
 	if err != nil {
@@ -261,7 +256,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	}
 
 	orphanComponentPods := collectOrphanComponentDeletions(prt.Components, pods, inactivePods)
-	scaleNum, scaleRoleIDs, deleteNum, deletePods, gatedDeletionBlocked, err := topologyScaleDiff(
+	scaleNum, scaleRoleIDs, deleteNum, deletePods, gatedDeletionBlocked, updateWaveActiveOutdated, err := topologyScaleDiff(
 		updateInstance, prt, orphanComponentPods, updateRevision, pods, inactivePods)
 	if err != nil {
 		return nil, err
@@ -294,11 +289,16 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		return &expectationDiff{toDeleteNum: len(actionable), toDeletePod: actionable}, nil
 	}
 
-	if gatedDeletionBlocked && toDeleteNum == 0 && toScaleNum == 0 {
-		// The blocked deletion is the only pending work. A gate Pod stuck
-		// terminating (finalizer, unreachable node) fires no further watch
-		// event, so — like the update path — a periodic requeue is the only
-		// backstop against parking the rollout indefinitely.
+	if gatedDeletionBlocked && toDeleteNum == 0 && toScaleNum == 0 && updateWaveActiveOutdated.Len() == 0 {
+		// The blocked deletion is the only pending work, and no active
+		// outdated Pod of a spec-declared component remains for the update
+		// path to advance — the gate evidence is terminating/Failed Pods
+		// only. A gate Pod stuck terminating (finalizer, unreachable node)
+		// fires no further watch event, so — like the update path — a
+		// periodic requeue is the only backstop against parking the rollout
+		// indefinitely. When an active outdated Pod still holds the gate,
+		// fall through instead: Update rolls it, and its events release
+		// this layer.
 		return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
 	}
 
@@ -316,12 +316,18 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 // components in parallel.
 func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instancecore.ComponentsTopology, orphanComponentPods map[string][]*v1.Pod,
 	updateRevision *apps.ControllerRevision, pods, inactivePods []*v1.Pod) (
-	toScaleNum int, toScaleRoleIDS map[string]sets.Set[int32], toDeleteNum int, toDeletePods []*v1.Pod, gatedDeletionBlocked bool, err error) {
+	toScaleNum int, toScaleRoleIDS map[string]sets.Set[int32], toDeleteNum int, toDeletePods []*v1.Pod,
+	gatedDeletionBlocked bool, updateWaveActiveOutdated sets.Set[string], err error) {
 	toScaleRoleIDS = make(map[string]sets.Set[int32])
+	// updateWaveActiveOutdated holds components with active outdated member
+	// Pods of components the spec still declares: only the update path can
+	// advance them, so their presence must never turn a blocked scale-side
+	// deletion into a requeue that skips Update.
+	updateWaveActiveOutdated = sets.New[string]()
 	// Build the per-component dependency graphs from template annotations.
 	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(instance.Spec.Components)
 	if err != nil {
-		return 0, nil, 0, nil, false, fmt.Errorf("failed to parse component dependencies: %w", err)
+		return 0, nil, 0, nil, false, nil, fmt.Errorf("failed to parse component dependencies: %w", err)
 	}
 
 	hasDeps := componentdiscovery.HasAnyDependency(instance.Spec.Components)
@@ -343,6 +349,14 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 			// evidence. Otherwise a dependency could be scaled in or
 			// orphan-deleted while its dependent's old generation still runs.
 			updateWaveDeletes := updateWaveOutdatedComponents(updateRevision, pods, inactivePods)
+			for i := range pods {
+				if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
+					continue
+				}
+				if componentName := instanceutil.GetPodComponentName(pods[i]); componentName != "" && prt.Components.Has(componentName) {
+					updateWaveActiveOutdated.Insert(componentName)
+				}
+			}
 			// Build a name→group index for O(1) lookups (used by deletion gate check).
 			topoMap := make(map[string]*instancecore.ComponentPodGroup, len(prt.Topologies))
 			for i := range prt.Topologies {
@@ -388,23 +402,11 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 
 	if !hasDeps {
 		// Default parallel mode: process all components concurrently.
-		for _, rg := range prt.Topologies {
-			if rg.ToDeleteIDs.Len() > 0 {
-				toDeleteNum += rg.ToDeleteIDs.Len()
-				toDeletePods = append(toDeletePods, rg.ToDeletePod...)
-			}
-			if rg.ToScaleIDs.Len() > 0 {
-				toScaleNum += rg.ToScaleIDs.Len()
-				toScaleRoleIDS[rg.Name] = rg.ToScaleIDs
-			}
-		}
-		for _, orphanPods := range orphanComponentPods {
-			toDeleteNum += len(orphanPods)
-			toDeletePods = append(toDeletePods, orphanPods...)
-		}
+		toDeleteNum, toDeletePods, toScaleNum, toScaleRoleIDS = parallelScaleDiff(
+			prt, orphanComponentPods, toDeleteNum, toDeletePods, toScaleNum, toScaleRoleIDS)
 	}
 
-	return toScaleNum, toScaleRoleIDS, toDeleteNum, toDeletePods, gatedDeletionBlocked, nil
+	return toScaleNum, toScaleRoleIDS, toDeleteNum, toDeletePods, gatedDeletionBlocked, updateWaveActiveOutdated, nil
 }
 
 // collectOrphanComponentDeletions returns the Pods of components that no
@@ -477,6 +479,42 @@ func appendGatedOrphanComponentDeletions(
 		toDeletePods = append(toDeletePods, orphanPods...)
 	}
 	return toDeleteNum, toDeletePods, blockedAny
+}
+
+// collectFailedPodDeletions queues non-terminating Failed Pods for deletion
+// so their replacements can be created on a later reconcile.
+func collectFailedPodDeletions(inactivePods []*v1.Pod, toDeleteNum int, toDeletePods []*v1.Pod) (int, []*v1.Pod) {
+	for _, p := range inactivePods {
+		if p.Status.Phase == v1.PodFailed && p.DeletionTimestamp == nil {
+			toDeleteNum++
+			toDeletePods = append(toDeletePods, p)
+		}
+	}
+	return toDeleteNum, toDeletePods
+}
+
+// parallelScaleDiff extends the diff for instances without declared
+// dependencies: every pending component deletion and scale-up proceeds
+// concurrently, and orphan Pods of removed components are cleaned up
+// immediately.
+func parallelScaleDiff(prt *instancecore.ComponentsTopology, orphanComponentPods map[string][]*v1.Pod,
+	toDeleteNum int, toDeletePods []*v1.Pod, toScaleNum int, toScaleRoleIDS map[string]sets.Set[int32],
+) (int, []*v1.Pod, int, map[string]sets.Set[int32]) {
+	for _, rg := range prt.Topologies {
+		if rg.ToDeleteIDs.Len() > 0 {
+			toDeleteNum += rg.ToDeleteIDs.Len()
+			toDeletePods = append(toDeletePods, rg.ToDeletePod...)
+		}
+		if rg.ToScaleIDs.Len() > 0 {
+			toScaleNum += rg.ToScaleIDs.Len()
+			toScaleRoleIDS[rg.Name] = rg.ToScaleIDs
+		}
+	}
+	for _, orphanPods := range orphanComponentPods {
+		toDeleteNum += len(orphanPods)
+		toDeletePods = append(toDeletePods, orphanPods...)
+	}
+	return toDeleteNum, toDeletePods, toScaleNum, toScaleRoleIDS
 }
 
 // updateWaveOutdatedComponents returns the components that still have
