@@ -27,7 +27,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -366,6 +368,69 @@ func TestUpdateInstanceInPlaceClearsStalePreparingUpdateNotReadyKey(t *testing.T
 		if strings.Contains(cond.Message, "preUpdateHook") {
 			t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
 		}
+	}
+}
+
+func TestUpdateDoesNotShortCircuitWhenStaleKeyCannotChange(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// The gate was dropped from spec.readinessGates after a crash left only
+	// the stale preUpdateHook key; the label is already Normal. Reporting a
+	// patch here would short-circuit every Update reconcile and stall the
+	// rollout, while the key itself no longer gates readiness.
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-ungated-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-ungated-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey:        "rev-old-aaa111",
+				constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStateNormal),
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:    workloadsv1alpha2.RoleInstanceCustomReady,
+				Status:  "False",
+				Message: `[{"userAgent":"Lifecycle","key":"preUpdateHook"}]`,
+			}},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "ungated-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Replicas: ptr.To[int32](1),
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type:           workloadsv1alpha2.RecreatePodUpdateStrategyType,
+				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+			},
+		},
+	}
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old-aaa111"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new-bbb222"}}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	rc := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeStatelessInplaceControl{canUpdateInPlace: true},
+		lifecycleControl: lifecycle.New(fakeClient),
+		recorder:         record.NewFakeRecorder(10),
+	}
+
+	// The instance is outdated: Update must reach the spec move instead of
+	// returning early after the (no-op) state refresh.
+	err := rc.Update(set, oldRevision, updateRevision, []*apps.ControllerRevision{oldRevision}, []*workloadsv1alpha2.RoleInstance{instance})
+	if err != nil {
+		t.Fatalf("Update() error = %v", err)
+	}
+	if rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls != 1 {
+		t.Fatalf("the rollout must proceed past the state refresh, got %d update calls", rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls)
 	}
 }
 

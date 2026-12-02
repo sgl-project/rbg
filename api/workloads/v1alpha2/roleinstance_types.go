@@ -370,11 +370,11 @@ type ContainerUpdateBaseline struct {
 	RestartCount int32 `json:"restartCount"`
 	// ImageID is the container's baseline ImageID; a later image change grants +1 restart.
 	ImageID string `json:"imageID,omitempty"`
-	// PodUID identifies the Pod incarnation the baseline was recorded for. The
-	// baseline is name-keyed, so a recreated Pod with the same name must not
-	// inherit the previous incarnation's expected-restart allowance; an empty
-	// value marks a baseline recorded before this field existed and keeps the
-	// legacy keep behavior.
+	// PodUID identifies the Pod incarnation the baseline was recorded for;
+	// an empty value marks a baseline recorded before this field existed and
+	// keeps the legacy keep behavior. The baseline is name-keyed, so a
+	// recreated Pod with the same name must not inherit the previous
+	// incarnation's expected-restart allowance.
 	// +optional
 	PodUID types.UID `json:"podUID,omitempty"`
 }
