@@ -4233,6 +4233,108 @@ func TestScaleGangRecreatePodRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	assert.Len(t, podList.Items, 2, "pods at the target revision must not be batch-rebuilt again")
 }
 
+func TestScaleGangEventReArmsAfterGangAnnotationRemoval(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-annotation-flip-0",
+			Namespace: "default",
+			UID:       "gang-annotation-flip-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	pod := newOwnedPod("gang-annotation-flip-0-main-0", "rev-old")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	recorder := record.NewFakeRecorder(20)
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{},
+		recorder:       recorder,
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	countEvents := func() int {
+		count := 0
+		for {
+			select {
+			case event := <-recorder.Events:
+				if strings.Contains(event, "ReCreateInstance") {
+					count++
+				}
+			default:
+				return count
+			}
+		}
+	}
+
+	// First pass: the gang batch transition emits the event once.
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{pod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "the batch transition must emit one ReCreateInstance event")
+
+	// The gang annotation is removed mid-batch while the outdated Pod still
+	// exists: the non-gang return must clear the dedup key.
+	delete(instance.Annotations, constants.RoleInstanceGangSchedulingAnnotationKey)
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{pod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Zero(t, countEvents(), "a non-gang reconcile emits no batch event")
+
+	// Gang scheduling is re-enabled on the same target revision: the cleared
+	// key must let the next batch transition emit again instead of staying
+	// suppressed by the stale key.
+	instance.Annotations[constants.RoleInstanceGangSchedulingAnnotationKey] = "true"
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{pod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "re-enabling gang on the same revision must re-arm the transition event")
+}
+
 func TestScaleGangInPlaceImpossibleRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
@@ -4842,6 +4944,92 @@ func TestScaleGatesOrphanDeletionOnUpdateWave(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{})),
 		"the removed leader pod must be deleted once the dependent reached the update revision")
+}
+
+func TestScaleRequeuesWhenGatedDeletionIsOnlyPendingWork(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: the leader component was removed from the
+	// spec, and the worker's outdated Pod is terminating — inactive, already
+	// deleting, and unable to fire another event. The blocked orphan deletion
+	// is the only pending work, so Scale must requeue as a backstop.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "requeue-gate-0",
+			Namespace: "default",
+			UID:       "requeue-gate-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string, terminating bool) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		if terminating {
+			now := metav1.Now()
+			pod.DeletionTimestamp = &now
+		}
+		return pod
+	}
+	terminatingWorker := newOwnedPod("requeue-gate-0-worker-0", "rev-old", true)
+	orphanLeader := newOwnedPod("requeue-gate-0-leader-0", "rev-old", false)
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	scaling, delay, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{orphanLeader}, []*corev1.Pod{terminatingWorker}, nil)
+	assert.NoError(t, err)
+	assert.False(t, scaling, "no deletion was executed")
+	assert.Equal(t, DeletionGateRequeueAfter, delay, "a blocked scale-side deletion must requeue as a backstop")
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{}))
 }
 
 func TestScaleGatesOrphanDeletionOnFailedOutdatedPod(t *testing.T) {

@@ -143,6 +143,15 @@ func (c *realControl) Update(instance *workloadsv1alpha2.RoleInstance, oldRevisi
 
 	// 2. update condition for RoleInstance with readiness-gate
 	if containsReadinessGate(instance) {
+		// Validate the whole preparation first: a PostPatchSpecFunc failure
+		// (for example an unassignable port allocation) must not leave the
+		// readiness condition already persisted — the instance would count as
+		// unavailable and consume maxUnavailable headroom while its spec and
+		// member Pods still run the old, healthy revision. The validation clone
+		// is discarded; the retry below re-prepares from a fresh object.
+		if _, err := c.prepareRoleInstanceClone(instance, spec, opts); err != nil {
+			return UpdateResult{InPlaceUpdate: true, UpdateErr: err}
+		}
 		newCondition := workloadsv1alpha2.RoleInstanceCondition{
 			Type:               workloadsv1alpha2.RoleInstanceInPlaceUpdateReady,
 			LastTransitionTime: metav1.NewTime(time.Now()),
@@ -162,38 +171,50 @@ func (c *realControl) Update(instance *workloadsv1alpha2.RoleInstance, oldRevisi
 	return UpdateResult{InPlaceUpdate: true, NewResourceVersion: newResourceVersion}
 }
 
+// prepareRoleInstanceClone fetches a fresh clone and applies the full update
+// preparation: revision hash, additional funcs, the in-place update state
+// annotation, the spec replacement, and the post-patch funcs. The returned
+// clone is ready to persist; a validation caller discards it instead.
+func (c *realControl) prepareRoleInstanceClone(instance *workloadsv1alpha2.RoleInstance, spec *UpdateSpec, opts *UpdateOptions) (*workloadsv1alpha2.RoleInstance, error) {
+	clone, err := c.clientAdapter.GetRoleInstance(instance.Namespace, instance.Name)
+	if err != nil {
+		return nil, err
+	}
+
+	// update new revision
+	c.revisionAdapter.WriteRevisionHash(clone, spec.Revision)
+	if clone.Annotations == nil {
+		clone.Annotations = map[string]string{}
+	}
+	for _, f := range opts.AdditionalFuncs {
+		f(clone)
+	}
+
+	inPlaceUpdateState := inplaceapi.InPlaceUpdateState{
+		Revision:        spec.Revision,
+		UpdateTimestamp: metav1.NewTime(time.Now()),
+	}
+	inPlaceUpdateStateJSON, _ := json.Marshal(inPlaceUpdateState)
+	clone.Annotations[constants.InPlaceUpdateStateKey] = string(inPlaceUpdateStateJSON)
+
+	clone, err = opts.PatchSpecToRoleInstance(clone, spec, &inPlaceUpdateState)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range opts.PostPatchSpecFuncs {
+		if err := f(clone); err != nil {
+			return nil, err
+		}
+	}
+	return clone, nil
+}
+
 func (c *realControl) updateRoleInstanceInPlace(instance *workloadsv1alpha2.RoleInstance, spec *UpdateSpec, opts *UpdateOptions) (string, error) {
 	var newResourceVersion string
 	retryErr := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		clone, err := c.clientAdapter.GetRoleInstance(instance.Namespace, instance.Name)
+		clone, err := c.prepareRoleInstanceClone(instance, spec, opts)
 		if err != nil {
 			return err
-		}
-
-		// update new revision
-		c.revisionAdapter.WriteRevisionHash(clone, spec.Revision)
-		if clone.Annotations == nil {
-			clone.Annotations = map[string]string{}
-		}
-		for _, f := range opts.AdditionalFuncs {
-			f(clone)
-		}
-
-		inPlaceUpdateState := inplaceapi.InPlaceUpdateState{
-			Revision:        spec.Revision,
-			UpdateTimestamp: metav1.NewTime(time.Now()),
-		}
-		inPlaceUpdateStateJSON, _ := json.Marshal(inPlaceUpdateState)
-		clone.Annotations[constants.InPlaceUpdateStateKey] = string(inPlaceUpdateStateJSON)
-
-		clone, err = opts.PatchSpecToRoleInstance(clone, spec, &inPlaceUpdateState)
-		if err != nil {
-			return err
-		}
-		for _, f := range opts.PostPatchSpecFuncs {
-			if err := f(clone); err != nil {
-				return err
-			}
 		}
 
 		newInstance, updateErr := c.clientAdapter.UpdateRoleInstance(clone)

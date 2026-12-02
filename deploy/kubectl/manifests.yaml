@@ -99218,8 +99218,10 @@ spec:
                           Used to determine if the image actually changed for this container.
                         type: string
                       podUID:
-                        description: PodUID identifies the Pod incarnation the baseline
-                          was recorded for.
+                        description: |-
+                          PodUID identifies the Pod incarnation the baseline was recorded for;
+                          an empty value marks a baseline recorded before this field existed and
+                          keeps the legacy keep behavior.
                         type: string
                       restartCount:
                         description: RestartCount is the container's RestartCount

@@ -237,6 +237,9 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		return nil, err
 	}
 
+	// gatedDeletionBlocked reports that a dependency's scale-in or orphan
+	// deletion was held back by update-wave or orphan gate evidence.
+	gatedDeletionBlocked := false
 	orphanComponentPods := collectOrphanComponentDeletions(prt.Components, pods, inactivePods)
 
 	// Build the per-component dependency graphs from template annotations.
@@ -290,6 +293,8 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 					if allDependentsDeleted(deletionGates[rg.Name], topoMap, orphanComponentPods, updateWaveDeletes) {
 						toDeleteNum += rg.ToDeleteIDs.Len()
 						toDeletePods = append(toDeletePods, rg.ToDeletePod...)
+					} else {
+						gatedDeletionBlocked = true
 					}
 				}
 			}
@@ -298,8 +303,10 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			// decision: a removed dependency is deleted only after its
 			// dependents are torn down, so a startAfter ordering cannot be
 			// inverted by removing the component from the spec.
-			toDeleteNum, toDeletePods = appendGatedOrphanComponentDeletions(
+			var orphanDeletionBlocked bool
+			toDeleteNum, toDeletePods, orphanDeletionBlocked = appendGatedOrphanComponentDeletions(
 				toDeleteNum, toDeletePods, orphanComponentPods, deletionGates, topoMap, updateWaveDeletes)
+			gatedDeletionBlocked = gatedDeletionBlocked || orphanDeletionBlocked
 		}
 	}
 
@@ -321,6 +328,13 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		}
 	}
 
+	if gatedDeletionBlocked && toDeleteNum == 0 && toScaleNum == 0 {
+		// The blocked deletion is the only pending work. A gate Pod stuck
+		// terminating (finalizer, unreachable node) fires no further watch
+		// event, so — like the update path — a periodic requeue is the only
+		// backstop against parking the rollout indefinitely.
+		return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
+	}
 	return &expectationDiff{
 		toDeleteNum:    toDeleteNum,
 		toScaleNum:     toScaleNum,
@@ -373,7 +387,8 @@ func appendGatedOrphanComponentDeletions(
 	deletionGates map[string][]string,
 	topoMap map[string]*instancecore.ComponentPodGroup,
 	updateWaveDeletes sets.Set[string],
-) (int, []*v1.Pod) {
+) (int, []*v1.Pod, bool) {
+	blockedAny := false
 	for componentName, orphanPods := range orphaned {
 		blocked := false
 		for _, dependent := range deletionGates[componentName] {
@@ -391,12 +406,13 @@ func appendGatedOrphanComponentDeletions(
 			}
 		}
 		if blocked {
+			blockedAny = true
 			continue
 		}
 		toDeleteNum += len(orphanPods)
 		toDeletePods = append(toDeletePods, orphanPods...)
 	}
-	return toDeleteNum, toDeletePods
+	return toDeleteNum, toDeletePods, blockedAny
 }
 
 // updateWaveOutdatedComponents returns the components that still have

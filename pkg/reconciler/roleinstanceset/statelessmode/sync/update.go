@@ -315,8 +315,27 @@ func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleIns
 		return false, nil
 	}
 	state := lifecycle.GetRoleInstanceLifecycleState(instance)
-	if state != constants.RoleInstanceLifecycleStatePreparingUpdate &&
-		(state == constants.RoleInstanceLifecycleStatePreparingDelete || !lifecycle.HasPreparingUpdateNotReadyKey(instance)) {
+	keyPresent := lifecycle.HasPreparingUpdateNotReadyKey(instance)
+	if state != constants.RoleInstanceLifecycleStatePreparingUpdate && !keyPresent {
+		return false, nil
+	}
+	// Only report a patch when the server state will actually change. The
+	// label transitions for any state other than Normal; the NotReady key is
+	// removed only while the RoleInstanceCustomReady gate is still declared —
+	// removeNotReadyKey is a silent no-op once the gate was dropped. Reporting
+	// a no-op patch would short-circuit every Update reconcile and silently
+	// stall the set's rollout.
+	labelWillChange := state != constants.RoleInstanceLifecycleStateNormal
+	gatePresent := false
+	for _, gate := range instance.Spec.ReadinessGates {
+		if gate.ConditionType == workloadsv1alpha2.RoleInstanceCustomReady {
+			gatePresent = true
+			break
+		}
+	}
+	if !labelWillChange && !gatePresent {
+		// The stale key no longer gates readiness (the gate was dropped), and
+		// the label is already Normal: nothing changes on the server.
 		return false, nil
 	}
 	gotInstance, err := rc.clearStalePreparingUpdate(instance)
@@ -391,8 +410,13 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 	if res.InPlaceUpdate {
 		if res.UpdateErr == nil {
-			rc.recorder.Eventf(set, v1.EventTypeNormal, "SuccessfulUpdateInstanceInPlace",
-				"successfully update instance %s in-place(revision %v)", instance.Name, updateRevision.Name)
+			// The spec moved without replacing the object, but the stamped
+			// policy makes the RoleInstance controller rebuild the member
+			// Pods: use a distinct reason so operators do not misread this
+			// disruptive rollout as a non-disruptive in-place update.
+			rc.recorder.Eventf(set, v1.EventTypeNormal, "SuccessfulMoveInstanceSpec",
+				"successfully move instance %s spec to revision %v; member Pods are rebuilt under the RecreatePod policy",
+				instance.Name, updateRevision.Name)
 			utils.ResourceVersionExpectations.Expect(&metav1.ObjectMeta{UID: instance.UID, ResourceVersion: res.NewResourceVersion})
 			return true, nil
 		}
