@@ -178,7 +178,15 @@ roles:
       - name: prefill
         size: 1
         base: "pd-inference-prefill-{roleIndex}.s-pd-inference-prefill"
-``+
+  - name: decode
+    members: 4
+    ports:
+      http: 8000
+    components:
+      - name: decode
+        size: 1
+        base: "pd-inference-decode-{roleIndex}.s-pd-inference-decode"
+```
 
 #### 不同 Pattern 的地址格式
 
@@ -238,7 +246,7 @@ with open("/etc/rbg/config.yaml") as f:
 # 归一化两种受支持的版本
 api_version = config.get("apiVersion", "v1alpha1")
 if api_version == "v1alpha1":
-    roles = {role["name"]: role for role in config["roles"].values()}
+    roles = config["roles"]
 elif api_version == "v1":
     roles = {role["name"]: role for role in config["roles"]}
 else:
@@ -286,7 +294,7 @@ def expand_v1_role(role):
                 ).replace(
                     "{componentIndex}", str(offset + index)
                 )
-                instances.append({"address": address, "ports": role["ports"]})
+                instances.append({"address": address, "ports": role.get("ports", {})})
     return instances
 
 # 获取所有 Prefill 实例的地址

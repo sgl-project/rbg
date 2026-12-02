@@ -181,7 +181,15 @@ roles:
       - name: prefill
         size: 1
         base: "pd-inference-prefill-{roleIndex}.s-pd-inference-prefill"
-``+
+  - name: decode
+    members: 4
+    ports:
+      http: 8000
+    components:
+      - name: decode
+        size: 1
+        base: "pd-inference-decode-{roleIndex}.s-pd-inference-decode"
+```
 
 #### Address Formats by Pattern
 
@@ -241,7 +249,7 @@ with open("/etc/rbg/config.yaml") as f:
 # Normalize the two supported versions
 api_version = config.get("apiVersion", "v1alpha1")
 if api_version == "v1alpha1":
-    roles = {role["name"]: role for role in config["roles"].values()}
+    roles = config["roles"]
 elif api_version == "v1":
     roles = {role["name"]: role for role in config["roles"]}
 else:
@@ -289,7 +297,7 @@ def expand_v1_role(role):
                 ).replace(
                     "{componentIndex}", str(offset + index)
                 )
-                instances.append({"address": address, "ports": role["ports"]})
+                instances.append({"address": address, "ports": role.get("ports", {})})
     return instances
 
 # Get all Prefill instance addresses
