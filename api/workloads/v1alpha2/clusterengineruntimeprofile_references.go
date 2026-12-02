@@ -109,8 +109,11 @@ func CompleteEngineRuntimeLabelScan(epoch uint64) {
 	engineRuntimeLabelConvergence.converged = true
 }
 
-// MarkEngineRuntimeLabelDrift records that a referencing object arrived
-// without the has-engine-runtimes label and invalidates any in-flight scan.
+// MarkEngineRuntimeLabelDrift records detected engine-runtime label drift and
+// invalidates any in-flight scan. Callers decide what constitutes drift; the
+// scanner uses the full label/spec predicate, so this includes a referencing
+// object missing the label, a wrong label value, or a stale label on an
+// object with no references.
 func MarkEngineRuntimeLabelDrift() {
 	engineRuntimeLabelConvergence.mu.Lock()
 	defer engineRuntimeLabelConvergence.mu.Unlock()
@@ -212,11 +215,11 @@ func (s *engineRuntimeLabelStartupScanner) eventHandler() toolscache.ResourceEve
 func (s *engineRuntimeLabelStartupScanner) markDrift(obj interface{}) {
 	switch typed := obj.(type) {
 	case *RoleBasedGroup:
-		if !engineRuntimeLabelMatchesSpec(typed.Labels, &typed.Spec) {
+		if !EngineRuntimeLabelMatchesSpec(typed.Labels, &typed.Spec) {
 			MarkEngineRuntimeLabelDrift()
 		}
 	case *RoleBasedGroupSet:
-		if !engineRuntimeLabelMatchesSpec(typed.Labels, &typed.Spec.GroupTemplate.Spec) {
+		if !EngineRuntimeLabelMatchesSpec(typed.Labels, &typed.Spec.GroupTemplate.Spec) {
 			MarkEngineRuntimeLabelDrift()
 		}
 	}
@@ -230,9 +233,9 @@ func (s *engineRuntimeLabelStartupScanner) objectMatches(obj interface{}) bool {
 func (s *engineRuntimeLabelStartupScanner) objectMatchState(obj interface{}) (bool, bool) {
 	switch typed := obj.(type) {
 	case *RoleBasedGroup:
-		return engineRuntimeLabelMatchesSpec(typed.Labels, &typed.Spec), true
+		return EngineRuntimeLabelMatchesSpec(typed.Labels, &typed.Spec), true
 	case *RoleBasedGroupSet:
-		return engineRuntimeLabelMatchesSpec(typed.Labels, &typed.Spec.GroupTemplate.Spec), true
+		return EngineRuntimeLabelMatchesSpec(typed.Labels, &typed.Spec.GroupTemplate.Spec), true
 	default:
 		return false, false
 	}
@@ -259,7 +262,7 @@ func scanEngineRuntimeLabelState(ctx context.Context, reader client.Reader) (boo
 		return false, fmt.Errorf("list rolebasedgroups for engine runtime label convergence: %w", err)
 	}
 	for i := range rbgList.Items {
-		if !engineRuntimeLabelMatchesSpec(rbgList.Items[i].Labels, &rbgList.Items[i].Spec) {
+		if !EngineRuntimeLabelMatchesSpec(rbgList.Items[i].Labels, &rbgList.Items[i].Spec) {
 			return false, nil
 		}
 	}
@@ -269,16 +272,16 @@ func scanEngineRuntimeLabelState(ctx context.Context, reader client.Reader) (boo
 		return false, fmt.Errorf("list rolebasedgroupsets for engine runtime label convergence: %w", err)
 	}
 	for i := range rbgsList.Items {
-		if !engineRuntimeLabelMatchesSpec(rbgsList.Items[i].Labels, &rbgsList.Items[i].Spec.GroupTemplate.Spec) {
+		if !EngineRuntimeLabelMatchesSpec(rbgsList.Items[i].Labels, &rbgsList.Items[i].Spec.GroupTemplate.Spec) {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-// engineRuntimeLabelMatchesSpec reports whether an object's top-level label
+// EngineRuntimeLabelMatchesSpec reports whether an object's top-level label
 // state agrees with whether its roles reference any engine runtime profile.
-func engineRuntimeLabelMatchesSpec(labels map[string]string, spec *RoleBasedGroupSpec) bool {
+func EngineRuntimeLabelMatchesSpec(labels map[string]string, spec *RoleBasedGroupSpec) bool {
 	if roleSpecReferencesEngineRuntime(spec) {
 		return labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue
 	}

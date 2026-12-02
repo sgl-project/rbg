@@ -62,6 +62,56 @@ func TestEngineRuntimeLabelConvergenceIgnoresStaleOverlappingScan(t *testing.T) 
 		"a newer clean scan must not be demoted by an older overlapping scan")
 }
 
+func TestEngineRuntimeLabelMatchesSpec(t *testing.T) {
+	referencing := RoleBasedGroupSpec{Roles: []RoleSpec{{
+		EngineRuntimes: []EngineRuntime{{ProfileName: "ik"}},
+	}}}
+	noReferences := RoleBasedGroupSpec{}
+
+	tests := []struct {
+		name      string
+		labels    map[string]string
+		spec      RoleBasedGroupSpec
+		wantMatch bool
+	}{
+		{
+			name:      "referencing object with the exact label value",
+			labels:    map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue},
+			spec:      referencing,
+			wantMatch: true,
+		},
+		{
+			name:      "referencing object with the wrong label value",
+			labels:    map[string]string{constants.HasEngineRuntimesLabelKey: "false"},
+			spec:      referencing,
+			wantMatch: false,
+		},
+		{
+			name:      "referencing object without the label",
+			labels:    nil,
+			spec:      referencing,
+			wantMatch: false,
+		},
+		{
+			name:      "non-referencing object without the label",
+			labels:    nil,
+			spec:      noReferences,
+			wantMatch: true,
+		},
+		{
+			name:      "non-referencing object with a stale label",
+			labels:    map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue},
+			spec:      noReferences,
+			wantMatch: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.wantMatch, EngineRuntimeLabelMatchesSpec(test.labels, &test.spec))
+		})
+	}
+}
+
 func TestEngineRuntimeLabelStartupScanner(t *testing.T) {
 	SetEngineRuntimeLabelConverged(false)
 	t.Cleanup(func() { SetEngineRuntimeLabelConverged(false) })
