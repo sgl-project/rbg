@@ -1,0 +1,320 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: glm-pd
+spec:
+  roleTemplates:
+    - name: sglang-base
+      template:
+        spec:
+          containers:
+            - name: sglang
+              image: pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: POD_IP
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: status.podIP
+                - name: HGGC_EMBEDDED_COPY_THRESHOLD
+                  value: "0x10000"
+                - name: SGLANG_WARMUP_TIMEOUT
+                  value: "3600"
+                - name: NCCL_MNNVL_ENABLE
+                  value: "1"
+                - name: NCCL_CUMEM_ENABLE
+                  value: "1"
+                - name: NCCL_DEBUG_SUBSYS
+                  value: "INIT"
+                - name: NCCL_DEBUG
+                  value: "INFO"
+                - name: DG_CACHE_DIR
+                  value: "/mnt/data/cache/glm5.2/.deep_gemm"
+                - name: DG_JIT_CACHE_DIR
+                  value: "/mnt/data/cache/glm5.2/.deep_gemm"
+                - name: SGLANG_DG_CACHE_DIR
+                  value: "/mnt/data/cache/glm5.2/.deep_gemm"
+                - name: SGLANG_JIT_DEEPGEMM_PRECOMPILE
+                  value: "0"
+                - name: GLOO_SOCKET_IFNAME
+                  value: "eth0"
+                - name: NCCL_SOCKET_IFNAME
+                  value: "eth0"
+                - name: TP_SOCKET_IFNAME
+                  value: "eth0"
+                - name: MC_LOG_LEVEL
+                  value: "TRACE"
+                - name: MC_NUM_QP_PER_EP
+                  value: "4"
+                - name: MC_TE_METRIC
+                  value: "1"
+                - name: SGLANG_SAIL_DEEPEP_RECV_HOOK
+                  value: "0"
+                - name: DEEPEP_TIMEOUT_SECONDS
+                  value: "3600"
+                - name: SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER
+                  value: "1"
+                - name: DG_USE_MOE_DYNAMIC_TILE
+                  value: "1"
+                - name: SGLANG_INTERNODE_HIER_ALL_GATHER
+                  value: "1"
+                - name: SGLANG_OPT_USE_FP4_INDEXER_CACHE
+                  value: "1"
+                - name: SGLANG_ENABLE_CACHELINK
+                  value: "0"
+                - name: SGLANG_DSA_KV_FLAT_FP8
+                  value: "1"
+              ports:
+                - name: http
+                  containerPort: 8999
+              resources:
+                requests:
+                  cpu: "64"
+                  memory: 1200Gi
+                  example.com/ppu: "8"
+                  rdma/hca: "1"
+                limits:
+                  cpu: "128"
+                  memory: 1600Gi
+                  example.com/ppu: "8"
+                  rdma/hca: "1"
+              volumeMounts:
+                - name: models
+                  mountPath: /mnt/data
+                - name: dshm
+                  mountPath: /dev/shm
+          volumes:
+            - name: models
+              persistentVolumeClaim:
+                claimName: model-pvc
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi
+  roles:
+    - name: prefill
+      replicas: 1
+      servicePorts:
+        - name: http
+          port: 8999
+          targetPort: 8999
+      standalonePattern:
+        templateRef:
+          name: sglang-base
+          patch:
+            spec:
+              containers:
+                - name: sglang
+                  env:
+                    - name: SGLANG_OPT_ULTRA_EP_PPU
+                      value: "1"
+                    - name: SGLANG_OPT_ULTRA_EP_PPU_REDUNDANT_PER_RANK
+                      value: "1"
+                  command:
+                    - sh
+                    - -c
+                    - |
+                      exec python3 -m sglang.launch_server \
+                        --model-path /mnt/data/models/GLM-5.2-MXFP4-FP8 \
+                        --trust-remote-code \
+                        --host 0.0.0.0 \
+                        --port 8999 \
+                        --tp-size 8 \
+                        --dp-size 1 \
+                        --attn-cp-size 8 \
+                        --enable-nsa-prefill-context-parallel \
+                        --nsa-prefill-cp-mode round-robin-split \
+                        --attention-backend dsa \
+                        --dsa-prefill-backend flashmla_sparse_q8 \
+                        --dsa-decode-backend flashmla_sparse_q8 \
+                        --kv-cache-dtype fp8_e4m3 \
+                        --mem-fraction-static 0.88 \
+                        --disable-shared-experts-fusion \
+                        --moe-a2a-backend deepep \
+                        --deepep-mode normal \
+                        --speculative-algo EAGLE \
+                        --speculative-num-steps 3 \
+                        --speculative-eagle-topk 1 \
+                        --speculative-num-draft-tokens 4 \
+                        --context-length 262144 \
+                        --chunked-prefill-size 32768 \
+                        --max-prefill-tokens 65536 \
+                        --max-running-requests 128 \
+                        --disable-custom-all-reduce \
+                        --disable-flashinfer-autotune \
+                        --watchdog-timeout 3600 \
+                        --dist-timeout 3600 \
+                        --reasoning-parser glm45 \
+                        --tool-call-parser glm47 \
+                        --enable-hierarchical-cache \
+                        --hicache-write-policy write_through \
+                        --hicache-size 128 \
+                        --hicache-mem-layout page_first_direct \
+                        --hicache-io-backend kernel \
+                        --enable-metrics \
+                        --enable-cache-report \
+                        --uvicorn-access-log-exclude-prefixes /metrics /health \
+                        --disaggregation-mode prefill \
+                        --disaggregation-transfer-backend mooncake \
+                        --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+                        --disaggregation-bootstrap-port 8998
+                  ports:
+                    - name: http
+                      containerPort: 8999
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 8999
+                    periodSeconds: 10
+    - name: decode
+      replicas: 1
+      servicePorts:
+        - name: http
+          port: 8999
+          targetPort: 8999
+      leaderWorkerPattern:
+        size: 2
+        restartPolicyConfig:
+          type: RecreateRoleInstanceOnPodRestart
+        sharedServiceSelection: LeaderOnly
+        templateRef:
+          name: sglang-base
+          patch:
+            spec:
+              containers:
+                - name: sglang
+                  env:
+                    - name: SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+                      value: "256"
+                  command:
+                  - sh
+                  - -c
+                  - |
+                    exec python3 -m sglang.launch_server \
+                      --model-path /mnt/data/models/GLM-5.2-MXFP4-FP8 \
+                      --trust-remote-code \
+                      --host 0.0.0.0 \
+                      --port 8999 \
+                      --tp-size 16 \
+                      --ep-size 16 \
+                      --enable-dp-attention --dp-size 16 \
+                      --enable-dp-lm-head \
+                      --moe-a2a-backend deepep --deepep-mode low_latency \
+                      --moe-dense-tp-size 1 \
+                      --attention-backend dsa \
+                      --dsa-prefill-backend flashmla_sparse_q8 \
+                      --dsa-decode-backend flashmla_sparse_q8 \
+                      --kv-cache-dtype fp8_e4m3 \
+                      --mem-fraction-static 0.9 \
+                      --disable-shared-experts-fusion \
+                      --speculative-algo EAGLE \
+                      --speculative-num-steps 3 \
+                      --speculative-eagle-topk 1 \
+                      --speculative-num-draft-tokens 4 \
+                      --disable-custom-all-reduce \
+                      --disable-flashinfer-autotune \
+                      --watchdog-timeout 3600 \
+                      --dist-timeout 3600 \
+                      --reasoning-parser glm45 \
+                      --tool-call-parser glm47 \
+                      --max-running-requests 256 \
+                      --cuda-graph-max-bs 48 \
+                      --enable-metrics \
+                      --enable-cache-report \
+                      --log-level debug \
+                      --uvicorn-access-log-exclude-prefixes /metrics /health \
+                      --disaggregation-mode decode \
+                      --disaggregation-transfer-backend mooncake \
+                      --disaggregation-decode-enable-radix-cache \
+                      --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+                      --dist-init-addr $(RBG_LWP_LEADER_ADDRESS):20000 \
+                      --nnodes $(RBG_LWP_GROUP_SIZE) \
+                      --node-rank $(RBG_LWP_WORKER_INDEX) \
+                      --force-sampling-params '{"repetition_penalty": 1.05}'
+                  ports:
+                    - name: http
+                      containerPort: 8999
+                    - name: dist
+                      containerPort: 20000
+
+        leaderTemplatePatch:
+          spec:
+            containers:
+              - name: sglang
+                readinessProbe:
+                  httpGet:
+                    path: /health
+                    port: 8999
+                  periodSeconds: 10
+
+    - name: router
+      replicas: 1
+      dependencies: ["prefill", "decode"]
+      servicePorts:
+        - name: http
+          port: 8000
+          targetPort: 8000
+      standalonePattern:
+        template:
+          spec:
+            containers:
+              - name: router
+                image: registry-cn-hangzhou.ack.aliyuncs.com/dev/sglang-router:v0.2.4
+                imagePullPolicy: IfNotPresent
+                command:
+                  - python3
+                  - -m
+                  - sglang_router.launch_router
+                  - --pd-disaggregation
+                  - --prefill
+                  - "http://glm-pd-prefill-0.s-glm-pd-prefill:8999"
+                  - "8998"
+                  - --decode
+                  - "http://glm-pd-decode-0-0.s-glm-pd-decode:8999"
+                  - --policy
+                  - cache_aware
+                  - --host
+                  - "0.0.0.0"
+                  - --port
+                  - "8000"
+                  - --log-level
+                  - debug
+                  - --prometheus-port
+                  - "29000"
+                ports:
+                  - name: http
+                    containerPort: 8000
+                  - name: metrics
+                    containerPort: 29000
+                resources:
+                  requests:
+                    cpu: "8"
+                    memory: 32Gi
+                  limits:
+                    cpu: "16"
+                    memory: 64Gi
+                readinessProbe:
+                  httpGet:
+                    path: /health
+                    port: 8000
+                  initialDelaySeconds: 30
+                  periodSeconds: 10
+                livenessProbe:
+                  httpGet:
+                    path: /health
+                    port: 8000
+                  initialDelaySeconds: 60
+                  periodSeconds: 30
+                volumeMounts:
+                  - name: models
+                    mountPath: /mnt/data
+                  - name: dshm
+                    mountPath: /dev/shm
+            volumes:
+              - name: models
+                persistentVolumeClaim:
+                  claimName: model-pvc
+              - name: dshm
+                emptyDir:
+                  medium: Memory
+                  sizeLimit: 64Gi
