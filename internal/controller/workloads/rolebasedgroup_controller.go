@@ -1233,7 +1233,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 					rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
 					"Failed to construct role %s status: %v", role.Name, err,
 				)
-				return nil, r.reportRoleObservationError(ctx, rbg, err)
+				return nil, r.reportRoleObservationError(ctx, rbg, entryBlocker, err)
 			}
 		}
 		roleStatuses = append(roleStatuses, roleStatus)
@@ -1242,7 +1242,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 		// to release rollout budget before Step 7 has applied the target workload.
 		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
 		if err != nil {
-			return nil, r.reportRoleObservationError(ctx, rbg, err)
+			return nil, r.reportRoleObservationError(ctx, rbg, entryBlocker, err)
 		}
 		rolloutComplete = rolloutComplete && complete
 	}
@@ -1407,7 +1407,7 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 		return nil
 	}
 
-	return r.applyGroupStatus(ctx, rbg, !isRBGDegraded(oldStatus.Conditions))
+	return r.applyGroupStatus(ctx, rbg, shouldWarnOnRBGDegraded(oldStatus.Conditions))
 }
 
 // setGangConfiguredCondition records the outcome of the gang configuration on the RBG

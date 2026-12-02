@@ -347,8 +347,9 @@ RIS workflow progress is reported by `Progressing.reason`, not by a persisted li
 `replicas`, `readyReplicas`, `availableReplicas`, `currentReplicas`, `updatedReplicas`, `updatedReadyReplicas`, `expectedUpdatedReplicas`, `currentRevision`, `updateRevision`, `labelSelector`, `collisionCount`, and `rolloutReplacementState`. This mirrors StatefulSet-style status and avoids duplicating counters in a `Ready` condition.
 
 RIS adds a `Degraded` condition. It is `True(reason=GroupRestartBudgetExceeded)` when
-one or more non-terminating owned RoleInstances have exhausted automatic recovery, and
-`False(reason=AsExpected)` otherwise. The exhaustion does not mask the workflow the
+one or more non-terminating owned RoleInstances have exhausted automatic recovery,
+`Unknown(reason=ObservationIncomplete)` when invalid committed membership prevents
+confirming the set's instances, and `False(reason=AsExpected)` otherwise. The exhaustion does not mask the workflow the
 set is executing: `Progressing` keeps the activity reason of a concurrent update,
 recovery or scale, and reports `InstancesNotReady` only when the exhausted instances
 are the reason the set is not ready.
@@ -608,7 +609,7 @@ Re-upgrade after rollback revalidates current targets and observations rather th
 Upgrade to a CRD that supports the additional fields and remains compatible with legacy writes before enabling the new controller. Rollback does not guarantee continued updates to new status, and new CRD fields must not be removed casually.
 Upgrades, rollbacks, and re-upgrades preserve valid readiness timing, external conditions, and recovery safeguard fields.
 
-Rollback procedure: a controller from this model running against rolled-back CRDs can persist a non-terminal `Progressing` condition (for example `True/RoleInstanceSetUpdated`) whose `observedGeneration` matches, which a legacy controller never clears. Stop this controller before rolling back the CRDs, or after the rollback clear the `Progressing` condition on affected RBGs; the next upgrade rewrites it from fresh observations within one reconcile. The same applies to a parent `Degraded` condition written by this controller: the previous controller leaves a stale `True` in place. Clear `status.conditions` entries of type `Degraded` on the affected RoleInstanceSets and RoleBasedGroups after rollback, or re-upgrade and let the new controller replace them from the current observation. A missing `Degraded` condition means it was never written; it does not mean `Unknown`.
+Rollback procedure: a controller from this model running against rolled-back CRDs can persist a non-terminal `Progressing` condition (for example `True/RoleInstanceSetUpdated`) whose `observedGeneration` matches, which a legacy controller never clears. Stop this controller before rolling back the CRDs, or after the rollback clear the `Progressing` condition on affected RBGs; the next upgrade rewrites it from fresh observations within one reconcile. The same applies to a RoleBasedGroup `Degraded` condition written by this controller: the previous controller leaves a stale `True` in place on the RoleBasedGroup (whereas legacy RoleInstanceSet status writers replace the full RIS status on their next write and drop the RIS `Degraded` condition). Clear `status.conditions` entries of type `Degraded` on the affected RoleBasedGroups after rollback, or re-upgrade and let the new controller replace them from the current observation. A missing `Degraded` condition means it was never written; it does not mean `Unknown`.
 
 <<[UNRESOLVED Upgrade and schema compatibility]>>
 The specific projection and field-preservation behavior for legacy APIs, handling of historical duplicate conditions and missing timestamps, and supported version / rollback combinations still require confirmation and compatibility testing against a real API Server.

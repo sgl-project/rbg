@@ -1278,7 +1278,7 @@ func TestReportRoleObservationErrorKeepsDependencyGatedDegradedFalse(t *testing.
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(prefillSet).Build()
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
 
-	err := r.reportRoleObservationError(ctx, rbg, stderrors.New("rollout status read failed"))
+	err := r.reportRoleObservationError(ctx, rbg, nil, stderrors.New("rollout status read failed"))
 	require.Error(t, err)
 
 	degraded := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
@@ -1290,4 +1290,86 @@ func TestReportRoleObservationErrorKeepsDependencyGatedDegradedFalse(t *testing.
 	require.NotNil(t, progressing)
 	require.Equal(t, metav1.ConditionUnknown, progressing.Status)
 	require.Equal(t, workloadconstants.DegradedReasonObservationIncomplete, progressing.Reason)
+}
+
+func TestUpdateRBGWorkloadConditionsPreservesEvidenceOnPartialRead(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Status.RoleStatuses = []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1},
+		{Name: "decode", Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// prefill is a foreign RoleInstanceSet (causes readErr); decode is NotFound.
+	foreignPrefill := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace: rbg.Namespace,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignPrefill).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	preserved := r.updateRBGWorkloadConditions(ctx, rbg, nil, nil, rbgRuntimeFacts{}, nil)
+	require.True(t, preserved["decode"], "missing role with prior counters must stay preserved despite another role's read error")
+	require.False(t, preserved["prefill"], "unreadable role must not be classified as missing")
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionUnknown, progressing.Status)
+	require.Equal(t, workloadconstants.DegradedReasonObservationIncomplete, progressing.Reason)
+}
+
+func TestReportRoleObservationErrorRetainsConfirmedBlocker(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Status.ObservedGeneration = rbg.Generation
+	blocker := metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadconstants.ProgressingReasonWaitingForQuota,
+		Message:            "quota exceeded",
+		ObservedGeneration: rbg.Generation,
+	}
+	rbg.Status.Conditions = []metav1.Condition{blocker}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	err := r.reportRoleObservationError(ctx, rbg, &blocker, stderrors.New("transient rollout read error"))
+	require.Error(t, err)
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionTrue, progressing.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonWaitingForQuota, progressing.Reason)
+	require.Equal(t, "quota exceeded", progressing.Message)
+}
+
+func TestShouldWarnOnRBGDegraded(t *testing.T) {
+	require.True(t, shouldWarnOnRBGDegraded(nil))
+	require.True(t, shouldWarnOnRBGDegraded([]metav1.Condition{{
+		Type:   string(workloadsv1alpha2.RoleBasedGroupDegraded),
+		Status: metav1.ConditionFalse,
+		Reason: workloadconstants.DegradedReasonAsExpected,
+	}}))
+	require.False(t, shouldWarnOnRBGDegraded([]metav1.Condition{{
+		Type:   string(workloadsv1alpha2.RoleBasedGroupDegraded),
+		Status: metav1.ConditionTrue,
+		Reason: workloadconstants.ProgressingReasonGroupRestartBudgetExceeded,
+	}}))
+	require.False(t, shouldWarnOnRBGDegraded([]metav1.Condition{{
+		Type:   string(workloadsv1alpha2.RoleBasedGroupDegraded),
+		Status: metav1.ConditionUnknown,
+		Reason: workloadconstants.DegradedReasonObservationIncomplete,
+	}}))
 }
