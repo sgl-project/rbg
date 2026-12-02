@@ -130,7 +130,10 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 		if recreatesPods && !updateDeletionGatesReleased(gates[componentName], gateUpdateComponentPods) {
 			// component-depends-on gates member deletion: wait until the Pods
 			// gating this component have actually disappeared. The next
-			// reconcile, triggered by those deletions, releases this layer.
+			// reconcile, triggered by those deletions, releases this layer. A
+			// stuck gate Pod would never fire another event, so requeue as a
+			// backstop.
+			requeueDuration.Update(DeletionGateRequeueAfter)
 			continue
 		}
 		for i := range componentPods {
@@ -170,13 +173,13 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 			"revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
 			"no matching revision found for pod %s, falling back to recreate", pod.Name)
-		return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
+		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
 	}
 	if instancepolicy.EffectiveUpdatePolicy(instance).RecreatesPods() {
 		// RecreatePod policy: replace the Pod instead of updating it in place,
 		// even when an in-place update would be possible.
 		logger.Info("Instance update policy is RecreatePod, so it will back off to ReCreate", "pod", klog.KObj(pod))
-		return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
+		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
 	}
 	if missingPorts {
 		// Port allocations are injected only when a Pod is created. An
@@ -186,7 +189,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		logger.Info("Pod is missing its allocated ports, so it will back off to ReCreate", "pod", klog.KObj(pod))
 		c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance",
 			"pod %s is missing allocated ports, recreate it to inject the ports", pod.Name)
-		return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
+		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
 	}
 	coreControl := instancecore.New(instance)
 	opts := coreControl.GetUpdateOptions()
@@ -209,7 +212,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		return res.DelayDuration, res.UpdateErr
 	}
 	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))
-	return 0, c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
+	return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
 }
 
 // deletePodForUpdateWhenGatesReleased applies the component-depends-on
@@ -220,14 +223,16 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 // delete is deferred to the reconcile triggered by the gate Pods disappearing.
 func (c *realControl) deletePodForUpdateWhenGatesReleased(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod,
-	gates map[string][]string, gatePods map[string][]*v1.Pod) error {
+	gates map[string][]string, gatePods map[string][]*v1.Pod) (time.Duration, error) {
 	componentName := instanceutil.GetPodComponentName(pod)
 	if !updateDeletionGatesReleased(gates[componentName], gatePods) {
 		log.FromContext(ctx).V(2).Info("Deferring Pod recreation until its component deletion gates are released",
 			"pod", klog.KObj(pod), "component", componentName)
-		return nil
+		// The gate Pod's own deletion event normally re-triggers the reconcile,
+		// but a Pod stuck terminating would never fire one; requeue instead.
+		return DeletionGateRequeueAfter, nil
 	}
-	return c.deletePodForUpdate(ctx, instance, newStatus, pod)
+	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
 }
 
 // podMissingAllocatedPorts reports whether the Pod lacks a port allocation or

@@ -940,8 +940,9 @@ func buildUpdateTargets(
 // RoleInstanceSet lifecycle protocol, a same-shape revision moves the target's
 // spec in place and the RoleInstance controller converges member Pods under
 // the update policy stamped on the instance. Topology revisions — a changed
-// component set or replica count — and sets using the legacy lifecycle
-// protocol keep the established replacement semantics. Returns
+// component set or replica count — and legacy-lifecycle RecreatePod sets keep
+// the established replacement semantics; a legacy-lifecycle set with an
+// in-place strategy still uses the in-place move below. Returns
 // `decrementCurrent=true` when the operation actually transitioned the target
 // away from currentRevision (so caller can decrement status.CurrentReplicas).
 func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(

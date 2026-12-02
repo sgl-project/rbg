@@ -512,6 +512,11 @@ func (c *realControl) gangBatchRecreateDiff(
 	pods []*v1.Pod,
 ) (*expectationDiff, error) {
 	if !isGangSchedulingEnabled(updateInstance) {
+		// The gang annotation can be removed mid-batch, and a same-name
+		// instance can be recreated before its NotFound cleanup runs. Clearing
+		// the dedup key here bounds it to incarnations that are still gang
+		// scheduled, so a later batch transition cannot stay suppressed.
+		gangBatchEventIssued.Delete(instanceKey(updateInstance))
 		return nil, nil
 	}
 	recreatesPods := instancepolicy.EffectiveUpdatePolicy(updateInstance).RecreatesPods()
