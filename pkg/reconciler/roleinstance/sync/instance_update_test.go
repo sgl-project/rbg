@@ -896,9 +896,12 @@ func TestUpdateInPlaceFallbackHonorsDeletionGates(t *testing.T) {
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
 
-	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{routerPod, leaderPod}, nil)
+	delay, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{routerPod, leaderPod}, nil)
 	if err != nil {
 		t.Fatalf("Update returned error: %v", err)
+	}
+	if delay != DeletionGateRequeueAfter {
+		t.Fatalf("a gated in-place fallback must requeue as a backstop, got %v", delay)
 	}
 
 	// The router fallback deletion is allowed; the leader must wait until the
@@ -1424,9 +1427,12 @@ func TestUpdateRecreatePodWaitsForDeletionGates(t *testing.T) {
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
 
-	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{routerPod, leaderPod}, nil)
+	delay, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{routerPod, leaderPod}, nil)
 	if err != nil {
 		t.Fatalf("Update returned error: %v", err)
+	}
+	if delay != DeletionGateRequeueAfter {
+		t.Fatalf("a gated RecreatePod component must requeue as a backstop, got %v", delay)
 	}
 
 	// Only the router (the dependent) may be deleted in the first pass; leader

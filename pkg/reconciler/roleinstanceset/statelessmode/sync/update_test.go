@@ -138,6 +138,15 @@ func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 	if _, ok := instance.Labels[constants.RoleInstanceDeleteLabelKey]; ok {
 		t.Fatal("identity-preserving RecreatePod must not set the specified-delete label")
 	}
+	select {
+	case event := <-rc.recorder.(*record.FakeRecorder).Events:
+		if !strings.Contains(event, "SuccessfulMoveInstanceSpec") ||
+			!strings.Contains(event, "member Pods are rebuilt under the RecreatePod policy") {
+			t.Fatalf("the spec move must emit SuccessfulMoveInstanceSpec stating the member Pod rebuild, got %q", event)
+		}
+	default:
+		t.Fatal("the spec move must emit a SuccessfulMoveInstanceSpec event")
+	}
 }
 
 func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
@@ -367,6 +376,75 @@ func TestUpdateInstanceInPlaceClearsStalePreparingUpdateNotReadyKey(t *testing.T
 		}
 		if strings.Contains(cond.Message, "preUpdateHook") {
 			t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
+		}
+	}
+}
+
+func TestUpdateSkipsStaleUpdateRescueForPreparingDelete(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// An instance stuck in PreparingDelete with a stale preUpdate NotReady
+	// key must stay on the PreparingDelete rescue path: the Normal transition
+	// would remove the preDeleteHook key instead and prematurely flip the
+	// hook-held deletion.
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-preparing-delete-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-preparing-delete-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey:        "rev-old-aaa111",
+				constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStatePreparingDelete),
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:    workloadsv1alpha2.RoleInstanceCustomReady,
+				Status:  "False",
+				Message: `[{"userAgent":"Lifecycle","key":"preUpdateHook"}]`,
+			}},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "preparing-delete-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	rc := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeStatelessInplaceControl{canUpdateInPlace: true},
+		lifecycleControl: lifecycle.New(fakeClient),
+		recorder:         record.NewFakeRecorder(10),
+	}
+
+	patched, _, err := rc.refreshInstanceState(set, core.New(set), instance)
+	if err != nil {
+		t.Fatalf("refreshInstanceState() error = %v", err)
+	}
+	if patched {
+		t.Fatal("the stale-update rescue must not run for a PreparingDelete label")
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatalf("failed to read the live instance: %v", err)
+	}
+	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStatePreparingDelete {
+		t.Fatalf("the PreparingDelete label must be preserved, got %q", state)
+	}
+	for _, cond := range live.Status.Conditions {
+		if cond.Type == workloadsv1alpha2.RoleInstanceCustomReady && !strings.Contains(cond.Message, "preUpdateHook") {
+			t.Fatalf("the stale preUpdateHook key must be left for the PreparingDelete rescue path, got message %q", cond.Message)
 		}
 	}
 }
