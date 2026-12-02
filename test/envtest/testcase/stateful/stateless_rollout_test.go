@@ -19,6 +19,7 @@ package stateful
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,7 +36,9 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
+	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
 var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
@@ -216,5 +219,146 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 		for name, instance := range instances {
 			Expect(instance.UID).To(Equal(initial[name].UID), "stateless RoleInstance identities survive the rollout")
 		}
+	})
+
+	It("converges a newly added role-scoped port allocation end to end", func() {
+		// The set-level allocation runs in the RBG→RoleInstanceSet render
+		// path, so drive the whole chain from a RoleBasedGroup. The random
+		// allocator is stateless, which keeps this global setup inert for the
+		// other suites' tests (they carry no port-allocator configs).
+		Expect(portallocator.SetupPortAllocator(30000, 2768, "random", true, testutil.K8sClient)).To(Succeed())
+
+		rbgName := "stateless-role-port"
+		role := wrappersv2.BuildStandaloneRole("worker").
+			WithReplicas(1).
+			WithRollingUpdate(workloadsv1alpha2.RollingUpdate{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			}).
+			WithTemplate(&corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "nginx", Image: "nginx:1.0"}},
+				},
+			})
+		rbg := wrappersv2.BuildBasicRoleBasedGroup(rbgName, testNs).
+			WithRoles([]workloadsv1alpha2.RoleSpec{role.Obj()})
+		Expect(testutil.K8sClient.Create(testutil.Ctx, rbg.Obj())).To(Succeed())
+
+		var instanceSet *workloadsv1alpha2.RoleInstanceSet
+		Eventually(func() int {
+			list := &workloadsv1alpha2.RoleInstanceSetList{}
+			Expect(testutil.K8sClient.List(testutil.Ctx, list, client.InNamespace(testNs))).To(Succeed())
+			if len(list.Items) == 1 {
+				instanceSet = &list.Items[0]
+			}
+			return len(list.Items)
+		}, timeout, interval).Should(Equal(1))
+		setKey := types.NamespacedName{Name: instanceSet.Name, Namespace: testNs}
+
+		listInstances := func() map[string]*workloadsv1alpha2.RoleInstance {
+			list := &workloadsv1alpha2.RoleInstanceList{}
+			Expect(testutil.K8sClient.List(testutil.Ctx, list, client.InNamespace(testNs))).To(Succeed())
+			instances := make(map[string]*workloadsv1alpha2.RoleInstance, len(list.Items))
+			for i := range list.Items {
+				instances[list.Items[i].Name] = &list.Items[i]
+			}
+			return instances
+		}
+		var initial map[string]*workloadsv1alpha2.RoleInstance
+		Eventually(func() int {
+			initial = listInstances()
+			return len(initial)
+		}, timeout, interval).Should(Equal(1))
+		instancePod := func(instance *workloadsv1alpha2.RoleInstance) *corev1.Pod {
+			pods := &corev1.PodList{}
+			Expect(testutil.K8sClient.List(testutil.Ctx, pods,
+				client.InNamespace(testNs),
+				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name})).To(Succeed())
+			Expect(pods.Items).To(HaveLen(1))
+			return &pods.Items[0]
+		}
+		var initialPod *corev1.Pod
+		for _, instance := range initial {
+			initialPod = instancePod(instance)
+			Expect(setPodReady(types.NamespacedName{Name: initialPod.Name, Namespace: testNs}, true)).To(Succeed())
+		}
+		awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
+			return current.Status.ReadyReplicas == 1 && current.Status.CurrentRevision == current.Status.UpdateRevision
+		})
+
+		By("adding a role-scoped allocation to the existing role")
+		currentRBG := &workloadsv1alpha2.RoleBasedGroup{}
+		Expect(testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{Name: rbgName, Namespace: testNs}, currentRBG)).To(Succeed())
+		Expect(currentRBG.Spec.Roles).To(HaveLen(1))
+		Expect(currentRBG.Spec.Roles[0].StandalonePattern).NotTo(BeNil())
+		Expect(currentRBG.Spec.Roles[0].StandalonePattern.Template).NotTo(BeNil())
+		currentRBG.Spec.Roles[0].StandalonePattern.Template.Annotations = map[string]string{
+			"rolebasedgroup.workloads.x-k8s.io/port-allocator": `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP_PORT","protocol":"TCP"}]}`,
+		}
+		Expect(testutil.K8sClient.Update(testutil.Ctx, currentRBG)).To(Succeed())
+
+		roleScopedKey := "worker.http"
+		// The whole chain converges: the RBG render allocates the role-wide
+		// key on the set, the propagated spec move copies it onto the
+		// instance, and the member Pod is rebuilt with the injected env and
+		// containerPort.
+		Eventually(func() error {
+			currentSet := &workloadsv1alpha2.RoleInstanceSet{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, setKey, currentSet); err != nil {
+				return err
+			}
+			assigned := currentSet.Annotations[roleScopedKey]
+			if assigned == "" {
+				return fmt.Errorf("the set has not allocated the role-scoped port yet")
+			}
+			expectedPort, err := strconv.Atoi(assigned)
+			if err != nil {
+				return fmt.Errorf("invalid allocated port %q: %w", assigned, err)
+			}
+			instances := listInstances()
+			if len(instances) != 1 {
+				return fmt.Errorf("expected one instance, got %d", len(instances))
+			}
+			var instance *workloadsv1alpha2.RoleInstance
+			for _, current := range instances {
+				instance = current
+			}
+			for name, initialInstance := range initial {
+				if instance.Name != name || instance.UID != initialInstance.UID {
+					return fmt.Errorf("the instance was replaced instead of moved")
+				}
+			}
+			if instance.Annotations[roleScopedKey] != assigned {
+				return fmt.Errorf("instance annotation %q, want the set value %q", instance.Annotations[roleScopedKey], assigned)
+			}
+			pod := instancePod(instance)
+			if pod.Spec.Containers[0].Image != "nginx:1.0" {
+				return fmt.Errorf("unexpected image %q", pod.Spec.Containers[0].Image)
+			}
+			if pod.UID == initialPod.UID {
+				return fmt.Errorf("the member Pod was not rebuilt for the new allocation")
+			}
+			envFound := false
+			for _, env := range pod.Spec.Containers[0].Env {
+				if env.Name == "HTTP_PORT" {
+					envFound = true
+					if env.Value != assigned {
+						return fmt.Errorf("HTTP_PORT env %q, want %q", env.Value, assigned)
+					}
+				}
+			}
+			if !envFound {
+				return fmt.Errorf("the rebuilt Pod does not carry the HTTP_PORT env")
+			}
+			portFound := false
+			for _, port := range pod.Spec.Containers[0].Ports {
+				if port.ContainerPort == int32(expectedPort) {
+					portFound = true
+				}
+			}
+			if !portFound {
+				return fmt.Errorf("the rebuilt Pod does not declare container port %d", expectedPort)
+			}
+			return nil
+		}, timeout, interval).Should(Succeed())
 	})
 })

@@ -119,6 +119,12 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 					Type:           workloadsv1alpha2.RecreatePodUpdateStrategyType,
 					MaxUnavailable: ptr.To(intstr.FromInt32(2)),
 					MaxSurge:       ptr.To(intstr.FromInt32(0)),
+					// A grace period on a directly created set: the strategy is
+					// the only source, so the legacy annotation carrier must be
+					// derived from it during the pruned-spec move.
+					InPlaceUpdateStrategy: &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{
+						GracePeriodSeconds: 30,
+					},
 				},
 			},
 		}
@@ -220,6 +226,10 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 				}
 				if instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey] != "RecreatePod" {
 					return fmt.Errorf("instance %s is missing the update-policy annotation carrier", name)
+				}
+				if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "30" {
+					return fmt.Errorf("instance %s is missing the strategy-derived grace carrier, got %q",
+						name, instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey])
 				}
 				pod := instancePod(instance)
 				if pod.Spec.Containers[0].Image != "nginx:2.0" {
