@@ -303,12 +303,6 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 	return 0, nil
 }
 
-// moveInstanceSpecForRecreatePod moves a stateless instance's spec to the
-// update revision without deleting the instance. It reports whether the move
-// happened; a revision that changes the component shape cannot move in place
-// and reports false so the caller falls back to the specified-delete
-// replacement. An in-place update failure returns the error so a transient
-// failure is retried instead of replacing the instance.
 // rescueStalePreparingUpdate clears a stale PreparingUpdate state and the
 // preUpdateHook NotReady key recorded before a set dropped spec.lifecycle. The
 // instance can otherwise count as unavailable forever: only the lifecycle state
@@ -354,6 +348,12 @@ func (rc *realControl) clearStalePreparingUpdate(instance *workloadsv1alpha2.Rol
 	return gotInstance, nil
 }
 
+// moveInstanceSpecForRecreatePod moves a stateless instance's spec to the
+// update revision without deleting the instance. It reports whether the move
+// happened; a revision that changes the component shape cannot move in place
+// and reports false so the caller falls back to the specified-delete
+// replacement. An in-place update failure returns the error so a transient
+// failure is retried instead of replacing the instance.
 func (rc *realControl) moveInstanceSpecForRecreatePod(
 	set *workloadsv1alpha2.RoleInstanceSet,
 	coreControl core.Control,

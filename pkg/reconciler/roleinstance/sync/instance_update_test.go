@@ -266,7 +266,10 @@ func TestUpdatePodRecreatePolicyRecreates(t *testing.T) {
 func TestRecordInPlaceUpdateBaselines(t *testing.T) {
 	t.Run("records baselines only for updated containers", func(t *testing.T) {
 		pod := &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "pod-0"},
+			// The recorded baseline must pin the incarnation it was captured
+			// from, otherwise the foreign-baseline guard silently degrades to
+			// the legacy keep rule.
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-0", UID: "pod-uid-0"},
 			Status: v1.PodStatus{
 				ContainerStatuses: []v1.ContainerStatus{
 					{Name: "main", RestartCount: 0, ImageID: "img-main-v1"},
@@ -283,6 +286,9 @@ func TestRecordInPlaceUpdateBaselines(t *testing.T) {
 		baselines := newStatus.InPlaceUpdateContainerBaselines["pod-0"]
 		if baselines == nil {
 			t.Fatal("expected baselines for pod-0")
+		}
+		if baselines["main"].PodUID != "pod-uid-0" {
+			t.Errorf("expected main baseline PodUID=pod-uid-0, got %q", baselines["main"].PodUID)
 		}
 		if baselines["main"].RestartCount != 0 || baselines["main"].ImageID != "img-main-v1" {
 			t.Errorf("expected main baseline={0, img-main-v1}, got %+v", baselines["main"])
@@ -462,6 +468,12 @@ func TestUpdatePodRecordsBaselines(t *testing.T) {
 	}
 	if baselines["router"].RestartCount != 0 {
 		t.Errorf("expected router baseline RestartCount=0, got %d", baselines["router"].RestartCount)
+	}
+	if baselines["inference"].PodUID != "pod-uid" {
+		t.Errorf("expected inference baseline PodUID=pod-uid, got %q", baselines["inference"].PodUID)
+	}
+	if baselines["router"].PodUID != "pod-uid" {
+		t.Errorf("expected router baseline PodUID=pod-uid, got %q", baselines["router"].PodUID)
 	}
 }
 
@@ -666,6 +678,84 @@ func TestUpdateRecreatePodWaitsForOrphanGateComponents(t *testing.T) {
 	}
 	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(leaderPod), &v1.Pod{})) {
 		t.Fatal("leader pod should be deleted after its orphan gate is released")
+	}
+}
+
+func TestUpdateRecreatePodWaitsForFailedGateComponents(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// router depends on leader, so leader's deletion is gated by router. The
+	// router Pod is Failed and non-terminating: inactive, but it still occupies
+	// a gate slot until the update wave replaces it.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "failed-update-gate", Namespace: "default", UID: "failed-update-gate-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "leader", Size: &size},
+				{Name: "router", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+					}},
+				}},
+			},
+		},
+	}
+	newPod := func(name string, failed bool) *v1.Pod {
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: "rev-old",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: v1.PodStatus{Phase: v1.PodRunning},
+		}
+		if failed {
+			pod.Status.Phase = v1.PodFailed
+		}
+		return pod
+	}
+	leaderPod := newPod("failed-update-gate-leader-0", false)
+	failedRouter := newPod("failed-update-gate-router-0", true)
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(leaderPod).
+		Build()
+	ctrl := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeInplaceControl{},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	// The leader must not be recreated while the Failed router Pod still
+	// exists: DELETE-accepted evidence alone does not release the gate, and a
+	// Failed non-terminating Pod is not gone.
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{leaderPod}, []*v1.Pod{failedRouter})
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(leaderPod), &v1.Pod{}); getErr != nil {
+		t.Fatalf("leader pod must survive while the router gate Pod is Failed but still present: %v", getErr)
 	}
 }
 
