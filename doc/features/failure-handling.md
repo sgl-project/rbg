@@ -380,6 +380,8 @@ template revision clears the exhausted RI state, the RI removes its `Degraded`
 condition (so the `DEGRADED` column is empty for healthy RoleInstances), while the parent RIS and RBG report
 `Degraded=False` with reason `AsExpected`.
 
+On upgrade, RoleInstances, RoleInstanceSets, and RoleBasedGroups that predate `Degraded` simply have no such condition. That absence is not `Unknown`. The upgraded controller writes the condition from its next observation: `False` with reason `AsExpected` when recovery is available, `True` with reason `GroupRestartBudgetExceeded` when a budget is exhausted, or `Unknown` with reason `ObservationIncomplete` when the state cannot be confirmed. While a RoleInstance budget is exhausted, that RoleInstance reports `Progressing=True` with reason `GroupRestartBudgetExceeded`. A rolled-back controller does not write or clear the parent conditions. A `Degraded=True` left behind stays after the RoleInstance recovers until an operator deletes that condition from the RoleInstanceSet and RoleBasedGroup, or until this controller is installed again and rewrites both from a fresh observation.
+
 Finalizers retain Pod **API objects and status**, not running containers. Kubelet's
 Kubernetes 1.27+ normal deletion flow transitions Pods to a terminal phase and
 releases scheduled resources (including GPUs); the controller never synthesizes

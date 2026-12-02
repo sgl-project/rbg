@@ -173,7 +173,8 @@ func (r *RoleBasedGroupReconciler) reportRoleObservationError(ctx context.Contex
 	}
 	wasDegraded := isRBGDegraded(rbg.Status.Conditions)
 	observations, _ := r.collectRISObservations(ctx, rbg)
-	degradedChanged := r.updateRBGDegradedCondition(rbg, observations, rbgRuntimeFacts{})
+	facts := r.observeRuntimeFacts(ctx, rbg)
+	degradedChanged := r.updateRBGDegradedCondition(rbg, observations, facts)
 	progressChanged := setRBGObservationIncomplete(rbg, cause)
 	if degradedChanged || progressChanged || rbg.Status.ObservedGeneration != rbg.Generation {
 		rbg.Status.ObservedGeneration = rbg.Generation

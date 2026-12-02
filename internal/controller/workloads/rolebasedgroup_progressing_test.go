@@ -1244,3 +1244,50 @@ func TestDependencyGatedRoleDoesNotReportDegradedUnknown(t *testing.T) {
 	require.Equal(t, metav1.ConditionTrue, progressing.Status)
 	require.Equal(t, workloadconstants.ProgressingReasonWaitingForDependencies, progressing.Reason)
 }
+
+func TestReportRoleObservationErrorKeepsDependencyGatedDegradedFalse(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Spec.Roles[1].Dependencies = []string{"prefill"}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	prefillSet := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace:       rbg.Namespace,
+			Generation:      1,
+			Labels:          map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To[int32](1)},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			Replicas:      1,
+			ReadyReplicas: 0,
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+				Status:             corev1.ConditionFalse,
+				Reason:             workloadconstants.DegradedReasonAsExpected,
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(prefillSet).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	err := r.reportRoleObservationError(ctx, rbg, stderrors.New("rollout status read failed"))
+	require.Error(t, err)
+
+	degraded := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+	require.NotNil(t, degraded)
+	require.Equal(t, metav1.ConditionFalse, degraded.Status)
+	require.Equal(t, workloadconstants.DegradedReasonAsExpected, degraded.Reason)
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionUnknown, progressing.Status)
+	require.Equal(t, workloadconstants.DegradedReasonObservationIncomplete, progressing.Reason)
+}

@@ -163,8 +163,10 @@ const (
 	// DegradedReasonAsExpected reports that no degraded condition is currently active.
 	DegradedReasonAsExpected = "AsExpected"
 
-	// DegradedReasonObservationIncomplete reports that the degradation state of
-	// one or more children could not be confirmed from a current observation.
+	// DegradedReasonObservationIncomplete reports that a current observation could
+	// not confirm the fact a condition needs. Degraded uses it when a child's
+	// degradation state is unconfirmed. Progressing uses the same reason when an
+	// observation failure must not be reported as converged, blocked, or cleared.
 	DegradedReasonObservationIncomplete = "ObservationIncomplete"
 )
 
