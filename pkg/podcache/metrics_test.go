@@ -194,7 +194,7 @@ func TestMetricsFilteredLifecycle(t *testing.T) {
 	require.Equal(t, float64(2), wholeTransforms)
 	require.Equal(t, float64(2), stubTransforms)
 
-	// ObserveListedPods counts stubs only for unscoped lists.
+	// ObserveListedPods counts every stub in a filtered-scope List result.
 	m.ObserveListedPods(&corev1.PodList{
 		Items: []corev1.Pod{
 			{ObjectMeta: metav1.ObjectMeta{Name: "admitted", Labels: map[string]string{constants.GroupNameLabelKey: "g"}}},
