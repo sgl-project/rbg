@@ -94,7 +94,7 @@ before the reflector sees them (see item 6):
 &corev1.Pod{}: {Transform: podCacheTransform}
 ```
 
-The `all` mode installs neither override.
+The `all` mode installs neither the Pod transform nor the ListerWatcher wrapper (it only wraps the Pod informer with a behavior-preserving metrics observer to record cache object counts and initial sync duration).
 
 ```mermaid
 flowchart LR
