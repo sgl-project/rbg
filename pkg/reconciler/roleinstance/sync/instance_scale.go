@@ -332,6 +332,8 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		// indefinitely. When an active outdated Pod still holds the gate,
 		// fall through instead: Update rolls it, and its events release
 		// this layer.
+		klog.V(2).InfoS("Deferring gated scale deletion until the gate Pods disappear; requeueing as a backstop",
+			"instance", klog.KObj(updateInstance))
 		return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
 	}
 	return &expectationDiff{
