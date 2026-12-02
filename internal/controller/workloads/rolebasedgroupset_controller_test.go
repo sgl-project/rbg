@@ -1156,6 +1156,45 @@ func TestRoleBasedGroupSetReconciler_needsUpdate_HealsStoredLegacyStrategy(t *te
 	}
 }
 
+// TestRoleBasedGroupSetReconciler_needsUpdate_LeavesUnsetStrategyTypeAlone covers a
+// child whose rollingUpdate block has no type, the shape v0.8.0 stored for a role
+// such as rollingUpdate: {maxUnavailable: 1}. An unset type is not a legacy
+// spelling, so the update-strategy heal must not select the child for a rewrite.
+func TestRoleBasedGroupSetReconciler_needsUpdate_LeavesUnsetStrategyTypeAlone(t *testing.T) {
+	role := workloadsv1alpha2.RoleSpec{
+		Name: "role-1",
+		RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdate{},
+		},
+	}
+	rbgset := &workloadsv1alpha2.RoleBasedGroupSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rbgset", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSetSpec{
+			GroupTemplate: workloadsv1alpha2.RoleBasedGroupTemplateSpec{
+				Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{*role.DeepCopy()}},
+			},
+		},
+	}
+	child := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-rbgset-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.GroupSetNameLabelKey:  "test-rbgset",
+				constants.GroupSetIndexLabelKey: "0",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{*role.DeepCopy()}},
+	}
+	r := &RoleBasedGroupSetReconciler{}
+	if r.needsUpdateStrategyTypeHeal(child) {
+		t.Error("child with an unset strategy type was selected for the update-strategy heal")
+	}
+	if r.needsUpdate(rbgset, child) {
+		t.Error("child with an unset strategy type was selected for a rewrite")
+	}
+}
+
 // TestSyncRBGMetadata tests the syncRBGMetadata method.
 func TestSyncRBGMetadata(t *testing.T) {
 	tests := []struct {
