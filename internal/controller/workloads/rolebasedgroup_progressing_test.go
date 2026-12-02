@@ -1355,21 +1355,112 @@ func TestReportRoleObservationErrorRetainsConfirmedBlocker(t *testing.T) {
 	require.Equal(t, "quota exceeded", progressing.Message)
 }
 
-func TestShouldWarnOnRBGDegraded(t *testing.T) {
-	require.True(t, shouldWarnOnRBGDegraded(nil))
-	require.True(t, shouldWarnOnRBGDegraded([]metav1.Condition{{
-		Type:   string(workloadsv1alpha2.RoleBasedGroupDegraded),
-		Status: metav1.ConditionFalse,
-		Reason: workloadconstants.DegradedReasonAsExpected,
-	}}))
-	require.False(t, shouldWarnOnRBGDegraded([]metav1.Condition{{
-		Type:   string(workloadsv1alpha2.RoleBasedGroupDegraded),
-		Status: metav1.ConditionTrue,
-		Reason: workloadconstants.ProgressingReasonGroupRestartBudgetExceeded,
-	}}))
-	require.False(t, shouldWarnOnRBGDegraded([]metav1.Condition{{
-		Type:   string(workloadsv1alpha2.RoleBasedGroupDegraded),
-		Status: metav1.ConditionUnknown,
-		Reason: workloadconstants.DegradedReasonObservationIncomplete,
-	}}))
+func TestUpdateRBGWorkloadConditionsRetainsConfirmedBlockerOnObservationError(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	blocker := metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadconstants.ProgressingReasonWaitingForQuota,
+		Message:            "quota exceeded",
+		ObservedGeneration: rbg.Generation,
+	}
+	rbg.Status.Conditions = []metav1.Condition{blocker}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	// prefill is a foreign RoleInstanceSet, causing a read error.
+	foreignPrefill := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace: rbg.Namespace,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignPrefill).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	r.updateRBGWorkloadConditions(ctx, rbg, nil, nil, rbgRuntimeFacts{}, &blocker)
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionTrue, progressing.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonWaitingForQuota, progressing.Reason)
+	require.Equal(t, "quota exceeded", progressing.Message)
+}
+
+func TestUpdateRBGStatusClearsKEP502ConditionsForLegacyBackend(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Spec.Roles[0].Annotations = map[string]string{
+		workloadconstants.RoleWorkloadTypeAnnotationKey: workloadconstants.StatefulSetWorkloadType,
+	}
+	rbg.Status.ObservedGeneration = rbg.Generation
+	rbg.Status.Conditions = []metav1.Condition{
+		{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+			Status:             metav1.ConditionFalse,
+			Reason:             "RoleNotReady",
+			Message:            "Not all roles are ready",
+			ObservedGeneration: rbg.Generation,
+		},
+		{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+			Status:             metav1.ConditionFalse,
+			Reason:             workloadconstants.ProgressingReasonConverged,
+			ObservedGeneration: rbg.Generation,
+		},
+		{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupDegraded),
+			Status:             metav1.ConditionFalse,
+			Reason:             workloadconstants.DegradedReasonAsExpected,
+			ObservedGeneration: rbg.Generation,
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	var statusWrites int
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rbg).WithObjects(rbg).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, client client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if subResourceName == "status" {
+					statusWrites++
+				}
+				return client.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(2)}
+
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, nil, false, nil, nil))
+	require.Equal(t, 1, statusWrites, "removing stale KEP-502 conditions must persist a status patch")
+	require.Nil(t, apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded)))
+	require.Nil(t, apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing)))
+}
+
+func TestCollectRISObservationsJoinsAllReadErrors(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	// Both roles have foreign sets, so both reads fail.
+	foreignPrefill := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: rbg.GetWorkloadName(&rbg.Spec.Roles[0]), Namespace: rbg.Namespace},
+	}
+	foreignDecode := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: rbg.GetWorkloadName(&rbg.Spec.Roles[1]), Namespace: rbg.Namespace},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignPrefill, foreignDecode).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
+
+	_, err := r.collectRISObservations(ctx, rbg)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "role prefill")
+	require.Contains(t, err.Error(), "role decode")
 }

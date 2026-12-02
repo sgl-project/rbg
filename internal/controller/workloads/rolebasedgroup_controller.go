@@ -1407,7 +1407,7 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 		return nil
 	}
 
-	return r.applyGroupStatus(ctx, rbg, shouldWarnOnRBGDegraded(oldStatus.Conditions))
+	return r.applyGroupStatus(ctx, rbg, !apimeta.IsStatusConditionTrue(oldStatus.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded)))
 }
 
 // setGangConfiguredCondition records the outcome of the gang configuration on the RBG
@@ -1465,6 +1465,9 @@ func (r *RoleBasedGroupReconciler) setGangConfiguredCondition(
 
 // Guard the whole-status apply with the observed resource version so a stale
 // reconcile cannot replay a Degraded transition or clear one written concurrently.
+// warnOnExhaustion is true unless Degraded was already True: Unknown->True still warns,
+// so a read failure on the reconcile where exhaustion first appears does not drop the
+// event. Repeated warnings are deduplicated by the client-go event correlator.
 func (r *RoleBasedGroupReconciler) applyGroupStatus(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, warnOnExhaustion bool) error {
 	config := toRBGApplyConfigurationForStatus(rbg)
 	config.WithResourceVersion(rbg.ResourceVersion)

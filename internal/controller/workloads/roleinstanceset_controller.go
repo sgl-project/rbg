@@ -176,8 +176,10 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 			blocker.LastTransitionTime = priorProgressing.LastTransitionTime
 		}
 		updated.Status.Conditions = append(updated.Status.Conditions, blocker)
-		roleinstanceset.SetDegradedCondition(set, &updated.Status, corev1.ConditionUnknown, constants.DegradedReasonObservationIncomplete,
-			"cannot confirm recovery state with invalid committed membership")
+		if !hasCurrentDegradedTrue(set) {
+			roleinstanceset.SetDegradedCondition(set, &updated.Status, corev1.ConditionUnknown, constants.DegradedReasonObservationIncomplete,
+				"cannot confirm recovery state with invalid committed membership")
+		}
 	}
 	if len(updated.Status.Conditions) != len(set.Status.Conditions) || validationErr != nil {
 		if err := r.client.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -185,6 +187,18 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 		}
 	}
 	return validationErr
+}
+
+func hasCurrentDegradedTrue(set *v1alpha2.RoleInstanceSet) bool {
+	for _, condition := range set.Status.Conditions {
+		if condition.Type == v1alpha2.RoleInstanceSetDegraded &&
+			condition.Status == corev1.ConditionTrue &&
+			condition.Reason == constants.ProgressingReasonGroupRestartBudgetExceeded &&
+			condition.ObservedGeneration == set.Generation {
+			return true
+		}
+	}
+	return false
 }
 
 func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause error) bool {
@@ -197,7 +211,8 @@ func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause err
 		case v1alpha2.RoleInstanceSetProgressing:
 			progressing = condition.Status == corev1.ConditionTrue && condition.Reason == constants.ProgressingReasonInvalidSpec && condition.Message == cause.Error()
 		case v1alpha2.RoleInstanceSetDegraded:
-			degraded = condition.Status == corev1.ConditionUnknown && condition.Reason == constants.DegradedReasonObservationIncomplete
+			degraded = (condition.Status == corev1.ConditionUnknown && condition.Reason == constants.DegradedReasonObservationIncomplete) ||
+				(condition.Status == corev1.ConditionTrue && condition.Reason == constants.ProgressingReasonGroupRestartBudgetExceeded)
 		}
 	}
 	return progressing && degraded && set.Status.ObservedGeneration == set.Generation

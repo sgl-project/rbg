@@ -198,3 +198,85 @@ func TestStatelessCommittedRecordBlocksCleanupAndDispatch(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidCommittedRecordPreservesCurrentGenerationDegradedTrue(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		observedGeneration int64
+		wantStatus         corev1.ConditionStatus
+		wantReason         string
+	}{
+		{
+			name:               "current generation Degraded=True is preserved",
+			observedGeneration: 3,
+			wantStatus:         corev1.ConditionTrue,
+			wantReason:         constants.ProgressingReasonGroupRestartBudgetExceeded,
+		},
+		{
+			name:               "stale generation Degraded=True becomes Unknown",
+			observedGeneration: 2,
+			wantStatus:         corev1.ConditionUnknown,
+			wantReason:         constants.DegradedReasonObservationIncomplete,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := newTestScheme()
+			set := &workloadsv1alpha2.RoleInstanceSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "set",
+					Namespace:  "default",
+					UID:        "set-uid",
+					Generation: 3,
+					Annotations: map[string]string{
+						constants.CommittedSkipOrdinalsAnnotationKey: "3-1",
+					},
+				},
+				Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+					Replicas: ptr.To[int32](3),
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "test"}},
+				},
+				Status: workloadsv1alpha2.RoleInstanceSetStatus{
+					ObservedGeneration: tc.observedGeneration,
+					Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+						Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+						Status:             corev1.ConditionTrue,
+						Reason:             constants.ProgressingReasonGroupRestartBudgetExceeded,
+						Message:            "restart budget exhausted",
+						ObservedGeneration: tc.observedGeneration,
+					}},
+				},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(set).WithObjects(set).Build()
+			r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(4)}
+
+			require.Error(t, r.validateCommittedMembership(ctx, set))
+
+			actual := &workloadsv1alpha2.RoleInstanceSet{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(set), actual))
+
+			var degraded, progressing *workloadsv1alpha2.RoleInstanceSetCondition
+			for i := range actual.Status.Conditions {
+				cond := &actual.Status.Conditions[i]
+				switch cond.Type {
+				case workloadsv1alpha2.RoleInstanceSetDegraded:
+					degraded = cond
+				case workloadsv1alpha2.RoleInstanceSetProgressing:
+					progressing = cond
+				}
+			}
+			require.NotNil(t, progressing)
+			require.Equal(t, corev1.ConditionTrue, progressing.Status)
+			require.Equal(t, constants.ProgressingReasonInvalidSpec, progressing.Reason)
+			require.NotNil(t, degraded)
+			require.Equal(t, tc.wantStatus, degraded.Status)
+			require.Equal(t, tc.wantReason, degraded.Reason)
+			require.Equal(t, int64(3), degraded.ObservedGeneration)
+
+			version := actual.ResourceVersion
+			require.Error(t, r.validateCommittedMembership(ctx, actual))
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(set), actual))
+			require.Equal(t, version, actual.ResourceVersion, "repeated validation must remain idempotent")
+		})
+	}
+}

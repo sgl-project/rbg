@@ -125,9 +125,10 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 	entryBlocker *metav1.Condition,
 ) map[string]bool {
 	if !allRolesUseRoleInstanceSet(rbg) {
-		// Degraded is defined by the native RoleInstanceSet path. Clear a stale
-		// condition if a workload switches back to a legacy backend.
+		// KEP-502 conditions are defined by the all-RoleInstanceSet path. Clear stale
+		// conditions if a workload switches back to a legacy backend.
 		apimeta.RemoveStatusCondition(&rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+		apimeta.RemoveStatusCondition(&rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 		return nil
 	}
 
@@ -142,9 +143,9 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 
 	if observationErr := stderrors.Join(readErr, facts.observationError()); observationErr != nil {
 		// An observation failure must not fabricate a converged verdict, a
-		// blocker, or a cleared waiting fact: report Unknown with
-		// ObservationIncomplete per KEP-502.
-		setRBGObservationIncomplete(rbg, observationErr)
+		// blocker, or a cleared waiting fact; retain a confirmed current-generation
+		// blocker family or report Unknown(ObservationIncomplete) per KEP-502.
+		recordRBGObservationError(rbg, entryBlocker, observationErr)
 		return preserved
 	}
 
@@ -163,21 +164,11 @@ func setRBGObservationIncomplete(rbg *workloadsv1alpha2.RoleBasedGroup, err erro
 	})
 }
 
-// shouldWarnOnRBGDegraded reports whether transitioning to Degraded=True should emit a
-// Warning event. A previous True or Unknown(ObservationIncomplete) does not count as a
-// fresh transition, avoiding duplicate warnings across transient child-read failures.
-func shouldWarnOnRBGDegraded(conditions []metav1.Condition) bool {
-	existing := apimeta.FindStatusCondition(conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
-	if existing == nil {
-		return true
+func recordRBGObservationError(rbg *workloadsv1alpha2.RoleBasedGroup, entryBlocker *metav1.Condition, err error) bool {
+	if blocker := confirmedRBGBlocker(rbg, entryBlocker); blocker != nil {
+		return apimeta.SetStatusCondition(&rbg.Status.Conditions, *blocker)
 	}
-	if existing.Status == metav1.ConditionTrue {
-		return false
-	}
-	if existing.Status == metav1.ConditionUnknown && existing.Reason == constants.DegradedReasonObservationIncomplete {
-		return false
-	}
-	return true
+	return setRBGObservationIncomplete(rbg, err)
 }
 
 // A failed capacity or rollout read stops role operations. Other readable
@@ -191,16 +182,11 @@ func (r *RoleBasedGroupReconciler) reportRoleObservationError(
 	if !allRolesUseRoleInstanceSet(rbg) {
 		return cause
 	}
-	warnOnDegraded := shouldWarnOnRBGDegraded(rbg.Status.Conditions)
+	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	observations, _ := r.collectRISObservations(ctx, rbg)
 	facts := r.observeRuntimeFacts(ctx, rbg)
 	degradedChanged := r.updateRBGDegradedCondition(rbg, observations, facts)
-	var progressChanged bool
-	if blocker := confirmedRBGBlocker(rbg, entryBlocker); blocker != nil {
-		progressChanged = apimeta.SetStatusCondition(&rbg.Status.Conditions, *blocker)
-	} else {
-		progressChanged = setRBGObservationIncomplete(rbg, cause)
-	}
+	progressChanged := recordRBGObservationError(rbg, entryBlocker, cause)
 	if degradedChanged || progressChanged || rbg.Status.ObservedGeneration != rbg.Generation {
 		rbg.Status.ObservedGeneration = rbg.Generation
 		return stderrors.Join(cause, r.applyGroupStatus(ctx, rbg, warnOnDegraded))
@@ -293,7 +279,7 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// The historical entry blocker keeps its stricter generation confirmation;
 	// the new own-operation failure is a current fact without one.
 	// Missing observations cannot erase a confirmed own or child blocker.
-	warnOnDegraded := shouldWarnOnRBGDegraded(rbg.Status.Conditions)
+	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	observations, _ := r.collectRISObservations(ctx, rbg)
 	facts := r.observeRuntimeFacts(ctx, rbg)
 	r.updateRBGDegradedCondition(rbg, observations, facts)
@@ -317,7 +303,7 @@ func (r *RoleBasedGroupReconciler) finalizeRBGProgressingCondition(
 	if !allRolesUseRoleInstanceSet(rbg) {
 		return nil
 	}
-	warnOnDegraded := shouldWarnOnRBGDegraded(rbg.Status.Conditions)
+	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	r.updateRBGWorkloadConditions(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), nil)
 	return r.applyGroupStatus(ctx, rbg, warnOnDegraded)
 }
@@ -459,19 +445,17 @@ func (r *RoleBasedGroupReconciler) collectRISObservations(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 ) (map[string]risObservation, error) {
 	result := make(map[string]risObservation, len(rbg.Spec.Roles))
-	var readErr error
+	var readErrs []error
 	for i := range rbg.Spec.Roles {
 		role := &rbg.Spec.Roles[i]
 		observation, err := r.observeRoleInstanceSet(ctx, rbg, role)
 		if err != nil {
-			if readErr == nil {
-				readErr = fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err)
-			}
+			readErrs = append(readErrs, fmt.Errorf("observe RoleInstanceSet for role %s: %w", role.Name, err))
 			continue
 		}
 		result[role.Name] = observation
 	}
-	return result, readErr
+	return result, stderrors.Join(readErrs...)
 }
 
 func (r *RoleBasedGroupReconciler) observeRoleInstanceSet(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) (risObservation, error) {

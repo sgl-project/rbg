@@ -151,7 +151,7 @@ The RoleInstance condition `Degraded=True` with reason
 `GroupRestartBudgetExceeded` indicates that the automatic recovery budget is
 exhausted. The condition is present only while exhausted and is removed when the
 budget resets or recovers, so the `DEGRADED` printer column is empty for healthy
-RoleInstances (whereas RoleInstanceSet and RoleBasedGroup always report
+RoleInstances (whereas RoleInstanceSets and all-RoleInstanceSet RoleBasedGroups report
 `Degraded=False` with reason `AsExpected` when healthy). While exhausted, the RI
 also reports `Progressing=True` with the same reason.
 Set `rbg.workloads.x-k8s.io/recover=true` on the affected RoleInstance
