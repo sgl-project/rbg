@@ -477,6 +477,15 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 // identical template can reuse the existing content-based ControllerRevision,
 // so surviving instances keep their previous values until the set controller
 // propagates a spec move again (or the revision changes).
+//
+// Retry semantics: callers run this inside the conflict-retry closure of a
+// RoleInstance in-place update, so a retried attempt re-fetches a clone whose
+// annotations still lack the keys and allocates again. The shipped random
+// allocator is stateless (Release is a no-op and no registry tracks previous
+// batches), so a failed attempt leaks nothing, and only the values of the
+// attempt whose update persists ever reach a Pod. A future stateful allocator
+// implementation must tolerate this re-allocation or callers must hoist the
+// assignments out of the retry loop.
 func EnsurePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) error {
 	if instance.Annotations == nil {
 		instance.Annotations = make(map[string]string)
