@@ -45,18 +45,6 @@ inputs:
     description: Kind release version
     required: false
     default: v0.31.0
-  lws_version:
-    description: LeaderWorkerSet release version
-    required: false
-    default: v0.7.0
-  volcano_version:
-    description: Volcano release version
-    required: false
-    default: v1.15.1
-  scheduler_plugins_version:
-    description: scheduler-plugins release version
-    required: false
-    default: v0.32.7
   image_registry:
     description: >-
       Registry used to pull e2e workload images (docker.io or aliyun). It also
@@ -65,9 +53,10 @@ inputs:
     required: false
     default: docker.io
   dependencies_dir:
-    description: Directory containing pre-downloaded external dependencies
-    required: false
-    default: ""
+    description: >-
+      Directory containing the pre-downloaded external dependencies produced by
+      the prepare-e2e-dependencies job. Required files fail fast if missing.
+    required: true
 
 runs:
   using: composite
@@ -106,43 +95,19 @@ runs:
       run: |
         set -euo pipefail
         dependencies_dir="${{ inputs.dependencies_dir }}"
-        lws_image="registry.k8s.io/lws/lws:${{ inputs.lws_version }}"
-        # LWS release tags are v-prefixed, but the published image tag omits
-        # the v (for example, release v0.7.0 uses image tag 0.7.0).
-        lws_image="${lws_image/:v/:}"
 
-        # Several matrix jobs start concurrently and registry.k8s.io can return
-        # HTTP 429 while the in-cluster pull is racing. Pull outside Kind with
-        # retries, then load the image so the LWS controller starts immediately.
-        if [ -n "$dependencies_dir" ] &&
-           [ -f "$dependencies_dir/lws-image.tar" ] &&
-           [ -f "$dependencies_dir/lws-manifests.yaml" ]; then
-          kind load image-archive "$dependencies_dir/lws-image.tar" --name "${{ inputs.cluster_name }}"
-          kubectl apply --server-side -f "$dependencies_dir/lws-manifests.yaml"
-        else
-          pulled=false
-          for attempt in $(seq 1 6); do
-            if docker pull "$lws_image"; then
-              pulled=true
-              break
-            fi
-            echo "LWS image pull attempt $attempt failed; retrying in 15s"
-            sleep 15
-          done
-          if [ "$pulled" != true ]; then
-            echo "::error::failed to pull $lws_image"
+        # The prepare job pulls and archives the LWS image once for all E2E
+        # jobs, avoiding concurrent registry pulls that trigger HTTP 429. Fail
+        # fast on an incomplete artifact instead of silently falling back to
+        # the per-job network path, which would reintroduce that flakiness.
+        for required_file in lws-image.tar lws-manifests.yaml; do
+          if [ ! -f "$dependencies_dir/$required_file" ]; then
+            echo "::error::missing pre-downloaded dependency: $dependencies_dir/$required_file (expected from the prepare-e2e-dependencies artifact)"
             exit 1
           fi
-          # Docker's containerd image store can retain an index for platforms that
-          # were not pulled. Export only the platform used by these CI Kind nodes
-          # so Kind's --all-platforms import does not require missing manifests.
-          image_archive=$(mktemp "${RUNNER_TEMP}/lws-image.XXXXXX")
-          trap 'rm -f "$image_archive"' EXIT
-          docker image save --platform linux/amd64 --output "$image_archive" "$lws_image"
-          kind load image-archive "$image_archive" --name "${{ inputs.cluster_name }}"
-
-          kubectl apply --server-side -f "https://github.com/kubernetes-sigs/lws/releases/download/${{ inputs.lws_version }}/manifests.yaml"
-        fi
+        done
+        kind load image-archive "$dependencies_dir/lws-image.tar" --name "${{ inputs.cluster_name }}"
+        kubectl apply --server-side -f "$dependencies_dir/lws-manifests.yaml"
         kubectl get crd leaderworkersets.leaderworkerset.x-k8s.io
         kubectl -n lws-system wait --for=condition=available deployment/lws-controller-manager --timeout=300s
 
@@ -150,12 +115,14 @@ runs:
       if: ${{ inputs.scheduler == 'volcano' }}
       shell: bash
       run: |
+        set -euo pipefail
         dependencies_dir="${{ inputs.dependencies_dir }}"
-        if [ -n "$dependencies_dir" ] && [ -f "$dependencies_dir/volcano-development.yaml" ]; then
-          kubectl apply -f "$dependencies_dir/volcano-development.yaml"
-        else
-          kubectl apply -f "https://raw.githubusercontent.com/volcano-sh/volcano/${{ inputs.volcano_version }}/installer/volcano-development.yaml"
+        volcano_manifest="$dependencies_dir/volcano-development.yaml"
+        if [ ! -f "$volcano_manifest" ]; then
+          echo "::error::missing pre-downloaded dependency: $volcano_manifest (expected from the prepare-e2e-dependencies artifact)"
+          exit 1
         fi
+        kubectl apply -f "$volcano_manifest"
         kubectl wait --for=condition=ready pod -l app=volcano-scheduler -n volcano-system --timeout=300s
         kubectl wait --for=condition=ready pod -l app=volcano-admission -n volcano-system --timeout=300s
         kubectl wait --for=condition=ready pod -l app=volcano-controller -n volcano-system --timeout=300s
@@ -165,17 +132,15 @@ runs:
       if: ${{ inputs.scheduler == 'scheduler-plugins' }}
       shell: bash
       run: |
-        chart_version="${{ inputs.scheduler_plugins_version }}"
+        set -euo pipefail
         dependencies_dir="${{ inputs.dependencies_dir }}"
-        chart_url="https://github.com/kubernetes-sigs/scheduler-plugins/releases/download/${chart_version}/scheduler-plugins-${chart_version#v}.tgz"
         chart_file="$dependencies_dir/scheduler-plugins.tgz"
-        if [ -n "$dependencies_dir" ] && [ -f "$chart_file" ]; then
-          chart_source="$chart_file"
-        else
-          chart_source="$chart_url"
+        if [ ! -f "$chart_file" ]; then
+          echo "::error::missing pre-downloaded dependency: $chart_file (expected from the prepare-e2e-dependencies artifact)"
+          exit 1
         fi
         helm install scheduler-plugins \
-          "$chart_source" \
+          "$chart_file" \
           --create-namespace \
           --namespace scheduler-plugins \
           --wait \

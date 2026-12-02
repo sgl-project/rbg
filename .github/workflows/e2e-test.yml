@@ -255,7 +255,6 @@ jobs:
           port_allocator_enabled: "true"
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
           dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run E2E ${{ matrix.group }} slice
@@ -334,7 +333,6 @@ jobs:
           port_allocator_enabled: "true"
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
           dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run manifest installation e2e
@@ -413,7 +411,6 @@ jobs:
           deprecated_workload_types_disabled: "true"
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
           dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run deprecated-disabled e2e
@@ -487,8 +484,6 @@ jobs:
           scheduler: volcano
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
-          volcano_version: ${{ env.VOLCANO_VERSION }}
           dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run Volcano gang scheduling e2e
@@ -566,8 +561,6 @@ jobs:
           scheduler_profile_name: scheduler-plugins-scheduler
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
-          lws_version: ${{ env.LWS_VERSION }}
-          scheduler_plugins_version: ${{ env.SCHEDULER_PLUGINS_VERSION }}
           dependencies_dir: _artifacts/e2e-dependencies
 
       - name: Run scheduler-plugins gang scheduling e2e
