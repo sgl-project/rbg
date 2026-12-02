@@ -61,6 +61,31 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Validate pre-downloaded dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        dependencies_dir="${{ inputs.dependencies_dir }}"
+
+        # The prepare job pulls and archives the LWS image once for all E2E
+        # jobs, avoiding concurrent registry pulls that trigger HTTP 429. Fail
+        # fast on an incomplete artifact instead of silently falling back to
+        # the per-job network path, which would reintroduce that flakiness.
+        # Check before the expensive Go/Kind/Helm setup and cluster creation.
+        required_files=(lws-image.tar lws-manifests.yaml)
+        if [ "${{ inputs.scheduler }}" = "volcano" ]; then
+          required_files+=(volcano-development.yaml)
+        fi
+        if [ "${{ inputs.scheduler }}" = "scheduler-plugins" ]; then
+          required_files+=(scheduler-plugins.tgz)
+        fi
+        for required_file in "${required_files[@]}"; do
+          if [ ! -f "$dependencies_dir/$required_file" ]; then
+            echo "::error::missing pre-downloaded dependency: $dependencies_dir/$required_file (expected from the prepare-e2e-dependencies artifact)"
+            exit 1
+          fi
+        done
+
     - name: Set up Go
       uses: actions/setup-go@v5.5.0
       with:
@@ -95,17 +120,6 @@ runs:
       run: |
         set -euo pipefail
         dependencies_dir="${{ inputs.dependencies_dir }}"
-
-        # The prepare job pulls and archives the LWS image once for all E2E
-        # jobs, avoiding concurrent registry pulls that trigger HTTP 429. Fail
-        # fast on an incomplete artifact instead of silently falling back to
-        # the per-job network path, which would reintroduce that flakiness.
-        for required_file in lws-image.tar lws-manifests.yaml; do
-          if [ ! -f "$dependencies_dir/$required_file" ]; then
-            echo "::error::missing pre-downloaded dependency: $dependencies_dir/$required_file (expected from the prepare-e2e-dependencies artifact)"
-            exit 1
-          fi
-        done
         kind load image-archive "$dependencies_dir/lws-image.tar" --name "${{ inputs.cluster_name }}"
         kubectl apply --server-side -f "$dependencies_dir/lws-manifests.yaml"
         kubectl get crd leaderworkersets.leaderworkerset.x-k8s.io
@@ -117,12 +131,7 @@ runs:
       run: |
         set -euo pipefail
         dependencies_dir="${{ inputs.dependencies_dir }}"
-        volcano_manifest="$dependencies_dir/volcano-development.yaml"
-        if [ ! -f "$volcano_manifest" ]; then
-          echo "::error::missing pre-downloaded dependency: $volcano_manifest (expected from the prepare-e2e-dependencies artifact)"
-          exit 1
-        fi
-        kubectl apply -f "$volcano_manifest"
+        kubectl apply -f "$dependencies_dir/volcano-development.yaml"
         kubectl wait --for=condition=ready pod -l app=volcano-scheduler -n volcano-system --timeout=300s
         kubectl wait --for=condition=ready pod -l app=volcano-admission -n volcano-system --timeout=300s
         kubectl wait --for=condition=ready pod -l app=volcano-controller -n volcano-system --timeout=300s
@@ -133,14 +142,8 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        dependencies_dir="${{ inputs.dependencies_dir }}"
-        chart_file="$dependencies_dir/scheduler-plugins.tgz"
-        if [ ! -f "$chart_file" ]; then
-          echo "::error::missing pre-downloaded dependency: $chart_file (expected from the prepare-e2e-dependencies artifact)"
-          exit 1
-        fi
         helm install scheduler-plugins \
-          "$chart_file" \
+          "${{ inputs.dependencies_dir }}/scheduler-plugins.tgz" \
           --create-namespace \
           --namespace scheduler-plugins \
           --wait \
