@@ -360,7 +360,7 @@ func TestRoleSpecHasPatternCoversEveryPatternField(t *testing.T) {
 	require.NotZero(t, patternType.NumField())
 	for i := 0; i < patternType.NumField(); i++ {
 		field := patternType.Field(i)
-		require.Equal(t, reflect.Ptr, field.Type.Kind(),
+		require.Equal(t, reflect.Pointer, field.Type.Kind(),
 			"a pattern variant must stay an optional pointer field")
 		role := RoleSpec{}
 		reflect.ValueOf(&role.Pattern).Elem().Field(i).Set(reflect.New(field.Type.Elem()))
