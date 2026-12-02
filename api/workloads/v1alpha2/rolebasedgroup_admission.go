@@ -138,6 +138,16 @@ func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtim
 	if err := validateNoNewEngineRuntimeViolations(rbg.Spec.Roles, nil); err != nil {
 		allErrs = append(allErrs, err)
 	}
+	// Pattern-less roles are deliberately not exempted from the set-template
+	// lookup below, unlike deprecated and unsupported workload types. Those
+	// types are legitimate stored state that children must keep inheriting; a
+	// pattern-less role, in the live template or in a held revision, is only
+	// ever stored by a bypassed write. Exempting the re-created child would
+	// just restore the state this check exists to stop: the child is admitted
+	// and no reconciler can render it. Rejecting the create fails fast with
+	// the fix hint instead, and the repair path stays open: the ratchet on
+	// update lets the set's template gain a pattern, after which children
+	// re-create.
 	if submittedThroughV1alpha2(ctx) {
 		if err := validateNoNewPatternlessRoles("spec.roles", rbg.Spec.Roles, nil); err != nil {
 			allErrs = append(allErrs, err)
