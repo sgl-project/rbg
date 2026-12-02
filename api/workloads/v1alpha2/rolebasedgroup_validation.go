@@ -1082,13 +1082,13 @@ const patternlessRoleHint = "fix: give the role exactly one of standalonePattern
 func validateNoNewPatternlessRoles(fieldPath string, roles, oldRoles []RoleSpec) error {
 	oldHadPattern := make(map[string]bool, len(oldRoles))
 	for i := range oldRoles {
-		oldHadPattern[oldRoles[i].Name] = roleHasPattern(&oldRoles[i])
+		oldHadPattern[oldRoles[i].Name] = oldRoles[i].HasPattern()
 	}
 
 	var allErrs []error
 	for i := range roles {
 		role := &roles[i]
-		if roleHasPattern(role) {
+		if role.HasPattern() {
 			continue
 		}
 		if hadPattern, existed := oldHadPattern[role.Name]; existed && !hadPattern {
@@ -1105,13 +1105,4 @@ func validateNoNewPatternlessRoles(fieldPath string, roles, oldRoles []RoleSpec)
 	// Wrap once instead of repeating the hint per role, matching the deprecated
 	// workload-type checks.
 	return fmt.Errorf("%w; %s", utilerrors.NewAggregate(allErrs), patternlessRoleHint)
-}
-
-// roleHasPattern reports whether the role carries any of the three deployment
-// patterns. The reconcilers' constructor switch dispatches on exactly these
-// fields, so this is the presence check the controller's failure mode mirrors.
-func roleHasPattern(role *RoleSpec) bool {
-	return role.StandalonePattern != nil ||
-		role.LeaderWorkerPattern != nil ||
-		role.CustomComponentsPattern != nil
 }
