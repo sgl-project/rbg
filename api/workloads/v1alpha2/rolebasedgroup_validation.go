@@ -1055,3 +1055,54 @@ func validateNoNewDeprecatedWorkloadTypes(fieldPath string, roles, oldRoles []Ro
 	// roles the hint is identical and would otherwise dominate the message.
 	return fmt.Errorf("%w; %s", utilerrors.NewAggregate(allErrs), deprecatedWorkloadTypeCompatHint)
 }
+
+// patternlessRoleHint explains how a pattern-less role reaches admission and how
+// to write the role instead.
+const patternlessRoleHint = "fix: give the role exactly one of standalonePattern, leaderWorkerPattern or " +
+	"customComponentsPattern; a pattern-less role most often reaches admission when a v1alpha1-shaped " +
+	"spec.roles array (template/workload fields) is submitted through the v1alpha2 endpoint, for example " +
+	"with kubectl patch rbg, whose merge patch replaces the roles array wholesale and drops the pattern; " +
+	"submit the role with its v1alpha2 pattern, or write through the v1alpha1 endpoint, which converts it; " +
+	"roles stored pattern-less while admission was unavailable remain updatable until repaired"
+
+// validateNoNewPatternlessRoles checks that a write does not leave a role
+// without any deployment pattern: no standalonePattern, leaderWorkerPattern or
+// customComponentsPattern. No reconciler can construct a workload for such a
+// role -- the RoleInstanceSet constructor fails with "no valid pattern found" --
+// and when the same write also drops the role's stored workload type, orphan
+// cleanup deletes the live workload before that construction failure surfaces.
+// fieldPath is the JSON path of the role slice being validated, since roles live
+// under different paths in a RoleBasedGroup and a RoleBasedGroupSet.
+//
+// An existing pattern-less role is exempt, the same way the deprecated and
+// unsupported workload-type checks are: objects written while admission was
+// unavailable must stay updatable and fixable. A role is rejected when this
+// write is what leaves it pattern-less -- a role that did not exist before, or a
+// role whose pattern the write removed.
+func validateNoNewPatternlessRoles(fieldPath string, roles, oldRoles []RoleSpec) error {
+	oldHadPattern := make(map[string]bool, len(oldRoles))
+	for i := range oldRoles {
+		oldHadPattern[oldRoles[i].Name] = oldRoles[i].HasPattern()
+	}
+
+	var allErrs []error
+	for i := range roles {
+		role := &roles[i]
+		if role.HasPattern() {
+			continue
+		}
+		if hadPattern, existed := oldHadPattern[role.Name]; existed && !hadPattern {
+			continue
+		}
+		allErrs = append(allErrs, fmt.Errorf(
+			"%s[%d] (role %q): no deployment pattern is set; a role needs exactly one of standalonePattern, leaderWorkerPattern and customComponentsPattern",
+			fieldPath, i, role.Name,
+		))
+	}
+	if len(allErrs) == 0 {
+		return nil
+	}
+	// Wrap once instead of repeating the hint per role, matching the deprecated
+	// workload-type checks.
+	return fmt.Errorf("%w; %s", utilerrors.NewAggregate(allErrs), patternlessRoleHint)
+}

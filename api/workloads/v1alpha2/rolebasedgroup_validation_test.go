@@ -347,6 +347,13 @@ func TestRoleBasedGroupSetValidator_ValidateUpdateRoleDependencies(t *testing.T)
 }
 
 func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(t *testing.T) {
+	role := func(workloadType string) RoleSpec {
+		r := patternedRole("worker")
+		if workloadType != "" {
+			r.Annotations = map[string]string{constants.RoleWorkloadTypeAnnotationKey: workloadType}
+		}
+		return r
+	}
 	tests := []struct {
 		name                          string
 		enableDeprecatedWorkloadTypes bool
@@ -360,7 +367,7 @@ func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 				Spec: RoleBasedGroupSpec{
 					Roles: []RoleSpec{
-						{Name: "worker", Replicas: ptr.To(int32(1))},
+						role(""),
 					},
 				},
 			},
@@ -373,11 +380,7 @@ func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 				Spec: RoleBasedGroupSpec{
 					Roles: []RoleSpec{
-						{
-							Name:        "worker",
-							Replicas:    ptr.To(int32(1)),
-							Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType},
-						},
+						role(constants.StatefulSetWorkloadType),
 					},
 				},
 			},
@@ -390,11 +393,7 @@ func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 				Spec: RoleBasedGroupSpec{
 					Roles: []RoleSpec{
-						{
-							Name:        "worker",
-							Replicas:    ptr.To(int32(1)),
-							Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType},
-						},
+						role(constants.StatefulSetWorkloadType),
 					},
 				},
 			},
@@ -625,6 +624,13 @@ func TestRoleBasedGroupValidator_ValidateUpdate_RejectsDeprecatedRole(t *testing
 }
 
 func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(t *testing.T) {
+	role := func(workloadType string) RoleSpec {
+		r := patternedRole("worker")
+		if workloadType != "" {
+			r.Annotations = map[string]string{constants.RoleWorkloadTypeAnnotationKey: workloadType}
+		}
+		return r
+	}
 	tests := []struct {
 		name                          string
 		enableDeprecatedWorkloadTypes bool
@@ -641,7 +647,7 @@ func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabl
 					GroupTemplate: RoleBasedGroupTemplateSpec{
 						Spec: RoleBasedGroupSpec{
 							Roles: []RoleSpec{
-								{Name: "worker", Replicas: ptr.To(int32(1))},
+								role(""),
 							},
 						},
 					},
@@ -659,11 +665,7 @@ func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabl
 					GroupTemplate: RoleBasedGroupTemplateSpec{
 						Spec: RoleBasedGroupSpec{
 							Roles: []RoleSpec{
-								{
-									Name:        "worker",
-									Replicas:    ptr.To(int32(1)),
-									Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.DeploymentWorkloadType},
-								},
+								role(constants.DeploymentWorkloadType),
 							},
 						},
 					},
@@ -681,11 +683,7 @@ func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabl
 					GroupTemplate: RoleBasedGroupTemplateSpec{
 						Spec: RoleBasedGroupSpec{
 							Roles: []RoleSpec{
-								{
-									Name:        "worker",
-									Replicas:    ptr.To(int32(1)),
-									Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.DeploymentWorkloadType},
-								},
+								role(constants.DeploymentWorkloadType),
 							},
 						},
 					},
@@ -833,11 +831,9 @@ func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabl
 // reference against the actual RoleBasedGroupSet UID and template.
 func TestRoleBasedGroupValidator_ValidateCreate_LegacySetReplacement(t *testing.T) {
 	statefulRole := func(name string) RoleSpec {
-		return RoleSpec{
-			Name:        name,
-			Replicas:    ptr.To(int32(1)),
-			Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType},
-		}
+		role := patternedRole(name)
+		role.Annotations = map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType}
+		return role
 	}
 	newSet := func(name string, uid types.UID, roles ...RoleSpec) *RoleBasedGroupSet {
 		return &RoleBasedGroupSet{
@@ -952,11 +948,9 @@ func validatorScheme(t *testing.T) *runtime.Scheme {
 // even when the cache still holds the old qualifying object.
 func TestRoleBasedGroupValidator_ValidateCreate_PrefersLiveParentOverCache(t *testing.T) {
 	statefulRole := func() RoleSpec {
-		return RoleSpec{
-			Name:        "worker",
-			Replicas:    ptr.To(int32(1)),
-			Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType},
-		}
+		role := patternedRole("worker")
+		role.Annotations = map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType}
+		return role
 	}
 	migratedRole := func() RoleSpec {
 		role := statefulRole()

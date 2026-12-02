@@ -219,6 +219,16 @@ func (r *RoleSpec) IsLeaderWorkerPattern() bool {
 	return r.LeaderWorkerPattern != nil
 }
 
+// HasPattern reports whether the role carries one of the three deployment
+// patterns. The reconcilers' constructor switch dispatches on exactly these
+// fields, so this is the presence check that decides whether a role can be
+// rendered at all.
+func (r *RoleSpec) HasPattern() bool {
+	return r.StandalonePattern != nil ||
+		r.LeaderWorkerPattern != nil ||
+		r.CustomComponentsPattern != nil
+}
+
 // GetStandalonePattern returns the StandalonePattern if set, nil otherwise.
 func (r *RoleSpec) GetStandalonePattern() *StandalonePattern {
 	return r.StandalonePattern

@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -33,7 +34,21 @@ import (
 // roleWithPattern returns a RoleInstanceSet role with the given instance pattern
 // annotation; an empty pattern leaves the annotation unset.
 func roleWithPattern(name, pattern string) RoleSpec {
-	role := RoleSpec{Name: name, Replicas: ptr.To(int32(2))}
+	// The role carries a deployment pattern: every role a real write stores has
+	// one, and the instance-pattern annotation is what these tests vary.
+	role := RoleSpec{
+		Name:     name,
+		Replicas: ptr.To(int32(2)),
+		Pattern: Pattern{
+			StandalonePattern: &StandalonePattern{
+				TemplateSource: TemplateSource{
+					Template: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "nginx"}}},
+					},
+				},
+			},
+		},
+	}
 	if pattern != "" {
 		role.Annotations = map[string]string{constants.RoleInstancePatternKey: pattern}
 	}

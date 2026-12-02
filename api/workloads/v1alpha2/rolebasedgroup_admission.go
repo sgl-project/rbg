@@ -83,6 +83,32 @@ func validateRBGStaticSpec(rbg *RoleBasedGroup) []error {
 	return errs
 }
 
+// submittedThroughV1alpha2 reports whether the admission request was made
+// through the v1alpha2 API. With the webhooks' default matchPolicy Equivalent,
+// the v1alpha2 validators also see v1alpha1 requests: a cluster with the
+// conversion webhook delivers those converted, so every role carries its
+// v1alpha2 pattern, but the conversion-less CRDs of envtest deliver the raw
+// v1alpha1 shape, whose template/workload fields the typed decode drops and a
+// role that does carry its template looks pattern-less. The pattern-less role
+// check guards writes submitted through v1alpha2 -- the path where
+// v1alpha1-dialect fields are neither pruned nor converted -- so it runs only
+// for those. A context without an admission request (direct validator use in
+// unit tests) counts as v1alpha2 so the check still runs.
+func submittedThroughV1alpha2(ctx context.Context) bool {
+	request, err := admission.RequestFromContext(ctx)
+	if err != nil {
+		return true
+	}
+	// Resource is the webhook rule's version; RequestResource is the version
+	// the request was actually made through, which the API server sets for the
+	// Equivalent matches that reach this v1alpha2 webhook.
+	requested := request.Resource
+	if request.RequestResource != nil {
+		requested = *request.RequestResource
+	}
+	return requested.Version == GroupVersion.Version
+}
+
 // ValidateCreate validates a RoleBasedGroup on creation.
 func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
 	rbg, ok := obj.(*RoleBasedGroup)
@@ -114,20 +140,37 @@ func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtim
 	}
 	// A RoleBasedGroupSet controller replaces deleted children by re-creating
 	// them from its own template. Those children are not new user-facing uses:
-	// a deprecated or unsupported workload type already exists in the set's
-	// template, so the replacement inherits it. Look up the verified parent
-	// template, and the held revision a child below a rollout partition is
-	// re-created from, and use them as the pre-existing role set, without
-	// exempting unrelated creates. In strict mode a deprecated type is rejected whatever
-	// the template says, so only unsupported types are worth the lookup.
+	// a deprecated or unsupported workload type, or a pattern-less role,
+	// already exists in the set's template, so the replacement inherits it.
+	// Look up the verified parent template, and the held revision a child
+	// below a rollout partition is re-created from, and use them as the
+	// pre-existing role set, without exempting unrelated creates.
+	//
+	// The pattern-less half is an availability decision. A Recreate rollout
+	// deletes a child before re-creating it, and a set heals a deleted child
+	// the same way, so rejecting the replacement would take the child's
+	// healthy roles -- which reconcile independently of a role no reconciler
+	// can render -- down with the pattern-less one. The template write itself
+	// stays gated: the RoleBasedGroupSet validator rejects a write that newly
+	// introduces a pattern-less template role, so nothing new enters through
+	// the set.
+	//
+	// In strict mode a deprecated type is rejected whatever the template says,
+	// so only unsupported types are worth the workload-type lookup; the
+	// pattern-less inheritance does not depend on the mode.
 	exemptible := isUnsupportedWorkloadType
 	if v.EnableDeprecatedWorkloadTypes {
 		exemptible = func(wt string) bool { return isDeprecatedWorkloadType(wt) || isUnsupportedWorkloadType(wt) }
 	}
-	oldRoles, err := v.legacySetTemplateRoles(ctx, rbg, exemptible)
+	oldRoles, err := v.inheritedSetTemplateRoles(ctx, rbg, exemptible)
 	if err != nil {
 		allErrs = append(allErrs, err)
 	} else {
+		if submittedThroughV1alpha2(ctx) {
+			if err := validateNoNewPatternlessRoles("spec.roles", rbg.Spec.Roles, oldRoles); err != nil {
+				allErrs = append(allErrs, err)
+			}
+		}
 		if err := validateNoNewUnsupportedWorkloadTypes("spec.roles", rbg.Spec.Roles, oldRoles); err != nil {
 			allErrs = append(allErrs, err)
 		}
@@ -156,16 +199,18 @@ func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtim
 	return nil, utilerrors.NewAggregate(allErrs)
 }
 
-// legacySetTemplateRoles returns the role list from the owning
-// RoleBasedGroupSet's group template when the object being created carries a
-// workload type that exemptible accepts (a deprecated one, or one no reconciler
-// supports) and is controlled by that set. It returns nil for every other
-// create, so unrelated uses of those types stay rejected.
+// inheritedSetTemplateRoles returns the roles of the owning RoleBasedGroupSet's
+// group template when the object being created claims an inheritable exemption
+// from them and is controlled by that set: either a workload type that
+// exemptible accepts (a deprecated one, or one no reconciler supports), with
+// the template role carrying the same type, or a pattern-less role, with the
+// template role pattern-less as well. It returns nil for every other create,
+// so unrelated uses stay rejected.
 //
 // The exemption is owner-reference aware but does not trust the owner reference
 // alone: the parent is fetched by name through the uncached API reader, its UID
-// must match the reference, and only template roles whose name and workload
-// type match an exemptible role in the new child are returned. A reference with
+// must match the reference, and only template roles whose name and exemption
+// match a claiming role in the new child are returned. A reference with
 // an unknown UID, or a stale cached copy of a parent that has since been
 // migrated or replaced, grants nothing.
 //
@@ -186,10 +231,49 @@ func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtim
 // deprecated types still reconcile and garbage collection ties the child to
 // the parent — but it is a known boundary of the exemption, not a proof of
 // controller identity.
-func (v *RoleBasedGroupValidator) legacySetTemplateRoles(
+func (v *RoleBasedGroupValidator) inheritedSetTemplateRoles(
 	ctx context.Context, rbg *RoleBasedGroup, exemptible func(workloadType string) bool,
 ) ([]RoleSpec, error) {
-	if !containsWorkloadType(rbg.Spec.Roles, exemptible) {
+	return v.setTemplateExemptRoles(ctx, rbg, func(role *RoleSpec) (string, bool) {
+		if !role.HasPattern() {
+			// The template role with the same name must be pattern-less too,
+			// so the key is a constant rather than per-role state.
+			return patternlessExemptionKey, true
+		}
+		wt := role.GetWorkloadType()
+		if exemptible(wt) {
+			return workloadTypeExemptionPrefix + wt, true
+		}
+		return "", false
+	})
+}
+
+const (
+	// patternlessExemptionKey is the exemption key a pattern-less role claims
+	// from a template role that is pattern-less as well.
+	patternlessExemptionKey = "pattern-less"
+	// workloadTypeExemptionPrefix namespaces a workload type as an exemption
+	// key so it can never collide with patternlessExemptionKey.
+	workloadTypeExemptionPrefix = "workload-type "
+)
+
+// setTemplateExemptRoles returns template roles that grant the exemptions the
+// object being created claims. exemptionKey reports whether a role claims an
+// inheritable exemption and the value the template role with the same name
+// must carry for the claim to hold; claims are keyed by role name.
+//
+// See inheritedSetTemplateRoles for the owner verification, held-revision and
+// trust-boundary properties of the lookup.
+func (v *RoleBasedGroupValidator) setTemplateExemptRoles(
+	ctx context.Context, rbg *RoleBasedGroup, exemptionKey func(role *RoleSpec) (key string, ok bool),
+) ([]RoleSpec, error) {
+	claimed := make(map[string]string, len(rbg.Spec.Roles))
+	for i := range rbg.Spec.Roles {
+		if key, ok := exemptionKey(&rbg.Spec.Roles[i]); ok {
+			claimed[rbg.Spec.Roles[i].Name] = key
+		}
+	}
+	if len(claimed) == 0 {
 		return nil, nil
 	}
 	// Prefer the uncached API reader for the security decision; fall back to the
@@ -218,22 +302,13 @@ func (v *RoleBasedGroupValidator) legacySetTemplateRoles(
 		return nil, nil
 	}
 
-	wanted := make(map[string]string, len(rbg.Spec.Roles))
-	for i := range rbg.Spec.Roles {
-		role := &rbg.Spec.Roles[i]
-		wt := role.GetWorkloadType()
-		if exemptible(wt) {
-			wanted[role.Name] = wt
-		}
-	}
-
-	exempt := takeMatchingRoles(parent.Spec.GroupTemplate.Spec.Roles, wanted)
-	if len(wanted) > 0 {
+	exempt := takeRolesMatchingExemption(parent.Spec.GroupTemplate.Spec.Roles, claimed, exemptionKey)
+	if len(claimed) > 0 {
 		heldRoles, err := heldRevisionRoles(ctx, reader, rbg, parent)
 		if err != nil {
 			return nil, err
 		}
-		exempt = append(exempt, takeMatchingRoles(heldRoles, wanted)...)
+		exempt = append(exempt, takeRolesMatchingExemption(heldRoles, claimed, exemptionKey)...)
 	}
 	if len(exempt) == 0 {
 		return nil, nil
@@ -241,15 +316,24 @@ func (v *RoleBasedGroupValidator) legacySetTemplateRoles(
 	return exempt, nil
 }
 
-// takeMatchingRoles returns copies of the template roles whose name and workload
-// type match an entry in wanted, and removes the matched entries from wanted.
-func takeMatchingRoles(templateRoles []RoleSpec, wanted map[string]string) []RoleSpec {
+// takeRolesMatchingExemption returns copies of the template roles whose name
+// and exemption key match an entry in claimed, and removes the matched entries
+// from claimed.
+func takeRolesMatchingExemption(
+	templateRoles []RoleSpec, claimed map[string]string,
+	exemptionKey func(role *RoleSpec) (key string, ok bool),
+) []RoleSpec {
 	var matched []RoleSpec
 	for i := range templateRoles {
 		role := &templateRoles[i]
-		if wt, ok := wanted[role.Name]; ok && wt == role.GetWorkloadType() {
+		key, ok := claimed[role.Name]
+		if !ok {
+			continue
+		}
+		roleKey, roleExempt := exemptionKey(role)
+		if roleExempt && roleKey == key {
 			matched = append(matched, *role.DeepCopy())
-			delete(wanted, role.Name)
+			delete(claimed, role.Name)
 		}
 	}
 	return matched
@@ -292,18 +376,6 @@ func heldRevisionRoles(
 	return template.Spec.Roles, nil
 }
 
-// containsWorkloadType reports whether any role in the slice has a workload type
-// that match accepts. It gates the parent lookup so ordinary creates never pay
-// for an extra read.
-func containsWorkloadType(roles []RoleSpec, match func(workloadType string) bool) bool {
-	for i := range roles {
-		if match(roles[i].GetWorkloadType()) {
-			return true
-		}
-	}
-	return false
-}
-
 // ValidateUpdate validates a RoleBasedGroup on update.
 func (v *RoleBasedGroupValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
 	oldRBG, ok := oldObj.(*RoleBasedGroup)
@@ -341,6 +413,11 @@ func (v *RoleBasedGroupValidator) ValidateUpdate(ctx context.Context, oldObj, ne
 	}
 	if err := validateNoNewEngineRuntimeViolations(rbg.Spec.Roles, oldRBG.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)
+	}
+	if submittedThroughV1alpha2(ctx) {
+		if err := validateNoNewPatternlessRoles("spec.roles", rbg.Spec.Roles, oldRBG.Spec.Roles); err != nil {
+			allErrs = append(allErrs, err)
+		}
 	}
 	if err := validateNoNewUnsupportedWorkloadTypes("spec.roles", rbg.Spec.Roles, oldRBG.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)

@@ -46,7 +46,8 @@ func TestExcludedOrdinalsAdmission(t *testing.T) {
 		{name: "internal key", internal: true, bad: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			role := RoleSpec{Name: "worker", Annotations: map[string]string{constants.ExcludedOrdinalsAnnotationKey: tc.value}}
+			role := patternedRole("worker")
+			role.Annotations = map[string]string{constants.ExcludedOrdinalsAnnotationKey: tc.value}
 			if tc.pattern != "" {
 				role.Annotations[constants.RoleInstancePatternKey] = tc.pattern
 			}
@@ -90,10 +91,11 @@ func TestExcludedOrdinalsAdmissionDeletionFlow(t *testing.T) {
 	// An object persisted with violations while the webhook was unavailable must
 	// stay deletable: garbage collection removes finalizers through PATCHes that
 	// carry a deletionTimestamp, and spec validation must not block them.
-	role := RoleSpec{Name: "worker", Annotations: map[string]string{
+	role := patternedRole("worker")
+	role.Annotations = map[string]string{
 		constants.ExcludedOrdinalsAnnotationKey:      "3-1",
 		constants.CommittedSkipOrdinalsAnnotationKey: "1",
-	}}
+	}
 	rbg := &RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "group", DeletionTimestamp: ptr.To(metav1.Now())},
 		Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{role}},
@@ -106,7 +108,9 @@ func TestExcludedOrdinalsAdmissionDeletionFlow(t *testing.T) {
 }
 
 func TestRBGSetExcludedOrdinalsAdmission(t *testing.T) {
-	rbgs := &RoleBasedGroupSet{ObjectMeta: metav1.ObjectMeta{Name: "set"}, Spec: RoleBasedGroupSetSpec{GroupTemplate: RoleBasedGroupTemplateSpec{Spec: RoleBasedGroupSpec{Roles: []RoleSpec{{Name: "worker", Annotations: map[string]string{constants.ExcludedOrdinalsAnnotationKey: ""}}}}}}}
+	templateRole := patternedRole("worker")
+	templateRole.Annotations = map[string]string{constants.ExcludedOrdinalsAnnotationKey: ""}
+	rbgs := &RoleBasedGroupSet{ObjectMeta: metav1.ObjectMeta{Name: "set"}, Spec: RoleBasedGroupSetSpec{GroupTemplate: RoleBasedGroupTemplateSpec{Spec: RoleBasedGroupSpec{Roles: []RoleSpec{templateRole}}}}}
 	validator := &RoleBasedGroupSetValidator{}
 	_, err := validator.ValidateCreate(context.Background(), rbgs)
 	require.True(t, apierrors.IsInvalid(err))

@@ -99,8 +99,16 @@ func referencingRBGSet(name, profileName string) *workloadsv1alpha2.RoleBasedGro
 			Replicas: ptr.To(int32(0)),
 			GroupTemplate: workloadsv1alpha2.RoleBasedGroupTemplateSpec{Spec: workloadsv1alpha2.RoleBasedGroupSpec{
 				Roles: []workloadsv1alpha2.RoleSpec{{
-					Name:           "worker",
-					Replicas:       ptr.To(int32(1)),
+					Name:     "worker",
+					Replicas: ptr.To(int32(1)),
+					Pattern: workloadsv1alpha2.Pattern{StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+						TemplateSource: workloadsv1alpha2.TemplateSource{
+							Template: ptr.To(corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+								Name:  "engine",
+								Image: "nginx:latest",
+							}}}}),
+						},
+					}},
 					EngineRuntimes: []workloadsv1alpha2.EngineRuntime{{ProfileName: profileName}},
 				}},
 			}},

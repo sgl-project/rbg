@@ -205,7 +205,7 @@ func TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs(t *testing.T) {
 				RolloutStrategy: strategy,
 				GroupTemplate: RoleBasedGroupTemplateSpec{
 					Spec: RoleBasedGroupSpec{
-						Roles: []RoleSpec{{Name: "worker", Replicas: ptr.To(int32(1))}},
+						Roles: []RoleSpec{patternedRole("worker")},
 					},
 				},
 			},
@@ -369,7 +369,7 @@ func TestRoleBasedGroupSetValidator_PartitionAboveReplicasIsAdmitted(t *testing.
 					MaxUnavailable: ptr.To(intstr.FromInt32(1)), MaxSurge: ptr.To(intstr.FromInt32(1)),
 				},
 				GroupTemplate: RoleBasedGroupTemplateSpec{Spec: RoleBasedGroupSpec{
-					Roles: []RoleSpec{{Name: "worker", Replicas: ptr.To(int32(1))}},
+					Roles: []RoleSpec{patternedRole("worker")},
 				}},
 			},
 		}
@@ -454,19 +454,13 @@ func TestRoleBasedGroupSetValidator_ScalingAdapterTransitions(t *testing.T) {
 			},
 		}
 	}
-	plain := RoleSpec{Name: "worker", Replicas: ptr.To(int32(1))}
-	adapterOff := RoleSpec{
-		Name: "worker", Replicas: ptr.To(int32(1)),
-		ScalingAdapter: &ScalingAdapter{Enable: false},
-	}
-	adapterOn := RoleSpec{
-		Name: "worker", Replicas: ptr.To(int32(1)),
-		ScalingAdapter: &ScalingAdapter{Enable: true},
-	}
-	addedAdapterOn := RoleSpec{
-		Name: "extra", Replicas: ptr.To(int32(1)),
-		ScalingAdapter: &ScalingAdapter{Enable: true},
-	}
+	plain := patternedRole("worker")
+	adapterOff := patternedRole("worker")
+	adapterOff.ScalingAdapter = &ScalingAdapter{Enable: false}
+	adapterOn := patternedRole("worker")
+	adapterOn.ScalingAdapter = &ScalingAdapter{Enable: true}
+	addedAdapterOn := patternedRole("extra")
+	addedAdapterOn.ScalingAdapter = &ScalingAdapter{Enable: true}
 
 	tests := []struct {
 		name    string

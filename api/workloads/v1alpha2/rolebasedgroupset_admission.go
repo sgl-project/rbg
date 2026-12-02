@@ -44,7 +44,7 @@ type RoleBasedGroupSetValidator struct {
 var _ admission.CustomValidator = &RoleBasedGroupSetValidator{}
 
 // ValidateCreate validates a RoleBasedGroupSet on creation.
-func (v *RoleBasedGroupSetValidator) ValidateCreate(_ context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *RoleBasedGroupSetValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
 	rbgs, ok := obj.(*RoleBasedGroupSet)
 	if !ok {
 		return nil, fmt.Errorf("expected *RoleBasedGroupSet but got %T", obj)
@@ -71,6 +71,11 @@ func (v *RoleBasedGroupSetValidator) ValidateCreate(_ context.Context, obj runti
 	if err := validateNoNewEngineRuntimeViolations(rbgs.Spec.GroupTemplate.Spec.Roles, nil); err != nil {
 		allErrs = append(allErrs, err)
 	}
+	if submittedThroughV1alpha2(ctx) {
+		if err := validateNoNewPatternlessRoles("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, nil); err != nil {
+			allErrs = append(allErrs, err)
+		}
+	}
 	if err := validateNoNewUnsupportedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, nil); err != nil {
 		allErrs = append(allErrs, err)
 	}
@@ -90,7 +95,7 @@ func (v *RoleBasedGroupSetValidator) ValidateCreate(_ context.Context, obj runti
 }
 
 // ValidateUpdate validates a RoleBasedGroupSet on update.
-func (v *RoleBasedGroupSetValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
+func (v *RoleBasedGroupSetValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
 	rbgs, ok := newObj.(*RoleBasedGroupSet)
 	if !ok {
 		return nil, fmt.Errorf("expected *RoleBasedGroupSet but got %T", newObj)
@@ -119,6 +124,11 @@ func (v *RoleBasedGroupSetValidator) ValidateUpdate(_ context.Context, oldObj, n
 	}
 	if err := validateNoNewEngineRuntimeViolations(rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)
+	}
+	if submittedThroughV1alpha2(ctx) {
+		if err := validateNoNewPatternlessRoles("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles); err != nil {
+			allErrs = append(allErrs, err)
+		}
 	}
 	if err := validateNoNewUnsupportedWorkloadTypes(
 		"spec.groupTemplate.spec.roles",
