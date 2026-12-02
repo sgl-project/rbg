@@ -1687,8 +1687,21 @@ func Test_getFastestAndSlowestRole_EdgeCases(t *testing.T) {
 }
 
 func Test_mergeStrategyRollingUpdate(t *testing.T) {
+	rbgWithReplicas := func(replicas map[string]int32) *workloadsv1alpha2.RoleBasedGroup {
+		rbg := &workloadsv1alpha2.RoleBasedGroup{}
+		for _, name := range []string{"role1", "role2", "role3"} {
+			r, ok := replicas[name]
+			if !ok {
+				r = 100
+			}
+			rbg.Spec.Roles = append(rbg.Spec.Roles, workloadsv1alpha2.RoleSpec{Name: name, Replicas: ptr.To(r)})
+		}
+		return rbg
+	}
+
 	tests := []struct {
 		name        string
+		replicas    map[string]int32
 		strategiesA map[string]workloadsv1alpha2.RollingUpdate
 		strategiesB map[string]workloadsv1alpha2.RollingUpdate
 		expected    map[string]workloadsv1alpha2.RollingUpdate
@@ -1845,12 +1858,47 @@ func Test_mergeStrategyRollingUpdate(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:     "percentage and integer maxUnavailable compare by the role's replicas",
+			replicas: map[string]int32{"role1": 4},
+			strategiesA: map[string]workloadsv1alpha2.RollingUpdate{
+				"role1": {MaxUnavailable: ptr.To(intstr.FromString("25%"))},
+			},
+			strategiesB: map[string]workloadsv1alpha2.RollingUpdate{
+				"role1": {MaxUnavailable: ptr.To(intstr.FromInt32(2))},
+			},
+			expected: map[string]workloadsv1alpha2.RollingUpdate{
+				"role1": {MaxUnavailable: ptr.To(intstr.FromString("25%"))}, // 1 of 4 replicas
+			},
+		},
+		{
+			name:     "percentage and integer partition compare by the role's replicas",
+			replicas: map[string]int32{"role1": 10},
+			strategiesA: map[string]workloadsv1alpha2.RollingUpdate{
+				"role1": {
+					MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+					Partition:      ptr.To(intstr.FromString("50%")),
+				},
+			},
+			strategiesB: map[string]workloadsv1alpha2.RollingUpdate{
+				"role1": {
+					MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+					Partition:      ptr.To(intstr.FromInt32(8)),
+				},
+			},
+			expected: map[string]workloadsv1alpha2.RollingUpdate{
+				"role1": {
+					MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+					Partition:      ptr.To(intstr.FromInt32(8)), // 8 is more than 5 of 10 replicas
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(
 			tt.name, func(t *testing.T) {
-				result := mergeStrategyRollingUpdate(tt.strategiesA, tt.strategiesB)
+				result := mergeStrategyRollingUpdate(rbgWithReplicas(tt.replicas), tt.strategiesA, tt.strategiesB)
 				if len(result) != len(tt.expected) {
 					t.Errorf("mergeStrategyRollingUpdate() result length = %v, want %v", len(result), len(tt.expected))
 					return

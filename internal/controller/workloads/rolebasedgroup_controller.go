@@ -2033,7 +2033,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 		if err != nil {
 			return nil, err
 		}
-		strategyRollingUpdate = mergeStrategyRollingUpdate(strategyByCoord, strategyRollingUpdate)
+		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, strategyByCoord, strategyRollingUpdate)
 	}
 	return strategyRollingUpdate, nil
 }
@@ -2221,7 +2221,12 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 	return roles[coordinationRoles.Len()-1], roles[0]
 }
 
-func mergeStrategyRollingUpdate(strategiesA, strategiesB map[string]workloadsv1alpha2.RollingUpdate) map[string]workloadsv1alpha2.RollingUpdate {
+// mergeStrategyRollingUpdate merges the strategies of two coordination rules,
+// keeping the smaller maxUnavailable and the larger partition for a role both
+// rules control. Values are scaled against the role's replicas, so an integer
+// and a percentage compare by the number of replicas they stand for.
+func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
+	strategiesA, strategiesB map[string]workloadsv1alpha2.RollingUpdate) map[string]workloadsv1alpha2.RollingUpdate {
 	merged := make(map[string]workloadsv1alpha2.RollingUpdate, len(strategiesA))
 	for role, strategyA := range strategiesA {
 		merged[role] = strategyA
@@ -2232,18 +2237,19 @@ func mergeStrategyRollingUpdate(strategiesA, strategiesB map[string]workloadsv1a
 			merged[role] = strategyB
 			continue
 		}
-		maxUnavailableA, _ := intstr.GetScaledValueFromIntOrPercent(strategyA.MaxUnavailable, 100, true)
-		maxUnavailableB, _ := intstr.GetScaledValueFromIntOrPercent(strategyB.MaxUnavailable, 100, true)
+		replicas := int(utils.GetRoleReplicasV2(rbg, role))
+		maxUnavailableA, _ := intstr.GetScaledValueFromIntOrPercent(strategyA.MaxUnavailable, replicas, true)
+		maxUnavailableB, _ := intstr.GetScaledValueFromIntOrPercent(strategyB.MaxUnavailable, replicas, true)
 		if maxUnavailableA > maxUnavailableB {
 			strategyA.MaxUnavailable = strategyB.MaxUnavailable
 		}
 
 		partitionA, partitionB := 0, 0
 		if strategyA.Partition != nil {
-			partitionA, _ = intstr.GetScaledValueFromIntOrPercent(strategyA.Partition, 100, true)
+			partitionA, _ = intstr.GetScaledValueFromIntOrPercent(strategyA.Partition, replicas, true)
 		}
 		if strategyB.Partition != nil {
-			partitionB, _ = intstr.GetScaledValueFromIntOrPercent(strategyB.Partition, 100, true)
+			partitionB, _ = intstr.GetScaledValueFromIntOrPercent(strategyB.Partition, replicas, true)
 		}
 		if partitionA < partitionB {
 			strategyA.Partition = strategyB.Partition
