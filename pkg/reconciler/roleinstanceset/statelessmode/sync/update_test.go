@@ -141,8 +141,8 @@ func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 	select {
 	case event := <-rc.recorder.(*record.FakeRecorder).Events:
 		if !strings.Contains(event, "SuccessfulMoveInstanceSpec") ||
-			!strings.Contains(event, "member Pods are rebuilt under the RecreatePod policy") {
-			t.Fatalf("the spec move must emit SuccessfulMoveInstanceSpec stating the member Pod rebuild, got %q", event)
+			!strings.Contains(event, "member Pods are rebuilt when the revision changes Pod-affecting fields") {
+			t.Fatalf("the spec move must emit SuccessfulMoveInstanceSpec with the Pod-affecting rebuild scoping, got %q", event)
 		}
 	default:
 		t.Fatal("the spec move must emit a SuccessfulMoveInstanceSpec event")
