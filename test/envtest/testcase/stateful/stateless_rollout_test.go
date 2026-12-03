@@ -367,6 +367,56 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			finalPod := instancePod(instance)
 			Expect(finalPod.UID).To(Equal(initialPod.UID), "the member Pod identity must survive a policy-only revision")
 		}
+
+		By("changing only the controller-side readiness gates")
+		policyOnlyRevision := updateRevision
+		updateRolloutSpec(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) {
+			current.Spec.RoleInstanceTemplate.ReadinessGates = []workloadsv1alpha2.RoleInstanceReadinessGate{
+				{ConditionType: "policy-only-test-gate"},
+			}
+		})
+		Eventually(func() error {
+			currentSet := &workloadsv1alpha2.RoleInstanceSet{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, setKey, currentSet); err != nil {
+				return err
+			}
+			if currentSet.Status.UpdateRevision == "" || currentSet.Status.UpdateRevision == policyOnlyRevision {
+				return fmt.Errorf("waiting for the readiness-gates-only revision")
+			}
+			instances := listInstances()
+			if len(instances) != 1 {
+				return fmt.Errorf("expected one instance, got %d", len(instances))
+			}
+			var instance *workloadsv1alpha2.RoleInstance
+			for _, current := range instances {
+				instance = current
+			}
+			for name, initialInstance := range initial {
+				if instance.Name != name || instance.UID != initialInstance.UID {
+					return fmt.Errorf("the instance was replaced")
+				}
+			}
+			// The instance label carries the short hash for the stateless backend.
+			gateRevisionHash := strings.TrimPrefix(currentSet.Status.UpdateRevision, setName+"-")
+			if instance.Labels["controller-revision-hash"] != gateRevisionHash {
+				return fmt.Errorf("instance revision %q has not moved to %q",
+					instance.Labels["controller-revision-hash"], gateRevisionHash)
+			}
+			gateFound := false
+			for _, gate := range instance.Spec.ReadinessGates {
+				if gate.ConditionType == "policy-only-test-gate" {
+					gateFound = true
+				}
+			}
+			if !gateFound {
+				return fmt.Errorf("the moved spec does not declare the new readiness gate")
+			}
+			pod := instancePod(instance)
+			if pod.UID != initialPod.UID {
+				return fmt.Errorf("the member Pod was restarted for a readiness-gates-only change")
+			}
+			return nil
+		}, timeout, interval).Should(Succeed())
 	})
 
 	It("moves the stateful spec without restarting member Pods for a policy-only revision", func() {
