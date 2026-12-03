@@ -94,7 +94,7 @@ before the reflector sees them (see item 6):
 &corev1.Pod{}: {Transform: podCacheTransform}
 ```
 
-The `all` mode installs neither override.
+The `all` mode installs neither the Pod transform nor the ListerWatcher wrapper (it only wraps the Pod informer with a behavior-preserving metrics observer to record cache object counts and initial sync duration).
 
 ```mermaid
 flowchart LR
@@ -323,7 +323,7 @@ production-integration work.
 | `rbg_pod_cache_scope{scope}` | gauge | configured scope, `all` or `filtered`, set to 1 |
 | `rbg_pod_cache_objects{form}` | gauge | cached Pods by `form`: `whole` or `stub` |
 | `rbg_pod_cache_transform_total{result}` | counter | transform decisions by `result`: `whole` or `stub` |
-| `rbg_pod_cache_stub_reads_total{method}` | counter | stubs returned by a cached `List`; it should stay 0, and a non-zero value means an unscoped read path |
+| `rbg_pod_cache_stub_reads_total{method}` | counter | stubs returned by a cached `List`; it should stay 0, and a non-zero value means stubs were surfaced to a reader (e.g. an unscoped or unrelated-pod-matching List) |
 | `rbg_pod_cache_initial_sync_seconds` | gauge | duration of the Pod informer's initial sync |
 
 ### Expected Impact

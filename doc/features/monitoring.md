@@ -35,4 +35,14 @@ Configure the PodMonitor to scrape these endpoints from RBG pods.
 
 ## Controller metrics
 
-The RBG controller serves its own controller-runtime metrics (reconciles, work queues, API client requests and webhooks) on an authenticated HTTPS endpoint. [`integration/prometheus`](../../integration/prometheus/README.md) has a Prometheus scrape config for it, the RBAC that scrape needs, and a Grafana dashboard.
+The RBG controller serves its own controller-runtime metrics (reconciles, work queues, API client requests and webhooks) and RBG-specific metrics on an authenticated HTTPS endpoint. [`integration/prometheus`](../../integration/prometheus/README.md) has a Prometheus scrape config for it, the RBAC that scrape needs, and a Grafana dashboard.
+
+### Pod cache metrics (KEP-284)
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `rbg_pod_cache_scope` | gauge | `scope` (`all`, `filtered`) | Active Pod cache scope, set to `1` for the configured mode |
+| `rbg_pod_cache_objects` | gauge | `form` (`whole`, `stub`) | Current number of cached Pods stored whole or as metadata stubs |
+| `rbg_pod_cache_transform_total` | counter | `result` (`whole`, `stub`) | Cumulative Pod cache transform decisions by result |
+| `rbg_pod_cache_stub_reads_total` | counter | `method` (`list`, `no_deepcopy_list`) | Cumulative Pod metadata stubs returned by cached `List` calls; should stay `0` (non-zero means stubs were surfaced to a reader, e.g. an unscoped or unrelated-pod-matching List) |
+| `rbg_pod_cache_initial_sync_seconds` | gauge | — | Duration in seconds of the Pod informer's initial cache sync |
