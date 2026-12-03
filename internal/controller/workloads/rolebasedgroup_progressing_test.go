@@ -1464,3 +1464,59 @@ func TestCollectRISObservationsJoinsAllReadErrors(t *testing.T) {
 	require.Contains(t, err.Error(), "role prefill")
 	require.Contains(t, err.Error(), "role decode")
 }
+
+func TestUpdateRBGStatusEmitsWarningOnUnknownToTrue(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Status.ObservedGeneration = rbg.Generation
+	rbg.Status.Conditions = []metav1.Condition{{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupDegraded),
+		Status:             metav1.ConditionUnknown,
+		Reason:             workloadconstants.DegradedReasonObservationIncomplete,
+		Message:            "automatic group recovery state of roles decode, prefill is not confirmed",
+		ObservedGeneration: rbg.Generation,
+	}}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	exhaustedSet := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace:       rbg.Namespace,
+			Generation:      1,
+			Labels:          map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))},
+		},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			ObservedGeneration: 1,
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+				Status:             corev1.ConditionTrue,
+				Reason:             workloadconstants.ProgressingReasonGroupRestartBudgetExceeded,
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rbg).WithObjects(rbg, exhaustedSet).Build()
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: recorder}
+
+	roleStatuses := []workloadsv1alpha2.RoleStatus{{Name: "prefill"}, {Name: "decode"}}
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, roleStatuses, false, nil, nil))
+
+	degraded := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+	require.NotNil(t, degraded)
+	require.Equal(t, metav1.ConditionTrue, degraded.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, degraded.Reason)
+	require.Len(t, recorder.Events, 1)
+	require.Contains(t, <-recorder.Events, "Warning GroupRestartBudgetExceeded")
+
+	// Subsequent status update while already Degraded=True must not emit another warning.
+	roleStatuses[0].Replicas = 1
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, roleStatuses, false, nil, nil))
+	require.Empty(t, recorder.Events)
+}

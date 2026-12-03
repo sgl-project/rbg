@@ -226,6 +226,9 @@ func (r *RoleBasedGroupReconciler) updateRBGDegradedCondition(
 			unconfirmed = append(unconfirmed, role.Name)
 		}
 	}
+	// Promote gated-missing roles back to unconfirmed when no owned set has
+	// confirmed clearing: a fully gated RBG with zero confirmations stays Unknown
+	// rather than asserting AsExpected.
 	if len(degraded) == 0 && len(unconfirmed) == 0 && len(gatedMissing) > 0 && confirmedFalse == 0 {
 		unconfirmed = gatedMissing
 	}

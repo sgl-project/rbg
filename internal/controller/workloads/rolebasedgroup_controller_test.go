@@ -3250,3 +3250,73 @@ func TestBudgetStatusPatch(t *testing.T) {
 		require.Contains(t, degraded.Message, exhausted.Name)
 	})
 }
+
+func TestReconcileStatusConflictRequeuesBenignly(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(testScheme))
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("stale-rbg", "default").Obj()
+	rbg.Generation = 1
+
+	var statusPatchAttempts int
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbg).
+		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(
+				ctx context.Context,
+				c client.Client,
+				subResourceName string,
+				obj client.Object,
+				patch client.Patch,
+				opts ...client.SubResourcePatchOption,
+			) error {
+				if subResourceName == "status" {
+					statusPatchAttempts++
+					if statusPatchAttempts == 1 {
+						return apierrors.NewConflict(
+							workloadsv1alpha2.GroupVersion.WithResource("rolebasedgroups").GroupResource(),
+							rbg.Name,
+							errors.New("stale resourceVersion"),
+						)
+					}
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+
+	recorder := record.NewFakeRecorder(16)
+	r := &RoleBasedGroupReconciler{
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           recorder,
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+	ctx := ctrl.LoggerInto(context.Background(), zap.New().WithValues("env", "unit-test"))
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}}
+
+	// First reconcile hits 409 against a stale cached resourceVersion: must return a
+	// benign requeue without emitting FailedUpdateStatus or failing the reconcile.
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, statusConflictRequeue, res.RequeueAfter)
+	require.Equal(t, 1, statusPatchAttempts)
+	for len(recorder.Events) > 0 {
+		event := <-recorder.Events
+		require.NotContains(t, event, FailedUpdateStatus)
+		require.NotContains(t, event, constants.ProgressingReasonGroupRestartBudgetExceeded)
+	}
+
+	// Next reconcile sees the fresh resourceVersion and completes normally.
+	res, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+	require.GreaterOrEqual(t, statusPatchAttempts, 2)
+
+	stored := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, stored))
+	require.Equal(t, rbg.Generation, stored.Status.ObservedGeneration)
+}

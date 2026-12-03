@@ -85,6 +85,18 @@ import (
 // or a --scheduler-name switch. It is a slow backstop rather than a retry loop.
 const incompatibleGangConfigRequeue = 5 * time.Minute
 
+// statusConflictRequeue delays a retry briefly when a whole-status SSA patch
+// hits a 409 conflict against a stale cached resourceVersion.
+const statusConflictRequeue = 100 * time.Millisecond
+
+func reconcileStatusError(ctx context.Context, err error) (ctrl.Result, error) {
+	if apierrors.IsConflict(err) {
+		log.FromContext(ctx).V(1).Info("RBG status apply conflicted with a newer resourceVersion, requeueing")
+		return ctrl.Result{RequeueAfter: statusConflictRequeue}, nil
+	}
+	return ctrl.Result{}, err
+}
+
 // errInvalidRoleSpec marks local role-spec validation failures (dependency
 // cycles, invalid excluded ordinals) discovered by the controller when the
 // admission webhook was bypassed. KEP-502 reports them through the
@@ -270,7 +282,7 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// Step 3: Construct role statuses and the independent rollout completion barrier.
 	roleStatuses, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlocker)
 	if err != nil {
-		return ctrl.Result{}, err
+		return reconcileStatusError(ctx, err)
 	}
 
 	// Step 4: Ensure CoordinatedPolicy for objects that originated from v1alpha1.
@@ -298,7 +310,7 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, gangErr
 	}
 	if err := r.setGangConfiguredCondition(ctx, rbg, gangStrategy, gangErr); err != nil {
-		return ctrl.Result{}, err
+		return reconcileStatusError(ctx, err)
 	}
 	if gangErr != nil {
 		if reportErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlocker, classifyGangIncompatibility(gangErr), gangErr.Error()); reportErr != nil {
@@ -350,7 +362,7 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if err := r.finalizeRolloutStatus(ctx, rbg, expectedRolesRevisionHash); err != nil {
-		return ctrl.Result{}, err
+		return reconcileStatusError(ctx, err)
 	}
 
 	r.recorder.Event(rbg, corev1.EventTypeNormal, Succeed, "ReconcileSucceed")
@@ -1249,10 +1261,12 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 
 	// Publish capacity and rollout completion in the same SSA status patch.
 	if err := r.updateRBGStatus(ctx, rbg, roleStatuses, rolloutComplete, expectedRolesRevisionHash, entryBlocker); err != nil {
-		r.recorder.Eventf(
-			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
-			"Failed to update status for %s: %v", rbg.Name, err,
-		)
+		if !apierrors.IsConflict(err) {
+			r.recorder.Eventf(
+				rbg, corev1.EventTypeWarning, FailedUpdateStatus,
+				"Failed to update status for %s: %v", rbg.Name, err,
+			)
+		}
 		return nil, err
 	}
 

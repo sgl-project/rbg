@@ -349,7 +349,8 @@ RIS workflow progress is reported by `Progressing.reason`, not by a persisted li
 RIS adds a `Degraded` condition. It is `True(reason=GroupRestartBudgetExceeded)` when
 one or more non-terminating owned RoleInstances have exhausted automatic recovery,
 `Unknown(reason=ObservationIncomplete)` when invalid committed membership prevents
-confirming the set's instances, and `False(reason=AsExpected)` otherwise. The exhaustion does not mask the workflow the
+confirming the set's instances (while retaining any already-persisted current-generation
+`True(reason=GroupRestartBudgetExceeded)`), and `False(reason=AsExpected)` otherwise. The exhaustion does not mask the workflow the
 set is executing: `Progressing` keeps the activity reason of a concurrent update,
 recovery or scale, and reports `InstancesNotReady` only when the exhausted instances
 are the reason the set is not ready.
@@ -467,7 +468,7 @@ RI readiness and restart safeguards remain expressed by the following conditions
 | RI Condition | Ownership and Compatibility Requirements |
 | --- | --- |
 | `Progressing` | Current target progress or current blocker for this RI; owned by the RI controller and not used as a readiness gate |
-| `Degraded` | Present only while the automatic group-restart budget is exhausted (`True`, reason `GroupRestartBudgetExceeded`) and removed on reset/recovery (so the RI `DEGRADED` column is empty when healthy, unlike RIS/RBG which always report `False(reason=AsExpected)`); set `rbg.workloads.x-k8s.io/recover=true` on the RoleInstance after investigation |
+| `Degraded` | Present only while the automatic group-restart budget is exhausted (`True`, reason `GroupRestartBudgetExceeded`) and removed on reset/recovery (so the RI `DEGRADED` column is empty when healthy, unlike RIS and all-RoleInstanceSet RBG which report `False(reason=AsExpected)`); set `rbg.workloads.x-k8s.io/recover=true` on the RoleInstance after investigation |
 | `RoleInstanceReady` | Controller-owned aggregate of Pod readiness and the configured in-place update readiness gate; external gates are not folded into it |
 | `RoleInstanceAllPodsReady` | Pod readiness facts provided by the RI controller, preserving readyPolicy semantics |
 | `RoleInstanceInPlaceUpdateReady` | Maintained by writers involved in in-place updates, preserving existing gate behavior |

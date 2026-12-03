@@ -226,7 +226,9 @@ The `Degraded` condition is `True` with reason `GroupRestartBudgetExceeded` when
 non-terminating owned RoleInstance has exhausted automatic recovery. If no such
 instance has exhausted its budget, the condition is `False` with reason `AsExpected`.
 Invalid committed membership prevents confirmation and is reported as `Unknown`
-with reason `ObservationIncomplete`.
+with reason `ObservationIncomplete`, except when a current-generation
+`Degraded=True` (`GroupRestartBudgetExceeded`) is already persisted, which is
+retained so exhaustion alerts remain active.
 
 ## RoleBasedGroupScalingAdapter (RBGSA)
 
