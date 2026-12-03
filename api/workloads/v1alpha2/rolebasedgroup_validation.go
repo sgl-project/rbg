@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -828,15 +829,15 @@ func isWorkloadSelector(wt string) bool {
 // The API server may cut a warning to 256 characters: it does so to every warning
 // once a response's warnings pass 4096 characters (k8s.io/apiserver
 // pkg/endpoints/filters/warning.go). So each warning here, and the one for
-// RoleBasedGroupSets below, stays within 256 characters for role names of up to 32
-// characters, and leaves the longer rationale to #655.
+// RoleBasedGroupSets below, stays within 256 characters (see roleWarning), and
+// leaves the longer rationale to #655.
 func roleInstancePatternChangeWarnings(rbg, oldRBG *RoleBasedGroup) []string {
 	changes := roleInstancePatternChanges(rbg.Spec.Roles, oldRBG.Spec.Roles)
 	warnings := make([]string, 0, len(changes))
 	for _, change := range changes {
-		warnings = append(warnings, fmt.Sprintf(
-			"spec.roles[%d] (role %q): %s, and a later release will reject it; %s",
-			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
+		warnings = append(warnings, roleWarning(
+			fmt.Sprintf("spec.roles[%d]", change.index), change.name,
+			change.effect()+", and a later release will reject it; "+roleInstancePatternSwitchSteps,
 		))
 	}
 	return warnings
@@ -855,12 +856,30 @@ func groupSetRoleInstancePatternChangeWarnings(rbgs, oldRBGS *RoleBasedGroupSet)
 	changes := roleInstancePatternChanges(rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles)
 	warnings := make([]string, 0, len(changes))
 	for _, change := range changes {
-		warnings = append(warnings, fmt.Sprintf(
-			"spec.groupTemplate.spec.roles[%d] (role %q): %s in each child; %s",
-			change.index, change.name, change.effect(), roleInstancePatternSwitchSteps,
+		warnings = append(warnings, roleWarning(
+			fmt.Sprintf("spec.groupTemplate.spec.roles[%d]", change.index), change.name,
+			change.effect()+" in each child; "+roleInstancePatternSwitchSteps,
 		))
 	}
 	return warnings
+}
+
+// maxWarningLength is the length past which the API server may cut a warning.
+const maxWarningLength = 256
+
+// roleWarning formats a warning about a role as `<field> (role "<name>"): <message>`.
+// A role name has no length limit, so a name that would make the warning longer
+// than maxWarningLength is cut to fit and ends in "..."; field still identifies
+// the role, and message, which ends in what to do instead, stays whole.
+func roleWarning(field, name, message string) string {
+	format := func(name string) string { return fmt.Sprintf("%s (role %q): %s", field, name, message) }
+	warning := format(name)
+	for runes := []rune(name); utf8.RuneCountInString(warning) > maxWarningLength && len(runes) > 0; {
+		cut := utf8.RuneCountInString(warning) - maxWarningLength + len("...")
+		runes = runes[:max(len(runes)-cut, 0)]
+		warning = format(string(runes) + "...")
+	}
+	return warning
 }
 
 // roleInstancePatternSwitchSteps is how to switch patterns on purpose. Removing and

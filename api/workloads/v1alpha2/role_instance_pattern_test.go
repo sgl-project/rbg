@@ -19,6 +19,7 @@ package v1alpha2
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -267,5 +268,62 @@ func TestRoleInstancePatternChangeWarnings_FitTheWarningLimit(t *testing.T) {
 			assert.Contains(t, warnings[0], `spec.groupTemplate.spec.roles[10] (role "`+name+`")`)
 			assert.LessOrEqual(t, utf8.RuneCountInString(warnings[0]), 256, warnings[0])
 		})
+	}
+}
+
+// TestRoleInstancePatternChangeWarnings_CutLongRoleNames checks that a role name,
+// which has no length limit, can't push a warning past the 256 characters where
+// the API server may cut it: the name is cut and ends in "...", and the warning
+// still ends with the switch steps.
+func TestRoleInstancePatternChangeWarnings_CutLongRoleNames(t *testing.T) {
+	ctx := context.Background()
+	// rolesWith puts the role at index, after roles that keep their pattern.
+	rolesWith := func(index int, role RoleSpec) []RoleSpec {
+		roles := make([]RoleSpec, 0, index+1)
+		for i := range index {
+			roles = append(roles, roleWithPattern(fmt.Sprintf("r%d", i), ""))
+		}
+		return append(roles, role)
+	}
+	for _, role := range []struct {
+		desc, name string
+		index      int
+	}{
+		{desc: "63-character name", name: strings.Repeat("a", 63), index: 10},
+		{desc: "300-character name at a three-digit index", name: strings.Repeat("prefill-decode-", 20), index: 100},
+		{desc: "multi-byte name", name: strings.Repeat("ü", 100), index: 10},
+		{desc: "name that quoting escapes", name: strings.Repeat("\x00", 100), index: 10},
+	} {
+		for _, change := range []struct{ desc, from, to string }{
+			{desc: "Stateful to Stateless", from: stateful, to: stateless},
+			{desc: "Stateless to Stateful", from: stateless, to: stateful},
+			{desc: "unknown to Stateless", from: "stateless", to: stateless},
+			{desc: "unknown to Stateful", from: "stateless", to: stateful},
+		} {
+			t.Run(role.desc+", "+change.desc, func(t *testing.T) {
+				oldRoles := rolesWith(role.index, roleWithPattern(role.name, change.from))
+				newRoles := rolesWith(role.index, roleWithPattern(role.name, change.to))
+				check := func(t *testing.T, field, warning string) {
+					t.Helper()
+					assert.LessOrEqual(t, utf8.RuneCountInString(warning), 256, warning)
+					assert.True(t, strings.HasPrefix(warning, fmt.Sprintf(`%s[%d] (role "`, field, role.index)), warning)
+					assert.Contains(t, warning, `...")`)
+					assert.True(t, strings.HasSuffix(warning, "; "+roleInstancePatternSwitchSteps), warning)
+					assert.True(t, utf8.ValidString(warning), warning)
+				}
+
+				v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
+				warnings, err := v.ValidateUpdate(ctx, rbgWithRoles(oldRoles...), rbgWithRoles(newRoles...))
+				require.NoError(t, err)
+				require.Len(t, warnings, 1)
+				check(t, "spec.roles", warnings[0])
+
+				sv := &RoleBasedGroupSetValidator{}
+				warnings, err = sv.ValidateUpdate(ctx, rbgSetWithRoles(oldRoles...), rbgSetWithRoles(newRoles...))
+				require.NoError(t, err)
+				require.Len(t, warnings, 1)
+				check(t, "spec.groupTemplate.spec.roles", warnings[0])
+			})
+		}
 	}
 }
