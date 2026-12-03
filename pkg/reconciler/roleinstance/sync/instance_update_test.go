@@ -923,6 +923,84 @@ func TestUpdateInPlaceFallbackHonorsDeletionGates(t *testing.T) {
 	}
 }
 
+func TestUpdateRecreatesPodWithStaleRoleScopedPortValue(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stale-port-0",
+			Namespace: "default",
+			UID:       "stale-port-0-uid",
+			// A remove/re-add cycle re-allocated the role-scoped port at the
+			// set level; the propagated spec move copied the new value here.
+			Annotations: map[string]string{
+				portallocator.FormatRoleScopedPortKey("worker", "http"): "32000",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "worker", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP_PORT","protocol":"TCP"}]}`,
+					}},
+				}},
+			},
+		},
+	}
+	// The running member Pod still carries the OLD port value in its env and
+	// annotation — the split-port state the set-level authority overwrite
+	// exists to fix. It must be recreated, not in-place updated.
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stale-port-0-worker-0",
+			Namespace: "default",
+			UID:       "stale-port-pod-uid",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			Annotations: map[string]string{},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: v1.PodSpec{Containers: []v1.Container{{
+			Name: "worker",
+			Env:  []v1.EnvVar{{Name: "HTTP_PORT", Value: "31000"}},
+		}}},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client: fakeClient,
+		inplaceControl: &fakeInplaceControl{updateFn: func(_ context.Context, _ *v1.Pod, _, _ *apps.ControllerRevision, _ *podinplaceupdate.UpdateOptions) podinplaceupdate.UpdateResult {
+			t.Fatal("a Pod carrying the stale port value must be recreated, not updated in place")
+			return podinplaceupdate.UpdateResult{}
+		}},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{pod}, nil)
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{})) {
+		t.Fatal("the Pod with the stale port value must be recreated so the new env and containerPort reach it")
+	}
+}
+
 func TestUpdateRecreatesPodMissingAllocatedPorts(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = v1.AddToScheme(scheme)
