@@ -21,6 +21,7 @@ import (
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	roleinstanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
@@ -213,6 +214,55 @@ func PodMissingAllocatedPorts(pod *corev1.Pod, instance *workloadsv1alpha2.RoleI
 		}
 	}
 	return false, nil
+}
+
+// RemovedPortInjections reports whether any allocation or reference that
+// oldConfig would inject is absent from newConfig. A Pod created under
+// oldConfig carries its env, containerPort, and annotation, and a member-Pod
+// in-place update can only patch pod metadata, so such stale injections can
+// only converge by recreating the Pod.
+func RemovedPortInjections(oldConfig, newConfig *PortAllocatorConfig) bool {
+	if oldConfig == nil {
+		return false
+	}
+	current := injectionDescriptors(newConfig)
+	for _, alloc := range oldConfig.Allocations {
+		if !current.Has(allocationDescriptor(alloc)) {
+			return true
+		}
+	}
+	for _, ref := range oldConfig.References {
+		if !current.Has(referenceDescriptor(ref)) {
+			return true
+		}
+	}
+	return false
+}
+
+// allocationDescriptor identifies everything that determines where an
+// allocation's port value is injected: the assignment key (scope and name),
+// the env name, and the annotation key. A change to any of them leaves an
+// injection on the old Pod that the new configuration no longer owns.
+func allocationDescriptor(alloc PortAllocation) string {
+	return "alloc/" + string(alloc.Scope) + "/" + alloc.Name + "/" + alloc.Env + "/" + alloc.AnnotationKey
+}
+
+func referenceDescriptor(ref PortReference) string {
+	return "ref/" + ref.From + "/" + ref.Env
+}
+
+func injectionDescriptors(config *PortAllocatorConfig) sets.Set[string] {
+	descriptors := sets.New[string]()
+	if config == nil {
+		return descriptors
+	}
+	for _, alloc := range config.Allocations {
+		descriptors.Insert(allocationDescriptor(alloc))
+	}
+	for _, ref := range config.References {
+		descriptors.Insert(referenceDescriptor(ref))
+	}
+	return descriptors
 }
 
 // podDeclaresContainerPort mirrors injectContainerPort's reuse rule: the port

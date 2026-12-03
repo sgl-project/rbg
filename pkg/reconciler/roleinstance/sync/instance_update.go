@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -120,6 +121,16 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 		}
 		gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], pod)
 	}
+	// Validate every wave component's port-allocator configuration and its
+	// required assignments before the first ordered deletion. The ordered
+	// loop emits dependents before dependencies, so lazy per-Pod validation
+	// could delete a dependent's Pod first and then fail on a dependency's
+	// invalid configuration: the replacement for the already-deleted member
+	// could not be created until the configuration is fixed. Failing here
+	// keeps every old Pod while the configuration is invalid.
+	if err := validateWavePortConfigs(instance, waitUpdateComponentPods); err != nil {
+		return requeueDuration.Get(), err
+	}
 	recreatesPods := instancepolicy.EffectiveUpdatePolicy(instance).RecreatesPods()
 	ordered, gates, err := orderedUpdateComponents(instance, waitUpdateComponentPods, gateUpdateComponentPods)
 	if err != nil {
@@ -152,20 +163,21 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
 	gates map[string][]string, gatePods map[string][]*v1.Pod, pod *v1.Pod) (time.Duration, error) {
 	logger := log.FromContext(ctx)
-	// Validate the port configuration before any deletion path: an invalid
-	// config or a missing assignment must fail the update while the old Pod is
-	// still present, otherwise the replacement cannot be created either and
-	// the member Pod is lost.
-	missingPorts, err := podMissingAllocatedPorts(instance, pod)
-	if err != nil {
-		return 0, err
-	}
 	var oldRevision *apps.ControllerRevision
 	for _, r := range revisions {
 		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
 			oldRevision = r
 			break
 		}
+	}
+	// Validate the port configuration before any deletion path: an invalid
+	// config or a missing assignment must fail the update while the old Pod is
+	// still present, otherwise the replacement cannot be created either and
+	// the member Pod is lost. The old revision is also compared with the
+	// current configuration so removed injections are detected.
+	missingPorts, err := podMissingAllocatedPorts(instance, pod, oldRevision)
+	if err != nil {
+		return 0, err
 	}
 	if oldRevision == nil {
 		logger.Info("No matching ControllerRevision found for pod, falling back to ReCreate",
@@ -235,10 +247,14 @@ func (c *realControl) deletePodForUpdateWhenGatesReleased(ctx context.Context, i
 	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
 }
 
-// podMissingAllocatedPorts reports whether the Pod lacks a port allocation or
-// reference that its component's port-allocator config now assigns. Such a Pod
-// predates the allocation and can only be converged by recreation.
-func podMissingAllocatedPorts(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) (bool, error) {
+// podMissingAllocatedPorts reports whether the Pod's port-allocator
+// injections do not match the configuration its component now declares:
+// either it lacks an allocation or reference the current config assigns, or
+// it still carries an injection the current config removed relative to
+// oldRevision. Both can only be converged by recreating the Pod: an in-place
+// member-Pod update patches at most pod metadata. A nil oldRevision skips the
+// removal comparison; such a Pod is recreated through RevisionNotFound anyway.
+func podMissingAllocatedPorts(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod, oldRevision *apps.ControllerRevision) (bool, error) {
 	componentName := instanceutil.GetPodComponentName(pod)
 	if componentName == "" {
 		return false, nil
@@ -249,15 +265,73 @@ func podMissingAllocatedPorts(instance *workloadsv1alpha2.RoleInstance, pod *v1.
 			continue
 		}
 		if !portallocator.HasPortAllocatorConfig(&component.Template) {
-			return false, nil
+			// The whole configuration may have been removed. Compare against
+			// the old revision so its leftover injections are still detected.
+			oldConfig, err := revisionComponentPortConfig(oldRevision, componentName)
+			if err != nil {
+				return false, err
+			}
+			return portallocator.RemovedPortInjections(oldConfig, nil), nil
 		}
 		config, err := portallocator.ParsePortAllocatorConfigFromTemplate(&component.Template)
 		if err != nil {
 			return false, fmt.Errorf("component %s has an invalid port-allocator config: %w", componentName, err)
 		}
-		return portallocator.PodMissingAllocatedPorts(pod, instance, config, componentName)
+		missing, err := portallocator.PodMissingAllocatedPorts(pod, instance, config, componentName)
+		if err != nil || missing {
+			return missing, err
+		}
+		oldConfig, err := revisionComponentPortConfig(oldRevision, componentName)
+		if err != nil {
+			return false, err
+		}
+		return portallocator.RemovedPortInjections(oldConfig, config), nil
 	}
 	return false, nil
+}
+
+// validateWavePortConfigs parses every wave component's port-allocator
+// configuration and checks its required assignments before any ordered
+// deletion, so an invalid configuration cannot strand an already-deleted
+// dependent without its replacement.
+func validateWavePortConfigs(instance *workloadsv1alpha2.RoleInstance, wavePods map[string][]*v1.Pod) error {
+	for componentName := range wavePods {
+		for i := range wavePods[componentName] {
+			if _, err := podMissingAllocatedPorts(instance, wavePods[componentName][i], nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// revisionComponentPortConfig extracts the component's port-allocator config
+// from a ControllerRevision patch. Revision patches retain the component
+// template, including the port-allocator annotation, so the injections the
+// Pod was created with can be compared against the current configuration.
+func revisionComponentPortConfig(revision *apps.ControllerRevision, componentName string) (*portallocator.PortAllocatorConfig, error) {
+	if revision == nil || len(revision.Data.Raw) == 0 {
+		return nil, nil
+	}
+	patchedInstance := &workloadsv1alpha2.RoleInstance{}
+	if err := json.Unmarshal(revision.Data.Raw, patchedInstance); err != nil {
+		return nil, fmt.Errorf("failed to parse revision %s for component %s port-allocator config: %w", revision.Name, componentName, err)
+	}
+	for i := range patchedInstance.Spec.Components {
+		component := &patchedInstance.Spec.Components[i]
+		if component.Name != componentName {
+			continue
+		}
+		if !portallocator.HasPortAllocatorConfig(&component.Template) {
+			return nil, nil
+		}
+		config, err := portallocator.ParsePortAllocatorConfigFromTemplate(&component.Template)
+		if err != nil {
+			return nil, fmt.Errorf("component %s has an invalid port-allocator config in revision %s: %w", componentName, revision.Name, err)
+		}
+		return config, nil
+	}
+	return nil, nil
 }
 
 // deletePodForUpdate removes one member Pod so it is recreated from the
@@ -388,8 +462,11 @@ func orderedUpdateComponents(instance *workloadsv1alpha2.RoleInstance, updatePod
 			progressed = true
 		}
 		if !progressed {
-			// The cycle checks above make this unreachable; keep a safe
-			// fallback so an ordering bug can never wedge the update path.
+			// This branch is reachable: a gate component can hold only
+			// non-updatable evidence — terminating, Failed, or orphan Pods sit
+			// in gatePods but never in the update wave — so it is never
+			// emitted by this loop while it still blocks a wave component.
+			// Emit the remaining components instead of wedging the update path.
 			for _, name := range names {
 				if !emitted.Has(name) {
 					ordered = append(ordered, name)

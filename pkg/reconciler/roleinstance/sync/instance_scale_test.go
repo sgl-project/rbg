@@ -4793,6 +4793,83 @@ func TestScaleGangEventReArmsAfterGangAnnotationRemoval(t *testing.T) {
 	assert.Equal(t, 1, countEvents(), "re-enabling gang on the same revision must re-arm the transition event")
 }
 
+func TestScaleGangWaitsForTerminatingOldMembersBeforeCreatingReplacements(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-draining-0",
+			Namespace: "default",
+			UID:       "gang-draining-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	// The batch delete accepted the whole old podgroup: one member is already
+	// gone, the other is still terminating. No active Pod remains. The
+	// DeletionTimestamp is set after the fake client is built: the fake client
+	// rejects objects that are already deleting, while the diff input must
+	// observe the terminating state.
+	terminating := newOwnedPod("gang-draining-0-main-1", "rev-old")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(terminating).
+		Build()
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	handled, requeue, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, nil, []*corev1.Pod{terminating}, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.False(t, handled, "the draining gang batch must not fall through to the normal scale path")
+	assert.Equal(t, DeletionGateRequeueAfter, requeue, "the draining gang batch must requeue until every old member is gone")
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Len(t, podList.Items, 1, "no replacement may be created while a terminating old member still exists")
+}
+
 func TestScaleGangUnknownRevisionRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

@@ -73,6 +73,17 @@ func (f *fakeStatelessInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance,
 	return inplaceupdate.RefreshResult{}
 }
 
+func requireCustomReadyCondition(t *testing.T, instance *workloadsv1alpha2.RoleInstance) workloadsv1alpha2.RoleInstanceCondition {
+	t.Helper()
+	for i := range instance.Status.Conditions {
+		if instance.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceCustomReady {
+			return instance.Status.Conditions[i]
+		}
+	}
+	t.Fatal("RoleInstanceCustomReady condition must be present")
+	return workloadsv1alpha2.RoleInstanceCondition{}
+}
+
 func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)
@@ -217,16 +228,12 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStateNormal {
 		t.Fatalf("stale PreparingUpdate state must be normalized, got %q", state)
 	}
-	for _, cond := range live.Status.Conditions {
-		if cond.Type != workloadsv1alpha2.RoleInstanceCustomReady {
-			continue
-		}
-		if cond.Status != "True" {
-			t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
-		}
-		if strings.Contains(cond.Message, "preUpdateHook") {
-			t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
-		}
+	cond := requireCustomReadyCondition(t, live)
+	if cond.Status != "True" {
+		t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
+	}
+	if strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
 	}
 }
 
@@ -289,21 +296,12 @@ func TestUpdateInstanceRecreatePodClearsStalePreparingUpdateNotReadyKey(t *testi
 	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
 		t.Fatalf("failed to read the live instance: %v", err)
 	}
-	found := false
-	for _, cond := range live.Status.Conditions {
-		if cond.Type != workloadsv1alpha2.RoleInstanceCustomReady {
-			continue
-		}
-		found = true
-		if cond.Status != "True" {
-			t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
-		}
-		if strings.Contains(cond.Message, "preUpdateHook") {
-			t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
-		}
+	cond := requireCustomReadyCondition(t, live)
+	if cond.Status != "True" {
+		t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
 	}
-	if !found {
-		t.Fatal("RoleInstanceCustomReady condition must remain present")
+	if strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
 	}
 }
 
@@ -367,16 +365,12 @@ func TestUpdateInstanceInPlaceClearsStalePreparingUpdateNotReadyKey(t *testing.T
 	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
 		t.Fatalf("failed to read the live instance: %v", err)
 	}
-	for _, cond := range live.Status.Conditions {
-		if cond.Type != workloadsv1alpha2.RoleInstanceCustomReady {
-			continue
-		}
-		if cond.Status != "True" {
-			t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
-		}
-		if strings.Contains(cond.Message, "preUpdateHook") {
-			t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
-		}
+	cond := requireCustomReadyCondition(t, live)
+	if cond.Status != "True" {
+		t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
+	}
+	if strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
 	}
 }
 
@@ -442,10 +436,8 @@ func TestUpdateSkipsStaleUpdateRescueForPreparingDelete(t *testing.T) {
 	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStatePreparingDelete {
 		t.Fatalf("the PreparingDelete label must be preserved, got %q", state)
 	}
-	for _, cond := range live.Status.Conditions {
-		if cond.Type == workloadsv1alpha2.RoleInstanceCustomReady && !strings.Contains(cond.Message, "preUpdateHook") {
-			t.Fatalf("the stale preUpdateHook key must be left for the PreparingDelete rescue path, got message %q", cond.Message)
-		}
+	if cond := requireCustomReadyCondition(t, live); !strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("the stale preUpdateHook key must be left for the PreparingDelete rescue path, got message %q", cond.Message)
 	}
 }
 
@@ -623,10 +615,8 @@ func TestUpdateRecoversStalePreparingUpdateOnPausedSet(t *testing.T) {
 	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStateNormal {
 		t.Fatalf("stale PreparingUpdate state must be recovered on a paused set, got %q", state)
 	}
-	for _, cond := range live.Status.Conditions {
-		if cond.Type == workloadsv1alpha2.RoleInstanceCustomReady && strings.Contains(cond.Message, "preUpdateHook") {
-			t.Fatalf("stale preUpdateHook key must be removed on a paused set, got message %q", cond.Message)
-		}
+	if cond := requireCustomReadyCondition(t, live); strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("stale preUpdateHook key must be removed on a paused set, got message %q", cond.Message)
 	}
 }
 

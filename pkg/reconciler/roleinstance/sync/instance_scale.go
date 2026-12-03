@@ -228,7 +228,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// here would bypass the issued/terminating filter and the drain requeue
 	// below. The decision is re-evaluated once the wave releases.
 	if holdCreations == 0 {
-		gangDiff, err := c.gangBatchRecreateDiff(ctx, updateInstance, coreControl, currentRevision, updateRevision, revisions, pods)
+		gangDiff, err := c.gangBatchRecreateDiff(ctx, updateInstance, coreControl, currentRevision, updateRevision, revisions, pods, inactivePods)
 		if err != nil {
 			return nil, err
 		}
@@ -567,6 +567,7 @@ func (c *realControl) gangBatchRecreateDiff(
 	currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision,
 	pods []*v1.Pod,
+	inactivePods []*v1.Pod,
 ) (*expectationDiff, error) {
 	if !isGangSchedulingEnabled(updateInstance) {
 		// The gang annotation can be removed mid-batch, and a same-name
@@ -581,13 +582,23 @@ func (c *realControl) gangBatchRecreateDiff(
 		if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
 			continue
 		}
-		// An outdated member missing a newly assigned port must be recreated to
-		// inject it. That recreation must also keep the podgroup batch: a
+		oldRevision := currentRevision
+		revisionMatched := false
+		for _, r := range revisions {
+			if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
+				oldRevision = r
+				revisionMatched = true
+				break
+			}
+		}
+		// An outdated member missing a newly assigned port, or still carrying
+		// an injection the new configuration removed, must be recreated to
+		// converge. That recreation must also keep the podgroup batch: a
 		// per-Pod deletion would break the gang scheduling invariant. An
 		// invalid or unassignable port configuration fails the whole Scale
 		// before any deletion: the batch would delete every member Pod and the
 		// replacements could not be created either.
-		missingPorts, err := podMissingAllocatedPorts(updateInstance, pods[i])
+		missingPorts, err := podMissingAllocatedPorts(updateInstance, pods[i], oldRevision)
 		if err != nil {
 			return nil, err
 		}
@@ -602,15 +613,6 @@ func (c *realControl) gangBatchRecreateDiff(
 				"RecreatePod, gang-scheduled instance recreates all pods at once: %v",
 				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
 			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
-		}
-		oldRevision := currentRevision
-		revisionMatched := false
-		for _, r := range revisions {
-			if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
-				oldRevision = r
-				revisionMatched = true
-				break
-			}
 		}
 		if !revisionMatched {
 			// The member's revision hash matches no known revision. The
@@ -628,6 +630,24 @@ func (c *realControl) gangBatchRecreateDiff(
 				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
 			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
 		}
+	}
+	// A batch rebuild is still draining when an outdated member is
+	// terminating but has not disappeared yet. The normal scale path must not
+	// create replacements for members that are already gone while these Pods
+	// still exist: that would leave a mixed old/new podgroup and break the
+	// all-at-once gang invariant. Requeue until the old generation is fully
+	// collected; the replacements are then created in one pass. Terminating
+	// Pods already at the target revision are new-generation members, and
+	// non-terminating inactive Pods keep their existing normal-diff handling.
+	for i := range inactivePods {
+		pod := inactivePods[i]
+		if pod.DeletionTimestamp == nil {
+			continue
+		}
+		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
+			continue
+		}
+		return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
 	}
 	// No member waits for the target revision any more: the batch state ended,
 	// so a later rollout of the same instance emits its own transition event.
