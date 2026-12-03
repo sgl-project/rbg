@@ -221,6 +221,135 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 		}
 	})
 
+	It("moves the spec without restarting member Pods for a policy-only revision", func() {
+		setName := "stateless-policy-only"
+		setKey := types.NamespacedName{Name: setName, Namespace: testNs}
+
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      setName,
+				Namespace: testNs,
+				Labels:    map[string]string{"app": setName},
+				Annotations: map[string]string{
+					constants.RoleInstancePatternKey: string(constants.StatelessPattern),
+				},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+				Replicas:            ptr.To[int32](1),
+				PodManagementPolicy: constants.ParallelPodManagement,
+				Selector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"app": setName},
+				},
+				RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+					RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+						RestartPolicyConfig: &workloadsv1alpha2.RestartPolicyConfig{
+							Type:          workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+							ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterReady,
+						},
+						Components: []workloadsv1alpha2.RoleInstanceComponent{
+							{
+								Name: "worker",
+								Size: ptr.To[int32](1),
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{{Name: "nginx", Image: "nginx:1.0"}},
+									},
+								},
+							},
+						},
+					},
+				},
+				UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+					Type:           workloadsv1alpha2.RecreatePodUpdateStrategyType,
+					MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+					MaxSurge:       ptr.To(intstr.FromInt32(0)),
+				},
+			},
+		}
+		Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
+
+		listInstances := func() map[string]*workloadsv1alpha2.RoleInstance {
+			list := &workloadsv1alpha2.RoleInstanceList{}
+			Expect(testutil.K8sClient.List(testutil.Ctx, list,
+				client.InNamespace(testNs), client.MatchingLabels{"app": setName})).To(Succeed())
+			instances := make(map[string]*workloadsv1alpha2.RoleInstance, len(list.Items))
+			for i := range list.Items {
+				instances[list.Items[i].Name] = &list.Items[i]
+			}
+			return instances
+		}
+		var initial map[string]*workloadsv1alpha2.RoleInstance
+		Eventually(func() int {
+			initial = listInstances()
+			return len(initial)
+		}, timeout, interval).Should(Equal(1))
+		instancePod := func(instance *workloadsv1alpha2.RoleInstance) *corev1.Pod {
+			pods := &corev1.PodList{}
+			Expect(testutil.K8sClient.List(testutil.Ctx, pods,
+				client.InNamespace(testNs),
+				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name})).To(Succeed())
+			Expect(pods.Items).To(HaveLen(1))
+			return &pods.Items[0]
+		}
+		var initialPod *corev1.Pod
+		for _, instance := range initial {
+			initialPod = instancePod(instance)
+			Expect(setPodReady(types.NamespacedName{Name: initialPod.Name, Namespace: testNs}, true)).To(Succeed())
+		}
+		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
+			return current.Status.ReadyReplicas == 1 && current.Status.CurrentRevision == current.Status.UpdateRevision
+		})
+		initialRevision := initialSet.Status.CurrentRevision
+
+		By("changing only the controller-side restart policy")
+		updateRolloutSpec(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) {
+			current.Spec.RoleInstanceTemplate.RestartPolicyConfig.ActivateAfter =
+				workloadsv1alpha2.RestartPolicyActivateAfterCreated
+		})
+
+		// A policy-only revision moves the RoleInstance spec (the revision
+		// label advances and the identity is preserved) but never restarts the
+		// member Pods: restartPolicyConfig does not render into a Pod spec, so
+		// the new policy governs subsequent reconciles directly.
+		var updateRevision string
+		Eventually(func() error {
+			currentSet := &workloadsv1alpha2.RoleInstanceSet{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, setKey, currentSet); err != nil {
+				return err
+			}
+			if currentSet.Status.UpdateRevision == "" || currentSet.Status.UpdateRevision == initialRevision {
+				return fmt.Errorf("waiting for the policy-only revision")
+			}
+			updateRevision = currentSet.Status.UpdateRevision
+			instances := listInstances()
+			if len(instances) != 1 {
+				return fmt.Errorf("expected one instance, got %d", len(instances))
+			}
+			var instance *workloadsv1alpha2.RoleInstance
+			for _, current := range instances {
+				instance = current
+			}
+			for name, initialInstance := range initial {
+				if instance.Name != name || instance.UID != initialInstance.UID {
+					return fmt.Errorf("the instance was replaced")
+				}
+			}
+			updateHash := strings.TrimPrefix(updateRevision, setName+"-")
+			if instance.Labels["controller-revision-hash"] != updateHash {
+				return fmt.Errorf("instance revision %q has not moved to %q",
+					instance.Labels["controller-revision-hash"], updateHash)
+			}
+			pod := instancePod(instance)
+			if pod.UID != initialPod.UID {
+				return fmt.Errorf("the member Pod was restarted for a policy-only change")
+			}
+			if pod.Spec.Containers[0].Image != "nginx:1.0" {
+				return fmt.Errorf("unexpected image %q", pod.Spec.Containers[0].Image)
+			}
+			return nil
+		}, timeout, interval).Should(Succeed())
+	})
+
 	It("converges a newly added role-scoped port allocation end to end", func() {
 		// The set-level allocation runs in the RBG→RoleInstanceSet render
 		// path, so drive the whole chain from a RoleBasedGroup. The random
