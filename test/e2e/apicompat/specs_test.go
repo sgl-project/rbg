@@ -27,9 +27,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
+	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/e2e/framework"
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
@@ -263,8 +265,10 @@ func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 	})
 
 	ginkgo.It("does not serve the v1alpha1 RoleBasedGroup endpoint", func() {
-		rbg := wrappersv2.BuildBasicRoleBasedGroup("dep-v1alpha1-unserved", f.Namespace).Obj()
-		rbg.APIVersion = "workloads.x-k8s.io/v1alpha1"
+		rbg := &unstructured.Unstructured{}
+		rbg.SetGroupVersionKind(workloadsv1alpha1.GroupVersion.WithKind("RoleBasedGroup"))
+		rbg.SetName("dep-v1alpha1-unserved")
+		rbg.SetNamespace(f.Namespace)
 		err := f.Client.Create(ctx(), rbg)
 		gomega.Expect(err).Should(gomega.HaveOccurred())
 		gomega.Expect(err.Error()).Should(gomega.ContainSubstring("no matches for kind"),
