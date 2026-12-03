@@ -107,7 +107,11 @@ func ApplyObjectConfiguration(
 			},
 		)
 		if err != nil {
-			logger.Error(err, "Using server side apply to patch object status")
+			if apierrors.IsConflict(err) {
+				logger.V(1).Info("Conflict applying object status", "err", err)
+			} else {
+				logger.Error(err, "Using server side apply to patch object status")
+			}
 			return nil, err
 		}
 	}

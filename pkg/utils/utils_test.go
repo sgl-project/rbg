@@ -22,9 +22,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -32,6 +34,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
@@ -790,6 +794,65 @@ func TestRoleInMaxSkewCoordinationV2WithClient(t *testing.T) {
 			}
 			assert.NoError(t, err)
 			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+type recordingLogSink struct {
+	infoLevels []int
+	errorCount int
+}
+
+func (s *recordingLogSink) Init(logr.RuntimeInfo) {}
+func (s *recordingLogSink) Enabled(int) bool      { return true }
+func (s *recordingLogSink) Info(level int, _ string, _ ...any) {
+	s.infoLevels = append(s.infoLevels, level)
+}
+func (s *recordingLogSink) Error(error, string, ...any) {
+	s.errorCount++
+}
+func (s *recordingLogSink) WithValues(...any) logr.LogSink { return s }
+func (s *recordingLogSink) WithName(string) logr.LogSink   { return s }
+
+func TestApplyObjectConfigurationStatusErrorLogging(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	conflictErr := apierrors.NewConflict(workloadsv1alpha2.Resource("rolebasedgroups"), "demo", errors.New("stale resourceVersion"))
+	internalErr := apierrors.NewInternalError(errors.New("apiserver failed"))
+
+	for _, tt := range []struct {
+		name           string
+		patchErr       error
+		wantErrorCount int
+		wantV1Logs     int
+	}{
+		{name: "409 conflict logs at V(1)", patchErr: conflictErr, wantErrorCount: 0, wantV1Logs: 2},
+		{name: "non-conflict logs at Error", patchErr: internalErr, wantErrorCount: 1, wantV1Logs: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sink := &recordingLogSink{}
+			ctx := log.IntoContext(context.Background(), logr.New(sink))
+			c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+					return tt.patchErr
+				},
+			}).Build()
+
+			patchObj := &workloadsv1alpha2.RoleBasedGroup{
+				TypeMeta:   metav1.TypeMeta{APIVersion: workloadsv1alpha2.GroupVersion.String(), Kind: "RoleBasedGroup"},
+				ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+			}
+			_, err := ApplyObjectConfiguration(ctx, c, patchObj, ApplyStatus)
+			require.ErrorIs(t, err, tt.patchErr)
+			require.Equal(t, tt.wantErrorCount, sink.errorCount)
+			v1Logs := 0
+			for _, level := range sink.infoLevels {
+				if level == 1 {
+					v1Logs++
+				}
+			}
+			require.Equal(t, tt.wantV1Logs, v1Logs)
 		})
 	}
 }
