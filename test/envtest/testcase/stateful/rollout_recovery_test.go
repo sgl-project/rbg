@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/retry"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -533,31 +534,36 @@ func deleteOrphanedRolloutPod(pod *corev1.Pod) error {
 }
 
 func setPodReady(key types.NamespacedName, ready bool) error {
-	pod := &corev1.Pod{}
-	if err := testutil.K8sClient.Get(testutil.Ctx, key, pod); err != nil {
-		return err
-	}
-	if ready {
-		testutil.SetPodRunningAndReady(pod)
-	} else {
-		pod.Status.Phase = corev1.PodRunning
-		pod.Status.Conditions = []corev1.PodCondition{
-			{
-				Type:               corev1.PodReady,
-				Status:             corev1.ConditionFalse,
-				LastTransitionTime: metav1.Now(),
-			},
-			{
-				Type:               corev1.ContainersReady,
-				Status:             corev1.ConditionFalse,
-				LastTransitionTime: metav1.Now(),
-			},
+	// The controller concurrently writes the same Pod (revision labels,
+	// in-place update conditions), which can conflict with this status write
+	// on slower CI runners. Retry on conflict with the latest version.
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		pod := &corev1.Pod{}
+		if err := testutil.K8sClient.Get(testutil.Ctx, key, pod); err != nil {
+			return err
 		}
-		for i := range pod.Status.ContainerStatuses {
-			pod.Status.ContainerStatuses[i].Ready = false
+		if ready {
+			testutil.SetPodRunningAndReady(pod)
+		} else {
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.Conditions = []corev1.PodCondition{
+				{
+					Type:               corev1.PodReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: metav1.Now(),
+				},
+				{
+					Type:               corev1.ContainersReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: metav1.Now(),
+				},
+			}
+			for i := range pod.Status.ContainerStatuses {
+				pod.Status.ContainerStatuses[i].Ready = false
+			}
 		}
-	}
-	return testutil.K8sClient.Status().Update(testutil.Ctx, pod)
+		return testutil.K8sClient.Status().Update(testutil.Ctx, pod)
+	})
 }
 
 func newRolloutRecoverySet(name, namespace string) *workloadsv1alpha2.RoleInstanceSet {
