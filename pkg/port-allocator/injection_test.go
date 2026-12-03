@@ -37,6 +37,48 @@ func injectionTestInstance(podName, portValue string) *workloadsv1alpha2.RoleIns
 	}
 }
 
+func TestRemovedPortInjections(t *testing.T) {
+	twoAllocations := &PortAllocatorConfig{
+		Allocations: []PortAllocation{
+			{Name: "http", Env: "HTTP_PORT", Scope: RoleScoped, Protocol: corev1.ProtocolTCP},
+			{Name: "metrics", Env: "METRICS_PORT", Scope: RoleScoped, Protocol: corev1.ProtocolTCP},
+		},
+	}
+	oneAllocation := &PortAllocatorConfig{
+		Allocations: []PortAllocation{
+			{Name: "metrics", Env: "METRICS_PORT", Scope: RoleScoped, Protocol: corev1.ProtocolTCP},
+		},
+	}
+	withReference := &PortAllocatorConfig{
+		References: []PortReference{{From: "coordinator.http", Env: "COORDINATOR_PORT"}},
+	}
+
+	tests := []struct {
+		name     string
+		old, new *PortAllocatorConfig
+		removed  bool
+	}{
+		{name: "no old config", old: nil, new: twoAllocations, removed: false},
+		{name: "identical configs", old: twoAllocations, new: twoAllocations, removed: false},
+		{name: "allocation removed", old: twoAllocations, new: oneAllocation, removed: true},
+		{name: "whole config removed", old: twoAllocations, new: nil, removed: true},
+		{name: "allocation env renamed", old: twoAllocations, new: &PortAllocatorConfig{
+			Allocations: []PortAllocation{
+				{Name: "http", Env: "WEB_PORT", Scope: RoleScoped, Protocol: corev1.ProtocolTCP},
+				{Name: "metrics", Env: "METRICS_PORT", Scope: RoleScoped, Protocol: corev1.ProtocolTCP},
+			},
+		}, removed: true},
+		{name: "reference removed", old: withReference, new: &PortAllocatorConfig{}, removed: true},
+		{name: "reference kept", old: withReference, new: withReference, removed: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.removed, RemovedPortInjections(tt.old, tt.new))
+		})
+	}
+}
+
 func TestInjectPortsIntoPodRejectsInvalidPortValues(t *testing.T) {
 	tests := []struct {
 		name      string
