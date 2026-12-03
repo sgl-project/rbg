@@ -4335,6 +4335,82 @@ func TestScaleGangEventReArmsAfterGangAnnotationRemoval(t *testing.T) {
 	assert.Equal(t, 1, countEvents(), "re-enabling gang on the same revision must re-arm the transition event")
 }
 
+func TestScaleGangUnknownRevisionRebuildsInstancePodsAsOneBatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-unknown-rev-0",
+			Namespace: "default",
+			UID:       "gang-unknown-rev-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		// Default InPlaceIfPossible policy with an in-place-capable member:
+		// only the member's unknown revision forces the batch rebuild.
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	unknownRevisionPod := newOwnedPod("gang-unknown-rev-0-main-0", "rev-missing")
+	currentPod := newOwnedPod("gang-unknown-rev-0-main-1", "rev-new")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(unknownRevisionPod, currentPod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// The update path recreates a Pod on an unknown revision through
+	// RevisionNotFound; under gang scheduling that recreation must happen as
+	// one batch, never a per-Pod deletion.
+	handled, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{unknownRevisionPod, currentPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.True(t, handled)
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Empty(t, podList.Items, "an unknown-revision member must rebuild the whole podgroup in one batch")
+}
+
 func TestScaleGangInPlaceImpossibleRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

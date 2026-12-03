@@ -537,11 +537,23 @@ func (c *realControl) gangBatchRecreateDiff(
 			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
 		}
 		oldRevision := currentRevision
+		revisionMatched := false
 		for _, r := range revisions {
 			if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
 				oldRevision = r
+				revisionMatched = true
 				break
 			}
+		}
+		if !revisionMatched {
+			// The member's revision hash matches no known revision. The
+			// update path recreates such a Pod through RevisionNotFound, so
+			// the gang batch must own it here: a per-Pod deletion would break
+			// the podgroup invariant.
+			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is on an unknown revision, "+
+				"gang-scheduled instance recreates all pods at once: %v",
+				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
+			return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
 		}
 		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s can't be updated "+
