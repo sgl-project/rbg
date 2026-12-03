@@ -223,10 +223,10 @@ confirms clearing). Otherwise the group reports `Unknown` with reason
 ## RoleInstanceSetStatus
 
 The `Degraded` condition is `True` with reason `GroupRestartBudgetExceeded` when a
-non-terminating owned RoleInstance has exhausted automatic recovery. If no such
-instance has exhausted its budget, the condition is `False` with reason `AsExpected`.
-Invalid committed membership prevents confirmation and is reported as `Unknown`
-with reason `ObservationIncomplete`, except when a current-generation
+non-terminating owned RoleInstance has exhausted automatic recovery. A complete
+observation with no exhausted instance yields `False` with reason `AsExpected`.
+Invalid committed membership or failure to list or claim RoleInstances yields
+`Unknown` with reason `ObservationIncomplete`, except when a current-generation
 `Degraded=True` (`GroupRestartBudgetExceeded`) is already persisted, which is
 retained so exhaustion alerts remain active.
 

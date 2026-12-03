@@ -176,10 +176,7 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 			blocker.LastTransitionTime = priorProgressing.LastTransitionTime
 		}
 		updated.Status.Conditions = append(updated.Status.Conditions, blocker)
-		if !hasCurrentDegradedTrue(set) {
-			roleinstanceset.SetDegradedCondition(set, &updated.Status, corev1.ConditionUnknown, constants.DegradedReasonObservationIncomplete,
-				"cannot confirm recovery state with invalid committed membership")
-		}
+		roleinstanceset.SetDegradedObservationIncomplete(set, &updated.Status, "cannot confirm recovery state with invalid committed membership")
 	}
 	if len(updated.Status.Conditions) != len(set.Status.Conditions) || validationErr != nil {
 		if err := r.client.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -187,18 +184,6 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 		}
 	}
 	return validationErr
-}
-
-func hasCurrentDegradedTrue(set *v1alpha2.RoleInstanceSet) bool {
-	for _, condition := range set.Status.Conditions {
-		if condition.Type == v1alpha2.RoleInstanceSetDegraded &&
-			condition.Status == corev1.ConditionTrue &&
-			condition.Reason == constants.ProgressingReasonGroupRestartBudgetExceeded &&
-			condition.ObservedGeneration == set.Generation {
-			return true
-		}
-	}
-	return false
 }
 
 func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause error) bool {
@@ -232,7 +217,7 @@ func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, s
 		client.InNamespace(set.Namespace),
 		client.MatchingLabelsSelector{Selector: selector},
 	); err != nil {
-		return false, err
+		return false, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
 	}
 
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])

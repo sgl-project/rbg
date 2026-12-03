@@ -348,10 +348,11 @@ RIS workflow progress is reported by `Progressing.reason`, not by a persisted li
 
 RIS adds a `Degraded` condition. It is `True(reason=GroupRestartBudgetExceeded)` when
 one or more non-terminating owned RoleInstances have exhausted automatic recovery,
-`Unknown(reason=ObservationIncomplete)` when invalid committed membership prevents
-confirming the set's instances (while retaining any already-persisted current-generation
-`True(reason=GroupRestartBudgetExceeded)`), and `False(reason=AsExpected)` otherwise. The exhaustion does not mask the workflow the
-set is executing: `Progressing` keeps the activity reason of a concurrent update,
+and `False(reason=AsExpected)` when a complete observation finds no exhausted instance.
+Invalid committed membership or a failed RoleInstance list or claim yields
+`Unknown(reason=ObservationIncomplete)` unless current-generation exhaustion is
+already persisted. Exhaustion does not mask the workflow the set is executing:
+`Progressing` keeps the activity reason of a concurrent update,
 recovery or scale, and reports `InstancesNotReady` only when the exhausted instances
 are the reason the set is not ready.
 

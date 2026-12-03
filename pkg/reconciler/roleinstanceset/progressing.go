@@ -19,6 +19,8 @@ limitations under the License.
 package roleinstanceset
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -27,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	workloadconstants "sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -174,10 +177,8 @@ func ApplySetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newSta
 	applyEstablishedCondition(set, newStatus, instances)
 }
 
-// ApplySetDegradedCondition publishes whether any owned RoleInstance has
-// exhausted its automatic group-restart budget. The condition is always
-// present so kubectl and clients can distinguish a healthy set from one that
-// has not reported this fact yet.
+// ApplySetDegradedCondition reports exhaustion from a complete observation of
+// owned RoleInstances.
 func ApplySetDegradedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
 	if message := exhaustedInstancesMessage(instances); message != "" {
 		SetDegradedCondition(set, newStatus, v1.ConditionTrue, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, message)
@@ -202,6 +203,38 @@ func SetDegradedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *wor
 		return
 	}
 	newStatus.Conditions = append(newStatus.Conditions, condition)
+}
+
+// SetDegradedObservationIncomplete updates a copy of the persisted status when
+// recovery cannot be confirmed, retaining any confirmed current-generation exhaustion.
+func SetDegradedObservationIncomplete(set *workloadsv1alpha2.RoleInstanceSet, status *workloadsv1alpha2.RoleInstanceSetStatus, message string) bool {
+	if current := findSetCondition(status.Conditions, workloadsv1alpha2.RoleInstanceSetDegraded); current != nil && current.ObservedGeneration == set.Generation {
+		if current.Status == v1.ConditionTrue && current.Reason == workloadconstants.ProgressingReasonGroupRestartBudgetExceeded {
+			return false
+		}
+		if current.Status == v1.ConditionUnknown && current.Reason == workloadconstants.DegradedReasonObservationIncomplete && current.Message == message {
+			return false
+		}
+	}
+	SetDegradedCondition(set, status, v1.ConditionUnknown, workloadconstants.DegradedReasonObservationIncomplete, message)
+	return true
+}
+
+// ReportSetDegradedObservationError records an incomplete observation without
+// changing replica or rollout status and returns the original error for retry.
+func ReportSetDegradedObservationError(ctx context.Context, c client.Client, set *workloadsv1alpha2.RoleInstanceSet, cause error) error {
+	if set.DeletionTimestamp != nil {
+		return cause
+	}
+	updated := set.DeepCopy()
+	if !SetDegradedObservationIncomplete(set, &updated.Status, "cannot confirm recovery state of owned RoleInstances") {
+		return cause
+	}
+	// A stale observation must not overwrite more recent exhaustion or rollout status.
+	if err := c.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
+		return errors.Join(cause, fmt.Errorf("report incomplete RoleInstanceSet recovery observation: %w", err))
+	}
+	return cause
 }
 
 // EmitSetDegradedEvent emits one warning when automatic group recovery becomes
@@ -256,9 +289,8 @@ func exhaustedInstanceNames(instances []*workloadsv1alpha2.RoleInstance) []strin
 	return exhausted
 }
 
-// exhaustedInstancesMessage names the RoleInstances whose automatic group
-// recovery is exhausted and the annotation that recovers them. It is empty when
-// no instance has exhausted its budget.
+// exhaustedInstancesMessage names non-terminating owned RoleInstances with exhausted
+// budgets and the recovery annotation. It is empty when there are none.
 func exhaustedInstancesMessage(instances []*workloadsv1alpha2.RoleInstance) string {
 	exhausted := exhaustedInstanceNames(instances)
 	if len(exhausted) == 0 {

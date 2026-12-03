@@ -53,8 +53,9 @@ type StatusUpdaterInterface interface {
 	PersistRolloutReplacementState(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, state *workloadsv1alpha2.RolloutReplacementState) error
 }
 
-// NewRealStatefulInstanceSetStatusUpdater returns a StatusUpdaterInterface that updates the Status of a RoleInstanceSet,
-// using the supplied client and setLister.
+// NewRealStatefulInstanceSetStatusUpdater updates set status using the supplied
+// client and setLister. Supply a recorder for Degraded=True warnings; nil disables
+// them and is intended for tests only.
 func NewRealStatefulInstanceSetStatusUpdater(
 	client sigsclient.Client,
 	setLister roleinstancelisters.RoleInstanceSetLister, recorder record.EventRecorder,

@@ -1536,6 +1536,41 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	}
 }
 
+func TestBudgetRefreshPreservesNewReadyGeneration(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Generation = 4
+	instance.Spec.ReadyPolicy = workloadsv1alpha2.RoleInstanceReadyPolicyTypeNone
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](1),
+	}
+	instance.Status.LastReadyGeneration = 3
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
+	updater := &realStatusUpdater{Client: c, apiReader: c}
+	computed := &workloadsv1alpha2.RoleInstanceStatus{
+		ObservedGeneration: instance.Generation, CurrentRevision: "target", UpdateRevision: "target",
+	}
+	observed := updater.setInstanceConditions(instance, computed, nil, nil)
+	require.Equal(t, instance.Generation, computed.LastReadyGeneration)
+
+	key := client.ObjectKeyFromObject(instance)
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(ctx, key, live))
+	live.Status.GroupRestartCount = 1
+	live.Status.GroupRestartRevision = "target"
+	live.Status.RestartBudgetExhausted = true
+	synccontrol.EnforceRestartBudgetConditions(live)
+	require.NoError(t, c.Status().Update(ctx, live))
+
+	require.NoError(t, updater.updateStatus(ctx, instance, computed, observed))
+	require.NoError(t, c.Get(ctx, key, live))
+	require.True(t, live.Status.RestartBudgetExhausted)
+	require.True(t, slices.ContainsFunc(live.Status.Conditions, func(c workloadsv1alpha2.RoleInstanceCondition) bool {
+		return c.Type == workloadsv1alpha2.RoleInstanceReady && c.Status == v1.ConditionFalse && c.Reason == synccontrol.GroupRestartBudgetExceeded
+	}))
+	require.Equal(t, instance.Generation, live.Status.LastReadyGeneration, "refreshing current readiness must not erase the Ready observation")
+}
+
 type budgetStatusWriteCounter struct {
 	client.Client
 	writes int

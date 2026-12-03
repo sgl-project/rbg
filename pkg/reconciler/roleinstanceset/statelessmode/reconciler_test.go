@@ -17,16 +17,57 @@ limitations under the License.
 package statelessmode
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
+
+func TestReconcileListFailureReportsDegraded(t *testing.T) {
+	ctx := context.Background()
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "ris", Namespace: "default", UID: "ris-uid", Generation: 3},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+			Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: v1.ConditionFalse,
+			Reason: constants.DegradedReasonAsExpected, ObservedGeneration: 3,
+		}}},
+	}
+	listErr := errors.New("RoleInstance list failed")
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return listErr
+			},
+		}).Build()
+	r := &ReconcileInstanceSet{Client: c, scheme: scheme}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+	_, err := r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, listErr)
+
+	got := &workloadsv1alpha2.RoleInstanceSet{}
+	require.NoError(t, c.Get(ctx, req.NamespacedName, got))
+	require.Len(t, got.Status.Conditions, 1)
+	require.Equal(t, v1.ConditionUnknown, got.Status.Conditions[0].Status)
+	require.Equal(t, constants.DegradedReasonObservationIncomplete, got.Status.Conditions[0].Reason)
+	require.Equal(t, got.Generation, got.Status.Conditions[0].ObservedGeneration)
+}
 
 func TestTruncateHistoryKeepsLiveShortHashRevision(t *testing.T) {
 	limit := int32(0)

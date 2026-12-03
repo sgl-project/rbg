@@ -157,7 +157,7 @@ const (
 	ProgressingReasonRecovering = "Recovering"
 
 	// ProgressingReasonGroupRestartBudgetExceeded reports that automatic group
-	// recovery is blocked until explicit recovery or a new topology revision.
+	// recovery is blocked until explicit recovery or a new topology or Pod-template revision.
 	ProgressingReasonGroupRestartBudgetExceeded = "GroupRestartBudgetExceeded"
 
 	// DegradedReasonAsExpected reports that no degraded condition is currently active.

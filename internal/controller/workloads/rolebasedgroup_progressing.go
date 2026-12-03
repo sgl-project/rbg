@@ -94,7 +94,7 @@ type risObservation struct {
 	// progressing is the RIS Progressing condition, nil when absent.
 	progressing *workloadsv1alpha2.RoleInstanceSetCondition
 
-	// degraded is the current-generation RIS degradation fact, when present.
+	// degraded is the observed RIS condition; degradationStatus checks its generation.
 	degraded *workloadsv1alpha2.RoleInstanceSetCondition
 
 	// generation is the observed RoleInstanceSet generation, used to reject stale

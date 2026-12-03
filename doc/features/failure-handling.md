@@ -369,6 +369,9 @@ contributes no activity of its own. While its budget is exhausted, the RI report
 `Progressing=True` with reason `GroupRestartBudgetExceeded`. When only readiness
 remains, the RIS reports `InstancesNotReady`. Instances being deleted are excluded
 from the exhaustion report.
+If the RIS cannot list or claim its instances, it reports `Degraded=Unknown` with
+reason `ObservationIncomplete` instead of reusing a previous `False`. It keeps
+any exhaustion already confirmed for the current RIS generation.
 
 An RBG reports `Degraded=True` when any owned RoleInstanceSet confirms exhaustion,
 even if another role cannot be observed. Each RIS condition must describe its current generation. If no exhaustion is

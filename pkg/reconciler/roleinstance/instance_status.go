@@ -528,9 +528,9 @@ func (r *realStatusUpdater) refreshBudgetDependentConditions(live *workloadsv1al
 		}
 		condition.LastTransitionTime = preserveConditionTransitionTime(live.Status.Conditions, condition.Type, condition.Status)
 	}
-	status.LastReadyGeneration = live.Status.LastReadyGeneration
+	status.LastReadyGeneration = max(status.LastReadyGeneration, live.Status.LastReadyGeneration)
 	if isReady && status.UpdateRevision != "" && status.CurrentRevision == status.UpdateRevision {
-		status.LastReadyGeneration = live.Generation
+		status.LastReadyGeneration = max(status.LastReadyGeneration, live.Generation)
 	}
 	// Ready was computed using the live in-place gate. Keep that writer's
 	// fact rather than persisting the old snapshot's gate alongside it.
