@@ -1,0 +1,109 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: glm
+spec:
+  roles:
+    - name: sglang
+      replicas: 1
+      servicePorts:
+        - name: http
+          port: 8999
+          targetPort: 8999
+      standalonePattern:
+        template:
+          spec:
+            containers:
+              - name: sglang
+                image: pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+                command:
+                  - sh
+                  - -c
+                  - |
+                    exec python3 -m sglang.launch_server \
+                      --host 0.0.0.0 \
+                      --port 8999 \
+                      --model-path /mnt/data/models/GLM-5.2-MXFP4-FP8 \
+                      --tp-size 8 \
+                      --attention-backend dsa \
+                      --dsa-prefill-backend flashmla_sparse_q8 \
+                      --dsa-decode-backend flashmla_sparse_q8 \
+                      --mem-fraction-static 0.85 \
+                      --kv-cache-dtype fp8_e4m3 \
+                      --speculative-algorithm EAGLE \
+                      --speculative-num-steps 3 \
+                      --speculative-eagle-topk 1 \
+                      --speculative-num-draft-tokens 4 \
+                      --speculative-attention-mode decode \
+                      --watchdog-timeout 3600 \
+                      --dist-timeout 3600 \
+                      --cuda-graph-max-bs 64 \
+                      --max-running-requests 64 \
+                      --num-continuous-decode-steps 1 \
+                      --trust-remote-code \
+                      --disable-custom-all-reduce \
+                      --disable-shared-experts-fusion \
+                      --disable-radix-cache \
+                      --enable-metrics \
+                      --reasoning-parser glm45 \
+                      --tool-call-parser glm47 \
+                      --chunked-prefill-size 32768 \
+                      --max-prefill-tokens 32768 \
+                      --enforce-disable-flashinfer-allreduce-fusion \
+                      --enable-nsa-prefill-context-parallel \
+                      --nsa-prefill-cp-mode round-robin-split \
+                      --attn-cp-size 8
+                env:
+                  - name: GLOO_SOCKET_IFNAME
+                    value: "eth0"
+                  - name: NCCL_SOCKET_IFNAME
+                    value: "eth0"
+                  - name: TP_SOCKET_IFNAME
+                    value: "eth0"
+                  - name: DG_CACHE_DIR
+                    value: "/mnt/data/cache/glm5.2/.deep_gemm"
+                  - name: DG_JIT_CACHE_DIR
+                    value: "/mnt/data/cache/glm5.2/.deep_gemm"
+                  - name: SGLANG_DG_CACHE_DIR
+                    value: "/mnt/data/cache/glm5.2/.deep_gemm"
+                  - name: SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8
+                    value: "1"
+                  - name: SGLANG_NSA_DUAL_STREAM
+                    value: "0"
+                  - name: SGLANG_JIT_DEEPGEMM_FAST_WARMUP
+                    value: "1"
+                  - name: SGLANG_OPT_USE_FP4_INDEXER_CACHE
+                    value: "1"
+                  - name: SGLANG_DSA_KV_FLAT_FP8
+                    value: "1"
+                ports:
+                  - name: http
+                    containerPort: 8999
+                    protocol: TCP
+                resources:
+                  requests:
+                    cpu: "64"
+                    memory: 1024Gi
+                    example.com/ppu: "8"
+                  limits:
+                    cpu: "128"
+                    memory: 1500Gi
+                    example.com/ppu: "8"
+                readinessProbe:
+                  httpGet:
+                    path: /health
+                    port: 8999
+                  periodSeconds: 10
+                volumeMounts:
+                  - name: models
+                    mountPath: /mnt/data
+                  - name: dshm
+                    mountPath: /dev/shm
+            volumes:
+              - name: models
+                persistentVolumeClaim:
+                  claimName: model-pvc
+              - name: dshm
+                emptyDir:
+                  medium: Memory
+                  sizeLimit: 64Gi

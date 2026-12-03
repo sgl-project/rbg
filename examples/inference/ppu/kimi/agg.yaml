@@ -1,0 +1,118 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: kimi
+spec:
+  roles:
+    - name: sglang
+      replicas: 1
+      servicePorts:
+        - name: http
+          port: 30000
+          targetPort: 30000
+      leaderWorkerPattern:
+        size: 2
+        restartPolicyConfig:
+          type: RecreateRoleInstanceOnPodRestart
+        sharedServiceSelection: LeaderOnly
+        template:
+          spec:
+            containers:
+              - name: sglang
+                image: pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+                imagePullPolicy: IfNotPresent
+                command:
+                  - sh
+                  - -c
+                  - |
+                    set -eu
+                    CACHE_DIR="/mnt/data/validate-cache/${POD_NAME}/deepgemm"
+                    mkdir -p "${CACHE_DIR}"
+                    export SGLANG_DG_CACHE_DIR="${CACHE_DIR}"
+                    export DG_JIT_CACHE_DIR="${CACHE_DIR}"
+                    export DG_CACHE_DIR="${CACHE_DIR}"
+                    exec python3 -m sglang.launch_server \
+                      --host 0.0.0.0 \
+                      --port 30000 \
+                      --dist-init-addr "${RBG_LWP_LEADER_ADDRESS}:20000" \
+                      --nnodes "${RBG_LWP_GROUP_SIZE}" \
+                      --node-rank "${RBG_LWP_WORKER_INDEX}" \
+                      --disable-radix-cache \
+                      --trust-remote-code \
+                      --model-path "${MODEL_PATH}" \
+                      --tp-size 16 \
+                      --ep-size 16 \
+                      --max-total-tokens 101024 \
+                      --mem-fraction-static 0.98 \
+                      --max-running-requests 96 \
+                      --prefill-attention-backend fa3 \
+                      --decode-attention-backend flashmla \
+                      --linear-attn-backend flashkda \
+                      --moe-runner-backend deep_gemm \
+                      --moe-a2a-backend deepep \
+                      --watchdog-timeout 3600
+                env:
+                  - name: POD_NAME
+                    valueFrom:
+                      fieldRef:
+                        fieldPath: metadata.name
+                  - name: MODEL_PATH
+                    value: /mnt/data/moonshotai-kimi-k3/main
+                  - name: DEEPEP_NUM_MAX_ICN_PEERS
+                    value: "16"
+                  - name: SGLANG_JIT_DEEPGEMM_PRECOMPILE
+                    value: "0"
+                  - name: SGLANG_SAIL_DEEPEP_RECV_HOOK
+                    value: "0"
+                  - name: SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED
+                    value: "1"
+                  - name: SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA
+                    value: "1"
+                  - name: SGLANG_WARMUP_TIMEOUT
+                    value: "3600"
+                  - name: NCCL_MNNVL_ENABLE
+                    value: "1"
+                  - name: NCCL_CUMEM_ENABLE
+                    value: "1"
+                  - name: NCCL_SOCKET_IFNAME
+                    value: eth0
+                  - name: GLOO_SOCKET_IFNAME
+                    value: eth0
+                  - name: TP_SOCKET_IFNAME
+                    value: eth0
+                ports:
+                  - name: http
+                    containerPort: 30000
+                  - name: dist
+                    containerPort: 20000
+                resources:
+                  requests:
+                    cpu: "160"
+                    memory: 900Gi
+                    example.com/ppu: "8"
+                  limits:
+                    cpu: "240"
+                    memory: 1200Gi
+                    example.com/ppu: "8"
+                volumeMounts:
+                  - name: models
+                    mountPath: /mnt/data
+                  - name: dshm
+                    mountPath: /dev/shm
+            volumes:
+              - name: models
+                persistentVolumeClaim:
+                  claimName: model-pvc
+              - name: dshm
+                emptyDir:
+                  medium: Memory
+                  sizeLimit: 64Gi
+        leaderTemplatePatch:
+          spec:
+            containers:
+              - name: sglang
+                readinessProbe:
+                  httpGet:
+                    path: /health
+                    port: 30000
+                  periodSeconds: 10
