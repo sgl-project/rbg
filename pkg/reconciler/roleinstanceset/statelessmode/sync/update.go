@@ -416,12 +416,14 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 	if res.InPlaceUpdate {
 		if res.UpdateErr == nil {
-			// The spec moved without replacing the object, but the stamped
-			// policy makes the RoleInstance controller rebuild the member
-			// Pods: use a distinct reason so operators do not misread this
-			// disruptive rollout as a non-disruptive in-place update.
+			// The spec moved without replacing the object; when the revision
+			// changes Pod-affecting fields the stamped policy makes the
+			// RoleInstance controller rebuild the member Pods. Use a distinct
+			// reason so operators can distinguish the spec move from a
+			// non-disruptive in-place update, without claiming a restart for
+			// controller-side-only revisions.
 			rc.recorder.Eventf(set, v1.EventTypeNormal, "SuccessfulMoveInstanceSpec",
-				"successfully move instance %s spec to revision %v; member Pods are rebuilt under the RecreatePod policy",
+				"successfully move instance %s spec to revision %v; member Pods are rebuilt when the revision changes Pod-affecting fields",
 				instance.Name, updateRevision.Name)
 			utils.ResourceVersionExpectations.Expect(&metav1.ObjectMeta{UID: instance.UID, ResourceVersion: res.NewResourceVersion})
 			return true, nil

@@ -113,8 +113,9 @@ Compatibility notes:
   running behavior. A v1alpha1 read-modify-write drops it and resolves to `Ready`, just as it
   already drops backoff delays. An older writer, including a rolled-back controller, may
   drop the field when writing an object/template; the rollback alone does not rewrite stored
-  objects. Losing the serialized field on a write can roll the role again, rebuilding all
-  Pods with `RecreatePod`. See the [upgrade review](https://github.com/sgl-project/rbg/pull/559#issuecomment-6769631451).
+  objects. Losing the serialized field on a write can roll the role again: the spec moves
+  and member Pods restart only if the same write also changes a Pod-affecting field, so this
+  rollback-loss path typically restarts nothing by itself. See the [upgrade review](https://github.com/sgl-project/rbg/pull/559#issuecomment-6769631451).
 - LeaderWorkerSet-backed roles keep the policy they had. They are not offered
   `activateAfter` because their behavior is already ungated (LWS's
   `RecreateGroupOnPodRestart` fires on `ContainerRestarted(pod) || PodDeleted(pod)`
