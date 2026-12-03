@@ -45,6 +45,16 @@ moves the instance spec to the update revision and the RoleInstance controller
 deletes and recreates the member Pods. The RoleInstance UID and its
 controller-owned annotations survive; only the Pod identities change.
 
+The rebuild covers revisions that change a Pod-affecting field — anything
+inside `components`, such as an image or a port allocation. A revision that
+changes only controller-side fields (`restartPolicyConfig`, `readinessGates` —
+neither renders into a Pod spec) still moves the RoleInstance spec, and the
+new policy governs subsequent reconciles immediately, but member Pods are not
+restarted: a restart has no functional effect for these fields. This mirrors
+the Deployment behavior where only pod-template changes restart Pods. To force
+a full restart of an otherwise unchanged template, change a Pod-affecting
+field or delete the Pods.
+
 Two paths still replace the RoleInstance object itself:
 
 - Sets that use the legacy `spec.lifecycle` protocol keep the established

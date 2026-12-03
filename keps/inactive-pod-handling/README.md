@@ -101,10 +101,12 @@ Compatibility notes:
   and rollout; it does not promise unchanged runtime behavior.
 - Explicitly setting or changing `activateAfter` changes the serialized RoleInstance
   template and can roll the role, even when setting `Ready` where previously omitted.
-  `RecreatePod` rebuilds all member Pods; sets that still use the legacy
-  RoleInstanceSet lifecycle protocol and topology revisions also replace the
-  RoleInstance objects themselves, while other stateless and stateful sets keep
-  the RoleInstance identities. `InPlaceIfPossible`
+  `RecreatePod` moves the RoleInstance spec in place; member Pods restart only
+  when the revision changes a Pod-affecting field (`components`), so a
+  policy-only change takes effect without Pod restarts. Sets that still use
+  the legacy RoleInstanceSet lifecycle protocol and topology revisions also
+  replace the RoleInstance objects themselves, while other stateless and
+  stateful sets keep the RoleInstance identities. `InPlaceIfPossible`
   updates RoleInstance specs in place without Pod restarts for a policy-only change.
 - Both served APIs accept the existing policy, but only v1alpha2 can express `activateAfter`.
   A v1alpha1 GET omits it from the response without changing persisted configuration or
