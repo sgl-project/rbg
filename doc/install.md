@@ -59,7 +59,12 @@ If you prefer to manage CRDs manually:
 1. Install CRDs:
 
 ```bash
-kubectl apply --server-side -f config/crd/bases/
+for crd in config/crd/bases/*.yaml; do
+  case "$crd" in
+    workloads.x-k8s.io_instances.yaml|workloads.x-k8s.io_instancesets.yaml) continue ;;
+  esac
+  kubectl apply --server-side -f "$crd"
+done
 ```
 
 1. Install Controller via Helm with CRD Upgrader disabled:

@@ -51,7 +51,13 @@ func cutoffTestScheme(t *testing.T) *runtime.Scheme {
 func cutoffCRD(name string, storedVersions ...string) *apiextensionsv1.CustomResourceDefinition {
 	return &apiextensionsv1.CustomResourceDefinition{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Status:     apiextensionsv1.CustomResourceDefinitionStatus{StoredVersions: storedVersions},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1alpha1", Served: false, Storage: false},
+				{Name: "v1alpha2", Served: true, Storage: true},
+			},
+		},
+		Status: apiextensionsv1.CustomResourceDefinitionStatus{StoredVersions: storedVersions},
 	}
 }
 
@@ -73,7 +79,7 @@ func TestCheckV1Alpha1CutoffPassesAfterMigration(t *testing.T) {
 		cutoffCRD("clusterengineruntimeprofiles.workloads.x-k8s.io", "v1alpha2"),
 		&workloadsv1alpha2.RoleBasedGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "group", Namespace: "default", UID: "group-uid"},
-			Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{{Name: "worker"}}},
+			Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").Obj()}},
 		},
 		&appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "user-deployment", Namespace: "default"},
@@ -98,7 +104,23 @@ func TestCheckV1Alpha1CutoffRejectsStaleStoredVersions(t *testing.T) {
 	assert.Contains(t, err.Error(), "rolebasedgroups.workloads.x-k8s.io still records storedVersions [v1alpha1 v1alpha2]")
 }
 
-func TestCheckV1Alpha1CutoffRejectsDeprecatedRoles(t *testing.T) {
+func TestCheckV1Alpha1CutoffRejectsServedV1Alpha1(t *testing.T) {
+	crd := cutoffCRD("rolebasedgroups.workloads.x-k8s.io", "v1alpha2")
+	crd.Spec.Versions[0].Served = true
+	objects := []client.Object{
+		crd,
+		cutoffCRD("rolebasedgroupsets.workloads.x-k8s.io", "v1alpha2"),
+		cutoffCRD("rolebasedgroupscalingadapters.workloads.x-k8s.io", "v1alpha2"),
+		cutoffCRD("clusterengineruntimeprofiles.workloads.x-k8s.io", "v1alpha2"),
+	}
+	c := fake.NewClientBuilder().WithScheme(cutoffTestScheme(t)).WithObjects(objects...).Build()
+
+	err := CheckV1Alpha1Cutoff(context.Background(), c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "v1alpha1 must have served=false and storage=false")
+}
+
+func TestCheckV1Alpha1CutoffRejectsInvalidRoles(t *testing.T) {
 	objects := []client.Object{
 		cutoffCRD("rolebasedgroups.workloads.x-k8s.io", "v1alpha2"),
 		cutoffCRD("rolebasedgroupsets.workloads.x-k8s.io", "v1alpha2"),
@@ -127,8 +149,10 @@ func TestCheckV1Alpha1CutoffRejectsDeprecatedRoles(t *testing.T) {
 
 	err := CheckV1Alpha1Cutoff(context.Background(), c)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `role "worker" still uses deprecated workload type "apps/v1/StatefulSet"`)
-	assert.Contains(t, err.Error(), `template role "template-worker" still uses deprecated workload type "apps/v1/Deployment"`)
+	assert.Contains(t, err.Error(), `role "worker" still uses unsupported workload type "apps/v1/StatefulSet"`)
+	assert.Contains(t, err.Error(), `role "worker" has no deployment pattern`)
+	assert.Contains(t, err.Error(), `template role "template-worker" still uses unsupported workload type "apps/v1/Deployment"`)
+	assert.Contains(t, err.Error(), `template role "template-worker" has no deployment pattern`)
 }
 
 func TestCheckV1Alpha1CutoffRejectsRemovedCRDsAndOwnedWorkloads(t *testing.T) {
@@ -154,6 +178,16 @@ func TestCheckV1Alpha1CutoffRejectsRemovedCRDsAndOwnedWorkloads(t *testing.T) {
 				OwnerReferences: []metav1.OwnerReference{cutoffRBGControllerRef()},
 			},
 		},
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "forged-deployment", Namespace: "default",
+				OwnerReferences: []metav1.OwnerReference{func() metav1.OwnerReference {
+					ref := cutoffRBGControllerRef()
+					ref.UID = "forged-uid"
+					return ref
+				}()},
+			},
+		},
 	}
 	c := fake.NewClientBuilder().WithScheme(cutoffTestScheme(t)).WithObjects(objects...).Build()
 
@@ -162,6 +196,7 @@ func TestCheckV1Alpha1CutoffRejectsRemovedCRDsAndOwnedWorkloads(t *testing.T) {
 	assert.Contains(t, err.Error(), "v1alpha1-only CRD instances.workloads.x-k8s.io still exists")
 	assert.Contains(t, err.Error(), "RBG-owned deprecated workload default/legacy still exists")
 	assert.Contains(t, err.Error(), "RBG-owned deprecated workload default/legacy-lws still exists")
+	assert.NotContains(t, err.Error(), "forged-deployment")
 }
 
 func TestRoleBasedGroupPreCheckRejectsDeprecatedWorkloadType(t *testing.T) {
@@ -177,4 +212,31 @@ func TestRoleBasedGroupPreCheckRejectsDeprecatedWorkloadType(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `role "worker" uses deprecated workload type "apps/v1/StatefulSet"`)
 	assert.Contains(t, err.Error(), `migrate the role to "workloads.x-k8s.io/v1alpha2/RoleInstanceSet"`)
+}
+
+func TestRoleBasedGroupPreCheckRejectsUnsupportedWorkloadType(t *testing.T) {
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("group", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("worker").
+				WithAnnotations(map[string]string{constants.RoleWorkloadTypeAnnotationKey: "apps/v1/DaemonSet"}).
+				Obj(),
+		}).Obj()
+	r := &RoleBasedGroupReconciler{recorder: record.NewFakeRecorder(10)}
+
+	err := r.preCheck(context.Background(), rbg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `role "worker" uses unsupported workload type "apps/v1/DaemonSet"`)
+	assert.Contains(t, err.Error(), `only "workloads.x-k8s.io/v1alpha2/RoleInstanceSet" is accepted`)
+}
+
+func TestRoleBasedGroupPreCheckRejectsPatternlessRole(t *testing.T) {
+	role := wrappersv2.BuildStandaloneRole("worker").Obj()
+	role.Pattern = workloadsv1alpha2.Pattern{}
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("group", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
+	r := &RoleBasedGroupReconciler{recorder: record.NewFakeRecorder(10)}
+
+	err := r.preCheck(context.Background(), rbg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `role "worker" has no deployment pattern`)
 }

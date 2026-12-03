@@ -717,11 +717,8 @@ func IsDeprecatedWorkloadType(wt string) bool {
 // v0.10.0, only RoleInstanceSet is reconcilable; every deprecated selector is
 // rejected by the deprecated-type check instead.
 //
-// Any other apiVersion/kind fails the controller's pre-check, which stops the
-// whole RoleBasedGroup. A value that is not apiVersion/kind at all is different:
-// GetWorkloadSpec falls back to RoleInstanceSet for it, whatever it names, and the
-// role reconciles. Admission rejects that value too, so a stored selector always
-// says what the role runs, not because it would stop the group.
+// Any other value is rejected by admission and by controller preflight. A value
+// that is not apiVersion/kind at all is not silently rewritten to RoleInstanceSet.
 var reconcilableWorkloadTypes = []string{
 	constants.RoleInstanceSetWorkloadType,
 }
@@ -748,8 +745,7 @@ func isUnsupportedWorkloadType(wt string) bool {
 // validateNoUnsupportedWorkloadTypes checks that every role uses a canonical
 // supported selector. It rejects a type the controller cannot reconcile, such as
 // "apps/v1/DaemonSet" or a misspelled "apps/v1/Statefulset", and a value that
-// is not apiVersion/kind at all, such as "RoleInstanceSet", which the controller
-// otherwise runs as RoleInstanceSet whatever it names.
+// is not apiVersion/kind at all, such as "RoleInstanceSet".
 func validateNoUnsupportedWorkloadTypes(fieldPath string, roles []RoleSpec) error {
 	var allErrs []error
 	for i := range roles {
@@ -773,10 +769,7 @@ func validateNoUnsupportedWorkloadTypes(fieldPath string, roles []RoleSpec) erro
 	return fmt.Errorf("%w; %s", utilerrors.NewAggregate(allErrs), unsupportedWorkloadTypeHint)
 }
 
-// unsupportedWorkloadTypeHint names the remedy for both API versions. A v1alpha2
-// write sets the role annotation directly. A v1alpha1 write reaches the same check
-// through conversion (matchPolicy: Equivalent), which overwrites the annotation from
-// spec.roles[].workload, so for it only the workload field is actionable.
+// unsupportedWorkloadTypeHint names the remedy for a v1alpha2 write.
 var unsupportedWorkloadTypeHint = fmt.Sprintf(
 	"the %s role annotation must be %q, or be left unset for the same default; "+
 		"only RoleInstanceSet is accepted",
@@ -784,7 +777,7 @@ var unsupportedWorkloadTypeHint = fmt.Sprintf(
 )
 
 // isWorkloadSelector reports whether wt has the apiVersion/kind form that
-// GetWorkloadSpec parses; for any other value it falls back to RoleInstanceSet.
+// GetWorkloadSpec parses; any other value yields an empty WorkloadSpec.
 func isWorkloadSelector(wt string) bool {
 	return strings.LastIndex(wt, "/") > 0
 }
@@ -972,7 +965,7 @@ func validateNoDeprecatedWorkloadTypes(fieldPath string, roles []RoleSpec) error
 		wt := role.GetWorkloadType()
 		if isDeprecatedWorkloadType(wt) {
 			allErrs = append(allErrs, fmt.Errorf(
-				"%s[%d] (role %q): workload type %q is deprecated and not enabled on this cluster",
+				"%s[%d] (role %q): workload type %q was removed in v0.10.0",
 				fieldPath, i, role.Name, wt,
 			))
 		}

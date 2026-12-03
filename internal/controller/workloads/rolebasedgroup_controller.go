@@ -524,6 +524,29 @@ func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv
 			errs = append(errs, err)
 			continue
 		}
+		if workloadType := role.GetWorkloadType(); workloadType != constants.RoleInstanceSetWorkloadType {
+			err := fmt.Errorf(
+				"role %q uses unsupported workload type %q; only %q is accepted",
+				role.Name, workloadType, constants.RoleInstanceSetWorkloadType,
+			)
+			logger.Error(err, "Refusing to reconcile an unsupported workload type")
+			r.recorder.Eventf(
+				rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
+				"Refusing to reconcile role %s with unsupported workload type %s", role.Name, workloadType,
+			)
+			errs = append(errs, err)
+			continue
+		}
+		if !role.HasPattern() {
+			err := fmt.Errorf("role %q has no deployment pattern", role.Name)
+			logger.Error(err, "Refusing to reconcile a pattern-less role")
+			r.recorder.Eventf(
+				rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
+				"Refusing to reconcile role %s with no deployment pattern", role.Name,
+			)
+			errs = append(errs, err)
+			continue
+		}
 		workloadReconciler, err := r.getOrCreateWorkloadReconciler(roleCtx, role.GetWorkloadSpec())
 		if err != nil {
 			logger.Error(err, "Failed to create workload reconciler")

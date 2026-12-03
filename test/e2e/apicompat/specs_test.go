@@ -76,8 +76,8 @@ var deprecatedResourceAttrs = []deprecatedResourceAttr{
 // v0.10.0: the manager renders the no-op disabled flag and stays healthy, legacy
 // write/watch RBAC is gone, the controller keeps only read access for its startup
 // scan, the validating webhook rejects every create and update that carries a
-// deprecated workload type across v1alpha2 RBG/RBGSet and the v1alpha1
-// default-StatefulSet path, and the default RoleInstanceSet path still works.
+// deprecated workload type across v1alpha2 RBG/RBGSet, the v1alpha1 endpoint is
+// absent from discovery, and the default RoleInstanceSet path still works.
 func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 	ns := controllerNamespace()
 

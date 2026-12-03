@@ -99,7 +99,7 @@ test-chart: ## Render the Helm chart and the install manifests and check the v0.
 	go test ./test/chart/ -v
 
 .PHONY: test-e2e-matrix-coverage
-test-e2e-matrix-coverage: ## Verify that the E2E matrix slices cover the legacy default suite and that test-e2e forwards its flags intact. Requires no cluster.
+test-e2e-matrix-coverage: ## Verify that the E2E matrix slices cover the default suite and that test-e2e forwards its flags intact. Requires no cluster.
 	go test ./test/e2e/ci -count=1 -v
 
 # TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
@@ -336,7 +336,12 @@ helm-deploy: manifests ## Deploy controller via Helm to the K8s cluster specifie
 .PHONY: install-crds
 install-crds: manifests ## Install CRDs into the K8s cluster.
 	@echo "Installing CRDs..."
-	$(KUBECTL) apply --server-side -f config/crd/bases/
+	@for crd in config/crd/bases/*.yaml; do \
+		case "$$crd" in \
+			workloads.x-k8s.io_instances.yaml|workloads.x-k8s.io_instancesets.yaml) continue ;; \
+		esac; \
+		$(KUBECTL) apply --server-side -f "$$crd" || exit 1; \
+	done
 
 .PHONY: uninstall-crds
 uninstall-crds: ## Uninstall CRDs from the K8s cluster (WARNING: deletes all CR instances).

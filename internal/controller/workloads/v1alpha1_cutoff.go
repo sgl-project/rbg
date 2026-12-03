@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -55,7 +56,7 @@ func CheckV1Alpha1Cutoff(ctx context.Context, reader client.Reader) error {
 
 	errs = append(errs, checkV1Alpha1StoredVersions(ctx, reader)...)
 	errs = append(errs, checkRemovedV1Alpha1OnlyCRDs(ctx, reader)...)
-	errs = append(errs, checkDeprecatedWorkloadRoles(ctx, reader)...)
+	errs = append(errs, checkInvalidRoles(ctx, reader)...)
 	errs = append(errs, checkRBGOwnedDeprecatedWorkloads(ctx, reader)...)
 
 	return kerrors.NewAggregate(errs)
@@ -74,8 +75,35 @@ func checkV1Alpha1StoredVersions(ctx context.Context, reader client.Reader) []er
 				name, crd.Status.StoredVersions,
 			))
 		}
+		if err := checkCRDVersionServing(crd); err != nil {
+			errs = append(errs, fmt.Errorf("CRD %s does not implement the v0.10.0 serving cutoff: %w", name, err))
+		}
 	}
 	return errs
+}
+
+func checkCRDVersionServing(crd *apiextensionsv1.CustomResourceDefinition) error {
+	v1alpha1, hasV1alpha1 := findCRDVersion(crd, "v1alpha1")
+	if hasV1alpha1 && (v1alpha1.Served || v1alpha1.Storage) {
+		return fmt.Errorf("v1alpha1 must have served=false and storage=false")
+	}
+
+	v1alpha2, hasV1alpha2 := findCRDVersion(crd, "v1alpha2")
+	if !hasV1alpha2 || !v1alpha2.Served || !v1alpha2.Storage {
+		return fmt.Errorf("v1alpha2 must be the served storage version")
+	}
+	return nil
+}
+
+func findCRDVersion(
+	crd *apiextensionsv1.CustomResourceDefinition, version string,
+) (apiextensionsv1.CustomResourceDefinitionVersion, bool) {
+	for i := range crd.Spec.Versions {
+		if crd.Spec.Versions[i].Name == version {
+			return crd.Spec.Versions[i], true
+		}
+	}
+	return apiextensionsv1.CustomResourceDefinitionVersion{}, false
 }
 
 func checkRemovedV1Alpha1OnlyCRDs(ctx context.Context, reader client.Reader) []error {
@@ -98,7 +126,7 @@ func checkRemovedV1Alpha1OnlyCRDs(ctx context.Context, reader client.Reader) []e
 	return errs
 }
 
-func checkDeprecatedWorkloadRoles(ctx context.Context, reader client.Reader) []error {
+func checkInvalidRoles(ctx context.Context, reader client.Reader) []error {
 	var errs []error
 
 	groups := &workloadsv1alpha2.RoleBasedGroupList{}
@@ -109,10 +137,16 @@ func checkDeprecatedWorkloadRoles(ctx context.Context, reader client.Reader) []e
 		rbg := &groups.Items[i]
 		for j := range rbg.Spec.Roles {
 			role := &rbg.Spec.Roles[j]
-			if workloadType := role.GetWorkloadType(); workloadsv1alpha2.IsDeprecatedWorkloadType(workloadType) {
+			if workloadType := role.GetWorkloadType(); !workloadsv1alpha2.IsReconcilableWorkloadType(workloadType) {
 				errs = append(errs, fmt.Errorf(
-					"RoleBasedGroup %s/%s role %q still uses deprecated workload type %q",
+					"RoleBasedGroup %s/%s role %q still uses unsupported workload type %q",
 					rbg.Namespace, rbg.Name, role.Name, workloadType,
+				))
+			}
+			if !role.HasPattern() {
+				errs = append(errs, fmt.Errorf(
+					"RoleBasedGroup %s/%s role %q has no deployment pattern",
+					rbg.Namespace, rbg.Name, role.Name,
 				))
 			}
 		}
@@ -127,10 +161,16 @@ func checkDeprecatedWorkloadRoles(ctx context.Context, reader client.Reader) []e
 		roles := set.Spec.GroupTemplate.Spec.Roles
 		for j := range roles {
 			role := &roles[j]
-			if workloadType := role.GetWorkloadType(); workloadsv1alpha2.IsDeprecatedWorkloadType(workloadType) {
+			if workloadType := role.GetWorkloadType(); !workloadsv1alpha2.IsReconcilableWorkloadType(workloadType) {
 				errs = append(errs, fmt.Errorf(
-					"RoleBasedGroupSet %s/%s template role %q still uses deprecated workload type %q",
+					"RoleBasedGroupSet %s/%s template role %q still uses unsupported workload type %q",
 					set.Namespace, set.Name, role.Name, workloadType,
+				))
+			}
+			if !role.HasPattern() {
+				errs = append(errs, fmt.Errorf(
+					"RoleBasedGroupSet %s/%s template role %q has no deployment pattern",
+					set.Namespace, set.Name, role.Name,
 				))
 			}
 		}
@@ -140,13 +180,22 @@ func checkDeprecatedWorkloadRoles(ctx context.Context, reader client.Reader) []e
 
 func checkRBGOwnedDeprecatedWorkloads(ctx context.Context, reader client.Reader) []error {
 	var errs []error
+	rbgOwners := map[string]types.UID{}
+	groups := &workloadsv1alpha2.RoleBasedGroupList{}
+	if err := reader.List(ctx, groups); err != nil {
+		return []error{fmt.Errorf("list RoleBasedGroups to validate workload owners: %w", err)}
+	}
+	for i := range groups.Items {
+		rbg := &groups.Items[i]
+		rbgOwners[rbg.Namespace+"/"+rbg.Name] = rbg.UID
+	}
 
 	deployments := &appsv1.DeploymentList{}
 	if err := reader.List(ctx, deployments); err != nil {
 		return []error{fmt.Errorf("list Deployments for the v1alpha1 cutoff check: %w", err)}
 	}
 	for i := range deployments.Items {
-		if hasRBGControllerOwner(&deployments.Items[i]) {
+		if hasRBGControllerOwner(&deployments.Items[i], rbgOwners) {
 			errs = append(errs, deprecatedWorkloadOwnerError(&deployments.Items[i]))
 		}
 	}
@@ -156,7 +205,7 @@ func checkRBGOwnedDeprecatedWorkloads(ctx context.Context, reader client.Reader)
 		return append(errs, fmt.Errorf("list StatefulSets for the v1alpha1 cutoff check: %w", err))
 	}
 	for i := range statefulSets.Items {
-		if hasRBGControllerOwner(&statefulSets.Items[i]) {
+		if hasRBGControllerOwner(&statefulSets.Items[i], rbgOwners) {
 			errs = append(errs, deprecatedWorkloadOwnerError(&statefulSets.Items[i]))
 		}
 	}
@@ -175,7 +224,7 @@ func checkRBGOwnedDeprecatedWorkloads(ctx context.Context, reader client.Reader)
 		return append(errs, fmt.Errorf("list LeaderWorkerSets for the v1alpha1 cutoff check: %w", err))
 	}
 	for i := range leaderWorkerSets.Items {
-		if hasRBGControllerOwner(&leaderWorkerSets.Items[i]) {
+		if hasRBGControllerOwner(&leaderWorkerSets.Items[i], rbgOwners) {
 			errs = append(errs, deprecatedWorkloadOwnerError(&leaderWorkerSets.Items[i]))
 		}
 	}
@@ -189,14 +238,16 @@ func deprecatedWorkloadOwnerError(item metav1.Object) error {
 	)
 }
 
-func hasRBGControllerOwner(obj metav1.Object) bool {
+func hasRBGControllerOwner(obj metav1.Object, owners map[string]types.UID) bool {
 	for _, ref := range obj.GetOwnerReferences() {
 		if ref.Kind != "RoleBasedGroup" || ref.Controller == nil || !*ref.Controller {
 			continue
 		}
 		gv, err := schema.ParseGroupVersion(ref.APIVersion)
 		if err == nil && gv.Group == workloadsv1alpha2.GroupVersion.Group {
-			return true
+			if uid, ok := owners[obj.GetNamespace()+"/"+ref.Name]; ok && uid == ref.UID {
+				return true
+			}
 		}
 	}
 	return false

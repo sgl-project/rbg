@@ -88,9 +88,10 @@ helm upgrade --install rbgs https://github.com/sgl-project/rbg/releases/download
 `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`。
 
 控制器和 CRD 升级 hook 会执行 fail-closed 前置检查：如果
-`status.storedVersions` 仍包含 `v1alpha1`、仍有 role 选择弃用 workload 类型、仍有
-RBG-owned 的 Deployment / StatefulSet / LeaderWorkerSet，或仍存在 v1alpha1-only 的
-`Instance` / `InstanceSet` 对象，升级或启动会被拒绝。
+`status.storedVersions` 仍包含 `v1alpha1`、仍有 role 选择非 RoleInstanceSet 的
+workload 类型或缺少部署 pattern、仍有 RBG-owned 的 Deployment / StatefulSet /
+LeaderWorkerSet，或仍存在 v1alpha1-only 的 `Instance` / `InstanceSet` 对象，升级或
+启动会被拒绝。
 
 `--enable-deprecated-workload-types` 仅作为兼容启动参数保留，实际不再生效。
 Chart 不再声明 `controller.deprecatedWorkloadTypes`；Helm 会忽略未知 values。

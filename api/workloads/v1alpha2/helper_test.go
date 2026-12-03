@@ -489,12 +489,12 @@ func TestRoleSpec_GetWorkloadSpec(t *testing.T) {
 			expectedKind:       "RoleInstanceSet",
 		},
 		{
-			name: "malformed annotation without slash - returns RoleInstanceSet defaults",
+			name: "malformed annotation without slash - returns an empty workload spec",
 			annotations: map[string]string{
 				constants.RoleWorkloadTypeAnnotationKey: "malformed-value",
 			},
-			expectedAPIVersion: "workloads.x-k8s.io/v1alpha2",
-			expectedKind:       "RoleInstanceSet",
+			expectedAPIVersion: "",
+			expectedKind:       "",
 		},
 		{
 			name: "empty annotation value - returns RoleInstanceSet defaults",

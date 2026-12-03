@@ -148,9 +148,9 @@ func TestNewWorkloadReconcilerMatchesAdmission(t *testing.T) {
 		})
 	}
 
-	// A value that is not apiVersion/kind is not a canonical selector, so admission
-	// rejects it, but the role does not stop the group: GetWorkloadSpec falls back
-	// to RoleInstanceSet whatever the value names.
+	// A value that is not apiVersion/kind is not a canonical selector. Admission
+	// rejects it, and GetWorkloadSpec returns an empty spec rather than silently
+	// treating the value as RoleInstanceSet.
 	for _, wt := range []string{"RoleInstanceSet", "StatefulSet", "/RoleInstanceSet"} {
 		t.Run("not apiVersion/kind "+wt, func(t *testing.T) {
 			role := workloadsv1alpha2.RoleSpec{
@@ -160,11 +160,11 @@ func TestNewWorkloadReconcilerMatchesAdmission(t *testing.T) {
 				t.Fatalf("admission accepts the non-canonical value %q", wt)
 			}
 			spec := role.GetWorkloadSpec()
-			if got := spec.APIVersion + "/" + spec.Kind; got != constants.RoleInstanceSetWorkloadType {
-				t.Fatalf("%q resolves to %q, want the RoleInstanceSet fallback", wt, got)
+			if spec.APIVersion != "" || spec.Kind != "" {
+				t.Fatalf("%q resolves to %q/%q, want an empty workload spec", wt, spec.APIVersion, spec.Kind)
 			}
-			if _, err := NewWorkloadReconciler(spec, scheme, client); err != nil {
-				t.Fatalf("the RoleInstanceSet fallback for %q has no reconciler: %v", wt, err)
+			if _, err := NewWorkloadReconciler(spec, scheme, client); err == nil {
+				t.Fatalf("a reconciler supports the malformed selector %q", wt)
 			}
 		})
 	}

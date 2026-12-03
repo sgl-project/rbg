@@ -256,4 +256,30 @@ func TestCRDUpgradeRoleSupportsV1Alpha1Preflight(t *testing.T) {
 			t.Errorf("CRD upgrade role lacks delete for %s", resource)
 		}
 	}
+	if !hasResourceName(
+		role,
+		"apiextensions.k8s.io",
+		"customresourcedefinitions",
+		"leaderworkersets.leaderworkerset.x-k8s.io",
+		"get",
+	) {
+		t.Error("CRD upgrade role lacks get for the LeaderWorkerSet CRD")
+	}
+}
+
+func TestRemovedV1Alpha1OnlyCRDsAreNotInstalled(t *testing.T) {
+	root := filepath.Clean(filepath.Join(chartDir(t), "../../.."))
+	data, err := os.ReadFile(filepath.Join(root, "deploy", "kubectl", "manifests.yaml"))
+	if err != nil {
+		t.Fatalf("read deploy/kubectl/manifests.yaml: %v", err)
+	}
+	manifest := string(data)
+	for _, crd := range []string{
+		"instances.workloads.x-k8s.io",
+		"instancesets.workloads.x-k8s.io",
+	} {
+		if strings.Contains(manifest, "name: "+crd) {
+			t.Errorf("removed CRD %s is present in deploy/kubectl/manifests.yaml", crd)
+		}
+	}
 }

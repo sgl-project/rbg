@@ -49,7 +49,7 @@ const (
 	// deprecatedRejectionSubstring is the stable part of the validator's error for a
 	// role that uses a deprecated workload type (see
 	// api/workloads/v1alpha2/rolebasedgroup_validation.go).
-	deprecatedRejectionSubstring = "is deprecated and not enabled on this cluster"
+	deprecatedRejectionSubstring = "was removed in v0.10.0"
 )
 
 // f is the shared framework for the suite, wired up in TestDeprecatedWorkloadTypesDisabled.

@@ -197,9 +197,11 @@ jobs:
 
       - name: Verify CRDs are installed
         run: |
-          echo "Verifying CRDs from config/crd/bases are installed..."
-          for f in config/crd/bases/*.yaml; do
-            CRD_NAME=$(grep '^  name:' "$f" | head -1 | awk '{print $2}')
+          echo "Verifying CRDs from deploy/kubectl/manifests.yaml are installed..."
+          for CRD_NAME in $(awk '
+            /^kind: CustomResourceDefinition$/ { in_crd = 1; next }
+            in_crd && /^  name:/ { print $2; in_crd = 0 }
+          ' deploy/kubectl/manifests.yaml); do
             echo "Checking CRD: $CRD_NAME"
             kubectl get crd "$CRD_NAME"
           done

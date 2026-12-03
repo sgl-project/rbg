@@ -65,7 +65,7 @@ check_and_remove_v1alpha1_only_crds() {
   done
 }
 
-deprecated_role_inventory() {
+invalid_role_inventory() {
   if ! inventory=$(kubectl get rolebasedgroups,rolebasedgroupsets -A -o json 2>/dev/null); then
     echo "ERROR: cannot list RoleBasedGroups or RoleBasedGroupSets" >&2
     return 1
@@ -73,53 +73,77 @@ deprecated_role_inventory() {
   printf '%s' "$inventory" | jq -r '
     .items[] as $item
     | ($item.spec.roles // $item.spec.groupTemplate.spec.roles // [])[] as $role
-    | ($role.annotations["rbg.workloads.x-k8s.io/role-workload-type"] // "") as $workload
-    | select(["apps/v1/Deployment", "apps/v1/StatefulSet",
-              "leaderworkerset.x-k8s.io/v1/LeaderWorkerSet",
-              "workloads.x-k8s.io/v1alpha1/InstanceSet"] | index($workload))
-    | "\($item.metadata.namespace)/\($item.metadata.name) role \($role.name) uses \($workload)"
+    | (($role.annotations["rbg.workloads.x-k8s.io/role-workload-type"] // "")
+      | if . == "" then "workloads.x-k8s.io/v1alpha2/RoleInstanceSet" else . end) as $workload
+    | select($workload != "workloads.x-k8s.io/v1alpha2/RoleInstanceSet"
+      or ($role.standalonePattern == null
+          and $role.leaderWorkerPattern == null
+          and $role.customComponentsPattern == null))
+    | "\($item.metadata.namespace)/\($item.metadata.name) role \($role.name) is invalid"
   '
 }
 
-check_deprecated_roles() {
+check_invalid_roles() {
   if ! kubectl get crd rolebasedgroups.workloads.x-k8s.io >/dev/null 2>&1; then
     return
   fi
-  inventory=$(deprecated_role_inventory)
+  inventory=$(invalid_role_inventory)
   if [[ -n "$inventory" ]]; then
-    echo "ERROR: deprecated workload types remain in RoleBasedGroup / RoleBasedGroupSet objects:" >&2
+    echo "ERROR: invalid roles remain in RoleBasedGroup / RoleBasedGroupSet objects:" >&2
     echo "$inventory" >&2
-    echo "Migrate every role to workloads.x-k8s.io/v1alpha2/RoleInstanceSet before upgrading." >&2
+    echo "Every role must use workloads.x-k8s.io/v1alpha2/RoleInstanceSet and a deployment pattern before upgrading." >&2
     exit 1
   fi
 }
 
 rbg_owned_workload_inventory() {
+  if output=$(kubectl get crd rolebasedgroups.workloads.x-k8s.io -o name 2>&1); then
+    if ! owners=$(kubectl get rolebasedgroups -A -o json 2>/dev/null); then
+      echo "ERROR: cannot list RoleBasedGroups to validate workload owners" >&2
+      return 1
+    fi
+  elif [[ "$output" == *"not found"* ]]; then
+    owners='{"items":[]}'
+  else
+    echo "ERROR: cannot read the RoleBasedGroup CRD: $output" >&2
+    return 1
+  fi
   if ! inventory=$(kubectl get deployments,statefulsets -A -o json 2>/dev/null); then
     echo "ERROR: cannot list Deployments or StatefulSets" >&2
     return 1
   fi
-  printf '%s' "$inventory" | jq -r '
-    .items[]
-    | select(any(.metadata.ownerReferences[]?;
+  printf '%s' "$inventory" | jq -r --argjson owners "$owners" '
+    ($owners.items
+      | map({key: (.metadata.namespace + "/" + .metadata.name), value: .metadata.uid})
+      | from_entries) as $ownerMap
+    | .items[] as $item
+    | select(any($item.metadata.ownerReferences[]?;
         .kind == "RoleBasedGroup"
         and .controller == true
-        and (.apiVersion | startswith("workloads.x-k8s.io/"))))
-    | "\(.metadata.namespace)/\(.metadata.name)"
+        and (.apiVersion | startswith("workloads.x-k8s.io/"))
+        and ($ownerMap[$item.metadata.namespace + "/" + .name] == .uid)))
+    | "\($item.metadata.namespace)/\($item.metadata.name)"
   '
-  if kubectl get crd leaderworkersets.leaderworkerset.x-k8s.io >/dev/null 2>&1; then
+  if output=$(kubectl get crd leaderworkersets.leaderworkerset.x-k8s.io -o name 2>&1); then
     if ! inventory=$(kubectl get leaderworkersets.leaderworkerset.x-k8s.io -A -o json 2>/dev/null); then
       echo "ERROR: cannot list LeaderWorkerSets" >&2
       return 1
     fi
-    printf '%s' "$inventory" | jq -r '
-      .items[]
-      | select(any(.metadata.ownerReferences[]?;
+    printf '%s' "$inventory" | jq -r --argjson owners "$owners" '
+      ($owners.items
+        | map({key: (.metadata.namespace + "/" + .metadata.name), value: .metadata.uid})
+        | from_entries) as $ownerMap
+      | .items[] as $item
+      | select(any($item.metadata.ownerReferences[]?;
           .kind == "RoleBasedGroup"
           and .controller == true
-          and (.apiVersion | startswith("workloads.x-k8s.io/"))))
-      | "\(.metadata.namespace)/\(.metadata.name)"
+          and (.apiVersion | startswith("workloads.x-k8s.io/"))
+          and ($ownerMap[$item.metadata.namespace + "/" + .name] == .uid)))
+      | "\($item.metadata.namespace)/\($item.metadata.name)"
     '
+  elif [[ "$output" != *"not found"* ]]; then
+    echo "ERROR: cannot read the LeaderWorkerSet CRD: $output" >&2
+    return 1
   fi
 }
 
@@ -135,9 +159,9 @@ check_rbg_owned_workloads() {
 
 check_v1alpha1_cutoff() {
   check_stored_versions
-  check_and_remove_v1alpha1_only_crds
-  check_deprecated_roles
+  check_invalid_roles
   check_rbg_owned_workloads
+  check_and_remove_v1alpha1_only_crds
 }
 
 check_v1alpha1_cutoff

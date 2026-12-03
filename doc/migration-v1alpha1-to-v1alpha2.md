@@ -65,8 +65,10 @@ Interpret the inventory as follows:
 | `apps/v1/StatefulSet` | The role still depends on a StatefulSet. | Migrate to `RoleInstanceSet`. |
 | `leaderworkerset.x-k8s.io/v1/LeaderWorkerSet` | The role still depends on a LeaderWorkerSet. | Migrate to `RoleInstanceSet`. |
 | `workloads.x-k8s.io/v1alpha1/InstanceSet` | The selector has not been reconciled since v0.7.0 and blocks the whole RBG. | Migrate to `RoleInstanceSet`; then delete the old InstanceSet manually. |
-| A value with no `/` after its first character, such as `RoleInstanceSet` or `StatefulSet` | Not an `apiVersion/kind` selector. The controller falls back to `RoleInstanceSet` for it, whatever it names, so the role runs as a `RoleInstanceSet`. Admission rejects it on a new role and on a role whose value changes; a role that already stores it stays writable. | Review the object with its owner. Set `workloads.x-k8s.io/v1alpha2/RoleInstanceSet` or remove the annotation; either keeps what the role runs. |
-| Any other value | No reconciler supports it, so it blocks the whole RBG. Admission rejects it on a new role and on a role whose value changes; a role that already stores it stays writable. | Stop and review the object with its owner; do not guess. |
+| A value with no `/` after its first character, such as `RoleInstanceSet` or `StatefulSet` | Not an `apiVersion/kind` selector. v0.10.0 rejects it on every create and update, including a role that already stores it. | Review the object with its owner. Set `workloads.x-k8s.io/v1alpha2/RoleInstanceSet` or remove the annotation. |
+| Any other value | No reconciler supports it, so it blocks the whole RBG. v0.10.0 rejects it on every create and update, including a role that already stores it. | Stop and review the object with its owner; do not guess. |
+
+Any role without `standalonePattern`, `leaderWorkerPattern`, or `customComponentsPattern` is also invalid in v0.10.0; repair the role before upgrading.
 
 The inventory is an impact report, not a rollout decision. The operator decides which role to migrate first and when to pause.
 
@@ -245,7 +247,7 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
 1. Repeat the role inventory. It must run successfully and produce no output.
 2. Confirm that reconciliation is complete and that no RBG-owned Deployment, StatefulSet, or LeaderWorkerSet remains. Confirm that every old v1alpha1 `InstanceSet` has also been deleted.
 3. Confirm from your rewrite records that every object of the kinds whose CRDs listed `v1alpha1` was rewritten; the API cannot report an object's encoding, so completeness comes from the records, not from a later read. Then update and verify all four `status.storedVersions` values as described above.
-4. Set `controller.deprecatedWorkloadTypes.enabled=false`, then verify that the controller remains healthy and that a normal v1alpha2 update is not rejected by the deprecation gate.
+4. Verify that a normal v1alpha2 update is not rejected by the deprecation gate.
 5. Move manifests, clients, and automation to `v1alpha2`.
 6. Retire the saved migration artifacts only after the recovery window agreed with the business owner has elapsed.
 

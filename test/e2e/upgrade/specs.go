@@ -308,21 +308,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
 				gomega.Expect(logs).To(gomega.ContainSubstring("candidates=0 patched=0 failed=0 dry-run=false check=true"))
-				for _, workload := range []struct {
-					fixture string
-					kind    string
-					paths   []string
-				}{
-					{fxDeploy, "Deployment", []string{"spec.template"}},
-					{fxSts, "StatefulSet", []string{"spec.template"}},
-					{fxLws, "LeaderWorkerSet", []string{"spec.leaderWorkerTemplate.leaderTemplate", "spec.leaderWorkerTemplate.workerTemplate"}},
-				} {
-					rbg := findFixture(rbgs, workload.fixture)
-					name := rbg.GetWorkloadName(&rbg.Spec.Roles[0])
-					for _, path := range workload.paths {
-						gomega.Expect(logs).To(gomega.ContainSubstring(fmt.Sprintf("unmarked template %s %s/%s (%s)", workload.kind, rbg.Namespace, name, path)))
-					}
-				}
+				gomega.Expect(logs).NotTo(gomega.ContainSubstring("unmarked template"))
 				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: Pod label migration"))
 				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: legacy workload template report"))
 			} else {

@@ -31,7 +31,8 @@ CRD upgrade Job into your Kubernetes cluster.
 The CRD upgrade hook and controller startup both run a fail-closed preflight:
 
 - the four multi-version CRDs must report `status.storedVersions: ["v1alpha2"]`;
-- no RoleBasedGroup or RoleBasedGroupSet role may select a deprecated workload type;
+- no RoleBasedGroup or RoleBasedGroupSet role may select a non-RoleInstanceSet workload type;
+- every role must have exactly one deployment pattern;
 - no RBG-owned Deployment, StatefulSet, or LeaderWorkerSet may remain;
 - the v1alpha1-only `Instance` and `InstanceSet` CRDs must contain no objects.
 
@@ -66,9 +67,9 @@ Or use the Makefile shortcut:
 make helm-deploy
 ```
 
-If you prefer to manage CRDs manually, apply `config/crd/bases/` with kubectl and disable the
-CRD Upgrader Job with `--set crdUpgrade.enabled=false`. See [doc/install.md](../../../doc/install.md)
-for the full installation guide.
+If you prefer to manage CRDs manually, follow the filtered CRD install in
+[doc/install.md](../../../doc/install.md) and disable the CRD Upgrader Job with
+`--set crdUpgrade.enabled=false`.
 
 Verify the deployment:
 

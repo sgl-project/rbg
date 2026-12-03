@@ -89,8 +89,9 @@ For detailed instructions, see [Installation Guide](doc/install.md).
 
 The controller and CRD upgrade hook run a fail-closed preflight. They reject the
 upgrade or startup when `status.storedVersions` still names `v1alpha1`, a role still
-selects a deprecated workload type, an RBG-owned Deployment / StatefulSet /
-LeaderWorkerSet remains, or a v1alpha1-only `Instance` / `InstanceSet` object exists.
+selects a non-RoleInstanceSet workload type or has no deployment pattern, an
+RBG-owned Deployment / StatefulSet / LeaderWorkerSet remains, or a
+v1alpha1-only `Instance` / `InstanceSet` object exists.
 
 `--enable-deprecated-workload-types` is accepted as a no-op so existing command
 lines continue to start. The former `controller.deprecatedWorkloadTypes` Helm

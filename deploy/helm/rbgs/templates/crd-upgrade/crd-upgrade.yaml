@@ -72,6 +72,11 @@ rules:
       - rolebasedgroupwarmups.workloads.x-k8s.io
       - roleinstances.workloads.x-k8s.io
       - roleinstancesets.workloads.x-k8s.io
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get"]
+    resourceNames:
+      - leaderworkersets.leaderworkerset.x-k8s.io
   # Deleting an RBG CRD cascades to every object. Restrict delete to the
   # v1alpha1-only CRDs, and only after the preflight count is zero.
   - apiGroups: ["apiextensions.k8s.io"]

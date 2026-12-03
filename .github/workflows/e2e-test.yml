@@ -158,10 +158,6 @@ jobs:
             filter: "scheduler && !volcano && !scheduler-plugins && !v1alpha1"
             timeout_minutes: 35
             job_timeout_minutes: 45
-          - group: v1alpha1
-            filter: "v1alpha1 && !volcano && !scheduler-plugins"
-            timeout_minutes: 35
-            job_timeout_minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@v5.0.0
@@ -259,7 +255,7 @@ jobs:
       - name: Run manifest installation e2e
         run: |
           make test-e2e \
-            E2E_LABEL_FILTER='!volcano && !scheduler-plugins' \
+            E2E_LABEL_FILTER='!volcano && !scheduler-plugins && !v1alpha1' \
             E2E_TIMEOUT=45m \
             E2E_FAIL_FAST=false
 
