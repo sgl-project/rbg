@@ -951,9 +951,10 @@ func TestUpdateRecreatesPodWithStaleRoleScopedPortValue(t *testing.T) {
 			},
 		},
 	}
-	// The running member Pod still carries the OLD port value in its env and
-	// annotation — the split-port state the set-level authority overwrite
-	// exists to fix. It must be recreated, not in-place updated.
+	// The running member Pod already declares the NEW container port but
+	// still carries the OLD port value in its env — isolating the env-value
+	// check so a missing-port regression cannot mask it. It must be recreated,
+	// not in-place updated.
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "stale-port-0-worker-0",
@@ -973,7 +974,11 @@ func TestUpdateRecreatesPodWithStaleRoleScopedPortValue(t *testing.T) {
 		},
 		Spec: v1.PodSpec{Containers: []v1.Container{{
 			Name: "worker",
-			Env:  []v1.EnvVar{{Name: "HTTP_PORT", Value: "31000"}},
+			Ports: []v1.ContainerPort{{
+				ContainerPort: 32000,
+				Protocol:      v1.ProtocolTCP,
+			}},
+			Env: []v1.EnvVar{{Name: "HTTP_PORT", Value: "31000"}},
 		}}},
 	}
 	fakeClient := fake.NewClientBuilder().
