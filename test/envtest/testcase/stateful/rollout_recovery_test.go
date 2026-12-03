@@ -254,7 +254,10 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		updateRolloutSpec(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) {
 			current.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:1.0"
 		})
-		surgeA := awaitRolloutInstance(setKey, 2, surgeB.UID, "nginx:1.0")
+		// The rollback recycles the surge as a new object: its old incarnation
+		// held the B revision, so the A surge cannot keep that identity.
+		surgeA := awaitRolloutInstance(setKey, 2, "", "nginx:1.0")
+		Expect(surgeA.UID).NotTo(Equal(surgeB.UID), "the rollback surge must be a recycled object")
 		makeRolloutPodReady(surgeA)
 		baseA := awaitRolloutInstance(setKey, 1, baseB.UID, "nginx:1.0")
 		awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
@@ -391,13 +394,20 @@ type rolloutInstance struct {
 	pod *corev1.Pod
 }
 
-func awaitRolloutInstance(setKey types.NamespacedName, ordinal int, _ types.UID, image string) rolloutInstance {
+// awaitRolloutInstance waits for the ordinal's RoleInstance to run image.
+// A non-empty wantUID additionally requires identity preservation, which pins
+// the contracts that survive a same-shape rollout; an empty UID accepts both
+// a same-identity spec move and an object replacement.
+func awaitRolloutInstance(setKey types.NamespacedName, ordinal int, wantUID types.UID, image string) rolloutInstance {
 	var observed rolloutInstance
 	key := types.NamespacedName{Name: fmt.Sprintf("%s-%d", setKey.Name, ordinal), Namespace: setKey.Namespace}
 	Eventually(func() error {
 		instance := &workloadsv1alpha2.RoleInstance{}
 		if err := testutil.K8sClient.Get(testutil.Ctx, key, instance); err != nil {
 			return err
+		}
+		if wantUID != "" && instance.UID != wantUID {
+			return fmt.Errorf("waiting for instance %s to keep UID %s, got %s", key, wantUID, instance.UID)
 		}
 		if instance.DeletionTimestamp != nil || instance.Spec.Components[0].Template.Spec.Containers[0].Image != image {
 			// A same-shape revision converges through a spec move that keeps the

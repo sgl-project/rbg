@@ -18,7 +18,9 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	apps "k8s.io/api/apps/v1"
@@ -1078,6 +1080,323 @@ func TestUpdateRecreatesPodMissingAllocatedPorts(t *testing.T) {
 	}
 }
 
+func TestUpdateRecreatesPodAfterRemovedPortAllocation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	// The old revision assigned two role-scoped allocations; the new spec kept
+	// only "metrics". The running Pod still carries the removed allocation's
+	// env and containerPort, and an in-place pod update cannot remove them.
+	oldInstance := &workloadsv1alpha2.RoleInstance{
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "worker", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{"allocations":[` +
+							`{"name":"http","scope":"RoleScoped","env":"HTTP_PORT","protocol":"TCP"},` +
+							`{"name":"metrics","scope":"RoleScoped","env":"METRICS_PORT","protocol":"TCP"}]}`,
+					}},
+				}},
+			},
+		},
+	}
+	oldRevisionRaw, err := json.Marshal(oldInstance)
+	if err != nil {
+		t.Fatalf("failed to marshal the old revision patch: %v", err)
+	}
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "removed-port-alloc-0",
+			Namespace: "default",
+			UID:       "removed-port-alloc-uid",
+			Annotations: map[string]string{
+				portallocator.FormatRoleScopedPortKey("worker", "metrics"): "32000",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "worker", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"metrics","scope":"RoleScoped","env":"METRICS_PORT","protocol":"TCP"}]}`,
+					}},
+				}},
+			},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "removed-port-alloc-0-worker-0",
+			Namespace: "default",
+			UID:       "removed-port-alloc-pod-uid",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: v1.PodSpec{Containers: []v1.Container{{
+			Name: "worker",
+			Ports: []v1.ContainerPort{
+				{ContainerPort: 31000, Protocol: v1.ProtocolTCP},
+				{ContainerPort: 32000, Protocol: v1.ProtocolTCP},
+			},
+			Env: []v1.EnvVar{
+				{Name: "HTTP_PORT", Value: "31000"},
+				{Name: "METRICS_PORT", Value: "32000"},
+			},
+		}}},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client: fakeClient,
+		inplaceControl: &fakeInplaceControl{updateFn: func(_ context.Context, _ *v1.Pod, _, _ *apps.ControllerRevision, _ *podinplaceupdate.UpdateOptions) podinplaceupdate.UpdateResult {
+			t.Fatal("a Pod carrying a removed allocation must be recreated, not updated in place")
+			return podinplaceupdate.UpdateResult{}
+		}},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{
+		ObjectMeta: metav1.ObjectMeta{Name: "rev-old"},
+		Data:       runtime.RawExtension{Raw: oldRevisionRaw},
+	}, updateRevision}
+
+	if _, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{pod}, nil); err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{})) {
+		t.Fatal("the Pod with the removed allocation's stale env and containerPort must be recreated")
+	}
+}
+
+func TestUpdateRecreatesPodAfterRemovedPortReference(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	// The old revision injected a referenced peer port env; the new spec
+	// removed the reference, leaving the env on the running Pod.
+	oldInstance := &workloadsv1alpha2.RoleInstance{
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "worker", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{"references":[{"from":"coordinator.http","env":"COORDINATOR_PORT"}]}`,
+					}},
+				}},
+			},
+		},
+	}
+	oldRevisionRaw, err := json.Marshal(oldInstance)
+	if err != nil {
+		t.Fatalf("failed to marshal the old revision patch: %v", err)
+	}
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "removed-port-ref-0", Namespace: "default", UID: "removed-port-ref-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "worker", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{"allocations":[]}`,
+					}},
+				}},
+			},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "removed-port-ref-0-worker-0",
+			Namespace: "default",
+			UID:       "removed-port-ref-pod-uid",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: v1.PodSpec{Containers: []v1.Container{{
+			Name: "worker",
+			Env:  []v1.EnvVar{{Name: "COORDINATOR_PORT", Value: "31000"}},
+		}}},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client: fakeClient,
+		inplaceControl: &fakeInplaceControl{updateFn: func(_ context.Context, _ *v1.Pod, _, _ *apps.ControllerRevision, _ *podinplaceupdate.UpdateOptions) podinplaceupdate.UpdateResult {
+			t.Fatal("a Pod carrying a removed reference env must be recreated, not updated in place")
+			return podinplaceupdate.UpdateResult{}
+		}},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{
+		ObjectMeta: metav1.ObjectMeta{Name: "rev-old"},
+		Data:       runtime.RawExtension{Raw: oldRevisionRaw},
+	}, updateRevision}
+
+	if _, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{pod}, nil); err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{})) {
+		t.Fatal("the Pod with the removed reference's stale env must be recreated")
+	}
+}
+
+func TestUpdateInvalidLaterOrderedPortConfigKeepsAllOldPods(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	// leader is deleted after router, so router's Pod is processed first.
+	// leader's port-allocator config is invalid: validation must fail before
+	// router's Pod is deleted, or router's replacement could not be created
+	// until the configuration is fixed.
+	dependsOn := `{"deleteAfter":["router"]}`
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "late-bad-port", Namespace: "default", UID: "late-bad-port-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "router", Size: &size},
+				{Name: "leader", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						portallocator.PortAllocatorAnnotationKey:           `{invalid json}`,
+					}},
+				}},
+			},
+		},
+	}
+	newPod := func(name string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: "rev-old",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+		}
+	}
+	routerPod := newPod("late-bad-port-router-0")
+	leaderPod := newPod("late-bad-port-leader-0")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(routerPod, leaderPod).
+		Build()
+	ctrl := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeInplaceControl{},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{routerPod, leaderPod}, nil)
+	if err == nil {
+		t.Fatal("the invalid leader port-allocator config must fail the update")
+	}
+	for _, pod := range []*v1.Pod{routerPod, leaderPod} {
+		if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+			t.Fatalf("no old Pod may be deleted while another component's port config is invalid (%s): %v", pod.Name, getErr)
+		}
+	}
+}
+
+func TestUpdateInvalidComponentDependencyFailsClosed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-depends-on", Namespace: "default", UID: "bad-depends-on-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "main", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						componentdiscovery.ComponentDependsOnAnnotationKey: `{invalid json}`,
+					}},
+				}},
+			},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "bad-depends-on-main-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeInplaceControl{},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	// An unparsable component-depends-on annotation must fail closed instead
+	// of falling back to parallel deletion.
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{pod}, nil)
+	if err == nil {
+		t.Fatal("an invalid component-depends-on annotation must fail the update")
+	}
+	if !strings.Contains(err.Error(), "failed to parse component dependencies for update") {
+		t.Fatalf("the error must identify the update dependency parse failure, got %q", err.Error())
+	}
+	if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+		t.Fatalf("the old Pod must survive while dependencies cannot be parsed: %v", getErr)
+	}
+}
+
 func TestUpdateRecreatePodInvalidPortConfigKeepsOldPod(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = v1.AddToScheme(scheme)
@@ -1287,7 +1606,7 @@ func TestUpdateGangInvalidPortConfigSurfacesErrorWithoutDeletion(t *testing.T) {
 	// The gang diff fails on the invalid port config before selecting any
 	// batch, so no member Pod is deleted.
 	gangDiff, gangErr := ctrl.gangBatchRecreateDiff(context.Background(), instance, instancecore.New(instance),
-		revisions[0], updateRevision, revisions, []*v1.Pod{pod})
+		revisions[0], updateRevision, revisions, []*v1.Pod{pod}, nil)
 	if gangErr == nil {
 		t.Fatal("the invalid port-allocator config must fail the gang diff before any deletion")
 	}
