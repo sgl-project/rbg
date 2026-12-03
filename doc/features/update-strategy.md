@@ -79,8 +79,9 @@ propagated spec move.
 Update the RoleInstance CRD together with the controller. An outdated CRD
 prunes the field on write, but the controller also stamps the policy type into
 the `rbg.workloads.x-k8s.io/update-policy` annotation, which
-survives structural pruning, so a `RecreatePod` rollout still rebuilds the
-member Pods during a controller/CRD skew (the legacy grace-period annotation
+survives structural pruning, so a `RecreatePod` rollout that changes
+Pod-affecting fields still rebuilds the member Pods during a controller/CRD
+skew (the legacy grace-period annotation
 fallback applies the same way). The reverse skew matters too: an older
 controller performing read-modify-writes on the RoleInstance can drop a stored
 snapshot, which the next propagated spec move re-stamps. The field is optional

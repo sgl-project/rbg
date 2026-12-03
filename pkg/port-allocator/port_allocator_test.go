@@ -642,6 +642,17 @@ func TestPodMissingAllocatedPorts(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("stale env value forces recreation", func(t *testing.T) {
+		pod := basePod()
+		pod.Spec.Containers[0].Env = []corev1.EnvVar{
+			{Name: "HTTP_PORT", Value: "31000"},
+			{Name: "RPC_PORT", Value: "32001"},
+		}
+		missing, err := PodMissingAllocatedPorts(pod, instance, config, "worker")
+		require.NoError(t, err)
+		assert.True(t, missing)
+	})
+
 	t.Run("host network pod without host port forces recreation", func(t *testing.T) {
 		pod := basePod()
 		pod.Spec.HostNetwork = true
