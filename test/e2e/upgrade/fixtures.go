@@ -496,9 +496,9 @@ func buildEngineRuntimeSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSe
 	return set
 }
 
-// buildV1alpha1Fixture is created through the v1alpha1 API, so writing it and every
-// later read of it goes through the conversion webhook. It is stored as v1alpha2
-// either way, so its pods are labelled like any other RBG's and captureAll sees it.
+// buildV1alpha1Fixture is created through the pre-upgrade v1alpha1 API. After the
+// upgrade it is read only as v1alpha2, but the pre-upgrade write still exercises
+// conversion. Its pods are labelled like any other RBG's and captureAll sees it.
 //
 // The second role exists because the v1alpha1 conversion changes in this release are on
 // the LeaderWorkerPattern and CustomComponents branches of convertRoleV1alpha1ToV2; a
@@ -526,7 +526,8 @@ func buildV1alpha1Fixture(ns string) *workloadsv1alpha1.RoleBasedGroup {
 		}).Obj()
 }
 
-// buildV1alpha1SetFixture is a RoleBasedGroupSet created through the v1alpha1 API.
+// buildV1alpha1SetFixture is a RoleBasedGroupSet created through the pre-upgrade
+// v1alpha1 API.
 //
 // RoleBasedGroupSet.ConvertTo delegates to convertSpecV1alpha1ToV2, the same function
 // the RoleBasedGroup conversion uses, so anything the webhook rewrites on a
