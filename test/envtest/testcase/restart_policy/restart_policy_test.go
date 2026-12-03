@@ -1761,21 +1761,15 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 			Expect(testutil.K8sClient.Delete(testutil.Ctx, target, client.Preconditions{UID: &targetUID})).Should(Succeed())
 
 			// The Terminating member is member loss: the whole instance is rebuilt, so
-			// the surviving member is deleted and replaced as well. The held member
-			// keeps blocking its own replacement, which is why only the survivor is
-			// checked here.
-			var survivorKey client.ObjectKey
-			survivorUID := original[podList.Items[1].Name]
-			survivorKey = client.ObjectKeyFromObject(&podList.Items[1])
+			// the surviving member is deleted as well. Replacements are only created
+			// once the whole pre-restart generation is gone (#582), so the survivor is
+			// not replaced while the held member is still terminating.
+			survivorName := podList.Items[1].Name
 
 			Eventually(func(g Gomega) {
-				pod := &corev1.Pod{}
-				g.Expect(testutil.K8sClient.Get(testutil.Ctx, survivorKey, pod)).Should(Succeed())
-				g.Expect(pod.UID).NotTo(BeEmpty())
-				g.Expect(pod.UID).NotTo(Equal(survivorUID))
-				g.Expect(pod.DeletionTimestamp).To(BeNil())
+				g.Expect(getPodUIDs(listRolePods(rbgName, roleName))).NotTo(HaveKey(survivorName))
 			}, timeout, interval).Should(Succeed(),
-				"deleting one member must rebuild the surviving member too")
+				"deleting one member must delete the surviving member too")
 
 			Eventually(func() int32 {
 				ri := getRoleInstance(rbgName, roleName)
@@ -1785,8 +1779,13 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 				return ri.Status.RestartCount
 			}, timeout, interval).Should(Equal(int32(1)))
 
-			// Release the held member; its replacement can only be created once the old
-			// Pod is gone.
+			Consistently(func(g Gomega) {
+				g.Expect(getPodUIDs(listRolePods(rbgName, roleName))).NotTo(HaveKey(survivorName))
+			}, 3*time.Second, interval).Should(Succeed(),
+				"no replacement may be created while a pre-restart member is still terminating")
+
+			// Release the held member; once the old generation is gone every member is
+			// replaced.
 			Expect(retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 				pod := &corev1.Pod{}
 				if err := testutil.K8sClient.Get(testutil.Ctx, targetKey, pod); err != nil {
