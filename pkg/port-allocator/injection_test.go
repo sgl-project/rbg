@@ -315,3 +315,63 @@ func TestInjectPortsIntoPodOnlyDeclaresPortsOnFirstRegularContainer(t *testing.T
 		assert.Len(t, pod.Spec.Containers[i].Env, 1)
 	}
 }
+
+// TestInjectPortsIntoPodResolvesReferenceToRoleScopedPort covers a reference
+// to a port the target component allocates RoleScoped. Its annotation is keyed
+// by component, not by the target's first pod, as component discovery already
+// resolves it for portRefs.
+func TestInjectPortsIntoPodResolvesReferenceToRoleScopedPort(t *testing.T) {
+	leaderPod := GetReferencePodName(injectionTestInstance("unused", "1"), "leader")
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        string
+		wantErr     bool
+	}{
+		{
+			name:        "role scoped target",
+			annotations: map[string]string{FormatRoleScopedPortKey("leader", "leader-grpc"): "30142"},
+			want:        "30142",
+		},
+		{
+			name: "pod scoped target wins",
+			annotations: map[string]string{
+				FormatPodScopedPortKey(leaderPod, "leader-grpc"): "31000",
+				FormatRoleScopedPortKey("leader", "leader-grpc"): "30142",
+			},
+			want: "31000",
+		},
+		{
+			name:        "port of another component",
+			annotations: map[string]string{FormatRoleScopedPortKey("router", "leader-grpc"): "30142"},
+			wantErr:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			instance := injectionTestInstance("unused", "1")
+			instance.Annotations = tt.annotations
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-instance-worker-0"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "worker", Image: "worker:latest"}},
+				},
+			}
+			config := &PortAllocatorConfig{
+				References: []PortReference{{Env: "LEADER_GRPC_PORT", From: "prefill.leader.leader-grpc"}},
+			}
+
+			err := InjectPortsIntoPod(pod, instance, config, "worker")
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "referenced port not found")
+				assert.Empty(t, pod.Spec.Containers[0].Env)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []corev1.EnvVar{{Name: "LEADER_GRPC_PORT", Value: tt.want}}, pod.Spec.Containers[0].Env)
+		})
+	}
+}
