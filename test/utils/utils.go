@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
 const (
@@ -53,11 +54,11 @@ func defaultImage() string {
 }
 
 func CreatePatioRuntime(ctx context.Context, rclient client.Client) error {
-	runtime := workloadsv1alpha1.ClusterEngineRuntimeProfile{
+	runtime := workloadsv1alpha2.ClusterEngineRuntimeProfile{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: DefaultEngineRuntimeProfileName,
 		},
-		Spec: workloadsv1alpha1.ClusterEngineRuntimeProfileSpec{
+		Spec: workloadsv1alpha2.ClusterEngineRuntimeProfileSpec{
 			Volumes: []v1.Volume{
 				{
 					Name: "patio-group-config",
@@ -78,7 +79,7 @@ func CreatePatioRuntime(ctx context.Context, rclient client.Client) error {
 					},
 				},
 			},
-			UpdateStrategy: workloadsv1alpha1.NoUpdateStrategy,
+			UpdateStrategy: workloadsv1alpha2.NoUpdateStrategy,
 		},
 	}
 
