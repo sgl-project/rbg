@@ -138,6 +138,11 @@ type expectationDiff struct {
 	// without performing any scaling actions (used by restart backoff).
 	requeueAfter time.Duration
 
+	// holdCreationsFor is set by calculateRestartDiff while a restart wave is
+	// open: ordinary deletions still proceed, but no Pod is created, and when
+	// nothing is left to delete the reconcile is requeued after this delay.
+	holdCreationsFor time.Duration
+
 	// waveStarted reports that this diff started a restart-policy recreation
 	// wave: updateRestartTracking ran, so the restart accounting must be
 	// propagated even when the deletion itself fails.
@@ -178,8 +183,18 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	allPods = append(allPods, inactivePods...)
 
 	restartDiff, err := c.calculateRestartDiff(ctx, updateInstance, allPods, pods, inactivePods, freshInstance, updateRevision)
-	if restartDiff != nil || err != nil {
+	if err != nil {
 		return restartDiff, err
+	}
+	var holdCreations time.Duration
+	if restartDiff != nil {
+		if restartDiff.holdCreationsFor == 0 {
+			return restartDiff, nil
+		}
+		// An open restart wave only holds replacement creation (#582); the
+		// ordinary deletions below (inactive Failed Pods, scale-in leftovers)
+		// still converge while the pre-restart generation drains.
+		holdCreations = restartDiff.holdCreationsFor
 	}
 
 	coreControl := instancecore.New(updateInstance)
@@ -286,6 +301,14 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		}
 	}
 
+	if holdCreations > 0 {
+		toScaleNum = 0
+		toScaleRoleIDS = nil
+		if toDeleteNum == 0 {
+			return &expectationDiff{requeueAfter: holdCreations}, nil
+		}
+	}
+
 	return &expectationDiff{
 		toDeleteNum:    toDeleteNum,
 		toScaleNum:     toScaleNum,
@@ -347,23 +370,33 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	// pre-restart member is still present, creating the replacement of an
 	// ordinal whose old Pod is already gone would let a new member dial a
 	// terminating peer of the old generation and join a doomed ring. Pod
-	// deletion events requeue the instance; the delay is only a fallback.
+	// deletion events requeue the instance; the delay is only a fallback. Only
+	// creation is held: deletions of Pods the instance no longer wants proceed.
 	if waveOpen {
-		klog.V(2).InfoS("Restart wave waiting for the pre-restart generation to drain before creating replacements",
-			"roleInstance", klog.KObj(instance), "terminatingMembers", terminatingDesiredMembers(instance, allPods),
-			"requeueAfter", restartWaveDrainRequeueAfter)
-		return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, nil
+		if logger := klog.V(2); logger.Enabled() {
+			logger.InfoS("Restart wave waiting for the pre-restart generation to drain before creating replacements",
+				"roleInstance", klog.KObj(instance), "remainingMembers", remainingDesiredMembers(instance, allPods),
+				"requeueAfter", restartWaveDrainRequeueAfter)
+		}
+		return &expectationDiff{holdCreationsFor: restartWaveDrainRequeueAfter}, nil
 	}
 	return nil, nil
 }
 
-// terminatingDesiredMembers names the desired members that are still being
-// deleted. It is only used to log why a restart wave holds replacement creation;
-// a Pod held by a finalizer stays in this list until the finalizer is removed.
-func terminatingDesiredMembers(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) []string {
+// remainingDesiredMembers names the desired members still present while a
+// restart wave holds replacement creation, marking the ones already being
+// deleted. It is only used for logging: a member whose DELETE was issued but is
+// not yet observed as terminating, or one held by a finalizer, stays listed
+// until it is gone.
+func remainingDesiredMembers(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) []string {
 	var names []string
 	for _, pod := range pods {
-		if pod.DeletionTimestamp != nil && isDesiredMember(instance, pod) {
+		if !isDesiredMember(instance, pod) {
+			continue
+		}
+		if pod.DeletionTimestamp != nil {
+			names = append(names, pod.Name+" (terminating)")
+		} else {
 			names = append(names, pod.Name)
 		}
 	}
@@ -833,7 +866,9 @@ const restartWaveDrainRequeueAfter = RestartBudgetRequeueAfter
 
 // releaseCompletedRestartWave completes the pre-restart deletion phase of a restart
 // wave once every pre-restart Pod is gone, and reports whether the wave is still
-// open, i.e. a pre-restart desired member is still present. Completion is independent of readiness
+// open, i.e. a pre-restart desired member is still present. The return value only
+// covers a valid marker or the persisted fallback: an unknown marker value reports
+// false and is left to the Ready/deletion cleanup paths. Completion is independent of readiness
 // and does not imply that replacement creation has finished; the guard must stop
 // absorbing the pre-restart deletion triggers at this point. It removes
 // the in-memory marker and flips the Restarting condition to False (reason

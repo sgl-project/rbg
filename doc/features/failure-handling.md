@@ -67,7 +67,9 @@ mid-wave, the persisted fallback uses creation timestamps with second granularit
 desired member created before the last restart, or a Terminating one created in the
 same second, still counts as pre-restart, so the wave stays open and replacement
 creation waits until its deletion completes (which a finalizer may delay). A live Pod
-created in the same second is taken to be a replacement, so the wave cannot stall on it.
+created in the same second is taken to be a replacement, so the wave cannot stall on it. While the
+wave is open only replacement creation waits: deleting Pods the instance no longer wants
+(inactive Failed Pods, scale-in leftovers) still proceeds.
 
 `activateAfter` is supported by native RoleInstanceSet workloads. LeaderWorkerSet-backed
 roles keep the policy they had; their behavior is already ungated (LWS recreates the group on

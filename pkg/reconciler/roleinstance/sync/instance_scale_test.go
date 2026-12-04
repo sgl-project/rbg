@@ -3936,3 +3936,70 @@ func TestScaleHoldsReplacementsForSameSecondTerminatingPod(t *testing.T) {
 	assert.False(t, hasDrainingPreRestartPods(instance, []*corev1.Pod{live}),
 		"a live same-second member must not hold the wave open")
 }
+
+// TestScaleDeletesExcessPodWhileWaveDrains covers delete-only convergence during
+// an open restart wave: the wave holds replacement creation while a pre-restart
+// member is terminating, but a Pod the instance no longer wants (a scale-in
+// leftover beyond the component size) is still deleted instead of waiting for
+// the drain. Both the in-memory wave marker and the marker-less fallback are
+// covered; the fallback only re-issues deletions for desired members, so without
+// the ordinary deletion path the leftover would wait for the drain.
+func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
+	for _, withMarker := range []bool{true, false} {
+		t.Run(fmt.Sprintf("marker=%v", withMarker), func(t *testing.T) {
+			ctx := context.Background()
+			instance, pods := restartScaleFixture()
+			instance.Status.LastReadyGeneration = instance.Generation
+			instance.Status.RestartCount = 1
+			restartTime := metav1.NewTime(time.Now().Add(-5 * time.Second))
+			instance.Status.LastRestartTime = &restartTime
+			setRestartingCondition(instance)
+			for _, pod := range pods {
+				pod.CreationTimestamp = metav1.NewTime(restartTime.Add(-time.Minute))
+			}
+			restartingCache.Delete(instanceKey(instance))
+			waveDeletesIssued.Delete(instanceKey(instance))
+			if withMarker {
+				rememberRestartWave(instance, pods)
+				markWaveDeleteIssued(instance, pods[0])
+				markWaveDeleteIssued(instance, pods[1])
+			}
+			t.Cleanup(func() {
+				restartingCache.Delete(instanceKey(instance))
+				waveDeletesIssued.Delete(instanceKey(instance))
+			})
+
+			// pods[0] is already gone; pods[1] is still terminating on a finalizer.
+			terminating := pods[1]
+			terminating.DeletionTimestamp = ptr.To(metav1.Now())
+			terminating.Finalizers = []string{"test.rbg.io/hold"}
+			// Ordinal 2 is beyond the component size of 2: a scale-in leftover.
+			excess := pods[0].DeepCopy()
+			excess.Name = "restart-scale-worker-2"
+			excess.UID = "pod-2"
+			excess.Labels[constants.ComponentIDLabelKey] = "2"
+			excess.CreationTimestamp = metav1.NewTime(restartTime.Add(time.Second))
+			live := []*corev1.Pod{terminating, excess}
+			c, control := restartScaleClient(t, instance, live, interceptor.Funcs{})
+			revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+			scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, live, nil)
+			require.NoError(t, err)
+			assert.True(t, scaled, "the excess Pod must be deleted while the wave drains")
+			assert.Zero(t, requeue)
+			err = c.Get(ctx, client.ObjectKeyFromObject(excess), &corev1.Pod{})
+			assert.True(t, apierrors.IsNotFound(err), "the excess Pod must be deleted, got %v", err)
+			err = c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})
+			assert.True(t, apierrors.IsNotFound(err), "the replacement of ordinal 0 must not exist yet, got %v", err)
+			assert.True(t, isInstanceRestarting(instance), "the wave must stay open")
+
+			// Nothing is left to delete: the hold falls back to the drain requeue.
+			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil)
+			require.NoError(t, err)
+			assert.False(t, scaled)
+			assert.Equal(t, restartWaveDrainRequeueAfter, requeue)
+			err = c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})
+			assert.True(t, apierrors.IsNotFound(err), "the replacement of ordinal 0 must not exist yet, got %v", err)
+		})
+	}
+}
