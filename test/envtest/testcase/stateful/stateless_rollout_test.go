@@ -221,6 +221,180 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 		}
 	})
 
+	It("keeps the promised identity mix for a stateless maxSurge rollout", func() {
+		setName := "stateless-recreate-surge"
+		setKey := types.NamespacedName{Name: setName, Namespace: testNs}
+
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      setName,
+				Namespace: testNs,
+				Labels:    map[string]string{"app": setName},
+				Annotations: map[string]string{
+					constants.RoleInstancePatternKey: string(constants.StatelessPattern),
+				},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+				Replicas:            ptr.To[int32](3),
+				PodManagementPolicy: constants.ParallelPodManagement,
+				Selector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"app": setName},
+				},
+				RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+					RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+						Components: []workloadsv1alpha2.RoleInstanceComponent{
+							{
+								Name: "worker",
+								Size: ptr.To[int32](1),
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{
+											{Name: "nginx", Image: "nginx:1.0"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+					Type:           workloadsv1alpha2.RecreatePodUpdateStrategyType,
+					MaxUnavailable: ptr.To(intstr.FromInt32(0)),
+					MaxSurge:       ptr.To(intstr.FromInt32(1)),
+				},
+			},
+		}
+		Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
+
+		listInstances := func() map[string]*workloadsv1alpha2.RoleInstance {
+			list := &workloadsv1alpha2.RoleInstanceList{}
+			Expect(testutil.K8sClient.List(testutil.Ctx, list,
+				client.InNamespace(testNs), client.MatchingLabels{"app": setName})).To(Succeed())
+			instances := make(map[string]*workloadsv1alpha2.RoleInstance, len(list.Items))
+			for i := range list.Items {
+				instances[list.Items[i].Name] = &list.Items[i]
+			}
+			return instances
+		}
+		listInstancePods := func(instance *workloadsv1alpha2.RoleInstance) []corev1.Pod {
+			pods := &corev1.PodList{}
+			Expect(testutil.K8sClient.List(testutil.Ctx, pods,
+				client.InNamespace(testNs),
+				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name})).To(Succeed())
+			return pods.Items
+		}
+
+		var initial map[string]*workloadsv1alpha2.RoleInstance
+		Eventually(func() int {
+			initial = listInstances()
+			return len(initial)
+		}, timeout, interval).Should(Equal(3), "three stateless RoleInstances should be created")
+
+		initialPods := make(map[string]types.UID, len(initial))
+		for _, instance := range initial {
+			pods := listInstancePods(instance)
+			Expect(pods).To(HaveLen(1), "one member Pod per standalone stateless instance")
+			Expect(pods[0].Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+			initialPods[instance.Name] = pods[0].UID
+			Expect(setPodReady(types.NamespacedName{Name: pods[0].Name, Namespace: testNs}, true)).To(Succeed())
+		}
+		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
+			return current.Status.ReadyReplicas == 3 && current.Status.CurrentRevision == current.Status.UpdateRevision
+		})
+		initialRevision := initialSet.Status.CurrentRevision
+
+		By("rolling out with a surge")
+		updateRolloutSpec(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) {
+			current.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+		})
+		var updateRevision string
+		Eventually(func() (string, error) {
+			current := &workloadsv1alpha2.RoleInstanceSet{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, setKey, current); err != nil {
+				return "", err
+			}
+			if current.Status.UpdateRevision != "" && current.Status.UpdateRevision != initialRevision {
+				updateRevision = current.Status.UpdateRevision
+				return updateRevision, nil
+			}
+			return "", fmt.Errorf("waiting for the update revision")
+		}, timeout, interval).ShouldNot(BeEmpty())
+		updateHash := strings.TrimPrefix(updateRevision, setName+"-")
+
+		// The rollout runs with maxUnavailable=0, so rebuilt and surge member
+		// Pods must be marked ready for the rollout to keep progressing. The
+		// final identity mix is the documented contract: replicas-maxSurge
+		// original identities that were moved in place, plus maxSurge new
+		// surge identities.
+		var finalInstances map[string]*workloadsv1alpha2.RoleInstance
+		Eventually(func() error {
+			for _, instance := range listInstances() {
+				for _, pod := range listInstancePods(instance) {
+					if pod.DeletionTimestamp != nil || pod.Spec.Containers[0].Image != "nginx:2.0" || podutil.IsPodReady(&pod) {
+						continue
+					}
+					if err := setPodReady(types.NamespacedName{Name: pod.Name, Namespace: testNs}, true); err != nil {
+						return err
+					}
+				}
+			}
+
+			finalInstances = listInstances()
+			if len(finalInstances) != 3 {
+				return fmt.Errorf("waiting for the surge scale-in, have %d instances", len(finalInstances))
+			}
+			originals, surges := 0, 0
+			for name, instance := range finalInstances {
+				if initialInstance, existed := initial[name]; existed {
+					if instance.UID != initialInstance.UID {
+						return fmt.Errorf("instance %s was replaced", name)
+					}
+					// Only moved identities carry the policy snapshot: the
+					// stateless backend stamps it on every propagated spec
+					// move, while instances created directly at the target
+					// revision receive it on their first move.
+					if policy := instance.Spec.GetUpdatePolicy(); policy.Type != workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod {
+						return fmt.Errorf("instance %s does not carry the RecreatePod policy snapshot", name)
+					}
+					originals++
+				} else {
+					surges++
+				}
+				if instance.Labels[appsv1.ControllerRevisionHashLabelKey] != updateHash {
+					return fmt.Errorf("instance %s is at revision %q, want %q",
+						name, instance.Labels[appsv1.ControllerRevisionHashLabelKey], updateHash)
+				}
+				pods := listInstancePods(instance)
+				if len(pods) != 1 {
+					return fmt.Errorf("instance %s has %d member Pods, want 1", name, len(pods))
+				}
+				if pods[0].Spec.Containers[0].Image != "nginx:2.0" {
+					return fmt.Errorf("instance %s pod is still at the old image", name)
+				}
+			}
+			if originals != 2 || surges != 1 {
+				return fmt.Errorf("final identity mix is %d originals and %d new instances, want 2 and 1", originals, surges)
+			}
+			return nil
+		}, 2*timeout, interval).Should(Succeed())
+
+		for name, instance := range finalInstances {
+			if _, existed := initial[name]; !existed {
+				continue
+			}
+			pods := listInstancePods(instance)
+			Expect(pods).To(HaveLen(1))
+			Expect(pods[0].UID).NotTo(Equal(initialPods[name]), "moved identities still rebuild their member Pods")
+		}
+
+		final := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
+			return current.Status.ReadyReplicas == 3 &&
+				current.Status.CurrentRevision == current.Status.UpdateRevision &&
+				current.Status.UpdateRevision == updateRevision
+		})
+		Expect(final.Status.CurrentRevision).To(Equal(updateRevision))
+	})
+
 	It("moves the spec without restarting member Pods for a policy-only revision", func() {
 		setName := "stateless-policy-only"
 		setKey := types.NamespacedName{Name: setName, Namespace: testNs}

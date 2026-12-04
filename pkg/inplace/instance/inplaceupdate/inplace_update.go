@@ -72,7 +72,10 @@ type Interface interface {
 	Refresh(instance *workloadsv1alpha2.RoleInstance, opts *UpdateOptions) RefreshResult
 }
 
-// UpdateSpec records the images of containers which need to in-place update.
+// UpdateSpec records the target revision and the old/new RoleInstance
+// templates for a same-shape in-place spec move. The spec move rewrites the
+// whole RoleInstance spec; member Pods then converge through the Pod-level
+// in-place updater when the template diff allows it, or through Pod rebuild.
 type UpdateSpec struct {
 	Revision    string                                  `json:"revision"`
 	OldTemplate *workloadsv1alpha2.RoleInstanceTemplate `json:"oldTemplate,omitempty"`
