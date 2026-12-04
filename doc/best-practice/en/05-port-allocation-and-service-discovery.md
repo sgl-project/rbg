@@ -480,7 +480,15 @@ For every allocation, the controller declares the allocated value as `containerP
 | `env` | string | Yes | Environment variable name injected into containers |
 | `from` | string | Yes | Reference format: `{roleName}.{componentName}.{portName}` |
 
-A reference resolves within the current RoleInstance; the `{roleName}` segment is not used for the lookup, so cross-role references are not supported. The controller first looks for a PodScoped port of the first Pod of the target component (`<instanceName>-<componentName>-0`, so the lookup key is `<instanceName>-<componentName>-0.<portName>`) and falls back to the component's RoleScoped port, so a reference to a RoleScoped port resolves to the value shared by the whole component.
+A reference resolves within the current RoleInstance; the `{roleName}` segment is not used for the lookup, so cross-role references are not supported. The controller first looks for a PodScoped port of the first Pod of the target component (lookup key `<firstPodName>.<portName>`) and falls back to the component's RoleScoped port, so a reference to a RoleScoped port resolves to the value shared by the whole component.
+
+The first Pod name depends on the role pattern:
+
+| Role pattern | First Pod of the target component |
+| --- | --- |
+| `customComponentsPattern` | `<instanceName>-<componentName>-0` |
+| `leaderWorkerPattern` | `<instanceName>-0` for `leader`, `<instanceName>-1` for `worker` |
+| `standalonePattern` | `<instanceName>` |
 
 
 ### Port Allocation Storage and Propagation
