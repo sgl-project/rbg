@@ -46,3 +46,5 @@ The RBG controller serves its own controller-runtime metrics (reconciles, work q
 | `rbg_pod_cache_transform_total` | counter | `result` (`whole`, `stub`) | Cumulative Pod cache transform decisions by result |
 | `rbg_pod_cache_stub_reads_total` | counter | `method` (`list`, `no_deepcopy_list`) | Cumulative Pod metadata stubs returned by cached `List` calls; should stay `0` (non-zero means stubs were surfaced to a reader, e.g. an unscoped or unrelated-pod-matching List) |
 | `rbg_pod_cache_initial_sync_seconds` | gauge | — | Duration in seconds of the Pod informer's initial cache sync |
+
+The Grafana dashboard in [`integration/prometheus`](../../integration/prometheus/README.md) shows them in its Pod Cache row.
