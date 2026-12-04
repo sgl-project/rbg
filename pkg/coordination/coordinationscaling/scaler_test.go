@@ -748,6 +748,71 @@ func TestProgressionStrategy(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name:        "OrderScheduled - waiting for scheduling does not hold scale-down",
+			maxSkew:     "50%",
+			progression: workloadsv1alpha2.OrderScheduledProgression,
+			roleStates: map[string]RoleScalingState{
+				"prefill": {
+					RoleName:        "prefill",
+					DesiredReplicas: 4,
+					CurrentReplicas: 8, // Scaling down
+					ExpectedPods:    8,
+					ScheduledPods:   8,
+					ReadyReplicas:   8,
+				},
+				"decode": {
+					RoleName:        "decode",
+					DesiredReplicas: 6,
+					CurrentReplicas: 4,
+					ExpectedPods:    4,
+					ScheduledPods:   2, // Waiting for resources
+					ReadyReplicas:   2,
+				},
+			},
+			wantTargets: map[string]int32{
+				"prefill": 4, // Scale-down is not limited by coordinated scaling
+				"decode":  4, // Keep current (waiting for scheduling)
+			},
+			wantErr: false,
+		},
+		{
+			name:        "OrderReady - waiting for ready does not hold scale-down",
+			maxSkew:     "50%",
+			progression: workloadsv1alpha2.OrderReadyProgression,
+			roleStates: map[string]RoleScalingState{
+				"prefill": {
+					RoleName:        "prefill",
+					DesiredReplicas: 6,
+					CurrentReplicas: 4,
+					ExpectedPods:    4,
+					ScheduledPods:   4,
+					ReadyReplicas:   3, // Not all ready yet
+				},
+				"decode": {
+					RoleName:        "decode",
+					DesiredReplicas: 0,
+					CurrentReplicas: 3, // Scaling down to zero
+					ExpectedPods:    3,
+					ScheduledPods:   3,
+					ReadyReplicas:   3,
+				},
+				"router": {
+					RoleName:        "router",
+					DesiredReplicas: 2,
+					CurrentReplicas: 2, // Already at desired
+					ExpectedPods:    2,
+					ScheduledPods:   2,
+					ReadyReplicas:   2,
+				},
+			},
+			wantTargets: map[string]int32{
+				"prefill": 4, // Keep current (waiting for ready)
+				"decode":  0, // Scale-down is not limited by coordinated scaling
+				"router":  2, // Keep desired
+			},
+			wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {
