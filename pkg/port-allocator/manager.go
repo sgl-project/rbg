@@ -132,6 +132,8 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 
 	// Process references
 	for _, ref := range config.References {
+		// References resolve within the current RoleInstance: the role segment
+		// is parsed for validation only and is not used for the lookup.
 		_, refComponentName, portName, err := ParseReference(ref.From)
 		if err != nil {
 			return fmt.Errorf("invalid reference %s: %w", ref.From, err)

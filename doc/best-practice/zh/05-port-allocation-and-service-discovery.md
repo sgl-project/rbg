@@ -476,6 +476,8 @@ customComponentsPattern:
 | `env` | string | 是 | 注入到容器的环境变量名 |
 | `from` | string | 是 | 引用格式：`{roleName}.{componentName}.{portName}` |
 
+引用在当前 RoleInstance 内解析；`{roleName}` 段不参与查找，因此不支持跨角色引用。Controller 先查找目标组件第一个 Pod（`<componentName>-0`）的 PodScoped 端口，不存在时回退到该组件的 RoleScoped 端口，因此引用 RoleScoped 端口时得到的是整个组件共享的值。
+
 
 ### 端口分配的存储与传播
 

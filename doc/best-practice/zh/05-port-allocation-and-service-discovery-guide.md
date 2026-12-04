@@ -322,7 +322,7 @@ EOF
 
 - `leader` 组件使用 `PodScoped`：每个 leader 实例分配不同的 `LEADER_GRPC_PORT`（本示例只有 1 个实例）
 - `worker` 组件使用 `RoleScoped`：所有 worker 实例共享同一个 `WORKER_GRPC_PORT`
-- `worker` 通过 `references` 引用 `leader` 的 `PodScoped` 端口（始终引用目标组件的第一个实例，即 `leader-0`）
+- `worker` 通过 `references` 引用 `leader` 的 `PodScoped` 端口（PodScoped 目标引用目标组件的第一个实例，即 `leader-0`；RoleScoped 目标引用整个组件共享的值）
 
 ### 验证（端口分配）
 
@@ -348,7 +348,7 @@ kubectl exec -n default port-allocation-demo-prefill-0-worker-1 -- env | grep -E
 
 **预期输出：**
 - 两个 worker 的 `WORKER_GRPC_PORT` 相同（RoleScoped 共享同一个值）
-- 两个 worker 的 `LEADER_GRPC_PORT` 相同，且与 `leader-0` 自身的端口一致（引用目标组件的第一个实例）
+- 两个 worker 的 `LEADER_GRPC_PORT` 相同，且与 `leader-0` 自身的端口一致（PodScoped 引用解析为目标组件的第一个实例）
 
 ### 清理（端口分配）
 
