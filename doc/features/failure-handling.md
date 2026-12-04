@@ -63,9 +63,20 @@ by the exponential backoff ([#563](https://github.com/sgl-project/rbg/issues/563
 the default `Ready` activation this applies through the latched `lastReadyGeneration`
 and the recent-restart bypass; with `Created` it applies from instance creation. The
 exact release point holds for the in-memory wave marker; after a controller restart
-mid-wave, the persisted fallback uses creation timestamps with second granularity and
-may release the guard early for a same-second pre-restart Pod, allowing at most one
-extra backoff-bounded recreation.
+mid-wave, the persisted fallback uses creation timestamps with second granularity. A
+desired member created before the last restart, or a Terminating one created in the
+same second, still counts as pre-restart, so the wave stays open and replacement
+creation waits until its deletion completes (which a finalizer may delay). A live Pod
+created in the same second is taken to be a replacement, so the wave cannot stall on it. While the
+wave is open, all Pod creation waits until the pre-restart generation drains, including new
+members from a concurrent scale-up. Without a restart budget, deleting Pods the instance no
+longer wants (inactive Failed Pods, scale-in leftovers) still converges once the wave
+deletions have been issued; with a restart budget (`maxGroupRestarts` or budget status) the
+budget path handles the wave instead. Without a restart budget, if a pre-restart Pod stays past
+its deletion deadline (for example on a finalizer that is never removed), a
+`RestartWaveDrainStalled` Warning event names it. Creation stays held until that Pod is
+gone; remove the foreign finalizer or force-delete the stuck Pod and the wave then completes
+on its own.
 
 `activateAfter` is supported by native RoleInstanceSet workloads. LeaderWorkerSet-backed
 roles keep the policy they had; their behavior is already ungated (LWS recreates the group on
