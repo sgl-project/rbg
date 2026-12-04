@@ -201,7 +201,11 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 
 	coreControl := instancecore.New(updateInstance)
 
-	if isGangSchedulingEnabled(updateInstance) {
+	// While a restart wave drains, skip the gang recreate decision: the wave is
+	// already deleting the whole pre-restart generation, and a delete-all diff
+	// here would bypass the issued/terminating filter and the drain requeue
+	// below. The decision is re-evaluated once the wave releases.
+	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) {
 		for i := range pods {
 			oldRevision := currentRevision
 			for _, r := range revisions {

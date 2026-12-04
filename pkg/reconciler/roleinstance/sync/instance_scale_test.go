@@ -4070,6 +4070,130 @@ func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
 	}
 }
 
+// TestScaleHoldsScaleUpWhileWaveDrains covers the documented scale-up variant of
+// the hold: a component Size raised while a pre-restart member is still
+// terminating creates no new ordinal (and keeps the drain requeue) until the
+// pre-restart generation is gone; then every ordinal, including the new one, is
+// created. Without the hold the new ordinal would be created immediately.
+func TestScaleHoldsScaleUpWhileWaveDrains(t *testing.T) {
+	for _, withMarker := range []bool{true, false} {
+		t.Run(fmt.Sprintf("marker=%v", withMarker), func(t *testing.T) {
+			ctx := context.Background()
+			instance, pods := restartScaleFixture()
+			instance.Status.LastReadyGeneration = instance.Generation
+			instance.Status.RestartCount = 1
+			restartTime := metav1.NewTime(time.Now().Add(-5 * time.Second))
+			instance.Status.LastRestartTime = &restartTime
+			setRestartingCondition(instance)
+			for _, pod := range pods {
+				pod.CreationTimestamp = metav1.NewTime(restartTime.Add(-time.Minute))
+			}
+			restartingCache.Delete(instanceKey(instance))
+			waveDeletesIssued.Delete(instanceKey(instance))
+			if withMarker {
+				rememberRestartWave(instance, pods)
+				markWaveDeleteIssued(instance, pods[0])
+				markWaveDeleteIssued(instance, pods[1])
+			}
+			t.Cleanup(func() {
+				restartingCache.Delete(instanceKey(instance))
+				waveDeletesIssued.Delete(instanceKey(instance))
+			})
+			// Concurrent scale-up: the component grows from 2 to 3 mid-wave.
+			instance.Spec.Components[0].Size = ptr.To[int32](3)
+			added := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "restart-scale-worker-2", Namespace: instance.Namespace}}
+
+			// pods[0] is already gone; pods[1] is still terminating on a finalizer.
+			terminating := pods[1]
+			terminating.DeletionTimestamp = ptr.To(metav1.Now())
+			terminating.Finalizers = []string{"test.rbg.io/hold"}
+			c, control := restartScaleClient(t, instance, []*corev1.Pod{terminating}, interceptor.Funcs{})
+			revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+			scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil)
+			require.NoError(t, err)
+			assert.False(t, scaled, "no Pod may be created while a pre-restart member is present")
+			assert.Equal(t, restartWaveDrainRequeueAfter, requeue, "the drain fallback requeue must be kept")
+			err = c.Get(ctx, client.ObjectKeyFromObject(added), &corev1.Pod{})
+			assert.True(t, apierrors.IsNotFound(err), "the scaled-up ordinal must wait for the drain, got %v", err)
+			err = c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})
+			assert.True(t, apierrors.IsNotFound(err), "the replacement of ordinal 0 must not exist yet, got %v", err)
+			assert.True(t, isInstanceRestarting(instance), "the wave must stay open")
+
+			// The pre-restart generation is gone: all three ordinals are created.
+			c, control = restartScaleClient(t, instance, nil, interceptor.Funcs{})
+			scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+			require.NoError(t, err)
+			assert.True(t, scaled, "Pods must be created once the wave is drained")
+			assert.False(t, isInstanceRestarting(instance), "the wave must be complete")
+			for _, pod := range append(pods, added) {
+				assert.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}),
+					"%s must be created", pod.Name)
+			}
+		})
+	}
+}
+
+// TestScaleSkipsGangRecreateWhileWaveDrains checks that a revision change that
+// cannot be applied in place does not take the gang-scheduling delete-all path
+// while a restart wave drains: that diff would re-issue the DELETE for a member
+// whose deletion the wave already issued (informer lag) and drop the drain
+// requeue. The wave keeps draining and the decision waits for its release.
+func TestScaleSkipsGangRecreateWhileWaveDrains(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Status.LastReadyGeneration = instance.Generation
+	instance.Status.RestartCount = 1
+	restartTime := metav1.NewTime(time.Now().Add(-5 * time.Second))
+	instance.Status.LastRestartTime = &restartTime
+	setRestartingCondition(instance)
+	for _, pod := range pods {
+		pod.CreationTimestamp = metav1.NewTime(restartTime.Add(-time.Minute))
+	}
+	restartingCache.Delete(instanceKey(instance))
+	waveDeletesIssued.Delete(instanceKey(instance))
+	rememberRestartWave(instance, pods)
+	markWaveDeleteIssued(instance, pods[0])
+	markWaveDeleteIssued(instance, pods[1])
+	t.Cleanup(func() {
+		restartingCache.Delete(instanceKey(instance))
+		waveDeletesIssued.Delete(instanceKey(instance))
+	})
+
+	// pods[0]'s DELETE was issued but the informer copy still lacks the
+	// DeletionTimestamp; pods[1] is terminating on a finalizer.
+	stale := pods[0]
+	terminating := pods[1]
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	terminating.Finalizers = []string{"test.rbg.io/hold"}
+	live := []*corev1.Pod{stale, terminating}
+	deletes := 0
+	_, control := restartScaleClient(t, instance, live, interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			deletes++
+			return cl.Delete(ctx, obj, opts...)
+		},
+	})
+	// Revision change that cannot be updated in place.
+	control.inplaceControl = &fakeInplaceControl{}
+	current := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	update := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-2"}}
+	recorder := control.recorder.(*record.FakeRecorder)
+
+	for i := 0; i < 2; i++ {
+		scaled, requeue, err := control.Scale(ctx, instance, current, update, nil, live, nil)
+		require.NoError(t, err)
+		assert.False(t, scaled)
+		assert.Equal(t, restartWaveDrainRequeueAfter, requeue, "the drain fallback requeue must be kept")
+	}
+	assert.Zero(t, deletes, "the gang recreate path must not re-issue DELETEs while the wave drains")
+	for len(recorder.Events) > 0 {
+		assert.NotContains(t, <-recorder.Events, "ReCreateInstance")
+	}
+	assert.True(t, isInstanceRestarting(instance), "the wave must stay open")
+}
+
 // TestReportStalledWaveDrain checks that a pre-restart member stuck past its
 // deletion deadline surfaces a Warning event once per stalled set, not on every
 // drain requeue, and that the report resets once the stall clears.
