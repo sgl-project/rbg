@@ -865,6 +865,8 @@ func groupSetRoleInstancePatternChangeWarnings(rbgs, oldRBGS *RoleBasedGroupSet)
 }
 
 // maxWarningLength is the length past which the API server may cut a warning.
+// The API server counts it in runes and cuts on a rune boundary
+// (k8s.io/apiserver pkg/endpoints/filters/warning.go).
 const maxWarningLength = 256
 
 // roleWarning formats a warning about a role as `<field> (role "<name>"): <message>`.
