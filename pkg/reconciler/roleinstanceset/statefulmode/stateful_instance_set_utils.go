@@ -35,6 +35,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
 // statefulInstanceRegex is a regular expression that extracts the parent InstanceSet and ordinal from the Name of an Instance
@@ -127,12 +128,9 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 	// Default partition is 0, meaning all instances should be updated
 	var partition int32 = 0
 	if currentSet.Spec.UpdateStrategy.Partition != nil && currentSet.Spec.Replicas != nil {
-		// Convert IntOrString to int32
-		partitionValue, err := intstrutil.GetValueFromIntOrPercent(
-			currentSet.Spec.UpdateStrategy.Partition,
-			int(*currentSet.Spec.Replicas),
-			false,
-		)
+		// Resolve a percentage the same way computePartition does.
+		partitionValue, err := utils.CalculatePartitionReplicas(
+			currentSet.Spec.UpdateStrategy.Partition, currentSet.Spec.Replicas)
 		if err == nil {
 			partition = int32(partitionValue)
 		}
@@ -330,23 +328,13 @@ func computeMaxUnavailable(set *workloadsv1alpha2.RoleInstanceSet, maxSurge int)
 }
 
 // computePartition resolves spec.UpdateStrategy.Partition. Default 0 means
-// "update all instances".
+// "update all instances". A percentage rounds up, as the API documents and
+// as the stateless mode and the RoleBasedGroup controller resolve it.
 func computePartition(set *workloadsv1alpha2.RoleInstanceSet) (int, error) {
 	if set.Spec.UpdateStrategy.Partition == nil || set.Spec.Replicas == nil {
 		return 0, nil
 	}
-	p, err := intstrutil.GetValueFromIntOrPercent(
-		set.Spec.UpdateStrategy.Partition, int(*set.Spec.Replicas), false)
-	if err != nil {
-		return 0, err
-	}
-	if p < 0 {
-		return 0, nil
-	}
-	if p > int(*set.Spec.Replicas) {
-		p = int(*set.Spec.Replicas)
-	}
-	return p, nil
+	return utils.CalculatePartitionReplicas(set.Spec.UpdateStrategy.Partition, set.Spec.Replicas)
 }
 
 // countHealthyOldInBase counts ordinals within [partition, replicas) where

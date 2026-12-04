@@ -17,6 +17,7 @@ limitations under the License.
 package statefulmode
 
 import (
+	"fmt"
 	"reflect"
 	"strconv"
 	"testing"
@@ -203,5 +204,51 @@ func TestReplacementScopeRetainsFormerBaseAsSurgeAfterScaleDown(t *testing.T) {
 	}
 	if topo.inRollout || topo.endOrdinal != 2 {
 		t.Fatalf("topology=%+v, want surge released after remaining replacement is ready", topo)
+	}
+}
+
+// TestStatefulPartitionPercentRoundsUp pins a percentage partition to the
+// rounding the API documents ("rounding up"), which the stateless mode and the
+// RoleBasedGroup controller already use. Rounding down held back fewer old
+// instances than asked for: "10%" of 5 resolved to 0 and updated all of them.
+func TestStatefulPartitionPercentRoundsUp(t *testing.T) {
+	for _, tt := range []struct {
+		replicas  int32
+		partition intstrutil.IntOrString
+		want      int
+	}{
+		{replicas: 5, partition: intstrutil.FromString("10%"), want: 1},
+		{replicas: 3, partition: intstrutil.FromString("50%"), want: 2},
+		{replicas: 4, partition: intstrutil.FromString("50%"), want: 2},
+		{replicas: 3, partition: intstrutil.FromString("0%"), want: 0},
+		{replicas: 3, partition: intstrutil.FromString("99%"), want: 2},
+		{replicas: 3, partition: intstrutil.FromString("100%"), want: 3},
+		{replicas: 3, partition: intstrutil.FromInt32(2), want: 2},
+		{replicas: 3, partition: intstrutil.FromInt32(7), want: 3},
+	} {
+		t.Run(fmt.Sprintf("%s of %d", tt.partition.String(), tt.replicas), func(t *testing.T) {
+			set := newRevisionTestSet("nginx:1.0")
+			set.Spec.Replicas = ptr.To(tt.replicas)
+			set.Spec.UpdateStrategy.Partition = ptr.To(tt.partition)
+
+			got, err := computePartition(set)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("computePartition = %d, want %d", got, tt.want)
+			}
+
+			for position := 0; position < int(tt.replicas); position++ {
+				instance := newVersionedInstance(set, set, "current-rev", "update-rev", position, position)
+				want := "update-rev"
+				if position < tt.want {
+					want = "current-rev"
+				}
+				if rev := instance.Labels[apps.ControllerRevisionHashLabelKey]; rev != want {
+					t.Errorf("position %d built at revision %q, want %q", position, rev, want)
+				}
+			}
+		})
 	}
 }
