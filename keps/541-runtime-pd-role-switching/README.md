@@ -44,6 +44,7 @@ English | [简体中文](README.zh-CN.md)
 - [Alternatives](#alternatives)
     - [Request Delivery and RI Write-Back](#request-delivery-and-ri-write-back)
     - [First Supported Router and Integration Protocol](#first-supported-router-and-integration-protocol)
+    - [Dedicated readinessGate Managed by the RI Controller](#dedicated-readinessgate-managed-by-the-ri-controller)
     - [Including the Annotation Fix in the First Slice](#including-the-annotation-fix-in-the-first-slice)
     - [Switcher Placement and Cross-Repository Responsibilities](#switcher-placement-and-cross-repository-responsibilities)
     - [Label Key and Enablement](#label-key-and-enablement)
@@ -73,7 +74,7 @@ SGLang `v0.5.23` allows an engine with a loaded model to switch between Prefill 
 
 This KEP, proposed in #596, describes a phased end-to-end design for role switching across RBG and the inference runtime. The first slice uses the existing RBG API and CRDs. It proposes fixing an in-place update bug that clears the entire annotation map when the last template annotation is removed, adding metadata regression tests, and providing a GPU-free v1alpha2 example. The first slice uses the existing native RoleInstance path and can be validated independently within RBG. [Joint design suggestion from diw-zw][review-co-design] · [Proposal author's public response][scope-reply]
 
-The follow-up design proposes having the RoleInstance (RI) controller propagate the serving role to matching existing Pods. In the end-to-end example, Patio reads the Downward API projection and maintains worker membership through the explicit registration API of standalone SMG `v1.15.0`. Switching begins after confirming that the old pool has stopped dispatching and the engine has drained. The new role is published once the engine is ready. The operation is marked complete after every traffic-serving entry point confirms that it can route to the new member. The request representation, ownership of RI writes, first supported routing combination, and switcher placement are pending review. [Alternatives](#alternatives)
+The first candidate for joint integration is SGLang Router with EndpointSlice discovery. A higher-level component initiates the switch through a request annotation on the RoleInstance (RI). Patio initiates draining through its container `readinessProbe`, confirms that dispatch has stopped and the engine has drained, and then switches the engine. The RI controller publishes the new role based on the verified engine result. Patio resumes traffic after confirming that the old endpoints have been removed. Completion is confirmed from membership in the target pool and request records at each entry point that dispatches traffic. [Switch flow](#switch-flow) · [First supported router and integration protocol](#first-supported-router-and-integration-protocol)
 
 ## Motivation
 
@@ -84,19 +85,19 @@ SGLang eliminates this overhead. The token KV pool is role-independent, and Pref
 The contract relies on two parts of the RBG prerelease `v0.9.0-alpha.5` implementation. [RBG v0.9.0-alpha.5][rbg-release]
 
 1. When a RoleInstance creates a Pod, it gets labels and annotations from the component template. Steady-state reconciliation skips reapplying template metadata to existing Pods. [Pod creation][instance-core]
-2. In-place metadata patches are generated from the **difference between the old and new ControllerRevisions**. That comparison uses the two revisions and excludes the live Pod. [`inplace_update_defaults.go`][pod-inplace-defaults]
+2. An in-place update generates its metadata patch by comparing the **template metadata in the old and new ControllerRevisions**, then applies the patch to a freshly read Pod. [`inplace_update_defaults.go`][pod-inplace-defaults]
 
 The original issue asks for tests and documentation to establish these two behaviors. The existing envtest prototype covers some paths. Reproducing the removal of the final template annotation also shows that revision-based diffing alone is insufficient to preserve other annotations.
 
 ### Goals
 
-1. Describe an end-to-end switch from the initial request to effective routing publication, defining the responsibilities of the RI, Pod, Patio, engine, and router, as well as observable safety conditions.
+1. Describe an end-to-end switch with `sgl-router` EndpointSlice discovery, from the initial request to actual dispatch in the target pool. Define the responsibilities of the RI, Pod, Patio, engine, and router, along with observable safety conditions.
 2. Use regression tests on the native RoleInstance path to establish the metadata contract for externally managed keys, and propose per-key deletion of annotations explicitly removed from the template.
 3. Provide a reproducible GPU-free v1alpha2 example that demonstrates initial values from the Standalone template, external key ownership on a Pod with the same UID, and the result after Pod replacement.
 
 ### Non-Goals
 
-1. The first slice uses the existing RBG API and CRDs. The request representation, continuous propagation, and interface changes for the full switch are evaluated in the joint design.
+1. The first slice uses the existing RBG API and CRDs. Enablement, the probe that controls traffic admission, and write-back permissions will be evaluated as part of the joint integration design.
 2. A higher-level component decides when to switch and which instance to select. Request draining, KV transfer, and the engine switch remain the responsibility of the runtime and engine.
 3. Workload lifecycle, scheduling, and topology identity retain their existing semantics. First-slice validation uses local RBG regression tests and the documentation example. Live engine and router integration is deferred to a later phase.
 
@@ -111,7 +112,7 @@ The proposal uses the four-role topology from #541. The fixed roles continue to 
 | `router` | Router and traffic entry point |
 | `pdmix-pool` | Pool of engines that can switch roles |
 
-The first slice verifies the RBG metadata contract. A full switch begins with a request for the workload's target role, proceeds through the runtime's engine operation, and completes after router confirmation. [Metadata contract](#the-contract) · [Test plan](#test-plan) · [Switch flow](#switch-flow) · [Component responsibilities](#switcher-placement)
+The first slice verifies the RBG metadata contract. The joint design starts with a request annotation on the RI. Readiness controls whether the Pod can receive traffic, and the Pod's serving-role label determines which P/D Service selects it. Actual dispatch by `sgl-router` confirms completion. [Metadata contract](#the-contract) · [Test plan](#test-plan) · [Switch flow](#switch-flow) · [Component responsibilities](#switcher-placement)
 
 ### User Stories
 
@@ -133,13 +134,13 @@ As an RBG maintainer, I want tests to fail if someone introduces drift correctio
 
 RBG currently writes `spec.roles[].labels` to the RoleInstanceSet. The default Stateful path copies these labels when it creates an RI. Pod creation uses component-template metadata and instance identity keys. There is currently no contract for continuously projecting label changes from an existing RI to existing Pods. The first-slice example sets the initial value in the Pod template. Serving-role propagation in the joint design requires new controller behavior. [RoleInstanceSet labels][ris-labels] · [New RI creation][ri-labels] · [Pod creation][instance-core]
 
-#### `unassigned` Describes Routing State, Independent of Engine Mode
+#### Serving Readiness and Serving Role
 
-An engine in the pool can start in Decode mode while its Pod's serving label remains `unassigned` during warmup. A serving-role selector can exclude the Pod. A Service that selects by topology can still match it. On Patio's main branch, Patio registers once the engine is ready, using the worker information from startup. Subsequent heartbeats reuse that information. The joint design requires waiting until the role for the current operation is authorized for publication before registering. [Patio startup and heartbeats on main][patio-startup]
+Patio's readiness probe indicates whether the instance can receive new requests. Kubernetes supports using a separate readiness probe for a container to take itself out of service during maintenance. The serving-role label determines which P/D Service selects the Pod. The old label stays in place during draining. Once the probe makes the Pod unready, verify that the old pool has actually stopped dispatching to it. Before resuming traffic, verify engine health and the live role, publish the new label, and confirm that the old Service's EndpointSlices have removed the Pod UID. [Kubernetes guidance on taking a container out of service][k8s-readiness-maintenance] · [Switch flow](#switch-flow) · [EndpointSlice readiness][k8s-slice-ready]
 
 #### Patio Injection and Workload Updates
 
-`spec.roles[].engineRuntimes[].profileName` references a `ClusterEngineRuntimeProfile` to inject the Patio container and a Downward API volume during deployment. `ClusterEngineRuntimeProfile.spec.updateStrategy` is deprecated. The controller has never used it to trigger a rolling update. To change a referenced profile, publish a new one and migrate references according to the workload's update strategy. New Pods start as `unassigned` and can receive traffic only after the instance identity and engine state have been rechecked. [Runtime profile and update constraints][profile-doc] · [v1alpha2 injection example][engine-runtime-example]
+`spec.roles[].engineRuntimes[].profileName` references a `ClusterEngineRuntimeProfile` to inject the Patio container and a Downward API volume during deployment. `ClusterEngineRuntimeProfile.spec.updateStrategy` is deprecated. The controller has never used it to trigger a rolling update. To change a referenced profile, publish a new one and migrate references according to the workload's update strategy. For a new Pod that participates in switching, Patio returns `503` from `/ready` until it verifies the instance identity, engine state, and serving role. [Runtime profile and update constraints][profile-doc] · [v1alpha2 injection example][engine-runtime-example]
 
 #### Scale-down Does Not Account for a Pod's Serving Role
 
@@ -153,7 +154,7 @@ RBG owns `controller-revision-hash`. If the controller cannot find a matching Co
 
 #### Upstream Backend and Parallelism Constraints
 
-Use an SGLang build that exposes the runtime switching API and enable it with `--enable-pd-role-switch`. The KV transfer backend must advertise `supports_role_switch` and implement the cleanup hook. The upstream end-to-end results used MoRI, a TP 8 MoE configuration, and AMD MI355X and MI300X GPUs. EP, DP attention, all-to-all, and other backend or hardware combinations must be verified in the intended deployment configuration. MoRI allocates its all-to-all dispatch buffers according to the startup role. [Upstream SGLang validation][sglang-pr]
+Joint validation is limited to homogeneous P/D configurations. The Pod UID, running engine process, TP, DP, EP, and model topology stay the same throughout the switch. Use an SGLang build that exposes the runtime switching API and enable it with `--enable-pd-role-switch`. The KV transfer backend must advertise `supports_role_switch` and implement the cleanup hook. The upstream end-to-end results used MoRI, a TP 8 MoE configuration, and AMD MI355X and MI300X GPUs. EP, DP attention, all-to-all, and other backend or hardware combinations must be verified for the intended deployment. MoRI allocates its all-to-all dispatch buffers according to the startup role. [Upstream SGLang validation][sglang-pr]
 
 ### Risks and Mitigations
 
@@ -163,7 +164,7 @@ Use an SGLang build that exposes the runtime switching API and enable it with `-
 | New propagation behavior affects existing workloads | Project only the agreed switch request, serving-role key, and operation ID for participating instances. Verify that nonparticipating objects retain the same templates, revisions, and Pod UIDs across upgrades. |
 | An entry point still dispatches new requests, or requests and KV transfers remain in flight | Confirm independently that the entry point has stopped dispatching and the engine has drained before calling the engine. |
 | An old operation, process restart, or Pod replacement publishes a stale role | Bind the operation ID, RI UID, Pod UID, and process identity. On recovery, read the current role, health, and routing membership again. |
-| Asynchronous withdrawal or an old heartbeat races with new registration | Use a single registration writer, pause retries from the old registration, and confirm deletion of the old entry before registering again. Effective admission to the pool is the completion condition. |
+| EndpointSlices or router instances converge at different times | Confirm that dispatch has stopped at every entry point that serves traffic. Before restoring readiness, verify the new label and all EndpointSlices for the old Service. After restoring readiness, verify that the same UID receives traffic only in the target pool. |
 | Scale-down removes the last instance serving a role | Check the actual serving roles of the Stateful scale-down targets and the capacity remaining in the pool. |
 
 ## Design Details
@@ -178,7 +179,7 @@ Use an SGLang build that exposes the runtime switching API and enable it with `-
 | Reconciliation or a supported in-place update for the same UID, with the corresponding template key unchanged | Preserve the external value on the existing Pod. This also applies when neither template version declares the key. |
 | The new template explicitly adds, changes, or deletes a key | Apply the template change to that key and preserve other unchanged external keys. |
 
-**Serving roles in later phases.** For participating instances, the RI controller is the sole writer of the agreed Pod serving-role key. It propagates the current operation and the serving role approved for publication to the existing Pod with the matching UID. Propagation updates only the agreed Pod metadata and preserves component templates, revisions, topology identity, and other independently managed keys. A new UID starts as `unassigned`, and any old operation is invalid for that UID. RBG continues to manage topology and lifecycle. In the explicit registration example, Patio executes the switch and maintains membership based on the authorization to publish the role. [Joint design review][review-co-design] · [Request delivery and RI write-back options](#request-delivery-and-ri-write-back)
+**Serving roles in later phases.** For participating instances, the RI controller is the sole writer of the agreed Pod serving-role key. It propagates the current operation and the serving role approved for publication to the existing Pod with the matching UID. Propagation updates only the agreed Pod metadata and preserves component templates, revisions, topology identity, and other independently managed keys. A new Pod gets a new UID, which invalidates operations targeting the previous UID. RBG continues to manage topology and lifecycle. Patio executes the switch, and the router maintains membership through EndpointSlice discovery. [Joint design review][review-co-design] · [Request delivery and RI write-back options](#request-delivery-and-ri-write-back)
 
 ### Declaring the Runtime Key
 
@@ -197,17 +198,15 @@ spec:
         template:
           metadata:
             labels:
-              # Workload identity, referenced by the Services below.
+              # Workload identity used by the Service selector.
               app: sglang-pd
               # Example user-managed label for the first slice.
-              inference.workload.x-k8s.io/pd-role: unassigned
+              inference.workload.x-k8s.io/pd-role: decode
           spec:
             containers:
               - name: example
                 image: registry.k8s.io/pause:3.10
 ```
-
-Once the pool Pod exists, record its name and UID. Update one key with `kubectl label pod <pod-name> inference.workload.x-k8s.io/pd-role=prefill --overwrite`. The existing Pod keeps its UID and matches the Service selector below. Delete the Pod and wait for RBG to recreate it. The Pod with the new UID starts at `unassigned`. This example verifies metadata and selector matching without running an inference engine.
 
 ```yaml
 apiVersion: v1
@@ -223,6 +222,14 @@ spec:
       targetPort: 8000
 ```
 
+Create both objects in the same test namespace and run the following commands there. To get a Pod UID, run `kubectl get pod <pod-name> -o jsonpath='{.metadata.uid}'`. To list the Pod UIDs in the Prefill Service's EndpointSlices, run `kubectl get endpointslices -l kubernetes.io/service-name=pd-prefill -o go-template='{{range .items}}{{range .endpoints}}{{with .targetRef}}{{with .uid}}{{println .}}{{end}}{{end}}{{end}}{{end}}'`.
+
+1. **Initial template value.** Once the pool Pod is ready, record its name and UID. Confirm that `pd-role=decode` and that the `pd-prefill` EndpointSlices do not contain the UID.
+2. **Label on an existing Pod.** Run `kubectl label pod <pod-name> inference.workload.x-k8s.io/pd-role=prefill --overwrite`. After reconciliation and discovery converge, confirm that the label is `prefill`, the Pod retains its UID, and the `pd-prefill` EndpointSlices contain that UID.
+3. **Recreation.** Delete the test Pod and wait for RBG to recreate it. Verify that the replacement has a different UID and initializes the label to `decode` from the template. Once the replacement Pod is ready and the EndpointSlices converge, confirm that the `pd-prefill` EndpointSlices contain neither the old UID nor the new UID.
+
+This example verifies label preservation, initialization after Pod recreation, and Service selector matching. The Pod runs the `pause` container.
+
 Deployments that use fixed addresses or route through a Service VIP must separately verify the actual traffic path and PD bootstrap pairing. [Fixed-address example][pd-standalone] · [Service discovery review][review-discovery]
 
 ### Why Externally Written Values Survive
@@ -233,78 +240,89 @@ When the RI creates a Pod, it takes initial values from the component template. 
 
 ### Switch Flow
 
-This single-Pod Standalone RI example shows **one Prefill → Decode switch**, following the target Pod in `pdmix-pool` and its worker URL throughout. The instance initially serves Prefill traffic. The test environment has other available Prefill and Decode members. Patio registers explicitly with standalone SMG `v1.15.0` and is the sole registrar for the target worker URL. The example conveys the target role through an RI request annotation and a Downward API volume. The request carrier, requester authorization, and choice of serving-role writer remain under review. [SMG v1.15.0][smg-release] · [Joint design review][review-co-design] · [Request delivery and RI write-back options](#request-delivery-and-ri-write-back)
+This example uses a single-Pod Standalone RI in `pdmix-pool`. The target Pod initially serves Prefill, and both role pools have other available members. For initial joint validation, use `sgl-router` EndpointSlice discovery and track the same Pod UID, the same engine process, and the operation ID throughout. Prefill and Decode use the same configuration, and TP, DP, EP, and model topology stay the same throughout the switch. The example uses Patio's HTTP `readinessProbe`, with Patio writing back to its RI under restricted permissions. The annotations, label, and result phases are examples. The final interfaces are subject to review. [Joint design review][review-co-design] · [Request delivery and RI write-back options](#request-delivery-and-ri-write-back)
 
 ```mermaid
 sequenceDiagram
     participant Requester as Upstream requester
-    participant RoleWriter as Serving-role writer (undecided)
-    participant RIRecord as RoleInstance resource
-    participant RIControllerAndPod as RI controller and target Pod
+    participant RI as RoleInstance
+    participant RBG as RI controller
     participant Patio
+    participant Pod as Target Pod and kubelet
+    participant Discovery as Service and EndpointSlice
+    participant Router as sgl-router
     participant Engine as SGLang
-    participant Router as SMG v1.15.0
 
-    Requester->>RIRecord: Write only the request annotation with target Decode and operation ID
-    RIRecord-->>RIControllerAndPod: The controller reads the switch request
-    RIControllerAndPod-->>Patio: Project to the matching Pod so Patio reads target Decode through the Downward API
-    Note over Patio: Verify the RI, Pod UID, and current engine process, and pause old heartbeats
-    Patio-->>RoleWriter: Confirm this operation is ready to begin withdrawal
-    RoleWriter->>RIRecord: Write withdrawal state unassigned and operation ID
-    RIRecord-->>RIControllerAndPod: The controller reads the withdrawal state
-    RIControllerAndPod-->>Patio: Project to the target Pod for Patio to read through the Downward API
-    Patio->>Router: DELETE /workers/{id}
-    Router-->>Patio: 202 Accepted
-    Patio->>Router: Check old membership and actual routing state
-    Router-->>Patio: All serving entry points confirm routing to the old role has stopped
-    Note over Patio,Engine: Wait for in-flight requests and KV transfers to drain
+    Requester->>RI: Submit target Decode, operation ID, and target identity
+    RI-->>RBG: The controller reads the request
+    RBG->>Pod: Verify identity and project the request annotation
+    Pod-->>Patio: The Downward API volume exposes the request
+    Note over Patio,Engine: Bind the operation to the current engine process and verify its live role is Prefill
+    Patio->>Patio: Disable traffic admission in the Patio process
+    Pod->>Patio: kubelet probes GET /ready
+    Patio-->>Pod: HTTP 503
+    Pod-->>Discovery: Pod Ready=False with the prefill label in place
+    Discovery-->>Router: The old pool loses the ready endpoint for this UID
+    Patio->>Discovery: Check that no EndpointSlice for the old Service has a ready endpoint for this UID
+    Patio->>Router: Check every entry point that routes traffic
+    Router-->>Patio: The old pool stops sending new requests to the target
+    Note over Patio,Engine: Independently confirm that in-flight requests, queues, and KV transfers have drained
     Patio->>Engine: POST /pd_role_switch with Decode as the target
-    Patio->>Engine: Check readiness and GET /model_info
-    Engine-->>Patio: Engine healthy and ready with Decode as the live role
-    Patio-->>RoleWriter: Provide the readiness result for this operation
-    RoleWriter->>RIRecord: Write publication state decode and operation ID
-    RIRecord-->>RIControllerAndPod: The controller reads the publication state
-    RIControllerAndPod-->>Patio: Project to the Pod with the same UID to permit registration
-    Note over Patio,Router: Confirm old removal has completed and no old retries are in flight
-    Patio->>Router: POST /workers to register the original worker URL as Decode
-    Patio->>Router: Check the effective member's URL, role, and state
-    Router-->>Patio: All entry points confirm old membership is withdrawn and Decode is routable
-    Note over Patio,Router: Record completion of this Prefill → Decode switch
+    Patio->>Engine: Check engine health and GET /model_info
+    Engine-->>Patio: The same engine process is healthy and its live role is Decode
+    Patio->>RI: Conditionally write EngineVerified and record the live role decode
+    RI-->>RBG: The controller reads the result for publication
+    RBG->>Pod: Project the decode label to the Pod with the same UID
+    Note over Patio: /ready continues to return 503
+    Pod-->>Patio: The Downward API role file shows decode
+    Patio->>Discovery: Verify that every EndpointSlice for the old Service has removed this UID
+    Patio->>Router: Verify that all old entry points still withhold traffic
+    Patio->>Engine: Recheck the health and live role of the same process
+    Patio->>Patio: Re-enable traffic admission in the Patio process
+    Pod->>Patio: kubelet probes GET /ready
+    Patio-->>Pod: HTTP 200
+    Pod-->>Discovery: Pod Ready=True
+    Discovery-->>Router: The target Service publishes a ready endpoint
+    Patio->>Router: Verify that the same UID receives traffic only from the target pool
+    Patio->>RI: Conditionally write Completed after confirming the target Pod handled a Decode request
 ```
 
-1. In the RI request annotation, the authorized upstream requester records `decode` as the target role along with the operation ID, RI UID, and target Pod UID. The RI controller projects the request into an annotation on the matching Pod. Patio reads the target role and operation ID through the Downward API volume and verifies the target identity. After locking the operation to the current engine process, Patio checks `/model_info` and effective membership to confirm the instance is serving Prefill, then pauses old automatic registration and retries. The serving-role writer records `unassigned` and the operation ID in the RI, and the RI controller projects them to the target Pod.
-2. Patio verifies that the withdrawal signal in the volume matches the current request, then withdraws the target worker using its current ID. Wait until every serving entry point has stopped routing to it, then wait for already accepted requests and KV transfers to drain. If the associated Service or EndpointSlice participates in routing, also verify its old route has been withdrawn. [Drain review][review-drain]
-3. Patio calls `POST /pd_role_switch` with `new_role=decode`. Supply `decode_cuda_graph_memory_gb` when Decode CUDA graph capture is needed for the first time. Record `success` and `safe_to_restore` from the response. Keep the instance withdrawn if the engine is still busy. On timeout, first check the original process's health and actual role. Confirm the switch by reading `/model_info` for `disaggregation_mode` and checking the readiness signal. The corresponding field in `/server_info` and its old alias `/get_server_info` comes from startup configuration. [Engine role switch in v0.5.23][engine-switch] · [Role lookup in v0.5.23][engine-live] · [Live role review][review-observe]
-4. Patio verifies the engine result for this switch. The serving-role writer checks the current operation, RI UID, Pod UID, and engine process, then writes `decode` and the operation ID to the RI. The RI controller projects them to the Pod with the same UID. Patio can write with restricted permissions, or the control plane can verify Patio's report and write the value. Patio reads the publication authorization for this operation through the Downward API, confirms deletion of the old member has completed, and re-registers the original worker URL with `worker_type=decode`. [RI write-back options](#request-delivery-and-ri-write-back)
-5. Query the routers that actually serve traffic. Record completion only after confirming the old member was withdrawn and the Decode member at the original worker URL can receive traffic. In integration testing, use request IDs and logs to show that the target Pod processed Decode traffic. Start a Decode → Prefill switch with a new operation ID and a valid bootstrap port. Confirm that the worker URL has left the Decode pool and the same Pod serves Prefill again and completes KV transfer.
+1. **Submit and project the request.** The authorized upstream requester uses `PATCH` on the target `RoleInstance.metadata.annotations["inference.workload.x-k8s.io/role-switch-request"]` to set `operationId`, `targetRole: decode`, `riUID`, and `podUID`. Updating the instance annotation preserves the template inputs to the revision. Retries reuse the same operation ID, and the server rejects attempts to replace an active operation. The RI controller verifies both UIDs and Pod ownership, then writes the request under the same key in the target `Pod.metadata.annotations`. The Downward API projects it to `/var/run/rbg/switch/request`. Patio rereads the projected data, verifies the current RI request and its own Pod UID, binds the operation to the current engine process, and confirms via `GET /model_info` that its live role is Prefill. [RI watch][ri-watch] · [Revision inputs][ri-revision] · [Downward API volume][downward-volume]
+2. **Stop routing and drain through Patio's readiness probe.** At Pod creation, configure `readinessProbe.httpGet` on the Patio container with `path: /ready` and `port: 9091`. During the switch, Patio sets its process-local traffic admission flag, for example `acceptingTraffic`, to `false`. This makes `/ready` return `503` while the `prefill` label stays in place. The kubelet sets the Patio container's `ready` status to `false` and updates the Pod's `ContainersReady` and `Ready` conditions accordingly. Both P/D Services set `spec.publishNotReadyAddresses=false`. With read-only access or through a trusted observer, Patio checks every EndpointSlice for the old Service for `endpoints[].targetRef.uid` and confirms that the UID is absent or that the matching endpoint has `conditions.ready=false`. Patio then verifies that every router serving traffic has stopped sending new requests to that UID. After routing stops, independently verify that in-flight requests, pending queues, and KV transfers have drained. [Kubernetes probes][k8s-readiness-probe] · [EndpointSlice readiness conditions][k8s-slice-ready] · [Drain review][review-drain]
+3. **Switch and verify the engine.** Start SGLang with `--enable-pd-role-switch`. Patio contacts the engine's management address from within the same Pod and calls `POST /pd_role_switch` with `new_role: decode` in the JSON request. Include `decode_cuda_graph_memory_gb` when capturing the Decode CUDA graph for the first time. Record `success` and `safe_to_restore` from the response. Keep the instance out of rotation while the engine is busy. If the call times out, check the current process and its live role before deciding whether to retry. Independently verify that `GET /health_generate` returns `200` and `GET /model_info` reports `disaggregation_mode: decode` for the same process. Patio's `/ready` continues to return `503` throughout this step. [v0.5.23 HTTP switch endpoint][engine-switch-http] · [Engine switch][engine-switch] · [Engine health][engine-health] · [Live role][engine-live]
+4. **Publish the new role and let Patio restore readiness.** Patio conditionally updates its own `RoleInstance.metadata.annotations["inference.workload.x-k8s.io/role-switch-result"]` with `observedRole: decode` and `phase: EngineVerified`, associating the result with the current operation, RI, Pod, and engine process. The RI controller validates the result and is the sole writer of `metadata.labels["inference.workload.x-k8s.io/pd-role"]` on the Pod with the same UID, setting it to `decode`. Patio reads the new label from `/var/run/rbg/switch/role`, confirms that every EndpointSlice for the old Service has removed the UID and that the old entry points are still withholding traffic, then rechecks the current operation and the health and live role of the same process. Once these conditions hold, Patio sets the process-local traffic admission flag to `true`, making `/ready` return `200`. Use `metadata.resourceVersion` or an equivalent precondition to protect the RI result write from concurrent updates. On conflict, reread and verify the current phase. [RI write-back options](#request-delivery-and-ri-write-back)
+5. **Verify actual routing in the target pool and record completion.** After `/ready` returns `200` again, wait for the kubelet to report `Pod Ready=True` and for the target EndpointSlice to publish a `ready=true` endpoint for the same UID. Use the membership and request records at every router serving traffic to confirm that the same `{namespace}/{podUID}` is eligible for traffic only in the Decode pool. Send a validation request and correlate its request ID with router dispatch records and engine logs from the same Pod to verify that it handled Decode. Then conditionally update `phase` to `Completed` in the existing RI result annotation. For the reverse switch, use a new `operationId` and verify that the old Decode pool stops routing to the Pod, the effective Prefill bootstrap port is correct, and the same Pod handles Prefill traffic and completes KV transfers.
 
-**Recovery.** If Patio restarts after switching the engine while the RI still reads `unassigned`, first recover the same operation and verify the RI, Pod UID, current process, live role, and every serving entry point. If the same process is already healthy and serving Decode, resume publication or complete missing registrations. If an old retry has registered the old role first, withdraw the incorrect member. If an entry point cannot be verified, wait for recovery or confirm isolation before recording completion. Reject write-backs from stale operations. A new Pod UID or engine process invalidates the old result. Restore the old route only after confirming that the old role is healthy and the engine explicitly indicates that restoration is safe. [Engine rejection and recovery semantics][review-cheyang]
+**Recovery.** `/ready` defaults to `503` when Patio starts or restarts. Use the persisted RI request and result and the projected role label to recheck the current operation, Pod UID, engine process, health, live role, and old entry points. If the same process is healthy in the target role, resume at result write-back or publication and recheck the conditions in step 4 before restoring readiness. A change in the engine process or Pod UID invalidates the prior result. Keep the instance out of rotation if its state is unclear, the engine is unhealthy, or a required entry point cannot be verified. To restore the previous role, first verify that the engine permits restoration and that the previous role is healthy. Then confirm that the corresponding label has taken effect and the endpoints for the other role have been withdrawn. After restoring readiness, verify actual routing as in step 5. Return `503` again if the observed role pool is inconsistent. [Engine rejection and recovery semantics][review-cheyang]
 
 #### How Router Membership Changes
 
-| Integration mode | Protocol and support boundaries |
-| --- | --- |
-| Standalone SMG `v1.15.0`, explicit registration | A 202 response to withdrawal or registration indicates asynchronous acceptance. Use `GET /workers/{id}` and `GET /workers` to verify URL, role, and state. If a repeated POST returns 409, continue observing a member whose creation is in progress, retain an already routable member with the correct role, and withdraw a member with the old role first. Standard PATCH cannot update the role. Confirm old removal is complete before registering the same URL again. [SMG v1.15.0 membership API][smg-v115-workers] · [SMG review][review-smg] |
-| Standalone SMG `v1.15.0`, native Pod discovery | The watcher maintains membership using serving-role selectors. This mode requires separate verification of the two-stage withdrawal and re-entry, the Prefill port, and actual routing. [Pod discovery][smg-discovery] · [Port metadata][smg-discovery-ports] |
-| SGLang `v0.5.23` `sgl-router` EndpointSlice discovery | Re-entry or a missing Prefill bootstrap port can trigger a new probe. The startup role from `/server_info` can override the discovered result. Supporting this mode requires identifying the upstream dependency for live role probing or adjusting the flow, and verifying re-entry, reprobes, and routing in both directions. [Reprobe source in v0.5.23][sgl-router-discovery] · [EndpointSlice review][review-discovery] |
-| Existing fixed-address examples | Startup binds roles using `--prefill` and `--decode`, providing a fixed-topology comparison. [Standalone example][pd-standalone] · [LeaderWorker example][pd-lw] |
+The two P/D Services select members by their Pod serving-role labels and set `publishNotReadyAddresses=false`. RBG's automatically generated headless Service for topology sets this field to `true`. This discovery path uses separate P/D Services. The router's `--prefill-selector` and `--decode-selector` match labels on EndpointSlice objects. The deployment must ensure that the Service and EndpointSlice labels satisfy the corresponding router selectors. Ownership of the P/D Services remains to be confirmed. [RBG topology Service][rbg-topology-service] · [Deployment guide][sgl-rbg-guide] · [EndpointSlice classification][sgl-slice-classify] · [EndpointSlice readiness conditions][k8s-slice-ready]
 
-<<[UNRESOLVED First supported routing mode]>>
-Before the KEP moves to `implementable`, identify the officially supported router, version, integration mode, and verifiable protocol for the first release. If EndpointSlice discovery is in scope, explain how the live role and Prefill port are handled. If the first release uses another mode, agree with the reviewer on the boundary for future EndpointSlice support. The explicit registration example is a design walkthrough. Live routing in both directions on the target deployment still needs validation. [First Supported Router and Integration Protocol](#first-supported-router-and-integration-protocol) · [Routing review][review-cheyang]
+Under the SGLang `v0.5.23` tag, the `sgl-router` source skips endpoints with `ready=false` and merges membership across EndpointSlices by Pod UID. To verify withdrawal, check all relevant slices and the routers that serve traffic to confirm that old membership has been withdrawn and new dispatches have stopped. After the old slices remove the UID, Pod readiness returns, and the new member is discovered, check the actual role pool. Member re-entry or a missing Prefill bootstrap port can trigger a new probe, and the startup role from `/server_info` can override the discovery result. [Readiness filtering][sgl-slice-ready] · [Membership aggregation][sgl-slice-union] · [Reprobes][sgl-router-discovery] · [Port retry][sgl-port-retry]
+
+<<[UNRESOLVED First-release routing support]>>
+
+[Reproduction in SGLang #53570][router-live-role-issue] · [SGLang PR #54097][router-live-role-fix]
+
+Before the KEP moves to `implementable`, complete the Kubernetes retests below, identify the first supported router release and artifact, and specify the upstream fix or a verifiable alternative for determining the live role and the effective Prefill port. Validate actual traffic in both directions on the target deployment separately. [End-to-end tests](#e2e-tests) · [First Supported Router and Integration Protocol](#first-supported-router-and-integration-protocol) · [Routing review][review-cheyang]
+
 <<[/UNRESOLVED]>>
 
 ### Switcher Placement
 
 | Component | Responsibility in the joint design |
 | --- | --- |
-| Upstream requester | Selects the instance and target role and submits the switch request. In this example, the requester's authorization covers only the RI request annotation. |
-| Serving-role writer | Durably associates the operation ID, RI UID, Pod UID, and engine process. Advances an existing operation by validating and writing the withdrawal state and the engine-verified value for publication. |
-| RBG RI controller | Manages topology and lifecycle and projects the current request, serving role, and operation ID to the existing Pod with the matching UID. Preserve templates, revisions, and Pod UIDs for nonparticipating objects across an upgrade. |
-| Patio (explicit registration example) | Observes the projection through the Downward API. Coordinates the drain after routing stops, calls the engine API, and handles recovery. It is the sole writer of SMG membership for the URL. Volume updates can be delayed or skip intermediate states, so Patio reads again and verifies the current operation. |
-| SGLang and router | SGLang performs the switch and reports the actual result. The router holds the members eligible for traffic, providing confirmation of withdrawal and pool admission. |
+| Upstream requester | Specifies the target instance, target role, and operation ID. Writes the RI request annotation with authorization. |
+| RBG RI controller | Manages topology and lifecycle and projects the request and the role approved for publication to the Pod with the matching UID. It is the sole writer of the agreed Pod serving-role key. |
+| Patio | Reads and verifies the current request through the Downward API. Stops and restores routing through its readiness probe. Confirms routing has stopped and the instance has drained, calls and verifies the engine switch, writes back or reports the result for the operation, and handles retries and recovery. |
+| kubelet | Runs the Patio container readiness probe and updates the container readiness status and Pod `Ready` accordingly. |
+| SGLang and router | SGLang performs the switch and reports the live role and health. The router maintains membership through EndpointSlice discovery, and each entry point serving traffic provides evidence of withdrawal and pool admission. |
 
-<<[UNRESOLVED Request carrier and RI write responsibility]>>
-The request carrier, requester authorization, serving-role writer, label key, and enablement mechanism remain under review. Record the request and publication state separately, and validate permissions for each type of write at the interface. Once responsibilities are settled, verify whether existing metadata supports permission isolation, rejection of stale operations, and recovery after a restart. Then identify any controller or API changes. [Request delivery and RI write-back options](#request-delivery-and-ri-write-back) · [Switcher Placement and Cross-Repository Responsibilities](#switcher-placement-and-cross-repository-responsibilities) · [Label Key and Enablement](#label-key-and-enablement)
+Configure the Patio probes only for Pods that explicitly enable switching. When injecting Patio through a `ClusterEngineRuntimeProfile`, configure `readinessProbe` and `livenessProbe` in the Patio container definition under `spec.containers`. The joint design proposes adding a `/ready` endpoint to Patio to control traffic admission. `/health` serves as the liveness endpoint, and the engine management endpoint must remain reachable during withdrawal. Patio's control loop verifies state and updates the process-local traffic admission flag. The probe only reads that flag. A new Pod begins receiving traffic once its initial label matches the live role of a healthy engine and all active operations have been handled. Patio needs no write access to `pods/status`. RBG `v0.9.0-alpha.5` uses `ContainersReady` to determine instance runtime readiness under its default policy, which can affect other Pods in the same RI. The example therefore covers a single Pod. [Runtime profile container definition][profile-containers] · [Patio health endpoint on main][patio-health-route] · [RBG instance readiness behavior][ri-readiness-lifecycle]
+
+<<[UNRESOLVED Request authorization and RI write interface]>>
+The final request authorization mechanism, result write interface, label key, enablement mechanism, and observer permissions remain under review. The first integration test prioritizes verifying that Patio can write the agreed result key on its own RI with restricted permissions. If the existing interface cannot enforce those permissions, reject stale operations, or support recovery after a restart, evaluate having the control plane verify Patio's report before writing the RI. [Request delivery and RI write-back options](#request-delivery-and-ri-write-back) · [Label Key and Enablement](#label-key-and-enablement)
 <<[/UNRESOLVED]>>
 
 ### Test Plan
@@ -330,9 +348,14 @@ For the first slice, `test/envtest/testutil` starts etcd, kube-apiserver, and th
 
 ##### e2e tests
 
-Once the community selects a router, version, and integration mode, verify Prefill → Decode → Prefill on the same Pod UID in a GPU environment with an engine and KV backend that support role switching. Verify that the old pool stops dispatching and that in-flight requests and KV transfers drain. Check the live engine role, readiness, the target worker membership at the entry points that handle traffic, and recovery from failure. Inspect EndpointSlices or effective worker membership according to the selected mode and use request IDs to verify inference results after switching and switching back. This is part of the later joint validation. The current evidence for the first slice comes from local metadata validation. [Router review][review-cheyang] · [Upstream engine validation][sglang-pr]
+**Pending Kubernetes router retests.** Rerun #53570 with the same fake engine on a build of `sgl-router` that includes the fix from #54097. Record the router artifact and Kubernetes version. Use the published `v0.1.0` image results as the baseline and check final membership logs, the `sgl_router_workers` metric, and the resolved port for both paths. [Reproduction steps][router-live-role-issue] · [Fix PR][router-live-role-fix]
 
-During evaluation, a fake engine can verify the conditions for stopping dispatch and readmitting the worker. Explicit registration with SMG `v1.15.0` in the switch flow is used for the walkthrough. The community still needs to choose the first deployment combination to test. [Switch flow](#switch-flow)
+- **Re-entry after withdrawal.** Cover Prefill → Decode → Prefill from a Prefill launch and Decode → Prefill from a Decode launch. Confirm withdrawal of the old member before restoring readiness each time. After convergence, the same Pod UID appears only in the target role pool. When switching to Prefill, the resolved bootstrap port must match the worker's listening port.
+- **Reprobe while continuously ready.** Use a manually managed EndpointSlice, keep `ready=true`, and simulate Decode → Prefill. Observe the reprobe triggered by the missing bootstrap port. Confirm that the same UID stays in the Prefill pool and that the resolved port matches the worker's listening port and remains correct on subsequent probes.
+
+Then validate Patio in a cluster with kubelet, using a pinned build of `sgl-router` and an observable fake engine. Verify that Patio returns `/ready=503` at startup or after a restart and restores readiness only after verifying the current operation and instance. During switching, verify that kubelet updates Pod `Ready` based on the probe and that the liveness probe continues to succeed. `/ready` can return `200` only after the new label takes effect and none of the old Service's EndpointSlices still contain the UID. Cover controller and Patio restarts, stale acknowledgments, same-name Pods with a new UID, engine process replacement, and unreachable traffic entry points. Verify the P/D Service and EndpointSlice selectors, filtering of `ready=false`, and convergence across multiple slices and traffic entry points. [Router membership updates](#how-router-membership-changes) · [Routing review][review-cheyang]
+
+On the selected release combination, use an engine and KV backend that support role switching to complete Prefill → Decode → Prefill on the same Pod UID and engine process in a GPU environment. Verify each stage of the flow, including the actual suspension of dispatch, draining of in-flight requests and KV transfers, engine health and live role, label publication, withdrawal from the old EndpointSlices, restoration of readiness, admission to the target pool, and inference results correlated by request ID. When switching back to Prefill, verify the bootstrap port and a real KV transfer. Cover an engine that is still busy or fails to switch, call timeouts, Patio restarting before writing back the result, and unreachable traffic entry points. This is part of the later joint validation. The existing evidence for the first slice comes from local metadata validation. [Switch flow](#switch-flow) · [Upstream engine validation][sglang-pr]
 
 ### Graduation Criteria
 
@@ -345,13 +368,13 @@ During evaluation, a fake engine can verify the conditions for stopping dispatch
 #### Beta
 
 - The switcher selected by the community implements traffic withdrawal, draining, role switching, republication, and failure recovery with the required permissions.
-- Bidirectional switching tests pass on a supported backend and verify agreement among the Pod serving-role label, the live engine role, and effective router pool membership.
+- Bidirectional switching tests pass on the selected `sgl-router` release combination and a supported backend. Verify agreement among the Pod serving-role label, EndpointSlice readiness, the live engine role, and actual router pool membership.
 - Document and test the edge case of changing a template value while the workload is running.
 - Document the interaction between scale-in and role switching and explain how to preserve the role balance during scale-in.
 
 #### GA
 
-- At least two independent deployments use runtime switching throughout a full RBG release cycle. Evidence includes Pods in the pool carrying serving-role labels other than `unassigned` before and after an RBG upgrade, with no incidents of labels reverting to their original values reported in [#541][issue-541].
+- At least two independent deployments use runtime switching throughout a full RBG release cycle. Evidence shows that Pods in the pool receive traffic according to their published `prefill` or `decode` role before and after an RBG upgrade, and that [#541][issue-541] receives no reports of labels reverting to their original values.
 - Sustained runs on a supported backend reproduce stable switches back to the original role. CI reproduces the upstream result of 100 consecutive switches at least once.
 - The selected switcher publishes switch success rate and switch duration metrics, and at least one operator uses them for alerting to demonstrate that the SLIs below are observed in practice.
 
@@ -363,7 +386,7 @@ The first slice uses the existing API, CRDs, and in-place update workflow. No fi
 
 The first slice uses the existing API and CRDs. The proposed per-key deletion fix applies to metadata patches newly generated by a controller version that includes the fix, covering immediate updates and newly queued delayed updates. Grace-period update plans queued before an upgrade still execute with the saved patch. Legacy whole-map deletion records lack the original set of template keys. After a downgrade, the controller generates new patches according to the older rules. Owners must restore already lost external values from their original sources.
 
-For the later RI propagation design, upgrades should preserve templates, revisions, and Pod UIDs for workloads that have not enabled the feature. Component versions and enablement and disablement mechanisms for the joint design will be confirmed with the interface design. After pausing new switch requests, verify the stage of any in-flight operation. Before resuming dispatch, read the current Pod UID, engine process, and live role, then verify router membership at each entry point that handles traffic.
+For the later RI propagation design, upgrades should preserve templates, revisions, and Pod UIDs for workloads that have not enabled the feature. Deploy participating Pods with the appropriate Patio build and probe configuration. Before disabling the feature or downgrading, stop accepting new switch requests and resolve in-flight operations, then update the switcher and its probe configuration according to the workload's rollout strategy. Verify the replacement Pod's engine role, container readiness, and actual router membership.
 
 ### Version Skew Strategy
 
@@ -371,13 +394,13 @@ The first-slice fix applies to the existing RBG API and CRDs. See the [Upgrade /
 
 - The verified engine release baseline for switching is SGLang `v0.5.23` with `--enable-pd-role-switch` enabled and a KV transfer backend with `supports_role_switch`. Start operations only when the deployment supports switching. If the API call fails or the result is unclear after traffic withdrawal, keep traffic withdrawn and verify the actual state. [SGLang v0.5.23 switch endpoint][engine-switch]
 - RBG and the selected switcher must use compatible operation records and serving-label propagation semantics. Recovery must identify completed stages from the operation ID, Pod UID, and current process. Fields or API changes needed for the full switch flow depend on the interface design.
-- Router versions and integration modes determine withdrawal, retry, and membership confirmation semantics. Validate explicit registration or service discovery for each supported combination. Scope management API and probing behavior to the version that provides it. [Explicit registration review][review-smg] · [Discovery mode review][review-discovery]
+- Use the SGLang `v0.5.23` tag to verify the engine interface and router source. The first supported router build and version will be selected separately. Acceptance for that release combination covers EndpointSlice readiness filtering, worker readmission, re-probing for the Prefill bootstrap port, and bidirectional dispatch. [Discovery mode review][review-discovery] · [Re-probing source][sgl-router-discovery]
 
 ## Production Readiness Review Questionnaire
 
 ### Feature Enablement and Rollback
 
-The proposed annotation fix takes effect with the controller version that delivers it. How to enable the joint switching feature is still under review. Before disabling it, pause new switches, resolve in-flight operations, and confirm the serving state before removing the switcher. When re-enabling it, verify the current instance and router membership, then resume operations that remain valid. [Component responsibilities and enablement](#switcher-placement) · [Upgrade / Downgrade Strategy](#upgrade--downgrade-strategy)
+The proposed annotation fix takes effect with the controller version that delivers it. How to enable the joint switching feature is still under review. Before disabling it, resolve in-flight switches, then update Patio and its probe configuration as part of the workload rollout. When re-enabling it, verify the engine role and label for the new Pod UID. Confirm actual router membership once the probe succeeds again. [Component responsibilities and enablement](#switcher-placement) · [Upgrade / Downgrade Strategy](#upgrade--downgrade-strategy)
 
 ### Rollout, Upgrade and Rollback Planning
 
@@ -385,11 +408,11 @@ Rollback signals for the first slice include loss of external annotations or upd
 
 ### Monitoring Requirements
 
-Use the Pod UID and operation ID to correlate the publication label, the live role from `/model_info`, and membership at the entry points that handle traffic. Planned measurements include switch success rate, time spent in each stage, the number of instances withdrawn but not readmitted, and how long the engine role and router membership disagree. Set latency and timeout targets after measuring the selected deployment. [Switch completion criteria](#switch-flow)
+Use the Pod UID and operation ID to correlate the Pod label, Patio `/ready`, Pod `Ready`, the P/D Services' EndpointSlices, actual router membership, the live role from `/model_info`, and request IDs. Planned measurements include switch success rate, time spent in each stage, the number of instances withdrawn but not readmitted, and how long the engine role and router pool membership disagree. Set latency and timeout targets after measuring the selected deployment. [Switch completion criteria](#switch-flow)
 
 ### Dependencies
 
-The joint switch flow uses the Kubernetes API and kubelet to project the serving role. It uses Patio, SGLang and a KV backend that support role switching, and a router that can confirm withdrawal and readmission. [Version Skew Strategy](#version-skew-strategy) · [Router support boundaries](#how-router-membership-changes)
+The joint switch flow uses the Kubernetes API and kubelet to project the request and serving role. It depends on Patio, SGLang and a KV backend that support role switching, and `sgl-router` discovering workers through EndpointSlices. The target release combination must resolve live role and port detection when the router readmits a worker or encounters a missing Prefill port. Verify it with traffic in both directions. [Version Skew Strategy](#version-skew-strategy) · [Router support boundaries](#how-router-membership-changes)
 
 ### Scalability
 
@@ -397,13 +420,14 @@ The first slice uses existing update paths. The joint switch flow adds RI writes
 
 ### Troubleshooting
 
-Use the operation ID and Pod UID to locate the first divergence across stopping dispatch, draining, switching the engine, projecting the label, and admission to the routing pool. If the state of the control plane or an entry point that handles traffic cannot be verified, pause the affected operations and keep traffic withdrawn. If metadata is lost, compare the old and new ControllerRevisions and inspect the actual patch. [Switching and recovery](#switch-flow) · [Metadata update path](#why-externally-written-values-survive)
+Use the operation ID and Pod UID to check Patio `/ready` and Pod `Ready`. Then check the old EndpointSlices' readiness, whether each entry point has stopped dispatching, engine drain and live role, the new label, whether the UID has been removed from the old Service's EndpointSlices, and whether the target pool receives traffic. If the control plane or an actual traffic entry point cannot be verified, keep the instance withdrawn and first check the active operation and current process. If metadata is lost, compare the old and new ControllerRevisions and inspect the actual patch. [Switching and recovery](#switch-flow) · [Metadata update path](#why-externally-written-values-survive)
 
 ## Implementation History
 
 - 2026-11-17. Submitted the `provisional` KEP and the first-slice regression plan. [Original issue][issue-541]
 - 2026-11-22. The public draft clarified the coverage of externally managed keys and the conditions for withdrawing traffic. It also proposed per-key deletion when the last template annotation is removed. [Metadata review][review-keys] · [Routing review][review-cheyang]
 - 2026-11-25. The Chinese working draft added an end-to-end design spanning the RI, Patio, and the router, based on the review and the proposal author's response. The request representation, RI write ownership, and supported integrations remain open. [Joint design review][review-co-design] · [Scope confirmation][scope-reply]
+- After the November 25, 2026 biweekly meeting, the proposal adopted EndpointSlice discovery for the first joint validation scenario and updated serving readiness, publication order, and component responsibilities.
 
 ## Drawbacks
 
@@ -415,28 +439,24 @@ Use the operation ID and Pod UID to locate the first divergence across stopping 
 
 ### Request Delivery and RI Write-Back
 
-Both options can use a request annotation on the RI. The upstream initiator records the operation ID, target role, RI UID, and target Pod UID. The RI controller projects the request to the matching Pod, and Patio reads it through a Downward API volume. The progress record binds the operation to the current engine process. The published role is represented separately. After receiving a `decode` request, the Pod can remain `prefill` before moving to `unassigned`. Once the engine is ready, the RI controller can project the authorized `decode` value for that operation to the same Pod. [Component responsibilities](#switcher-placement)
+The first joint validation uses an RI request annotation to carry the operation ID, target role, RI UID, and target Pod UID. The RI controller projects the request to the matching Pod, and Patio reads it through a Downward API volume. Progress is bound to the current engine process. Patio's readiness probe controls whether the instance can receive new requests, and the label identifies the role authorized for publication. Direct HTTP or RPC initiation remains an alternative for later evaluation. [Component responsibilities](#switcher-placement)
 
 | RI write ownership | Trade-offs and recovery |
 | --- | --- |
-| Patio reports results and the control plane writes the RI | Patio reports readiness to withdraw and engine results over an authenticated channel. The control plane validates the active operation, UIDs, and engine process before writing the RI. Kubernetes write permissions stay in the control plane. This option needs a component that can durably accept and validate reports and handle duplicates. After restarting, Patio queries the accepted progress or resubmits the report under the same operation ID. [RI permissions in the RBG control plane][ri-rbac] |
-| Patio writes to the target RI with restricted permissions | This removes the result handoff. Patio uses conditional updates to record withdrawal and publication, then rereads the RI after a restart to resume. Permissions must be limited to the target RI and the agreed keys, with checks to reject stale writes and prevent concurrent overwrites. Native RBAC can scope resources by name with `resourceNames`. Restricting individual keys requires an additional mechanism. The lifecycle acknowledgment proposal on Patio's main branch offers a design precedent. [Kubernetes RBAC][rbac-resource-names] · [Patio acknowledgment proposal on main][patio-lifecycle] |
+| **Evaluate Patio writing to its own RI with restricted permissions first** | Patio verifies the operation and process before conditionally updating the agreed result key. After restart, it rereads the same RI and resumes. Verify per-instance identity, denial of cross-RI writes, key-level restrictions on the same object, rejection of stale results or results targeting a replacement UID, and handling of concurrent writes. Native RBAC `resourceNames` can scope access by object name. Key-level restrictions require admission validation or an equivalent mechanism. [Kubernetes RBAC][rbac-resource-names] · [Patio acknowledgment proposal on main][patio-lifecycle] |
+| The control plane verifies results and writes the RI | Patio reports engine results over an authenticated channel. The control plane durably records the report and verifies the active operation, UIDs, and engine process before writing the RI. After restarting, Patio queries the accepted progress or resubmits the report with the same operation ID. [RI permissions in the RBG control plane][ri-rbac] |
 
-Both options must resume the same operation if the engine is already serving Decode and the RI still shows `unassigned`. Before writing the missing publication value, verify the current engine process and effective membership. If an existing control-plane component can reliably validate reports and recover them, prefer keeping the control plane as the sole RI writer. First verify whether existing metadata supports authorization, conditional updates, and recovery. If write validation is the only gap, consider admission validation. If separate authorization or a typed status contract is required, consider a separate operation interface or new API fields and verify upgrade compatibility. [Switching and recovery](#switch-flow)
+In both options, the RI controller projects the authorized new role to the matching Pod. If the engine has reached the target role and the RI still records the previous published value, keep the instance unready, verify the current operation and the same engine process, then write the missing result. First verify that existing metadata supports authorization, conditional updates, and recovery. Use the results to determine whether a separate interface or typed fields are required. [Switching and recovery](#switch-flow)
 
 ### First Supported Router and Integration Protocol
 
-| Candidate integration | Adoption criteria and validation |
-| --- | --- |
-| Explicit registration with standalone SMG `v1.15.0` | Suitable for deployments that can designate one registrar per URL. The walkthrough uses Patio to pause old heartbeats and retries, issue DELETE, and confirm that new traffic has stopped and existing work has drained before switching. Once the engine is ready, publish the label. After confirming that deletion has completed, POST the member with its new role. Verify that the worker can receive traffic at every entry point. [Membership API][smg-v115-workers] · [Switch flow](#switch-flow) |
-| Native Pod discovery with standalone SMG `v1.15.0` | The watcher is the only writer of membership for the URL. Withdraw from the old pool through `unassigned`, confirm that new traffic has stopped and existing work has drained, then switch the engine. When switching back to Prefill, publish the port metadata required by the watcher together with the target label. Verify that the same Pod joins the correct pool in both directions. [Pod discovery][smg-discovery] · [Port metadata][smg-discovery-ports] |
-| SGLang `v0.5.23` `sgl-router` EndpointSlice discovery | Applies to deployments that follow the official RBG PD guide. Handle both re-probe paths, when a worker rejoins and when a Prefill bootstrap port is missing. Identify the upstream dependency for reading the live role or validate a replacement protocol. [Deployment guide][sgl-rbg-guide] · [Discovery review][review-discovery] |
+Prioritize validating `sgl-router` with EndpointSlice discovery. Use two Services for P/D, each selecting members by the Pod serving-role label. Configure the router to match EndpointSlice labels and derive membership from ready endpoints. The switch flow describes the prerequisites and the withdrawal and readmission protocols. Fixed-address configuration can serve as a baseline for the existing topology. [Deployment guide][sgl-rbg-guide] · [Switch flow](#switch-flow) · [Fixed-address example][pd-standalone]
 
-The explicit registration path uses DELETE followed by POST. Withdraw the old member first, then verify dispatch suspension at the entry points and engine drain separately. Publish the target role label once the engine is ready. After the old member's deletion completes, re-register the original worker URL and verify admission to the target pool. [Switch flow](#switch-flow) · [SMG membership API][smg-v115-workers]
+Before the KEP becomes `implementable`, specify the first supported router release combination and verify worker readmission and re-probing when the Prefill bootstrap port is missing. Continue evaluating the upstream approach for the router to read the live role and a valid port, or demonstrate that an alternative flow admits workers to the correct pool in both directions. [Routing review][review-cheyang] · [Discovery review][review-discovery]
 
-Full replacement through `PUT /workers/{id}` was tested with a single SMG `v1.15.0` HTTP PD router and fake workers. Using PUT for a role switch requires an independent mechanism to stop dispatch. The tested approach requires a controllable periodic probe and coordination of dispatch suspension and resumption at every entry point. The first version of the explicit registration path uses only the withdrawal and re-registration protocol above. [SMG full replacement][smg-put] · [Periodic probe configuration][smg-routing-probe]
+### Dedicated readinessGate Managed by the RI Controller
 
-Before the KEP becomes `implementable`, specify the first supported router, version, integration mode, and protocol. Agree with the reviewer on whether EndpointSlice support is included and the conditions for adding it later. [Routing review][review-cheyang]
+If RBG needs to force traffic withdrawal independently, or a multi-Pod RI needs to control a target Pod's serving eligibility independently of `ContainersReady`, preconfigure a dedicated entry in `spec.readinessGates` on participating Pod templates and give the RI controller sole ownership of the corresponding Pod condition. The controller must define when to allow initial traffic, how to recover after a restart, and how to handle invalidated external status reports. Kubelet still computes Pod `Ready`. Switching still requires verification that the router has stopped dispatching and that work has drained. [Kubernetes Pod readiness][k8s-readiness-gate] · [RBG Pod status permissions][rbg-pod-status] · [RBG RoleInstance phase calculation][ri-phase-readiness]
 
 ### Including the Annotation Fix in the First Slice
 
@@ -444,10 +464,10 @@ Both options can deliver the RBG metadata regression suite and the GPU-free v1al
 
 ### Switcher Placement and Cross-Repository Responsibilities
 
-- **Patio sidecar.** Patio can read the request and published role from a volume and coordinate with the local engine. With explicit registration, a single component can handle startup registration, withdrawal, and re-registration. Verify that it can pause old writes, observe the actual traffic entry points, and resume after a restart. [Patio startup and heartbeat on main][patio-startup]
-- **External switcher on the platform.** A platform that already observes live traffic and membership and can reach the target engine can coordinate switching centrally. Verify authentication, engine access, drain and membership confirmation, coordination with old heartbeats, and restart recovery. [Original issue][issue-541]
+- **Patio sidecar.** For the first joint validation, Patio in the same Pod reads the request from a volume, verifies that dispatch has stopped and work has drained, switches the engine, and writes or reports the result using the selected authorization model. It supports recovery after restart.
+- **External switcher on the platform.** A platform that already observes live traffic and membership and can reach the target engine can coordinate switching centrally. Verify authentication and engine access, the criteria for withdrawing traffic and draining, membership confirmation, and restart recovery. [Original issue][issue-541]
 
-In both placements, the RI controller projects into the matching Pod. RI write ownership is chosen independently from the options above. Three other approaches provide a comparison. Having RBG call the engine directly couples the controller to the engine protocol and recovery logic. Recreating the Pod is a replacement path that reloads weights and reallocates the KV pool. Fixed roles are suitable for providing baseline capacity. Dynamic rebalancing requires the same loaded instance to change roles. [Joint design review][review-co-design] · [Fixed-address example][pd-standalone]
+In both placements, the RI controller projects to the matching Pod. RI write ownership is chosen independently from the options above. Three other approaches provide a comparison. Having RBG call the engine directly couples the controller to the engine protocol and recovery logic. Recreating the Pod is a replacement path that reloads weights and reallocates the KV pool. Fixed roles are suitable for providing baseline capacity. Dynamic rebalancing requires the same loaded instance to change roles. [Joint design review][review-co-design] · [Fixed-address example][pd-standalone]
 
 ### Label Key and Enablement
 
@@ -473,30 +493,41 @@ Use the selected router, version, and integration mode for the first joint valid
 [instance-utils]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstance/utils/instance_utils.go
 [pod-inplace]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/inplace/pod/inplaceupdate/inplace_update.go
 [pd-standalone]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/examples/inference/pd-disagg-standalone.yaml
-[pd-lw]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/examples/inference/pd-disagg-leader-worker.yaml
 [review-cheyang]: https://github.com/sgl-project/rbg/pull/596#pullrequestreview-5950426443
 [review-discovery]: https://github.com/sgl-project/rbg/pull/596#discussion_r4608875131
 [review-drain]: https://github.com/sgl-project/rbg/pull/596#discussion_r4599348128
 [review-keys]: https://github.com/sgl-project/rbg/pull/596#discussion_r4599348121
-[review-observe]: https://github.com/sgl-project/rbg/pull/596#discussion_r4608875141
-[review-smg]: https://github.com/sgl-project/rbg/pull/596#discussion_r4608875123
 [stateful-scale]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstanceset/statefulmode/stateful_instance_set_control.go#L493-L525
 [review-co-design]: https://github.com/sgl-project/rbg/pull/596#issuecomment-7100569013
 [scope-reply]: https://github.com/sgl-project/rbg/pull/596#issuecomment-7138032847
 [ris-labels]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstanceset_reconciler.go#L344-L353
 [ri-labels]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstanceset/statefulmode/stateful_instance_set_utils.go#L146-L170
-[patio-startup]: https://github.com/rolebasedgroup/inference-engine-runtime/blob/main/src/patio/app.py#L98-L131
 [profile-doc]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/doc/features/engine-runtime.md#profile-mutability
+[profile-containers]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/api/workloads/v1alpha2/clusterengineruntimeprofile_types.go#L30-L37
 [engine-switch]: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/disaggregation/role_switch.py#L43-L146
+[engine-switch-http]: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/entrypoints/http_server.py#L1635-L1649
+[engine-health]: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/entrypoints/http_server.py#L721-L785
 [engine-live]: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/entrypoints/http_server.py#L803-L887
 [sgl-router-discovery]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/workers/manager.rs#L526-L566
-[smg-release]: https://github.com/smg-project/smg/releases/tag/v1.15.0
-[smg-v115-workers]: https://github.com/smg-project/smg/blob/v1.15.0/model_gateway/src/worker/service.rs#L544-L776
-[smg-put]: https://github.com/smg-project/smg/blob/v1.15.0/model_gateway/src/worker/service.rs#L599-L667
-[smg-routing-probe]: https://github.com/smg-project/smg/blob/v1.15.0/model_gateway/src/main.rs#L1379-L1426
-[smg-discovery]: https://github.com/smg-project/smg/blob/v1.15.0/e2e_test/discovery/kind/test_kind_discovery.py#L421-L434
-[smg-discovery-ports]: https://github.com/smg-project/smg/blob/v1.15.0/model_gateway/src/service_discovery/kubernetes.rs#L461-L496
 [sgl-rbg-guide]: https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/references/multi_node_deployment/rbg_pd/deepseekv32_pd.mdx?plain=1#L485-L515
 [ri-rbac]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/config/rbac/role.yaml#L161-L179
+[ri-watch]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/internal/controller/workloads/roleinstance_controller.go#L67-L72
+[ri-revision]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstance/revision/instance_revision.go#L147-L164
 [rbac-resource-names]: https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources
 [patio-lifecycle]: https://github.com/rolebasedgroup/inference-engine-runtime/blob/main/proposals/0014-event-handling-and-callback-mechanism/README.zh-CN.md#L261-L270
+[patio-health-route]: https://github.com/rolebasedgroup/inference-engine-runtime/blob/main/src/patio/api/server_router.py#L29-L33
+[rbg-pod-status]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/internal/controller/workloads/rolebasedgroup_controller.go#L149-L150
+[rbg-topology-service]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/svc_reconciler.go#L103-L121
+[ri-phase-readiness]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstance/instance_reconciler.go#L430-L455
+[ri-readiness-lifecycle]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstance/instance_status.go#L620-L640
+[sgl-slice-classify]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/discovery/k8s.rs#L23-L49
+[sgl-slice-ready]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/discovery/k8s.rs#L90-L173
+[sgl-slice-union]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/discovery/k8s.rs#L209-L264
+[sgl-port-retry]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/workers/manager.rs#L247-L267
+[router-live-role-issue]: https://github.com/sgl-project/sglang/issues/53570
+[router-live-role-fix]: https://github.com/sgl-project/sglang/pull/54097
+[k8s-slice-ready]: https://v1-34.docs.kubernetes.io/docs/concepts/services-networking/endpoint-slices/#ready
+[k8s-readiness-probe]: https://v1-34.docs.kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-readiness-probes
+[k8s-readiness-maintenance]: https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#when-should-you-use-a-readiness-probe
+[k8s-readiness-gate]: https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-readiness-gate
+[downward-volume]: https://v1-34.docs.kubernetes.io/docs/tasks/inject-data-application/downward-api-volume-expose-pod-information/#store-pod-fields

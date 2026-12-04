@@ -44,6 +44,7 @@
 - [备选方案](#备选方案)
     - [请求如何送达，谁写回 RI](#请求如何送达谁写回-ri)
     - [首版 router 与接入协议](#首版-router-与接入协议)
+    - [由 RI 控制器维护专用 readinessGate](#由-ri-控制器维护专用-readinessgate)
     - [首期是否纳入注解修复](#首期是否纳入注解修复)
     - [执行器落点与跨仓分工](#执行器落点与跨仓分工)
     - [标签键与启用入口](#标签键与启用入口)
@@ -73,7 +74,7 @@ SGLang `v0.5.23` 在支持的配置上允许已加载模型的引擎在 Prefill 
 
 本 KEP 在 #596 中描述 RBG 与推理 runtime 的端到端切换设计，分批实施。首期沿用现有 RBG API 和 CRD，提议修复原地更新删除最后一个模板注解时的整表误删，并交付元数据回归和无 GPU 的 v1alpha2 示例。首期依据现有原生 RoleInstance 路径，可以在 RBG 内独立验收。[diw-zw 的联合设计建议][review-co-design] · [提案作者的公开回复][scope-reply]
 
-后续拟由 RoleInstance（RI）控制器向匹配的存量 Pod 传播服务角色。端到端示例由 Patio 读取 Downward API 投影，并通过独立 SMG `v1.15.0` 的显式注册接口维护成员。旧池确认停派且引擎排空后才切换，引擎就绪后发布新角色，所有实际派流入口确认新成员可路由才记录完成。请求载体、RI 写入职责、首版路由组合和执行器落点待评审。[备选方案](#备选方案)
+联合设计的首个拟联调组合为 SGLang Router 与 EndpointSlice 发现。上层以 RI 请求注解发起切换，Patio 通过容器 `readinessProbe` 主动摘流，核验停派和排空后执行引擎切换。RI 控制器根据已核验的引擎结果发布新角色，Patio 确认旧端点撤出后恢复接流。以各实际派流入口的目标池成员及请求记录确认完成。[切换流程](#切换流程) · [首版 router 与接入协议](#首版-router-与接入协议)
 
 ## 动机
 
@@ -84,19 +85,19 @@ SGLang 消除了这项开销。token KV 池与角色无关，预填充和解码�
 这项契约基于 RBG 预发布版 `v0.9.0-alpha.5` 的两处实现。[RBG v0.9.0-alpha.5][rbg-release]
 
 1. RoleInstance 创建 Pod 时从组件模板获取标签与注解。稳态调谐不会把模板元数据重新应用到存量 Pod 上。[创建逻辑][instance-core]
-2. 原地更新的元数据补丁根据**新旧 ControllerRevision 的差异**生成，比较的是两个版本，而非当前 Pod 和模板（[`inplace_update_defaults.go`][pod-inplace-defaults]）。
+2. 原地更新比较**新旧 ControllerRevision 中的模板元数据**来生成补丁，再将补丁应用到最新读取的 Pod（[`inplace_update_defaults.go`][pod-inplace-defaults]）。
 
 原 issue 希望用测试和文档固定这两项行为。已有 envtest 原型覆盖了部分路径；删除最后一个模板注解的复现，也说明仅比较版本差异仍不足以保证其他注解得到保留。
 
 ### 目标
 
-1. 给出一次从切换请求到路由实际发布的端到端设计，定义 RI、Pod、Patio、引擎和 router 的职责及可观察的安全条件。
+1. 给出 `sgl-router` EndpointSlice 模式下从切换请求到目标池实际接流的端到端设计，定义 RI、Pod、Patio、引擎和 Router 的职责及可观察的安全条件。
 2. 在原生 RoleInstance 路径上用回归测试固定外部自管键的元数据契约，并提议逐键删除明确移除的模板注解。
 3. 提供可复现的无 GPU v1alpha2 示例，演示 Standalone 模板初值、同一 UID 上的外部自管键和重建后的结果。
 
 ### 非目标
 
-1. 首期沿用现有 RBG API 和 CRD。完整切换的请求载体、持续传播和接口变更在联合设计中评估。
+1. 首期沿用现有 RBG API 和 CRD。联合切换的启用、接流探针和写回权限在联调设计中评估。
 2. 由上层决定何时切换和选择哪个实例。请求排空、KV 传输和引擎切换继续归 runtime 和引擎处理。
 3. 工作负载的生命周期、调度和拓扑身份保持现有语义。首期验收以 RBG 本地回归与文档示例为准，真实引擎与路由在后续联调。
 
@@ -111,7 +112,7 @@ SGLang 消除了这项开销。token KV 池与角色无关，预填充和解码�
 | `router` | 路由及流量入口 |
 | `pdmix-pool` | 可切换角色的引擎池 |
 
-首期验证 RBG 的元数据契约。完整切换从工作负载的目标角色请求开始，经 runtime 完成引擎操作，由 router 确认后完成。[元数据契约](#契约) · [测试计划](#测试计划) · [切换流程](#切换流程) · [组件职责](#切换执行器的部署位置)
+首期验证 RBG 的元数据契约。联合设计从 RI 请求注解开始，以 readiness 控制接流资格，以 Pod 服务角色标签选择 P/D Service，最后由 `sgl-router` 的实际派流确认完成。[元数据契约](#契约) · [测试计划](#测试计划) · [切换流程](#切换流程) · [组件职责](#切换执行器的部署位置)
 
 ### 用户故事
 
@@ -133,13 +134,13 @@ SGLang 消除了这项开销。token KV 池与角色无关，预填充和解码�
 
 当前 RBG 将 `spec.roles[].labels` 写到 RoleInstanceSet。默认 Stateful 路径创建 RI 时复制这些标签。Pod 创建时使用组件模板的元数据与实例身份键。给存量 RI 改标签目前没有持续投影到存量 Pod 的契约。首期示例在 Pod 模板中设置初值，联合设计中的服务角色传播是新增的控制器行为。[RoleInstanceSet 标签][ris-labels] · [新 RI 创建][ri-labels] · [Pod 创建][instance-core]
 
-#### `unassigned` 表示路由状态，不是引擎模式
+#### 接流就绪状态与服务角色
 
-池内引擎可以以 Decode 模式启动，Pod 的服务标签在预热时保持 `unassigned`。服务角色选择器可以排除该 Pod，按拓扑选 Pod 的 Service 仍可能匹配它。Patio 主干在引擎就绪后用启动时的 worker 信息登记，后续心跳复用该信息。联合设计要求等待本次角色获准发布后再登记。[Patio 主干启动与心跳][patio-startup]
+Patio 的就绪探针表示该实例能否接收新请求。Kubernetes 支持容器用独立的就绪探针在维护期间主动暂停接流。服务角色标签表示应由哪个 P/D Service 选择该 Pod。摘流时保留旧标签，等探针使 Pod 不就绪后，再核验旧池实际停派。恢复接流前，核验引擎健康和实时角色，发布新标签，并确认旧 Service 的 EndpointSlice 已撤出该 Pod UID。[Kubernetes 主动退出服务][k8s-readiness-maintenance] · [切换流程](#切换流程) · [EndpointSlice 就绪条件][k8s-slice-ready]
 
 #### Patio 注入与工作负载更新
 
-`spec.roles[].engineRuntimes[].profileName` 引用 `ClusterEngineRuntimeProfile`，用于在部署时注入 Patio 容器和 Downward API 卷。`ClusterEngineRuntimeProfile.spec.updateStrategy` 已弃用，控制器从未用它触发滚动更新。需要变更已被引用的 profile 时，发布新 profile 并按工作负载策略迁移引用。新 Pod 从 `unassigned` 开始，重新核对实例身份和引擎状态后才能接流。[运行时配置与变更边界][profile-doc] · [v1alpha2 注入示例][engine-runtime-example]
+`spec.roles[].engineRuntimes[].profileName` 引用 `ClusterEngineRuntimeProfile`，用于在部署时注入 Patio 容器和 Downward API 卷。`ClusterEngineRuntimeProfile.spec.updateStrategy` 已弃用，控制器从未用它触发滚动更新。需要变更已被引用的 profile 时，发布新 profile 并按工作负载策略迁移引用。参与切换的新 Pod 在核对实例身份、引擎状态与服务角色前由 Patio 返回 `/ready=503`。[运行时配置与变更边界][profile-doc] · [v1alpha2 注入示例][engine-runtime-example]
 
 #### 缩容时无法识别哪些 Pod 正在提供哪类服务
 
@@ -153,7 +154,7 @@ SGLang 消除了这项开销。token KV 池与角色无关，预填充和解码�
 
 #### 上游后端和并行策略的限制
 
-需使用包含运行时切换接口且启用 `--enable-pd-role-switch` 的 SGLang 构建。KV 传输后端须声明 `supports_role_switch` 并实现清理钩子。上游报告的端到端结果使用 MoRI、TP 8 的 MoE 配置和 AMD MI355X、MI300X。EP、DP attention、all-to-all 及其他后端或硬件组合，须用实际部署的配置验证。MoRI 的 all-to-all 分发缓冲区按启动角色分配。[SGLang 上游验证][sglang-pr]
+联合验证限定为同构 P/D，使用同一 Pod UID 和持续运行的引擎进程，保持 TP、DP、EP 和模型拓扑。需使用包含运行时切换接口且启用 `--enable-pd-role-switch` 的 SGLang 构建。KV 传输后端须声明 `supports_role_switch` 并实现清理钩子。上游报告的端到端结果使用 MoRI、TP 8 的 MoE 配置和 AMD MI355X、MI300X。EP、DP attention、all-to-all 及其他后端或硬件组合须按部署验证。MoRI 的 all-to-all 分发缓冲区按启动角色分配。[SGLang 上游验证][sglang-pr]
 
 ### 风险与缓解措施
 
@@ -163,7 +164,7 @@ SGLang 消除了这项开销。token KV 池与角色无关，预填充和解码�
 | 新传播行为影响既有工作负载 | 只为参与切换的实例投影约定的切换请求、服务角色键及操作标识。验证升级前后的未参与对象保持相同的模板、revision 和 Pod UID。 |
 | 入口仍派新请求，或仍有请求和 KV 在途 | 分别确认入口停派和引擎排空，再调用引擎。 |
 | 旧操作、进程重启或 Pod 重建后发布了陈旧角色 | 绑定操作编号、RI UID、Pod UID 和进程身份。恢复时重读当前角色、健康和路由成员。 |
-| 异步撤回或旧心跳与新登记并发 | 保持注册写入方唯一，暂停旧重试，确认旧删除结束后重新登记。实际入池作为完成条件。 |
+| 多个 EndpointSlice 或 Router 收敛时机不同 | 停派按所有实际派流入口确认。恢复就绪前核对新标签和旧 Service 的全部 EndpointSlice，恢复后核对同一 UID 只在目标池接流。 |
 | 缩容移除某一角色的最后一个实例 | 核对 Stateful 缩容目标 RI 的实际服务角色和池内剩余容量。 |
 
 ## 设计细节
@@ -178,7 +179,7 @@ SGLang 消除了这项开销。token KV 池与角色无关，预填充和解码�
 | 同一 UID 经历调谐或受支持的原地更新，模板里的对应键未变 | 保留存量 Pod 上的外部值。两版模板均未声明该键时也适用。 |
 | 新模板显式新增、修改或删除某键 | 对该键应用模板差异，保留其他未变化的外部键。 |
 
-**后续服务角色。** 对参与切换的实例，由 RI 控制器独占约定 Pod 服务角色键的写入，并将当前操作及获准发布的服务角色传播到匹配 UID 的存量 Pod。传播只更新约定的 Pod 元数据，保留组件模板、revision、拓扑身份和其他自管键。新 UID 从 `unassigned` 起步，旧操作对该 UID 失效。RBG 继续负责拓扑与生命周期。显式注册示例由 Patio 执行切换并按发布许可维护成员。[联合设计评审][review-co-design] · [请求与 RI 写回选项](#请求如何送达谁写回-ri)
+**后续服务角色。** 对参与切换的实例，由 RI 控制器独占约定 Pod 服务角色键的写入，并将当前操作及获准发布的服务角色传播到匹配 UID 的存量 Pod。传播只更新约定的 Pod 元数据，保留组件模板、revision、拓扑身份和其他自管键。新 Pod 以新 UID 开始，旧操作对该 UID 失效。RBG 继续负责拓扑与生命周期，Patio 执行切换，Router 通过 EndpointSlice 维护成员。[联合设计评审][review-co-design] · [请求与 RI 写回选项](#请求如何送达谁写回-ri)
 
 ### 声明运行时使用的键
 
@@ -197,17 +198,15 @@ spec:
         template:
           metadata:
             labels:
-              # Workload identity, referenced by the Services below.
+              # Workload identity used by the Service selector.
               app: sglang-pd
               # Example user-managed label for the first slice.
-              inference.workload.x-k8s.io/pd-role: unassigned
+              inference.workload.x-k8s.io/pd-role: decode
           spec:
             containers:
               - name: example
                 image: registry.k8s.io/pause:3.10
 ```
-
-等池内 Pod 创建后，记录其名称和 UID，用 `kubectl label pod <pod-name> inference.workload.x-k8s.io/pd-role=prefill --overwrite` 修改一个键。存量 Pod 仍是同一个 UID，符合下面 Service 的选择条件。删除该 Pod 并等待 RBG 补建，新 UID 的初值将是 `unassigned`。这个示例验证元数据与选择条件，未运行推理引擎。
 
 ```yaml
 apiVersion: v1
@@ -223,6 +222,14 @@ spec:
       targetPort: 8000
 ```
 
+在同一个验证命名空间创建这两个对象，并在该命名空间执行以下命令。用 `kubectl get pod <pod-name> -o jsonpath='{.metadata.uid}'` 获取 Pod UID，用 `kubectl get endpointslices -l kubernetes.io/service-name=pd-prefill -o go-template='{{range .items}}{{range .endpoints}}{{with .targetRef}}{{with .uid}}{{println .}}{{end}}{{end}}{{end}}{{end}}'` 查看 Prefill Service 的端点 UID。
+
+1. **模板初值。** 等池内 Pod 就绪后，记录名称和 UID。确认 `pd-role=decode`，且 `pd-prefill` 的 EndpointSlice 不包含该 UID。
+2. **存量 Pod 标签。** 用 `kubectl label pod <pod-name> inference.workload.x-k8s.io/pd-role=prefill --overwrite` 修改标签。等调谐与发现收敛，确认标签为 `prefill`，Pod UID 保持不变，且 `pd-prefill` 的 EndpointSlice 包含这个 UID。
+3. **重建。** 删除该测试 Pod 并等待 RBG 补建。确认替换 Pod 的 UID 不同，标签从模板恢复为 `decode`。等替换 Pod 就绪且 EndpointSlice 收敛后，确认 `pd-prefill` 的 EndpointSlice 不再包含旧 UID，也不包含新 UID。
+
+这个示例验证标签保留、重建初始化与 Service 选择条件。Pod 运行的是 `pause` 容器。
+
 使用固定地址或经 Service VIP 寻址的部署需单独验证实际派流路径和 PD bootstrap 配对。[固定示例][pd-standalone] · [服务发现评审][review-discovery]
 
 ### 为什么外部写入的值能保留下来
@@ -233,78 +240,89 @@ RI 创建 Pod 时从组件模板取初值。原地更新根据**新旧 Controlle
 
 ### 切换流程
 
-以下以单 Pod Standalone RI 为例，演示**一次 Prefill → Decode 切换**，全程跟踪 `pdmix-pool` 中的目标 Pod 及其 worker URL。实例起初以 Prefill 接流，测试环境有其他可用的 Prefill 和 Decode 成员。示例使用 Patio 向独立 SMG `v1.15.0` 显式注册，Patio 是目标 worker URL 的唯一注册方。示例用 RI 请求注解和 Downward API 卷传递目标角色。请求载体、提交方的授权方式和服务角色写入方仍待评审。[SMG v1.15.0][smg-release] · [联合设计评审][review-co-design] · [请求与 RI 写回选项](#请求如何送达谁写回-ri)
+以下以 `pdmix-pool` 中的单 Pod Standalone RI 为例。目标 Pod 起初提供 Prefill，两个角色池还有其他可用成员。首轮用 `sgl-router` 的 EndpointSlice 发现进行联合验证，全程追踪同一 Pod UID、同一引擎进程和本次操作编号。Prefill 和 Decode 使用同构配置，切换期间保留 TP、DP、EP 和模型拓扑。示例采用 Patio 的 HTTP `readinessProbe`，Patio 限权写回 RI。注解、标签及结果阶段均为示例，正式接口待评审。[联合设计评审][review-co-design] · [请求与 RI 写回选项](#请求如何送达谁写回-ri)
 
 ```mermaid
 sequenceDiagram
     participant Requester as 上层请求提交方
-    participant RoleWriter as 服务角色写入方（待定）
-    participant RIRecord as RoleInstance 资源
-    participant RIControllerAndPod as RI 控制器与目标 Pod
+    participant RI as RoleInstance
+    participant RBG as RI 控制器
     participant Patio
+    participant Pod as 目标 Pod 与 kubelet
+    participant Discovery as Service 与 EndpointSlice
+    participant Router as sgl-router
     participant Engine as SGLang
-    participant Router as SMG v1.15.0
 
-    Requester->>RIRecord: 仅写请求注解：目标 Decode 及操作编号
-    RIRecord-->>RIControllerAndPod: 控制器读取切换请求
-    RIControllerAndPod-->>Patio: 将请求投影到匹配的 Pod，Patio 从 Downward API 读到目标 Decode
-    Note over Patio: 核对 RI、Pod UID 与当前引擎进程，暂停旧心跳
-    Patio-->>RoleWriter: 确认本次操作可以开始撤回
-    RoleWriter->>RIRecord: 写入撤回状态 unassigned 及操作编号
-    RIRecord-->>RIControllerAndPod: 控制器读取撤回状态
-    RIControllerAndPod-->>Patio: 投影到目标 Pod，由 Downward API 观察
-    Patio->>Router: DELETE /workers/{id}
-    Router-->>Patio: 202 已受理
-    Patio->>Router: 查询旧成员和实际派流状态
-    Router-->>Patio: 所有实际入口确认旧角色停派
-    Note over Patio,Engine: 等待在途请求和 KV 传输排空
+    Requester->>RI: 提交目标 Decode、操作编号及目标身份
+    RI-->>RBG: 控制器读取请求
+    RBG->>Pod: 校验身份并投影本次请求注解
+    Pod-->>Patio: Downward API 卷提供请求
+    Note over Patio,Engine: 绑定当前引擎进程，核验实时角色为 Prefill
+    Patio->>Patio: 关闭进程内接流开关
+    Pod->>Patio: kubelet 探测 GET /ready
+    Patio-->>Pod: HTTP 503
+    Pod-->>Discovery: Pod Ready=False，仍带 prefill 标签
+    Discovery-->>Router: 旧池失去该 UID 的可就绪端点
+    Patio->>Discovery: 核对旧 Service 的所有切片均无该 UID 的就绪端点
+    Patio->>Router: 核对所有实际派流入口
+    Router-->>Patio: 旧池停止向目标派新请求
+    Note over Patio,Engine: 独立确认在途请求、队列及 KV 传输排空
     Patio->>Engine: POST /pd_role_switch，目标 Decode
-    Patio->>Engine: 查询就绪状态与 GET /model_info
-    Engine-->>Patio: 引擎健康、就绪，实时角色为 Decode
-    Patio-->>RoleWriter: 提供本次操作的就绪结果
-    RoleWriter->>RIRecord: 写入发布状态 decode 及操作编号
-    RIRecord-->>RIControllerAndPod: 控制器读取发布状态
-    RIControllerAndPod-->>Patio: 投影到同一 UID 的 Pod，允许登记
-    Note over Patio,Router: 确认旧删除已完成且没有在途旧重试
-    Patio->>Router: POST /workers，把原 worker URL 登记为 Decode
-    Patio->>Router: 查询实际成员的 URL、角色和状态
-    Router-->>Patio: 所有入口确认旧成员撤回且 Decode 可路由
-    Note over Patio,Router: 记录本次 Prefill → Decode 切换完成
+    Patio->>Engine: 核验引擎健康与 GET /model_info
+    Engine-->>Patio: 同一引擎进程健康，实时角色为 Decode
+    Patio->>RI: 条件写入 EngineVerified，记录实时角色 decode
+    RI-->>RBG: 控制器读取发布结果
+    RBG->>Pod: 向同一 UID 的 Pod 投影 decode 标签
+    Note over Patio: /ready 继续返回 503
+    Pod-->>Patio: Downward API role 文件显示 decode
+    Patio->>Discovery: 核对旧 Service 的所有切片已撤出该 UID
+    Patio->>Router: 再核对各旧入口仍停派
+    Patio->>Engine: 复核同一进程的健康与实时角色
+    Patio->>Patio: 恢复进程内接流开关
+    Pod->>Patio: kubelet 探测 GET /ready
+    Patio-->>Pod: HTTP 200
+    Pod-->>Discovery: Pod Ready=True
+    Discovery-->>Router: 目标 Service 发布可就绪端点
+    Patio->>Router: 验证同一 UID 只在目标池接流
+    Patio->>RI: 确认目标 Pod 处理了一个 Decode 请求后条件写入 Completed
 ```
 
-1. 获授权的上层提交方在 RI 请求注解中记录目标 `decode`、操作编号、RI UID 和目标 Pod UID。RI 控制器将请求投影到匹配的 Pod 注解，Patio 通过 Downward API 卷读取目标角色及操作编号，并核对目标身份。锁定当前引擎进程后，Patio 用 `/model_info` 及实际成员确认实例正在提供 Prefill，暂停旧自动登记和重试。服务角色写入方向 RI 写入本次 `unassigned` 和操作标识，由 RI 控制器投影到目标 Pod。
-2. Patio 确认卷中的撤回信号与当前请求对应后，按目标 worker 的当前 ID 撤回其成员登记。每个实际入口都停派后，再等已接收的请求及 KV 传输排空。相关 Service 或 EndpointSlice 参与派流时，也要确认其旧路径已经撤出。[摘流评审][review-drain]
-3. Patio 调用 `POST /pd_role_switch`，设置 `new_role=decode`。需要首次捕获 Decode CUDA graph 时提供 `decode_cuda_graph_memory_gb`。记录响应中的 `success` 和 `safe_to_restore`。若引擎仍忙则保持摘流，超时后先查原进程的健康与实际角色。通过 `/model_info` 的 `disaggregation_mode` 及就绪信号确认切换。`/server_info` 及旧别名 `/get_server_info` 的该字段来自启动配置。[v0.5.23 引擎切换][engine-switch] · [v0.5.23 角色查询][engine-live] · [实时角色评审][review-observe]
-4. Patio 核验本次切换的引擎结果。服务角色写入方核对当前操作、RI UID、Pod UID 和引擎进程，再把 `decode` 和操作标识写入 RI，由 RI 控制器投影到同一 UID 的 Pod。写入方有两种候选，由 Patio 受限写入，或由控制面核验 Patio 的报告后写入。Patio 从 Downward API 读到本次发布许可，确认旧删除已结束后，以原 worker URL 和 `worker_type=decode` 重新登记。[RI 写回方案](#请求如何送达谁写回-ri)
-5. 查询实际派流的 router，确认旧成员已撤回，原 worker URL 对应的 Decode 成员可接流，才记录完成。联调时以请求 ID 和日志证明目标 Pod 处理了 Decode。用新的操作编号发起一次 Decode → Prefill 切换，并提供有效的 bootstrap port。确认该 worker URL 已退出 Decode 池，且同一个 Pod 重新处理 Prefill 并完成 KV 传输。
+1. **提交并投影请求。** 获授权的上层 `PATCH` 目标 `RoleInstance.metadata.annotations["inference.workload.x-k8s.io/role-switch-request"]`，写入 `operationId`、`targetRole: decode`、`riUID` 和 `podUID`。实例注解更新保持 revision 的模板输入，重试沿用同一编号，服务端拒绝覆盖活动操作。RI 控制器校验两个 UID 和 Pod 归属，再将请求写入目标 `Pod.metadata.annotations` 的同名键，由 Downward API 投影到 `/var/run/rbg/switch/request`。Patio 重读投影，核对 RI 当前请求和本 Pod UID，绑定当前引擎进程，并从 `GET /model_info` 核实当前角色为 Prefill。[RI 监听][ri-watch] · [Revision 输入][ri-revision] · [Downward API 卷][downward-volume]
+2. **通过 Patio 探针摘流并排空。** 在创建 Pod 时配置 Patio 容器的 `readinessProbe.httpGet`，指向 `path: /ready` 和 `port: 9091`。切换时 Patio 将进程内接流开关（如 `acceptingTraffic`）设为 `false`，让 `/ready` 返回 `503`，并保留 `prefill` 标签。kubelet 将 Patio 容器的 `ready` 更新为 `false`，据此更新 Pod 的 `ContainersReady` 和 `Ready`。两个 P/D Service 均设置 `spec.publishNotReadyAddresses=false`。Patio 通过只读权限或受信任的观察方核对旧 Service 的全部 EndpointSlice，按 `endpoints[].targetRef.uid` 确认该 UID 已撤出或对应端点的 `conditions.ready=false`，再确认所有实际 Router 已停止向它派新请求。停派后独立确认在途请求、等待队列和 KV 传输已排空。[Kubernetes 探针][k8s-readiness-probe] · [EndpointSlice 就绪条件][k8s-slice-ready] · [摘流评审][review-drain]
+3. **切换并核验引擎。** SGLang 以 `--enable-pd-role-switch` 启动。Patio 从同一 Pod 访问引擎管理地址，调用 `POST /pd_role_switch`，请求 JSON 设置 `new_role: decode`，首次捕获 Decode CUDA graph 时带 `decode_cuda_graph_memory_gb`。记录响应的 `success` 和 `safe_to_restore`。引擎仍忙时继续摘流，调用超时后先核对当前进程和实时角色，再决定是否重试。随后独立确认同一进程的 `GET /health_generate` 返回 `200`，且 `GET /model_info` 返回 `disaggregation_mode: decode`。Patio 的 `/ready` 在此阶段继续返回 `503`。[v0.5.23 HTTP 切换接口][engine-switch-http] · [引擎切换][engine-switch] · [引擎健康][engine-health] · [实时角色][engine-live]
+4. **发布新角色，由 Patio 恢复就绪。** Patio 条件更新自身 `RoleInstance.metadata.annotations["inference.workload.x-k8s.io/role-switch-result"]`，写入 `observedRole: decode`、`phase: EngineVerified`，关联本次操作、RI、Pod 和引擎进程。RI 控制器核对结果后独占写入同 UID Pod 的 `metadata.labels["inference.workload.x-k8s.io/pd-role"]`，将值改为 `decode`。Patio 经 `/var/run/rbg/switch/role` 读到新标签，确认旧 Service 的所有 EndpointSlice 已移除该 UID、旧入口仍停派，并复核当前操作及同一进程的健康和实时角色。满足这些条件后，Patio 将进程内接流开关设为 `true`，使 `/ready` 返回 `200`。RI 结果写入使用 `metadata.resourceVersion` 或等效条件保护并发，冲突时重读并复核当前阶段。[RI 写回选项](#请求如何送达谁写回-ri)
+5. **验证新池实际派流并记录完成。** `/ready` 恢复 `200` 后，等待 kubelet 算出 `Pod Ready=True`，目标 EndpointSlice 发布同 UID 的 `ready=true` 端点。再从每个实际 Router 的成员和请求记录核对同一 `{namespace}/{podUID}` 只在 Decode 池可接流。发送验证请求，用请求 ID 关联 Router 派流记录及同一 Pod 的引擎日志，确认该 Pod 确实执行 Decode。随后有条件地将 RI 原结果注解的 `phase` 更新为 `Completed`。反向演练使用新的 `operationId`，核对旧 Decode 池停派、实际生效的 Prefill bootstrap port，以及同一 Pod 上的 Prefill 派流和 KV 传输。
 
-**恢复。** Patio 在引擎已切换而 RI 仍为 `unassigned` 时重启，应先恢复同一操作，核对 RI、Pod UID、当前进程、实时角色和各实际入口。若同一进程已处于健康的 Decode 状态，继续发布或补齐缺失登记。旧重试抢先登记了旧角色时，先撤回错误成员。有入口无法核验时，等它恢复或确认隔离后再记完成。拒绝过期操作的写回，新 Pod UID 或新进程使旧结果失效。只有确认旧角色仍健康且引擎明确允许恢复，才恢复旧路由。[引擎拒绝与恢复语义][review-cheyang]
+**恢复。** Patio 启动或重启时 `/ready` 默认返回 `503`。依据持久化的 RI 请求、结果和投影的角色标签，重查本次操作、Pod UID、引擎进程、健康、实时角色和旧入口。若同一进程已健康地处于目标角色，从结果写回或发布阶段接续，按第 4 步复核后恢复就绪。引擎进程或 Pod UID 更换会使旧结果失效。状态不明、引擎不健康或必要入口无法核验时保持摘流。若恢复旧角色，先确认引擎允许恢复且旧角色健康，再确认该角色的标签生效及其他角色的端点撤出。放行后按第 5 步核验派流，发现角色池不一致时重新返回 `503`。[引擎拒绝与恢复语义][review-cheyang]
 
 #### 路由成员如何更新
 
-| 接入模式 | 协议与支持边界 |
-| --- | --- |
-| 独立 SMG `v1.15.0` 显式注册 | 撤回和登记的 202 表示异步受理。用 `GET /workers/{id}` 和 `GET /workers` 核对 URL、角色和状态。重复 POST 返回 409 时，创建中的成员继续观测，已经可路由的正确成员保留，旧角色成员先撤回。普通 PATCH 无法更新角色。旧删除确认完成后才能重新登记同一 URL。[SMG v1.15.0 成员接口][smg-v115-workers] · [SMG 评审][review-smg] |
-| 独立 SMG `v1.15.0` 原生 Pod 发现 | 由 watcher 按服务角色选择器维护成员。这条模式需要单独验证两段式退出与重入、Prefill 端口及实际派流。[Pod 发现][smg-discovery] · [端口元数据][smg-discovery-ports] |
-| SGLang `v0.5.23` 的 `sgl-router` EndpointSlice 发现 | 重入或缺少 Prefill bootstrap port 时可能重新探测，用 `/server_info` 的启动角色覆盖发现结果。覆盖该模式时须明确实时角色探测的上游依赖或调整流程，并验证重入、重探测及双向派流。[v0.5.23 重新探测源码][sgl-router-discovery] · [EndpointSlice 评审][review-discovery] |
-| 现有固定地址示例 | 启动时按 `--prefill`、`--decode` 绑定角色，作为固定拓扑对照。[Standalone 示例][pd-standalone] · [LeaderWorker 示例][pd-lw] |
+P/D 两个 Service 分别按 Pod 服务角色标签选择成员，并设置 `publishNotReadyAddresses=false`。RBG 自动生成的拓扑 headless Service 使用 `true`，此发现路径使用独立的 P/D Service。Router 的 `--prefill-selector` 和 `--decode-selector` 匹配 EndpointSlice 自身的标签。部署须保证 Service 与 EndpointSlice 的标签满足相应 Router selector。P/D Service 的正式归属待确认。[RBG 拓扑 Service][rbg-topology-service] · [部署指南][sgl-rbg-guide] · [EndpointSlice 分类][sgl-slice-classify] · [EndpointSlice 就绪条件][k8s-slice-ready]
+
+SGLang `v0.5.23` 标签下的 `sgl-router` 源码会跳过 `ready=false` 的端点，并按 Pod UID 合并多个 EndpointSlice 的成员。核验摘流时需要查看所有相关切片和实际 Router，确认旧成员撤回且新派流停止。在旧切片撤回 UID、恢复就绪并发现新成员后，核查实际角色池。成员重新加入或缺少 Prefill bootstrap port 时可能重新探测，`/server_info` 的启动角色可能覆盖发现结果。[就绪筛选][sgl-slice-ready] · [成员合并][sgl-slice-union] · [重新探测][sgl-router-discovery] · [端口重试][sgl-port-retry]
 
 <<[UNRESOLVED 首版路由支持]>>
-进入 `implementable` 前须明确首版正式支持的 router、版本和接入模式及可验证协议。若覆盖 EndpointSlice，须说明实时角色与 Prefill 端口的处理。若首版采用其他模式，须就 EndpointSlice 的后续支持边界与 reviewer 对齐。显式注册示例用于设计走查，目标部署的真实双向流量仍待验证。[首版 router 与接入协议](#首版-router-与接入协议) · [路由评审][review-cheyang]
+
+[SGLang #53570 复现记录][router-live-role-issue] · [SGLang PR #54097][router-live-role-fix]
+
+进入 `implementable` 前须完成下述 Kubernetes 复测，确定首版支持的 Router 发布版和制品，并明确读取实时角色和有效 Prefill 端口所需的上游修复或可验证的替代流程。目标部署的真实双向流量另行验收。[端到端测试](#端到端测试) · [首版 router 与接入协议](#首版-router-与接入协议) · [路由评审][review-cheyang]
+
 <<[/UNRESOLVED]>>
 
 ### 切换执行器的部署位置
 
 | 组件 | 联合设计职责 |
 | --- | --- |
-| 上层请求提交方 | 指定实例和目标角色，提交切换请求。示例中经授权只写 RI 请求注解，不写服务角色状态。 |
-| 服务角色写入方 | 持久关联操作编号、RI UID、Pod UID 和引擎进程，跟进已有操作，验证并写入撤回状态和经引擎确认的发布值，不发起新请求。 |
-| RBG 的 RI 控制器 | 管理拓扑与生命周期，将当前请求、服务角色和操作标识投影到匹配 UID 的存量 Pod。升级前后要保护未参与对象的模板、revision 和 Pod UID。 |
-| Patio（显式注册示例） | 通过 Downward API 观察投影，协调停派后的排空、引擎 API 和恢复。对该 URL 独占 SMG 成员的写入。卷可能延迟或跳过中间更新，Patio 重新读取并校验当前操作。 |
-| SGLang 与 router | SGLang 执行并报告真实切换结果。router 保存实际可派流成员，供撤回与入池确认。 |
+| 上层请求提交方 | 指定目标实例、目标角色和操作编号。经授权在 RI 写入请求注解。 |
+| RBG 的 RI 控制器 | 管理拓扑与生命周期，向匹配 UID 的 Pod 投影请求和获准发布的角色。独占写入约定的 Pod 服务角色键。 |
+| Patio | 通过 Downward API 读取并核验本次请求，通过自己的 readiness 探针摘流和恢复接流。确认实际停派及排空，调用并核验引擎切换，按操作写回或报告结果，处理重试与恢复。 |
+| kubelet | 执行 Patio 的容器就绪探针，并据此更新容器就绪状态和 Pod `Ready`。 |
+| SGLang 与 Router | SGLang 执行切换并报告实时角色和健康。Router 通过 EndpointSlice 发现维护成员，各实际派流入口提供撤回和入池的验证依据。 |
 
-<<[UNRESOLVED 请求载体与 RI 写入职责]>>
-请求载体、提交方的授权方式、服务角色写入方、标签键名与启用入口待评审。请求与发布状态分开记录，两类写入的权限须在接口中分别校验。选定分工后，验证现有 metadata 能否支持权限隔离、拒绝过期操作和重启恢复，再明确控制器或 API 的改动。[请求与 RI 写回选项](#请求如何送达谁写回-ri) · [执行器落点与跨仓分工](#执行器落点与跨仓分工) · [标签键与启用入口](#标签键与启用入口)
+仅为显式启用切换的 Pod 配置 Patio 探针。通过 `ClusterEngineRuntimeProfile` 注入时，`readinessProbe` 和 `livenessProbe` 配在 `spec.containers` 的 Patio 容器定义中。`/ready` 是 Patio 拟新增的接流探针，`/health` 用于 liveness，引擎管理接口在摘流期间仍须可达。Patio 控制循环负责核验状态并更新进程内接流开关，探针只读取该开关。新 Pod 在初始标签与健康引擎的实时角色匹配、且没有未处置的活动操作后才首次开放接流。Patio 无需写 `pods/status`。RBG `v0.9.0-alpha.5` 的默认策略会根据 `ContainersReady` 判定实例运行就绪，可能影响同 RI 的其他 Pod，故本例限定为单 Pod。[Runtime profile 容器定义][profile-containers] · [Patio 主干健康接口][patio-health-route] · [RBG 实例就绪联动][ri-readiness-lifecycle]
+
+<<[UNRESOLVED 请求授权与 RI 写入接口]>>
+请求入口的最终授权方式、结果写入接口、标签键名、启用入口和观察权限待评审。首轮优先验证 Patio 限权写自身 RI 的约定结果键。若现有接口不能满足限权、拒绝过期操作和重启恢复，评估由控制面核验 Patio 报告后写 RI。[请求与 RI 写回选项](#请求如何送达谁写回-ri) · [标签键与启用入口](#标签键与启用入口)
 <<[/UNRESOLVED]>>
 
 ### 测试计划
@@ -330,9 +348,14 @@ sequenceDiagram
 
 ##### 端到端测试
 
-社区选定 router、版本及接入模式后，在 GPU 环境用支持角色切换的引擎与 KV 后端验证同一 Pod UID 的 Prefill → Decode → Prefill。核对旧池停派、在途请求和 KV 排空、引擎实时角色及就绪状态、实际入口的目标成员和故障恢复。按所选模式检查 EndpointSlice 或有效 worker 成员，并用请求 ID 核对切换与切回后的推理结果。这是后续联合验收，首期已有证据来自本地元数据验证。[路由评审][review-cheyang] · [上游引擎验证][sglang-pr]
+**Kubernetes 路由回归待复测。** 在包含 #54097 修复的 `sgl-router` 构建上用同一套假引擎重跑 #53570，记录实际 Router 制品和 Kubernetes 版本。以 `v0.1.0` 发布镜像的结果为对照，用最终成员日志、`sgl_router_workers` 指标和解析的端口核对以下两条路径。[复现步骤][router-live-role-issue] · [修复 PR][router-live-role-fix]
 
-选型时可用假引擎验证停派与重新入池条件。切换流程中的 SMG `v1.15.0` 显式注册用于走查，首个实测组合待社区确定。[切换流程](#切换流程)
+- **摘流后重入。** 以 Prefill 启动覆盖 Prefill → Decode → Prefill，并以 Decode 启动覆盖 Decode → Prefill。每次先确认旧成员撤出，再恢复就绪。同一 Pod UID 收敛后只出现在目标角色池。切到 Prefill 时，解析的 bootstrap port 须与 worker 的监听端口一致。
+- **持续就绪时重探测。** 手工维护 EndpointSlice，保持 `ready=true` 并模拟 Decode → Prefill。观察缺少 bootstrap port 触发的重探测，确认同一 UID 留在 Prefill 池，解析的端口与 worker 的监听端口一致，并在后续探测中保持正确。
+
+随后在有 kubelet 的集群使用固定制品的 `sgl-router` 和可观测的假引擎联调 Patio。验证 Patio 初始或重启时 `/ready=503`，直到核对当前操作和实例后才恢复。切换期间验证 kubelet 根据探针更新 Pod `Ready`，存活探针继续成功。只有新标签已生效且旧 Service 的全部切片均不再含该 UID，`/ready` 才可恢复 `200`。覆盖控制器和 Patio 重启、旧回执、同名新 UID、进程更换和实际入口失联。验证 P/D Service 与 EndpointSlice selector、`ready=false` 的筛选，以及多切片和多个实际入口的收敛。[路由成员更新](#路由成员如何更新) · [路由评审][review-cheyang]
+
+在选定的发布组合上，以支持角色切换的引擎和 KV 后端在 GPU 环境完成同一 Pod UID、同一进程的 Prefill → Decode → Prefill。逐段核对实际停派、在途请求及 KV 排空、引擎健康与实时角色、标签发布、旧 EndpointSlice 撤出、就绪恢复、实际入池和请求 ID 对应的推理结果。切回 Prefill 时核对 bootstrap port 和真实 KV 传输。覆盖引擎仍忙或切换失败、调用超时、Patio 在写回前重启及实际入口失联。这是后续联合验收，首期已有证据来自本地元数据验证。[切换流程](#切换流程) · [上游引擎验证][sglang-pr]
 
 ### 阶段晋级标准
 
@@ -345,13 +368,13 @@ sequenceDiagram
 #### Beta
 
 - 由社区选定的执行器实现摘流、排空、切换、重新发布和失败恢复，并具备所需权限。
-- 在支持的后端上通过双向切换测试，确认 Pod 服务角色标签、实时引擎角色及实际路由池一致。
+- 在选定的 `sgl-router` 发布组合和支持的后端上通过双向切换测试，确认 Pod 服务角色标签、EndpointSlice 就绪状态、实时引擎角色及实际路由池一致。
 - 已记录并测试运行期间修改模板值这一边界情形。
 - 已记录缩容与角色切换的相互影响，并明确如何在缩容时维持角色配比。
 
 #### GA
 
-- 至少两个独立部署在一个完整的 RBG 发布周期中使用运行时切换。证据包括：RBG 升级前后，池中的 Pod 都带有值不为 `unassigned` 的服务角色标签，且 [#541][issue-541] 没有收到标签被恢复原值的事件报告。
+- 至少两个独立部署在一个完整的 RBG 发布周期中使用运行时切换。证据包括 RBG 升级前后池中的 Pod 都按发布的 `prefill` 或 `decode` 角色接流，且 [#541][issue-541] 没有收到标签被恢复原值的事件报告。
 - 在受支持的后端上持续运行，复现切回原角色的稳定性。CI 至少一次复现上游连续切换 100 次的结果。
 - 所选执行器已公开切换成功率和切换耗时指标，并且至少一家运维方将它们用于告警，使下文的 SLI 得到实际观测。
 
@@ -363,7 +386,7 @@ sequenceDiagram
 
 首期沿用现有 API 和 CRD。逐键删除修复拟作用于修复版本新生成的元数据补丁，覆盖立即执行和新排队的延迟更新。升级前已排队的宽限期计划仍按保存的补丁执行，旧的整表删除记录缺少原模板键集合。降级到旧版后，控制器会按旧规则生成新补丁。已经丢失的外部值由其所有者从原来源重新写入。
 
-对于后续 RI 传播设计，升级应保留未启用工作负载的模板、revision 和 Pod UID。联合方案的组件版本和启停方式随接口设计确认。停止接收新的切换请求后，须核验在途操作所处阶段。恢复派流前，读取当前 Pod UID、引擎进程和实时角色，并核对每个实际入口的路由成员。
+对于后续 RI 传播设计，升级应保留未启用工作负载的模板、revision 和 Pod UID。参与切换的 Pod 随适用的 Patio 制品和探针配置部署。停用或降级前，先停止接单并收尾在途操作，再按工作负载发布策略更新执行器及对应探针配置。验证替换 Pod 的引擎角色、容器就绪和实际路由成员。
 
 ### 版本偏差策略
 
@@ -371,13 +394,13 @@ sequenceDiagram
 
 - 执行切换以 SGLang `v0.5.23` 为已核对的引擎发布基线，启用 `--enable-pd-role-switch`，且 KV 传输后端具备 `supports_role_switch` 能力。不支持切换时不启动操作。撤回后遇到接口失败或切换结果不明，保持摘流并核实实际状态。[SGLang v0.5.23 切换接口][engine-switch]
 - RBG 与选定的执行器须使用兼容的操作记录和服务标签传播语义。恢复时须能根据操作编号、Pod UID 和当前进程判断已完成阶段。完整切换所需的字段或 API 变更随接口方案确定。
-- Router 的版本与接入方式决定撤回、重试和成员确认语义。按支持组合验证显式注册或服务发现的协议，避免将某个版本的管理 API 或探测行为用于其他版本。[显式注册评审][review-smg] · [发现模式评审][review-discovery]
+- SGLang `v0.5.23` 标签用于核对引擎接口与 Router 源码。首个支持的 Router 制品和版本另行确定，验收覆盖该发布组合的 EndpointSlice 就绪筛选、成员重入、Prefill bootstrap port 重探测及双向派流。[发现模式评审][review-discovery] · [重新探测源码][sgl-router-discovery]
 
 ## 生产就绪性评审问卷
 
 ### 启用与回退特性
 
-拟议的注解修复随控制器版本生效。联合切换的启用方式待评审。停用前暂停新的切换，处置在途操作并确认服务状态，再撤下执行器。重新启用时核对当前实例及路由成员，再接续仍然有效的操作。[组件职责与启用方式](#切换执行器的部署位置) · [升级与降级策略](#升级与降级策略)
+拟议的注解修复随控制器版本生效。联合切换的启用方式待评审。停用时先收尾切换，再随工作负载更新 Patio 和探针配置。重新启用时按新 Pod UID 核验引擎角色和标签，恢复探针后确认实际路由成员。[组件职责与启用方式](#切换执行器的部署位置) · [升级与降级策略](#升级与降级策略)
 
 ### 发布、升级与回退规划
 
@@ -385,11 +408,11 @@ sequenceDiagram
 
 ### 监控要求
 
-用 Pod UID 和操作编号关联发布标签、`/model_info` 的实时角色和实际派流入口的成员状态。拟观测切换成功率、各阶段耗时、撤回后未接回的实例数，以及引擎角色与路由成员不一致的持续时间。延迟与超时目标按选定部署实测后确定。[切换完成条件](#切换流程)
+用 Pod UID 和操作编号关联 Pod 标签、Patio `/ready`、Pod `Ready`、P/D Service 的 EndpointSlice、Router 实际成员、`/model_info` 的实时角色及请求 ID。拟观测切换成功率、各阶段耗时、停派后未重新入池的实例数，以及引擎角色与路由池不一致的持续时间。延迟与超时目标按选定部署实测后确定。[切换完成条件](#切换流程)
 
 ### 依赖项
 
-联合切换通过 Kubernetes API 和 kubelet 投影服务角色，使用 Patio、支持切换的 SGLang 与 KV 后端，以及能确认撤回和接纳的 router。[版本偏差策略](#版本偏差策略) · [路由支持边界](#路由成员如何更新)
+联合切换使用 Kubernetes API 和 kubelet 投影请求及服务角色，依赖 Patio、支持切换的 SGLang 和 KV 后端，以及通过 EndpointSlice 发现成员的 `sgl-router`。目标发布组合需解决 Router 重入与缺 Prefill 端口时的角色及端口解析，并用双向流量验证。[版本偏差策略](#版本偏差策略) · [路由支持边界](#路由成员如何更新)
 
 ### 可扩展性
 
@@ -397,13 +420,14 @@ sequenceDiagram
 
 ### 故障排查
 
-按操作编号和 Pod UID 定位停派、排空、引擎切换、标签投影和路由入池中最先出现分歧的一步。控制面或实际入口状态无法核实时，暂停受影响的操作并保持摘流。元数据丢失时核对新旧 ControllerRevision 与实际补丁。[切换与恢复](#切换流程) · [元数据更新路径](#为什么外部写入的值能保留下来)
+按操作编号与 Pod UID 依次核对 Patio `/ready` 和 Pod `Ready`，再检查旧 EndpointSlice 就绪状态、各入口是否停派、引擎排空和实时角色、新标签、旧 Service 对应 UID 是否撤出，以及目标池是否接流。控制面或实际入口状态无法核实时，保持摘流并先核对活动操作及当前进程。元数据丢失时检查新旧 ControllerRevision 和实际补丁。[切换与恢复](#切换流程) · [元数据更新路径](#为什么外部写入的值能保留下来)
 
 ## 实施历史
 
 - 2026-11-17，提交 `provisional` 的 KEP 与首期回归计划。[原始需求][issue-541]
 - 2026-11-22，公开稿补充外部自管键与实际摘流条件，并提出最后一个模板注解的逐键删除修复。[元数据评审][review-keys] · [路由评审][review-cheyang]
 - 2026-11-25，中文工作稿根据评审与提案作者的回复补充 RI、Patio 和 router 的端到端设计。完整切换的请求载体、写入职责和支持组合仍待确认。[联合设计评审][review-co-design] · [提案范围确认][scope-reply]
+- 2026 年 11 月 25 日双周会后，提案改用 EndpointSlice 发现作为首轮联调场景，并更新接流就绪、发布顺序和组件职责。
 
 ## 缺点
 
@@ -415,28 +439,24 @@ sequenceDiagram
 
 ### 请求如何送达，谁写回 RI
 
-两案可共用 RI 请求注解。上层记录操作编号、目标角色、RI UID 和目标 Pod UID，RI 控制器投影到匹配的 Pod，由 Patio 通过 Downward API 卷读取。进度记录关联当前引擎进程，发布角色另行表达。收到 `decode` 请求后，Pod 可先维持 `prefill`，再进入 `unassigned`。引擎就绪后才允许发布对应操作的 `decode`，由 RI 控制器投影到同一 Pod。[组件职责](#切换执行器的部署位置)
+首轮以 RI 请求注解承载操作编号、目标角色、RI UID 和目标 Pod UID。RI 控制器向匹配 Pod 投影，Patio 从 Downward API 卷读取。执行进度绑定当前引擎进程。Patio 的就绪探针控制实例能否接受新请求，标签表示获准发布的角色。直接 HTTP/RPC 发起作为后续备选。[组件职责](#切换执行器的部署位置)
 
 | RI 写入分工 | 取舍与恢复方式 |
 | --- | --- |
-| Patio 回报，控制面写 RI | Patio 经认证通道报告撤回准备和引擎结果，控制面核验活动操作、UID 和引擎进程后写 RI。Kubernetes 写权限留在控制面。需确定能持久接收、核验和处理重复报告的组件。Patio 重启后查询已接受的进度，或用同一操作编号补报。[RBG 控制面的 RI 权限][ri-rbac] |
-| Patio 受限写目标 RI | 省去结果回传。Patio 通过条件更新记录撤回和发布阶段，重启后重读 RI 并接续。需要把权限限制到目标 RI 和约定的键，拒绝过期写入并防止并发覆盖。原生 RBAC 的 `resourceNames` 可以约束对象范围，键级约束需额外机制。Patio 主干的生命周期回执提案可作设计参考。[Kubernetes RBAC][rbac-resource-names] · [Patio 主干回执提案][patio-lifecycle] |
+| **优先验证 Patio 限权写自身 RI** | Patio 核对操作和进程后条件更新约定结果键，重启后重读同一 RI 接续。验证单实例身份、跨 RI 禁写、同对象键级限制、过期或新 UID 写回拒绝及并发冲突。原生 RBAC 的 `resourceNames` 可限制对象名，键级限制须由准入校验或等效机制解决。[Kubernetes RBAC][rbac-resource-names] · [Patio 主干回执提案][patio-lifecycle] |
+| 控制面核验后代写 RI | Patio 通过认证通道报告引擎结果。控制面持久记录报告，校验活动操作、UID 和引擎进程后写 RI。Patio 重启后查询已接受的进度，或用同一操作编号补报。[RBG 控制面的 RI 权限][ri-rbac] |
 
-两案均须在引擎已为 Decode、RI 仍为 `unassigned` 时恢复同一操作，核对引擎进程和实际成员，再补写发布值。已有控制面能可靠核验并恢复报告时，可优先保留控制面单写。先验证现有 metadata 能否满足授权、条件更新和恢复。若只缺写入校验，可评估准入校验。若需要独立授权或类型化状态契约，再评估独立操作接口或新的 API 字段，并验证其升级兼容。[切换与恢复](#切换流程)
+两案均由 RI 控制器把获准的新角色投影到匹配的 Pod。若引擎已到目标角色、RI 仍记录原发布值，应维持不就绪，核对当前操作和同一引擎进程，再补写结果。先验证现有 metadata 的授权、条件更新及恢复能力，按验证结果确定是否需要独立接口或类型化字段。[切换与恢复](#切换流程)
 
 ### 首版 router 与接入协议
 
-| 接入候选 | 采用条件与验证重点 |
-| --- | --- |
-| 独立 SMG `v1.15.0` 显式注册 | 适合能为每个 URL 指定唯一注册方的部署。走查使用 Patio 停止旧心跳和重试，DELETE 后确认实际停派并排空，再切换。引擎就绪后发布标签，旧删除确认完成后按新角色 POST。核验各入口实际可路由。[成员接口][smg-v115-workers] · [切换流程](#切换流程) |
-| 独立 SMG `v1.15.0` 原生 Pod 发现 | 由 watcher 独占该 URL 的成员更新。先通过 `unassigned` 退出旧池，确认实际停派和排空，再切换引擎。切回 Prefill 时与目标标签一并发布 watcher 所需的端口元数据，验证同一 Pod 在两个方向均入对池。[Pod 发现][smg-discovery] · [端口元数据][smg-discovery-ports] |
-| SGLang `v0.5.23` 的 `sgl-router` EndpointSlice 发现 | 适用于沿官方 RBG PD 指南部署的场景。需要处理成员重入和缺少 Prefill bootstrap port 两条重新探测路径，明确读取实时角色的上游依赖或验证替代协议。[部署指南][sgl-rbg-guide] · [发现评审][review-discovery] |
+优先联调 `sgl-router` 的 EndpointSlice 发现。采用 P/D 两个 Service，分别按 Pod 服务角色标签筛选成员。Router 通过配置匹配 EndpointSlice 标签，并以就绪端点维护成员。前置条件、成员撤回和重新入池协议见「切换流程」。固定地址配置可作为现有拓扑的对照。[部署指南][sgl-rbg-guide] · [切换流程](#切换流程) · [固定地址示例][pd-standalone]
 
-显式注册路径采用 DELETE + POST。先撤回旧成员，分别确认实际入口停派和引擎排空。引擎就绪后发布目标角色标签，待旧删除完成，再用原 worker URL 重新登记并确认实际入池。[切换流程](#切换流程) · [SMG 成员接口][smg-v115-workers]
+进入 `implementable` 前，明确首个支持的 Router 发布组合，并验证成员重入和缺 Prefill bootstrap port 的重新探测。继续评估 Router 读取引擎实时角色与有效端口的上游方案，或证明替代流程可以在两个方向正确入池。[路由评审][review-cheyang] · [发现评审][review-discovery]
 
-完整 `PUT /workers/{id}` 已在单个 SMG `v1.15.0` HTTP PD router 与假 worker 上验证过。把 PUT 用于角色切换需要独立的停派机制。已验证的探针方案还要求部署提供可控的周期探针，并协调各入口的停派和恢复。首版显式注册只采用上面的撤回和重新登记协议。[SMG 完整替换][smg-put] · [周期探针配置][smg-routing-probe]
+### 由 RI 控制器维护专用 readinessGate
 
-进入 `implementable` 前须确定首版 router、版本、接入方式与协议，并与 reviewer 确认 EndpointSlice 同期支持或后续纳入的条件。[路由评审][review-cheyang]
+如果 RBG 需要独立强制摘流，或多 Pod RI 需要把目标 Pod 的接流资格与各容器的 `ContainersReady` 分开，可在参与切换的 Pod 模板预置专用 `spec.readinessGates`，由 RI 控制器独占更新对应 Pod condition。控制器必须定义初始放行、重启恢复和外部状态报告失效时的处理。Pod `Ready` 仍由 kubelet 计算，切换仍须验证 Router 实际停派和排空。[Kubernetes Pod readiness][k8s-readiness-gate] · [RBG Pod status 权限][rbg-pod-status] · [RBG RI 阶段判定][ri-phase-readiness]
 
 ### 首期是否纳入注解修复
 
@@ -444,8 +464,8 @@ sequenceDiagram
 
 ### 执行器落点与跨仓分工
 
-- **Patio sidecar。** 可从卷读取请求和发布值，与本地引擎协调。显式注册时可在同一组件管理启动登记、撤回和重注册。须验证暂停旧写入、观测实际入口和重启接续。[Patio 主干启动与心跳][patio-startup]
-- **平台侧外部执行器。** 若平台已有实际流量与成员观测，并能访问目标引擎，可集中管理切换。须验证认证和引擎访问、排空与成员确认、旧心跳协调及重启恢复。[原始需求][issue-541]
+- **Patio sidecar。** 首轮拟由同 Pod 的 Patio 从卷读取请求、核验停派及排空、执行引擎切换，并按选定的授权方案写回或报告结果，支持重启后恢复。
+- **平台侧外部执行器。** 若平台已有实际流量与成员观测，并能访问目标引擎，可集中管理切换。须验证认证和引擎访问、摘流与排空判据、成员确认和重启恢复。[原始需求][issue-541]
 
 两案都由 RI 控制器向匹配 Pod 投影，RI 写入分工按前述方案单独选择。另有三种对照。RBG 直接调用引擎会把引擎协议和恢复逻辑耦合到控制器。重建 Pod 可作为替换路径，代价是重新加载权重和分配 KV 池。固定角色适合保留基础容量，需要动态调配时仍须支持同一已加载实例换角色。[联合设计评审][review-co-design] · [固定地址示例][pd-standalone]
 
@@ -473,30 +493,41 @@ RBG 约定固定键可减少部署配置，已依赖其他键的选择器需要�
 [instance-utils]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstance/utils/instance_utils.go
 [pod-inplace]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/inplace/pod/inplaceupdate/inplace_update.go
 [pd-standalone]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/examples/inference/pd-disagg-standalone.yaml
-[pd-lw]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/examples/inference/pd-disagg-leader-worker.yaml
 [review-cheyang]: https://github.com/sgl-project/rbg/pull/596#pullrequestreview-5950426443
 [review-discovery]: https://github.com/sgl-project/rbg/pull/596#discussion_r4608875131
 [review-drain]: https://github.com/sgl-project/rbg/pull/596#discussion_r4599348128
 [review-keys]: https://github.com/sgl-project/rbg/pull/596#discussion_r4599348121
-[review-observe]: https://github.com/sgl-project/rbg/pull/596#discussion_r4608875141
-[review-smg]: https://github.com/sgl-project/rbg/pull/596#discussion_r4608875123
 [stateful-scale]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstanceset/statefulmode/stateful_instance_set_control.go#L493-L525
 [review-co-design]: https://github.com/sgl-project/rbg/pull/596#issuecomment-7100569013
 [scope-reply]: https://github.com/sgl-project/rbg/pull/596#issuecomment-7138032847
 [ris-labels]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstanceset_reconciler.go#L344-L353
 [ri-labels]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstanceset/statefulmode/stateful_instance_set_utils.go#L146-L170
-[patio-startup]: https://github.com/rolebasedgroup/inference-engine-runtime/blob/main/src/patio/app.py#L98-L131
 [profile-doc]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/doc/features/engine-runtime.md#profile-mutability
+[profile-containers]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/api/workloads/v1alpha2/clusterengineruntimeprofile_types.go#L30-L37
 [engine-switch]: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/disaggregation/role_switch.py#L43-L146
+[engine-switch-http]: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/entrypoints/http_server.py#L1635-L1649
+[engine-health]: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/entrypoints/http_server.py#L721-L785
 [engine-live]: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/entrypoints/http_server.py#L803-L887
 [sgl-router-discovery]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/workers/manager.rs#L526-L566
-[smg-release]: https://github.com/smg-project/smg/releases/tag/v1.15.0
-[smg-v115-workers]: https://github.com/smg-project/smg/blob/v1.15.0/model_gateway/src/worker/service.rs#L544-L776
-[smg-put]: https://github.com/smg-project/smg/blob/v1.15.0/model_gateway/src/worker/service.rs#L599-L667
-[smg-routing-probe]: https://github.com/smg-project/smg/blob/v1.15.0/model_gateway/src/main.rs#L1379-L1426
-[smg-discovery]: https://github.com/smg-project/smg/blob/v1.15.0/e2e_test/discovery/kind/test_kind_discovery.py#L421-L434
-[smg-discovery-ports]: https://github.com/smg-project/smg/blob/v1.15.0/model_gateway/src/service_discovery/kubernetes.rs#L461-L496
 [sgl-rbg-guide]: https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/references/multi_node_deployment/rbg_pd/deepseekv32_pd.mdx?plain=1#L485-L515
 [ri-rbac]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/config/rbac/role.yaml#L161-L179
+[ri-watch]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/internal/controller/workloads/roleinstance_controller.go#L67-L72
+[ri-revision]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstance/revision/instance_revision.go#L147-L164
 [rbac-resource-names]: https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources
 [patio-lifecycle]: https://github.com/rolebasedgroup/inference-engine-runtime/blob/main/proposals/0014-event-handling-and-callback-mechanism/README.zh-CN.md#L261-L270
+[patio-health-route]: https://github.com/rolebasedgroup/inference-engine-runtime/blob/main/src/patio/api/server_router.py#L29-L33
+[rbg-pod-status]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/internal/controller/workloads/rolebasedgroup_controller.go#L149-L150
+[rbg-topology-service]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/svc_reconciler.go#L103-L121
+[ri-phase-readiness]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstance/instance_reconciler.go#L430-L455
+[ri-readiness-lifecycle]: https://github.com/sgl-project/rbg/blob/v0.9.0-alpha.5/pkg/reconciler/roleinstance/instance_status.go#L620-L640
+[sgl-slice-classify]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/discovery/k8s.rs#L23-L49
+[sgl-slice-ready]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/discovery/k8s.rs#L90-L173
+[sgl-slice-union]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/discovery/k8s.rs#L209-L264
+[sgl-port-retry]: https://github.com/sgl-project/sglang/blob/v0.5.23/sgl-router/src/workers/manager.rs#L247-L267
+[router-live-role-issue]: https://github.com/sgl-project/sglang/issues/53570
+[router-live-role-fix]: https://github.com/sgl-project/sglang/pull/54097
+[k8s-slice-ready]: https://v1-34.docs.kubernetes.io/docs/concepts/services-networking/endpoint-slices/#ready
+[k8s-readiness-probe]: https://v1-34.docs.kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-readiness-probes
+[k8s-readiness-maintenance]: https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#when-should-you-use-a-readiness-probe
+[k8s-readiness-gate]: https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-readiness-gate
+[downward-volume]: https://v1-34.docs.kubernetes.io/docs/tasks/inject-data-application/downward-api-volume-expose-pod-information/#store-pod-fields
