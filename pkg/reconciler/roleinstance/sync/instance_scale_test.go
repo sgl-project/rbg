@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -4000,8 +4001,62 @@ func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
 			assert.Equal(t, restartWaveDrainRequeueAfter, requeue)
 			err = c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})
 			assert.True(t, apierrors.IsNotFound(err), "the replacement of ordinal 0 must not exist yet, got %v", err)
+
+			// An excess Pod that is already terminating needs no DELETE: the hold
+			// must keep the drain fallback requeue instead of reporting work.
+			terminatingExcess := excess.DeepCopy()
+			terminatingExcess.ResourceVersion = ""
+			terminatingExcess.DeletionTimestamp = ptr.To(metav1.Now())
+			terminatingExcess.Finalizers = []string{"test.rbg.io/hold"}
+			live = []*corev1.Pod{terminating, terminatingExcess}
+			deletes := 0
+			_, control = restartScaleClient(t, instance, live, interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					return cl.Delete(ctx, obj, opts...)
+				},
+			})
+			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, live, nil)
+			require.NoError(t, err)
+			assert.False(t, scaled)
+			assert.Equal(t, restartWaveDrainRequeueAfter, requeue,
+				"an already-terminating delete candidate must not displace the drain requeue")
+			assert.Zero(t, deletes, "no DELETE may be issued for an already-terminating Pod")
 		})
 	}
+}
+
+// TestReportStalledWaveDrain checks that a pre-restart member stuck past its
+// deletion deadline surfaces a Warning event once per stalled set, not on every
+// drain requeue, and that the report resets once the stall clears.
+func TestReportStalledWaveDrain(t *testing.T) {
+	instance, pods := restartScaleFixture()
+	waveDrainStallReported.Delete(instanceKey(instance))
+	t.Cleanup(func() { waveDrainStallReported.Delete(instanceKey(instance)) })
+	recorder := record.NewFakeRecorder(10)
+	control := &realControl{recorder: recorder}
+	now := time.Now()
+
+	stuck := pods[1]
+	stuck.DeletionTimestamp = ptr.To(metav1.NewTime(now.Add(-2 * restartWaveDrainRequeueAfter)))
+	recent := pods[0]
+	recent.DeletionTimestamp = ptr.To(metav1.NewTime(now))
+
+	control.reportStalledWaveDrain(instance, []*corev1.Pod{recent}, now)
+	assert.Empty(t, recorder.Events, "a member within its deletion deadline is not stalled")
+
+	control.reportStalledWaveDrain(instance, []*corev1.Pod{recent, stuck}, now)
+	require.Len(t, recorder.Events, 1)
+	event := <-recorder.Events
+	assert.Contains(t, event, RestartWaveDrainStalled)
+	assert.Contains(t, event, stuck.Name)
+
+	control.reportStalledWaveDrain(instance, []*corev1.Pod{recent, stuck}, now.Add(restartWaveDrainRequeueAfter))
+	assert.Empty(t, recorder.Events, "an unchanged stalled set must not be re-reported on every requeue")
+
+	control.reportStalledWaveDrain(instance, []*corev1.Pod{recent}, now)
+	control.reportStalledWaveDrain(instance, []*corev1.Pod{recent, stuck}, now)
+	assert.Len(t, recorder.Events, 1, "a stall that reappears after clearing is reported again")
 }
 
 // TestDrainingWaveMembersMatchesDrainGate checks that the drain log lists only
@@ -4031,10 +4086,23 @@ func TestDrainingWaveMembersMatchesDrainGate(t *testing.T) {
 			live := []*corev1.Pod{replacement, old}
 
 			require.True(t, hasDrainingPreRestartPods(instance, live) || withMarker)
-			assert.Equal(t, []string{old.Name + " (terminating)"}, drainingWaveMembers(instance, nil, live))
+			assert.Equal(t, []string{old.Name + " (terminating)"},
+				drainingMemberNames(drainingWaveMembers(instance, nil, live)))
 
 			// Once the old member is gone nothing holds the wave open.
 			assert.Empty(t, drainingWaveMembers(instance, nil, []*corev1.Pod{replacement}))
+
+			if withMarker {
+				// The marker gate checks desired membership against the informer
+				// copy; a fresh copy that already dropped the member (e.g. a
+				// component size reduction) must not hide the Pod that keeps the
+				// wave open.
+				fresh := instance.DeepCopy()
+				fresh.Spec.Components[0].Size = ptr.To(int32(1))
+				require.True(t, wavePodsRemaining(instance, sets.New(restartWavePodKey(old)), live))
+				assert.Equal(t, []string{old.Name + " (terminating)"},
+					drainingMemberNames(drainingWaveMembers(instance, fresh, live)))
+			}
 		})
 	}
 }
