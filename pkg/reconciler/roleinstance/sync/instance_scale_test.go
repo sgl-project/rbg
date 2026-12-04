@@ -4003,3 +4003,38 @@ func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
 		})
 	}
 }
+
+// TestDrainingWaveMembersMatchesDrainGate checks that the drain log lists only
+// the Pods that hold the wave open: a replacement Pod created mid-wave (e.g. by
+// another controller binary) is not part of the wave and must not be listed.
+func TestDrainingWaveMembersMatchesDrainGate(t *testing.T) {
+	for _, withMarker := range []bool{true, false} {
+		t.Run(fmt.Sprintf("marker=%v", withMarker), func(t *testing.T) {
+			instance, pods := restartScaleFixture()
+			restartTime := metav1.NewTime(time.Now().Add(-5 * time.Second).Truncate(time.Second))
+			instance.Status.LastRestartTime = &restartTime
+			setRestartingCondition(instance)
+			for _, pod := range pods {
+				pod.CreationTimestamp = metav1.NewTime(restartTime.Add(-time.Minute))
+			}
+			restartingCache.Delete(instanceKey(instance))
+			t.Cleanup(func() { restartingCache.Delete(instanceKey(instance)) })
+			if withMarker {
+				rememberRestartWave(instance, pods)
+			}
+
+			old := pods[1]
+			old.DeletionTimestamp = ptr.To(metav1.Now())
+			replacement := pods[0].DeepCopy()
+			replacement.UID = "pod-0-replacement"
+			replacement.CreationTimestamp = metav1.NewTime(restartTime.Add(time.Second))
+			live := []*corev1.Pod{replacement, old}
+
+			require.True(t, hasDrainingPreRestartPods(instance, live) || withMarker)
+			assert.Equal(t, []string{old.Name + " (terminating)"}, drainingWaveMembers(instance, nil, live))
+
+			// Once the old member is gone nothing holds the wave open.
+			assert.Empty(t, drainingWaveMembers(instance, nil, []*corev1.Pod{replacement}))
+		})
+	}
+}

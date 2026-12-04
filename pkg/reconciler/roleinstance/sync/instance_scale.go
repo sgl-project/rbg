@@ -237,14 +237,47 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	if err != nil {
 		return nil, err
 	}
-
-	// Build the per-component dependency graphs from template annotations.
-	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(updateInstance.Spec.Components)
+	scaleNum, scaleRoleIDs, deleteNum, deletePods, err := topologyScaleDiff(updateInstance, prt)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse component dependencies: %w", err)
+		return nil, err
+	}
+	toScaleNum += scaleNum
+	for name, ids := range scaleRoleIDs {
+		toScaleRoleIDS[name] = ids
+	}
+	toDeleteNum += deleteNum
+	toDeletePods = append(toDeletePods, deletePods...)
+
+	if holdCreations > 0 {
+		toScaleNum = 0
+		toScaleRoleIDS = nil
+		if toDeleteNum == 0 {
+			return &expectationDiff{requeueAfter: holdCreations}, nil
+		}
 	}
 
-	hasDeps := componentdiscovery.HasAnyDependency(updateInstance.Spec.Components)
+	return &expectationDiff{
+		toDeleteNum:    toDeleteNum,
+		toScaleNum:     toScaleNum,
+		toScaleRoleIDS: toScaleRoleIDS,
+		toDeletePod:    toDeletePods,
+	}, nil
+}
+
+// topologyScaleDiff computes the per-component scale-out and scale-in work for
+// the observed topology: dependency-gated when the components declare
+// startAfter/deleteAfter ordering (and the graphs are acyclic), otherwise all
+// components in parallel.
+func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instancecore.ComponentsTopology) (
+	toScaleNum int, toScaleRoleIDS map[string]sets.Set[int32], toDeleteNum int, toDeletePods []*v1.Pod, err error) {
+	toScaleRoleIDS = make(map[string]sets.Set[int32])
+	// Build the per-component dependency graphs from template annotations.
+	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(instance.Spec.Components)
+	if err != nil {
+		return 0, nil, 0, nil, fmt.Errorf("failed to parse component dependencies: %w", err)
+	}
+
+	hasDeps := componentdiscovery.HasAnyDependency(instance.Spec.Components)
 	if hasDeps {
 		// Build the final deletion-gate graph (union of reverse-of-start and explicit deleteAfter).
 		deletionGates := componentdiscovery.BuildDeletionGates(startDeps, deleteDeps)
@@ -252,7 +285,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		// Cycle detection: a cycle in either graph causes a deadlock — fall back to parallel.
 		if componentdiscovery.DetectCycle(startDeps) || componentdiscovery.DetectCycle(deletionGates) {
 			klog.ErrorS(nil, "component-depends-on graph has a cycle; falling back to parallel (no ordering)",
-				"instance", klog.KObj(updateInstance))
+				"instance", klog.KObj(instance))
 			hasDeps = false
 		}
 
@@ -267,7 +300,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			// have ReadyReplicas == Size in the instance's componentStatuses.
 			for _, rg := range prt.Topologies {
 				if rg.ToScaleIDs.Len() > 0 {
-					if allNamedComponentsReady(startDeps[rg.Name], updateInstance.Status.ComponentStatuses) {
+					if allNamedComponentsReady(startDeps[rg.Name], instance.Status.ComponentStatuses) {
 						toScaleNum += rg.ToScaleIDs.Len()
 						toScaleRoleIDS[rg.Name] = rg.ToScaleIDs
 					}
@@ -301,20 +334,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		}
 	}
 
-	if holdCreations > 0 {
-		toScaleNum = 0
-		toScaleRoleIDS = nil
-		if toDeleteNum == 0 {
-			return &expectationDiff{requeueAfter: holdCreations}, nil
-		}
-	}
-
-	return &expectationDiff{
-		toDeleteNum:    toDeleteNum,
-		toScaleNum:     toScaleNum,
-		toScaleRoleIDS: toScaleRoleIDS,
-		toDeletePod:    toDeletePods,
-	}, nil
+	return toScaleNum, toScaleRoleIDS, toDeleteNum, toDeletePods, nil
 }
 
 func (c *realControl) calculateRestartDiff(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, allPods, activePods, inactivePods []*v1.Pod, fresh *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision) (*expectationDiff, error) {
@@ -375,7 +395,7 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	if waveOpen {
 		if logger := klog.V(2); logger.Enabled() {
 			logger.InfoS("Restart wave waiting for the pre-restart generation to drain before creating replacements",
-				"roleInstance", klog.KObj(instance), "remainingMembers", remainingDesiredMembers(instance, allPods),
+				"roleInstance", klog.KObj(instance), "drainingWaveMembers", drainingWaveMembers(instance, fresh, allPods),
 				"requeueAfter", restartWaveDrainRequeueAfter)
 		}
 		return &expectationDiff{holdCreationsFor: restartWaveDrainRequeueAfter}, nil
@@ -383,15 +403,37 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	return nil, nil
 }
 
-// remainingDesiredMembers names the desired members still present while a
-// restart wave holds replacement creation, marking the ones already being
-// deleted. It is only used for logging: a member whose DELETE was issued but is
-// not yet observed as terminating, or one held by a finalizer, stays listed
-// until it is gone.
-func remainingDesiredMembers(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) []string {
+// drainingWaveMembers names the Pods that hold the restart wave open, using
+// the same membership as releaseCompletedRestartWave: the recorded marker UIDs
+// when the in-memory marker is present, otherwise the marker-less fallback of
+// hasDrainingPreRestartPods (desired members created strictly before
+// LastRestartTime, plus terminating ones created in that same second). A
+// replacement created by another controller binary mid-wave is therefore not
+// listed. It is only used for logging.
+func drainingWaveMembers(instance, fresh *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) []string {
+	var oldPods sets.Set[string]
+	if v, ok := restartingCache.Load(instanceKey(instance)); ok {
+		oldPods, _ = v.(sets.Set[string])
+	}
+	waveInstance := instance
+	if fresh != nil {
+		waveInstance = fresh
+	}
+	lastRestart := waveInstance.Status.LastRestartTime
 	var names []string
 	for _, pod := range pods {
-		if !isDesiredMember(instance, pod) {
+		if !isDesiredMember(waveInstance, pod) {
+			continue
+		}
+		var member bool
+		switch {
+		case oldPods != nil:
+			member = oldPods.Has(restartWavePodKey(pod))
+		case lastRestart != nil:
+			member = pod.CreationTimestamp.Before(lastRestart) ||
+				(pod.DeletionTimestamp != nil && !pod.CreationTimestamp.After(lastRestart.Time))
+		}
+		if !member {
 			continue
 		}
 		if pod.DeletionTimestamp != nil {
