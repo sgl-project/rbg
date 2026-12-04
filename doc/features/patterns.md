@@ -282,7 +282,9 @@ place, a missing newly assigned port, or a member on an unknown revision —
 rebuilds all member Pods of the instance in one batch and intentionally
 bypasses this deletion ordering: podgroup integrity takes precedence over
 per-component gates. A revision that changes only controller-side policy fields
-does not restart Pods under either strategy.
+does not restart Pods under either strategy, except for sets that still use the
+legacy `spec.lifecycle` protocol: those keep the object-replacement route, which
+rebuilds the RoleInstance and its Pods.
 
 
 *This annotation is only meaningful within `CustomComponentsPattern` roles. It is ignored on `StandalonePattern` and `LeaderWorkerPattern`.*

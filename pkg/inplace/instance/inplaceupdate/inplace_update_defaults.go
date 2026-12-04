@@ -74,9 +74,12 @@ func defaultPatchUpdateSpecToRoleInstance(instance *workloadsv1alpha2.RoleInstan
 	return instance, nil
 }
 
-// defaultCalculateInPlaceUpdateSpec calculates diff between old and update revisions.
-// If the diff just contains replace operation of spec.containers[x].image, it will returns an UpdateSpec.
-// Otherwise, it returns nil which means can not use in-place update.
+// defaultCalculateInPlaceUpdateSpec calculates the diff between the old and
+// update revisions. As long as the component topology (component names and
+// sizes) is unchanged it returns an UpdateSpec carrying both templates, so
+// the RoleInstance spec can move while each member Pod converges through the
+// Pod-level updater or a rebuild. A topology change returns nil, which means
+// the RoleInstance must be replaced instead.
 func defaultCalculateInPlaceUpdateSpec(oldRevision, newRevision *apps.ControllerRevision, opts *UpdateOptions) *UpdateSpec {
 	if oldRevision == nil || newRevision == nil {
 		return nil

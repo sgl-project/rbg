@@ -34,9 +34,11 @@ import (
 // StripTemplateUpdatePolicy removes the controller-owned updatePolicy
 // snapshot from a raw roleInstanceTemplate map before it is recorded in a
 // RoleInstanceSet ControllerRevision. The field is rendered from the set-level
-// update strategy when instances are created or moved, so a template-provided
-// value has no effect; keeping it out of the revision patch prevents a no-op
-// template edit from cutting a new revision and rolling member Pods.
+// update strategy: the stateful backend stamps it when instances are created,
+// while the stateless backend strips it on creation and stamps it on every
+// propagated spec move. A template-provided value therefore has no effect, and
+// keeping it out of the revision patch prevents a no-op template edit from
+// cutting a new revision and rolling member Pods.
 func StripTemplateUpdatePolicy(template map[string]interface{}) {
 	delete(template, "updatePolicy")
 }

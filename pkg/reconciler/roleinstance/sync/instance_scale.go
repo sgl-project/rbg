@@ -51,12 +51,12 @@ const (
 	initialBatchSize = 1
 )
 
-// RecreatePodConflictError reports a same-name Pod collision that is provably
-// part of the recreate flow racing garbage collection: the Pod is already being
-// deleted, or it is controlled by a previous incarnation of the same
-// RoleInstance (same name, different UID). A collision with a genuinely foreign
-// Pod is returned as a plain error instead, so it is still published as a
-// current blocker.
+// RecreatePodConflictError reports a same-name Pod collision that is expected
+// to clear without operator action: the Pod is already terminating, or it is
+// controlled by a previous incarnation of the same-named RoleInstance (same
+// name, different UID) and awaits garbage collection. A collision with a live
+// foreign Pod is returned as a plain error instead, so it is still published as
+// a current blocker.
 type RecreatePodConflictError struct {
 	Pod      string
 	Instance string
@@ -64,7 +64,7 @@ type RecreatePodConflictError struct {
 }
 
 func (e *RecreatePodConflictError) Error() string {
-	return fmt.Sprintf("pod %s is not controlled by RoleInstance %s (UID %s): awaiting garbage collection of the previous instance",
+	return fmt.Sprintf("pod %s is not controlled by RoleInstance %s (UID %s): the collision is terminating or from a previous incarnation, awaiting garbage collection",
 		e.Pod, e.Instance, e.UID)
 }
 
@@ -656,9 +656,11 @@ func (c *realControl) gangBatchRecreateDiff(
 }
 
 // emitGangBatchEventOnce emits the gang batch-rebuild event only for the
-// transition into the batch state. The key is kept until the diff recomputes
-// with no outdated member, so retries and informer lag do not repeat it. A
-// different target revision overwrites the key and emits its own transition.
+// transition into the batch state. The key is kept while members still wait
+// for the target revision, so retries and informer lag do not repeat it; it is
+// cleared when the batch ends, when the instance stops being gang scheduled,
+// and when the instance is deleted. A different target revision overwrites the
+// key and emits its own transition.
 func (c *realControl) emitGangBatchEventOnce(instance *workloadsv1alpha2.RoleInstance, updateRevision *apps.ControllerRevision, messageFormat string, args ...interface{}) {
 	key := instanceKey(instance)
 	if stored, exists := gangBatchEventIssued.Load(key); exists {

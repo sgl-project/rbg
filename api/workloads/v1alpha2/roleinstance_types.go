@@ -54,9 +54,11 @@ type RoleInstanceSpec struct {
 	// UpdatePolicy is the controller-owned policy snapshot stamped by the
 	// owning RoleInstanceSet controller; direct writes are overwritten.
 	// When unset, member Pods update in place when possible and recreate
-	// only the Pods that cannot be updated in place. The stateful backend
-	// stamps it on creation, and both backends re-stamp it on every
-	// propagated spec move.
+	// only the Pods that cannot be updated in place; under gang scheduling,
+	// one such member rebuilds all member Pods of the instance in one batch
+	// to keep the podgroup intact. The stateful backend stamps it on
+	// creation, and both backends re-stamp it on every propagated spec
+	// move.
 	// +optional
 	UpdatePolicy *RoleInstanceUpdatePolicy `json:"updatePolicy,omitempty"`
 }
@@ -69,7 +71,8 @@ type RoleInstanceUpdatePolicyType string
 const (
 	// RoleInstanceUpdatePolicyInPlaceIfPossible updates Pods in place when the
 	// target change allows it, and recreates only the Pods that cannot be
-	// updated in place.
+	// updated in place. Under gang scheduling, one such Pod rebuilds all
+	// member Pods of the instance in one batch.
 	RoleInstanceUpdatePolicyInPlaceIfPossible RoleInstanceUpdatePolicyType = "InPlaceIfPossible"
 
 	// RoleInstanceUpdatePolicyRecreatePod recreates all member Pods when the

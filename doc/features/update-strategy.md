@@ -45,8 +45,9 @@ moves the instance spec to the update revision and the RoleInstance controller
 deletes and recreates the member Pods. The RoleInstance UID and its
 controller-owned annotations survive; only the Pod identities change.
 
-The rebuild covers revisions that change a Pod-affecting field — anything
-inside `components`, such as an image or a port allocation. A revision that
+For revisions that keep the component names and sizes unchanged, the rebuild
+covers any Pod-affecting field inside `components`, such as an image or a port
+allocation. A revision that
 changes only controller-side fields (`restartPolicyConfig`, `readinessGates` —
 neither renders into a Pod spec) still moves the RoleInstance spec, and the
 new policy governs subsequent reconciles immediately, but member Pods are not
@@ -125,10 +126,11 @@ rolloutStrategy:
 
 **Supported in-place updates**:
 - Container image changes
-- Resource requests/limits changes
-- Certain environment variable changes
+- Pod metadata changes (labels and annotations)
 
 **Not supported for in-place**:
+- Resource requests/limits changes
+- Environment variable changes
 - Pod spec changes (volumes, ports, etc.)
 - New containers added
 - Requires pod recreation
