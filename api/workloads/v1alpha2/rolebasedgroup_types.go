@@ -147,6 +147,8 @@ type RollingUpdate struct {
 	Type UpdateStrategyType `json:"type,omitempty"`
 
 	// Partition indicates the ordinal at which the role should be partitioned for updates.
+	// A percentage of replicas rounds up, and the result must be less than replicas (100% is rejected).
+	// Set paused to hold every replica.
 	// +optional
 	// +kubebuilder:default=0
 	Partition *intstr.IntOrString `json:"partition,omitempty"`
