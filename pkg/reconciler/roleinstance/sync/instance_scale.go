@@ -349,9 +349,25 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	// terminating peer of the old generation and join a doomed ring. Pod
 	// deletion events requeue the instance; the delay is only a fallback.
 	if waveOpen {
+		klog.V(2).InfoS("Restart wave waiting for the pre-restart generation to drain before creating replacements",
+			"roleInstance", klog.KObj(instance), "terminatingMembers", terminatingDesiredMembers(instance, allPods),
+			"requeueAfter", restartWaveDrainRequeueAfter)
 		return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, nil
 	}
 	return nil, nil
+}
+
+// terminatingDesiredMembers names the desired members that are still being
+// deleted. It is only used to log why a restart wave holds replacement creation;
+// a Pod held by a finalizer stays in this list until the finalizer is removed.
+func terminatingDesiredMembers(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) []string {
+	var names []string
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil && isDesiredMember(instance, pod) {
+			names = append(names, pod.Name)
+		}
+	}
+	return names
 }
 
 func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, expectedCreations map[string]sets.Set[int32], updateRevision string) (bool, error) {
@@ -862,9 +878,10 @@ func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.Ro
 // pre-restart generation. Besides the members hasPreRestartPods finds (created
 // strictly before LastRestartTime), it counts a terminating member created in the
 // same second as LastRestartTime: CreationTimestamp has second granularity, so
-// such a Pod may be an old peer still shutting down. Waiting for it is bounded,
-// since it is already being deleted, whereas a live same-second Pod is taken to be
-// a replacement so the wave cannot stall on it.
+// such a Pod may be an old peer still shutting down. The wave waits for it only
+// while its deletion is in progress, i.e. until the deletion completes (which a
+// finalizer may delay), whereas a live same-second Pod is taken to be a
+// replacement so the wave cannot stall on it.
 func hasDrainingPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
 	if hasPreRestartPods(instance, pods) {
 		return true

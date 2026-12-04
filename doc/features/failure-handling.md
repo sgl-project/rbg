@@ -63,9 +63,11 @@ by the exponential backoff ([#563](https://github.com/sgl-project/rbg/issues/563
 the default `Ready` activation this applies through the latched `lastReadyGeneration`
 and the recent-restart bypass; with `Created` it applies from instance creation. The
 exact release point holds for the in-memory wave marker; after a controller restart
-mid-wave, the persisted fallback uses creation timestamps with second granularity and
-may release the guard early for a same-second pre-restart Pod, allowing at most one
-extra backoff-bounded recreation.
+mid-wave, the persisted fallback uses creation timestamps with second granularity. A
+desired member created before the last restart, or a Terminating one created in the
+same second, still counts as pre-restart, so the wave stays open and replacement
+creation waits until its deletion completes (which a finalizer may delay). A live Pod
+created in the same second is taken to be a replacement, so the wave cannot stall on it.
 
 `activateAfter` is supported by native RoleInstanceSet workloads. LeaderWorkerSet-backed
 roles keep the policy they had; their behavior is already ungated (LWS recreates the group on
