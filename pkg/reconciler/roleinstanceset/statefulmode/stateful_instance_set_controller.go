@@ -49,6 +49,7 @@ import (
 	instancelisters "sigs.k8s.io/rbgs/client-go/listers/workloads/v1alpha2"
 	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	instancelifecycle "sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
+	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 )
 
 func init() {
@@ -170,7 +171,7 @@ func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
 				recorder),
 			instanceinplace.New(utilclient.NewClientFromManager(mgr, "stateful-instanceset-controller"), revisionadapter.NewDefaultImpl()),
 			instancelifecycle.New(utilclient.NewClientFromManager(mgr, "stateful-instanceset-controller")),
-			NewRealStatefulInstanceSetStatusUpdater(sigsruntimeClient, roleInstanceSetLister),
+			NewRealStatefulInstanceSetStatusUpdater(sigsruntimeClient, roleInstanceSetLister, recorder),
 			utilhistory.NewHistory(sigsruntimeClient),
 			recorder,
 		),
@@ -257,7 +258,7 @@ func (ssc *ReconcileStatefulInstanceSet) Reconcile(ctx context.Context, request 
 
 	instances, err := ssc.getInstancesForInstanceSet(ctx, set, selector)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, setprogressing.ReportSetDegradedObservationError(ctx, sigsruntimeClient, set, err)
 	}
 
 	err = ssc.syncStatefulInstanceSet(ctx, set, instances)

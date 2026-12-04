@@ -16658,6 +16658,10 @@ spec:
     - jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: READY
       type: string
+    - description: Whether automatic recovery is exhausted
+      jsonPath: .status.conditions[?(@.type=='Degraded')].status
+      name: DEGRADED
+      type: string
     - description: Current progress or blocker reason
       jsonPath: .status.conditions[?(@.type=='Progressing')].reason
       name: PROGRESSING

@@ -231,7 +231,7 @@ Automation should use a small, stable decision table:
 | --- | --- |
 | Is it serving? | RBG and RIS define no `Ready` condition. Evaluate serving readiness from the facts required by consumer policy: per-role `roleStatuses`, RIS `readyReplicas` / `availableReplicas` versus targets, and RI `RoleInstanceReady` plus configured gates |
 | Is the change done? | `Progressing=False`, `reason=Converged`, `status.observedGeneration == metadata.generation`, and the `Progressing` condition's own `observedGeneration == metadata.generation` |
-| Does it need attention? | `Progressing=True` with a reason in the configuration-compatibility, permission, admission, quota, resources, gang, dependencies, or unclassified families |
+| Does it need attention? | `Degraded=True`, or `Progressing=True` with a reason in the configuration-compatibility, permission, admission, quota, resources, gang, dependencies, or unclassified families |
 | Unknown / unrecognized reason | Treat as still progressing, not as failure |
 
 The condition-level `observedGeneration` check is required for completion: a legacy or rolled-back controller can advance `status.observedGeneration` while leaving a `Converged` condition written for an older generation. A missing or stale condition `observedGeneration` must be treated as incomplete, not done.
@@ -311,6 +311,16 @@ Each condition has one reason. Overall RBG progress in established children uses
 | Progressing=False | `Converged`, `Paused` |
 | Unknown | `ObservationIncomplete` |
 
+RBG aggregates automatic recovery exhaustion from RoleInstanceSets controlled by
+its UID. Any confirmed exhaustion yields `Degraded=True(reason=GroupRestartBudgetExceeded)`,
+including when another child is unreadable. Only current-generation RIS conditions count.
+If every created role reports a current clearing — and any remaining absent role is
+confirmed NotFound solely because its `dependencies` gate is unmet — RBG publishes
+`False(reason=AsExpected)` once at least one owned RoleInstanceSet has confirmed clearing.
+Otherwise it publishes `Unknown(reason=ObservationIncomplete)`. An unblocked missing,
+foreign, or orphaned RoleInstanceSet leaves the role unconfirmed. RBG exposes the condition for
+group-level alerting. RI, RIS and RBG emit the exhaustion Warning on transition.
+
 `status.roleStatuses[]` retains existing replica information.
 
 ### RoleInstanceSet
@@ -335,6 +345,16 @@ status:
 
 RIS workflow progress is reported by `Progressing.reason`, not by a persisted lifecycle phase. Deletion remains indicated by `metadata.deletionTimestamp`. The existing counters and revision fields remain the primary readiness and convergence facts:
 `replicas`, `readyReplicas`, `availableReplicas`, `currentReplicas`, `updatedReplicas`, `updatedReadyReplicas`, `expectedUpdatedReplicas`, `currentRevision`, `updateRevision`, `labelSelector`, `collisionCount`, and `rolloutReplacementState`. This mirrors StatefulSet-style status and avoids duplicating counters in a `Ready` condition.
+
+RIS adds a `Degraded` condition. It is `True(reason=GroupRestartBudgetExceeded)` when
+one or more non-terminating owned RoleInstances have exhausted automatic recovery,
+and `False(reason=AsExpected)` when a complete observation finds no exhausted instance.
+Invalid committed membership or a failed RoleInstance list or claim yields
+`Unknown(reason=ObservationIncomplete)` unless current-generation exhaustion is
+already persisted. Exhaustion does not mask the workflow the set is executing:
+`Progressing` keeps the activity reason of a concurrent update,
+recovery or scale, and reports `InstancesNotReady` only when the exhausted instances
+are the reason the set is not ready.
 
 `Progressing` follows RBG rules for progress, pauses, blockers, and insufficient observations, scoped to that instance set. Activity reasons are `Creating`, `ScalingUp`, `ScalingDown`, `RoleInstanceUpdated`, and `Recovering`; current blockers use the RIS reasons in the reason-family table, and child readiness uses `InstancesNotReady`.
 RIS propagates lower-level blockers by reading the RI `Progressing` condition and mapping RI reason families to these canonical reasons without parsing RI messages. Today's RIS code reads only `RoleInstanceReady`, so this aggregation is a required implementation change for blocker propagation. RIS reports its own operation errors, such as failures creating or updating RI objects, through the same classification rules; errors whose family cannot be determined use `UnclassifiedBlocker`. Gang waiting and dependencies are not RIS facts and are reported by RBG.
@@ -449,13 +469,17 @@ RI readiness and restart safeguards remain expressed by the following conditions
 | RI Condition | Ownership and Compatibility Requirements |
 | --- | --- |
 | `Progressing` | Current target progress or current blocker for this RI; owned by the RI controller and not used as a readiness gate |
+| `Degraded` | Present only while the automatic group-restart budget is exhausted (`True`, reason `GroupRestartBudgetExceeded`) and removed on reset/recovery (so the RI `DEGRADED` column is empty when healthy, unlike RIS and all-RoleInstanceSet RBG which report `False(reason=AsExpected)`); set `rbg.workloads.x-k8s.io/recover=true` on the RoleInstance after investigation |
 | `RoleInstanceReady` | Controller-owned aggregate of Pod readiness and the configured in-place update readiness gate; external gates are not folded into it |
 | `RoleInstanceAllPodsReady` | Pod readiness facts provided by the RI controller, preserving readyPolicy semantics |
 | `RoleInstanceInPlaceUpdateReady` | Maintained by writers involved in in-place updates, preserving existing gate behavior |
 | `RoleInstanceCustomReady` and external gates | Maintained by the corresponding owners, preserving their conditions, reasons, and messages |
 | `Restarting` | Restart safeguard maintained by the RI controller; continues to suppress duplicate restart-policy recreation and does not automatically become a readiness gate |
 
-RI `Progressing` uses operation-specific reasons such as `PodCreateQuotaExceeded`, `PodCreateForbidden`, `PodAdmissionRejected`, `InsufficientResources`, `PodOperationUnclassified`, `Creating`, `Updating`, and `Recovering`. A blocker reason is cleared only after a fresh observation of the current target succeeds or confirms that the blocker no longer holds; it must not be inferred from Event history. `RoleInstanceReady` reasons are Ready, PodsNotReady, InplaceUpdateNotReady, and ReadinessGatesNotReady when a configured gate condition is missing. `RoleInstanceCustomReady` and other externally owned readiness gates remain separate conditions and do not change `RoleInstanceReady`.
+While the RI restart budget is exhausted, `Progressing=True` with reason
+`GroupRestartBudgetExceeded`, even if the phase remains `Recovering`.
+
+Outside exhaustion, RI `Progressing` uses operation-specific reasons such as `PodCreateQuotaExceeded`, `PodCreateForbidden`, `PodAdmissionRejected`, `InsufficientResources`, `PodOperationUnclassified`, `Creating`, `Updating`, and `Recovering`. A blocker reason is cleared only after a fresh observation of the current target succeeds or confirms that the blocker no longer holds; it must not be inferred from Event history. `RoleInstanceReady` reasons are Ready, PodsNotReady, InplaceUpdateNotReady, and ReadinessGatesNotReady when a configured gate condition is missing. `RoleInstanceCustomReady` and other externally owned readiness gates remain separate conditions and do not change `RoleInstanceReady`.
 `PodRecreateRace` is a non-blocker marker: a Pod operation waiting for a same-name Pod from a previous incarnation of the instance to be removed by garbage collection. RIS and RBG do not map it to a blocker family; it is persisted so the retry stays visible and identical Warning Events are deduplicated, and a previously confirmed current-generation blocker family is retained while the retried operation keeps failing.
 When several facts block `RoleInstanceReady`, the configured in-place update readiness gate takes precedence over Pod readiness, matching the current aggregation order. When blocking recurs after recovery, the condition must not keep a stale `True(reason=Ready)`.
 Preserve restartCount, lastRestartTime, inPlaceUpdateContainerBaselines, and their safety-critical persistence ordering.
@@ -567,6 +591,7 @@ Specific release versions and feedback periods will be added when the release ta
 | FailedScale / FailedUpdate | The v1alpha2 window is deliberately zero: the first status write under this model stops writing both conditions and drops persisted entries, replacing them with the edge-triggered Warning Events and the `Progressing` blocker reason. Clients alerting on these conditions must migrate with the upgrade, and the release notes must say so |
 | Condition schema | RIS / RI retain custom types for now, adding optional observedGeneration; do not tighten existing required-field constraints or change the list schema; absence does not confirm the current generation |
 | Recovery fields and external conditions | Upgrades, downgrades, and legacy writers must not inadvertently overwrite or delete them |
+| RIS / RBG `Degraded` | New condition. Absence before the first write by this controller is not `Unknown`; for RoleInstanceSets and all-RoleInstanceSet RoleBasedGroups, the upgraded controller writes `False(reason=AsExpected)`, `True(reason=GroupRestartBudgetExceeded)`, or `Unknown(reason=ObservationIncomplete)` from the next observation. On rollback, legacy RIS status writers replace the full RIS status on their next write and drop RIS `Degraded`, while a rolled-back controller neither writes nor clears RoleBasedGroup `Degraded`, so a persisted `Degraded=True` on RoleBasedGroup can remain after the RoleInstance recovers and is not treated as `Unknown`. Remove that condition manually on the affected RoleBasedGroups, or re-upgrade: the new controller rewrites it from a fresh observation within one reconcile |
 | RI transition timestamps | Today the RI controller rebuilds `RoleInstanceReady` / `RoleInstanceAllPodsReady` with the current time and replaces the condition list, so every status write resets `lastTransitionTime`. Preserving it is a behavior change: stateless RIS uses these timestamps for `minReadySeconds`, so availability timing changes after upgrade. Migration must preserve timestamps deliberately and regression-test `minReadySeconds` behavior before and after upgrade |
 
 While v1alpha1 is supported, conversion and legacy writes must preserve data compatibility; equivalent new fields are not required in the frozen API.
@@ -586,7 +611,7 @@ Re-upgrade after rollback revalidates current targets and observations rather th
 Upgrade to a CRD that supports the additional fields and remains compatible with legacy writes before enabling the new controller. Rollback does not guarantee continued updates to new status, and new CRD fields must not be removed casually.
 Upgrades, rollbacks, and re-upgrades preserve valid readiness timing, external conditions, and recovery safeguard fields.
 
-Rollback procedure: a controller from this model running against rolled-back CRDs can persist a non-terminal `Progressing` condition (for example `True/RoleInstanceSetUpdated`) whose `observedGeneration` matches, which a legacy controller never clears. Stop this controller before rolling back the CRDs, or after the rollback clear the `Progressing` condition on affected RBGs; the next upgrade rewrites it from fresh observations within one reconcile.
+Rollback procedure: a controller from this model running against rolled-back CRDs can persist a non-terminal `Progressing` condition (for example `True/RoleInstanceSetUpdated`) whose `observedGeneration` matches, which a legacy controller never clears. Stop this controller before rolling back the CRDs, or after the rollback clear the `Progressing` condition on affected RBGs; the next upgrade rewrites it from fresh observations within one reconcile. The same applies to a RoleBasedGroup `Degraded` condition written by this controller: the previous controller leaves a stale `True` in place on the RoleBasedGroup (whereas legacy RoleInstanceSet status writers replace the full RIS status on their next write and drop the RIS `Degraded` condition). Clear `status.conditions` entries of type `Degraded` on the affected RoleBasedGroups after rollback, or re-upgrade and let the new controller replace them from the current observation. A missing `Degraded` condition means it is not currently asserted; it does not mean `Unknown`.
 
 <<[UNRESOLVED Upgrade and schema compatibility]>>
 The specific projection and field-preservation behavior for legacy APIs, handling of historical duplicate conditions and missing timestamps, and supported version / rollback combinations still require confirmation and compatibility testing against a real API Server.

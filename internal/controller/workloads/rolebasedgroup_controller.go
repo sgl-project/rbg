@@ -85,6 +85,14 @@ import (
 // or a --scheduler-name switch. It is a slow backstop rather than a retry loop.
 const incompatibleGangConfigRequeue = 5 * time.Minute
 
+func reconcileStatusError(ctx context.Context, err error) (ctrl.Result, error) {
+	if isConflictOnly(err) {
+		log.FromContext(ctx).V(1).Info("RBG status apply conflicted with a newer resourceVersion, requeueing")
+		return ctrl.Result{Requeue: true}, nil //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+	}
+	return ctrl.Result{}, err
+}
+
 // errInvalidRoleSpec marks local role-spec validation failures (dependency
 // cycles, invalid excluded ordinals) discovered by the controller when the
 // admission webhook was bypassed. KEP-502 reports them through the
@@ -228,10 +236,8 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// generation write: record observedGeneration together with the configuration-family
 	// blocker before returning.
 	if err := r.preCheck(ctx, rbg); err != nil {
-		if reportErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlocker, constants.ProgressingReasonInvalidSpec, err.Error()); reportErr != nil {
-			log.FromContext(ctx).Error(reportErr, "Failed to report Progressing blocker for preCheck failure")
-		}
-		return ctrl.Result{}, err
+		statusErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlocker, constants.ProgressingReasonInvalidSpec, err.Error())
+		return ctrl.Result{}, stderrors.Join(err, statusErr)
 	}
 
 	// Step 1: Process revisions
@@ -256,12 +262,11 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				stderrors.Is(discoveryConfigErr, errOversizedDiscoveryConfig) {
 				reason = constants.ProgressingReasonInvalidSpec
 			}
-			if !apierrors.IsConflict(discoveryConfigErr) {
-				if reportErr := r.reportRBGProgressingBlocker(
+			if !isConflictOnly(discoveryConfigErr) {
+				statusErr := r.reportRBGProgressingBlocker(
 					ctx, rbg, entryBlocker, reason, discoveryConfigErr.Error(),
-				); reportErr != nil {
-					log.FromContext(ctx).Error(reportErr, "Failed to report Progressing blocker for discovery ConfigMap failure")
-				}
+				)
+				return ctrl.Result{}, stderrors.Join(discoveryConfigErr, statusErr)
 			}
 			return ctrl.Result{}, discoveryConfigErr
 		}
@@ -270,7 +275,7 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// Step 3: Construct role statuses and the independent rollout completion barrier.
 	roleStatuses, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlocker)
 	if err != nil {
-		return ctrl.Result{}, err
+		return reconcileStatusError(ctx, err)
 	}
 
 	// Step 4: Ensure CoordinatedPolicy for objects that originated from v1alpha1.
@@ -298,27 +303,10 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, gangErr
 	}
 	if err := r.setGangConfiguredCondition(ctx, rbg, gangStrategy, gangErr); err != nil {
-		return ctrl.Result{}, err
+		return reconcileStatusError(ctx, err)
 	}
 	if gangErr != nil {
-		if reportErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlocker, classifyGangIncompatibility(gangErr), gangErr.Error()); reportErr != nil {
-			log.FromContext(ctx).Error(reportErr, "Failed to report Progressing blocker for incompatible gang config")
-		}
-		// A gang configuration the current RBG cannot satisfy is not transient: only a
-		// user or operator change resolves it, and CR edits already re-enqueue through
-		// the watches in SetupWithManager, so the workqueue's 5ms-and-doubling error
-		// backoff would only burn reconciles.
-		//
-		// Roles are deliberately left untouched: the PodGroup was not written, so
-		// creating their pods now would place them with no gang protection at all,
-		// which is the outcome gang scheduling exists to prevent. Cleanup still runs,
-		// because it only deletes workloads the user already removed from the spec and
-		// leaving them running would leak their accelerators for as long as the
-		// configuration stays broken.
-		if err := r.cleanup(ctx, rbg); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: incompatibleGangConfigRequeue}, nil
+		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlocker, gangErr)
 	}
 
 	if raised := raiseScalingTargetsToGangMinimum(scalingTargets, rbg, gangStrategy); len(raised) > 0 {
@@ -332,25 +320,44 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// passes emit their events at the failure site, so the error simply
 	// fails the reconcile.
 	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies)
-	// KEP-502: this controller's own CR-operation errors are classified and
-	// reported as blockers with observedGeneration, so a failed role reconcile
-	// is visible in status instead of only in the error return. Local spec
-	// validation failures are configuration blockers, and optimistic-lock
-	// conflicts are transient: reporting them as UnclassifiedBlocker would page
-	// anyone following the KEP's "needs attention" rule on every retry.
-	// A conflict in one role must not classify the whole joined error either:
-	// apierrors.IsConflict reports a match as soon as one constituent carries
-	// it, which would hide a quota or permission failure from another role.
-	r.reportRoleReconcileOutcome(
+	// KEP-502: report operation failures as blockers without counting conflicts.
+	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
 		roleStatuses, expectedRolesRevisionHash, entryBlocker,
 	)
+
 	// Step 8: Cleanup orphaned resources.
-	if err := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr); err != nil {
-		return ctrl.Result{}, err
+	operationErr := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr)
+	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr)
+}
+
+func (r *RoleBasedGroupReconciler) handleIncompatibleGangConfig(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, entryBlocker *metav1.Condition, cause error) (ctrl.Result, error) {
+	statusErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlocker, classifyGangIncompatibility(cause), cause.Error())
+	// Leave roles untouched without gang protection, but still free resources
+	// removed from the spec.
+	if err := r.cleanup(ctx, rbg); err != nil {
+		return ctrl.Result{}, stderrors.Join(err, statusErr)
+	}
+	if statusErr != nil {
+		return reconcileStatusError(ctx, statusErr)
+	}
+	return ctrl.Result{RequeueAfter: incompatibleGangConfigRequeue}, nil
+}
+
+func (r *RoleBasedGroupReconciler) finishReconcile(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	expectedRolesRevisionHash map[string]string,
+	operationErr, statusErr error,
+) (ctrl.Result, error) {
+	if operationErr != nil {
+		return ctrl.Result{}, stderrors.Join(operationErr, statusErr)
+	}
+	if statusErr != nil {
+		return reconcileStatusError(ctx, statusErr)
 	}
 	if err := r.finalizeRolloutStatus(ctx, rbg, expectedRolesRevisionHash); err != nil {
-		return ctrl.Result{}, err
+		return reconcileStatusError(ctx, err)
 	}
 
 	r.recorder.Event(rbg, corev1.EventTypeNormal, Succeed, "ReconcileSucceed")
@@ -370,21 +377,18 @@ func (r *RoleBasedGroupReconciler) reportRoleReconcileOutcome(
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	expectedRolesRevisionHash map[string]string,
 	entryBlocker *metav1.Condition,
-) {
+) error {
 	roleFailures := withoutConflicts(roleErr)
 	if len(roleFailures) == 0 {
 		if entryBlocker == nil || roleErr != nil {
-			return
+			return nil
 		}
 		// The previously blocked role operation succeeded: finalize the condition
 		// from a fresh observation without the carried entry blocker, so the
 		// confirmed family is cleared by the successful retry instead of persisting.
 		// A conflict-only failure is not success: the optimistic-lock retry has
 		// not observed the operation outcome, so the entry blocker is retained.
-		if err := r.finalizeRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRolesRevisionHash); err != nil {
-			log.FromContext(ctx).Error(err, "Failed to finalize Progressing condition after successful role reconcile")
-		}
-		return
+		return r.finalizeRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRolesRevisionHash)
 	}
 
 	roleFailure := stderrors.Join(roleFailures...)
@@ -394,9 +398,11 @@ func (r *RoleBasedGroupReconciler) reportRoleReconcileOutcome(
 		stderrors.Is(roleErr, errOversizedDiscoveryConfig) {
 		reason = constants.ProgressingReasonInvalidSpec
 	}
-	if reportErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlocker, reason, roleFailure.Error()); reportErr != nil {
-		log.FromContext(ctx).Error(reportErr, "Failed to report Progressing blocker for role reconcile failure")
-	}
+	return r.reportRBGProgressingBlocker(ctx, rbg, entryBlocker, reason, roleFailure.Error())
+}
+
+func isConflictOnly(err error) bool {
+	return err != nil && len(withoutConflicts(err)) == 0
 }
 
 // withoutConflicts flattens a joined or aggregated role-reconcile error and
@@ -413,27 +419,29 @@ func withoutConflicts(err error) []error {
 	return failures
 }
 
-// flattenJoinedErrors expands joined and aggregated errors into their concrete
-// constituents, keeping single errors unchanged. Kubernetes aggregates expose
-// Errors() without implementing Unwrap, so apierrors helpers cannot see their
-// contents on their own.
+// flattenJoinedErrors expands joins and Kubernetes aggregates, including wrapped
+// ones, while keeping the context of single errors.
 func flattenJoinedErrors(err error) []error {
 	if err == nil {
 		return nil
 	}
-	if aggregate, ok := err.(interface{ Errors() []error }); ok {
-		var out []error
-		for _, single := range aggregate.Errors() {
+	for current := err; current != nil; current = stderrors.Unwrap(current) {
+		var children []error
+		switch aggregate := current.(type) {
+		case interface{ Errors() []error }:
+			children = aggregate.Errors()
+		case interface{ Unwrap() []error }:
+			children = aggregate.Unwrap()
+		default:
+			continue
+		}
+		out := make([]error, 0, len(children))
+		for _, single := range children {
 			out = append(out, flattenJoinedErrors(single)...)
 		}
-		return out
-	}
-	if aggregate, ok := err.(interface{ Unwrap() []error }); ok {
-		var out []error
-		for _, single := range aggregate.Unwrap() {
-			out = append(out, flattenJoinedErrors(single)...)
+		if len(out) > 0 {
+			return out
 		}
-		return out
 	}
 	return []error{err}
 }
@@ -1233,7 +1241,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 					rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
 					"Failed to construct role %s status: %v", role.Name, err,
 				)
-				return nil, err
+				return nil, r.reportRoleObservationError(ctx, rbg, entryBlocker, err)
 			}
 		}
 		roleStatuses = append(roleStatuses, roleStatus)
@@ -1242,17 +1250,19 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 		// to release rollout budget before Step 7 has applied the target workload.
 		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
 		if err != nil {
-			return nil, err
+			return nil, r.reportRoleObservationError(ctx, rbg, entryBlocker, err)
 		}
 		rolloutComplete = rolloutComplete && complete
 	}
 
 	// Publish capacity and rollout completion in the same SSA status patch.
 	if err := r.updateRBGStatus(ctx, rbg, roleStatuses, rolloutComplete, expectedRolesRevisionHash, entryBlocker); err != nil {
-		r.recorder.Eventf(
-			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
-			"Failed to update status for %s: %v", rbg.Name, err,
-		)
+		if !isConflictOnly(err) {
+			r.recorder.Eventf(
+				rbg, corev1.EventTypeWarning, FailedUpdateStatus,
+				"Failed to update status for %s: %v", rbg.Name, err,
+			)
+		}
 		return nil, err
 	}
 
@@ -1365,7 +1375,7 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 
 	// Record the KEP-502 Progressing condition before the unchanged-status check so
 	// condition-only changes still produce an SSA patch.
-	preservedEvidence := r.updateRBGProgressingCondition(ctx, rbg, roleStatuses, expectedRolesRevisionHash, r.observeRuntimeFacts(ctx, rbg), entryBlocker)
+	preservedEvidence := r.updateRBGWorkloadConditions(ctx, rbg, roleStatuses, expectedRolesRevisionHash, r.observeRuntimeFacts(ctx, rbg), entryBlocker)
 
 	// update role status
 	for i := range roleStatuses {
@@ -1407,10 +1417,7 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 		return nil
 	}
 
-	rbgApplyConfig := toRBGApplyConfigurationForStatus(rbg)
-	_, err := utils.ApplyObjectConfiguration(ctx, r.client, rbgApplyConfig, utils.ApplyStatus)
-	return err
-
+	return r.applyGroupStatus(ctx, rbg, !apimeta.IsStatusConditionTrue(oldStatus.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded)))
 }
 
 // setGangConfiguredCondition records the outcome of the gang configuration on the RBG
@@ -1455,14 +1462,35 @@ func (r *RoleBasedGroupReconciler) setGangConfiguredCondition(
 		return nil
 	}
 
-	if _, err := utils.ApplyObjectConfiguration(
-		ctx, r.client, toRBGApplyConfigurationForStatus(rbg), utils.ApplyStatus); err != nil {
+	if err := r.applyGroupStatus(ctx, rbg, false); err != nil {
 		return err
 	}
 	// Emitted only after the condition is durably recorded, so a failed patch retries
 	// both together rather than leaving a warning whose condition never landed.
 	if cause != nil {
 		r.recorder.Event(rbg, corev1.EventTypeWarning, IncompatibleGangConfig, cause.Error())
+	}
+	return nil
+}
+
+// Guard the whole-status apply with the observed resource version so a stale
+// reconcile cannot replay a Degraded transition or clear one written concurrently.
+// warnOnExhaustion is true unless Degraded was already True: Unknown->True still warns,
+// so a read failure on the reconcile where exhaustion first appears does not drop the
+// event. Repeated warnings are deduplicated by the client-go event correlator.
+func (r *RoleBasedGroupReconciler) applyGroupStatus(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, warnOnExhaustion bool) error {
+	config := toRBGApplyConfigurationForStatus(rbg)
+	config.WithResourceVersion(rbg.ResourceVersion)
+	updated, err := utils.ApplyObjectConfiguration(ctx, r.client, config, utils.ApplyStatus)
+	if err != nil {
+		return err
+	}
+	rbg.ResourceVersion = updated.GetResourceVersion()
+	if warnOnExhaustion {
+		condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+		if condition != nil && condition.Status == metav1.ConditionTrue {
+			r.recorder.Event(rbg, corev1.EventTypeWarning, condition.Reason, condition.Message)
+		}
 	}
 	return nil
 }
@@ -2366,10 +2394,17 @@ func WorkloadPredicate() predicate.Funcs {
 				return false
 			}
 
-			// Check validity of OwnerReferences for both old and new objects
 			targetGVK := utils.GetRbgGVK()
-			if !hasValidOwnerRef(e.ObjectOld, targetGVK) ||
-				!hasValidOwnerRef(e.ObjectNew, targetGVK) {
+			oldOwned := hasValidOwnerRef(e.ObjectOld, targetGVK)
+			newOwned := hasValidOwnerRef(e.ObjectNew, targetGVK)
+			if _, ok := e.ObjectNew.(*workloadsv1alpha2.RoleInstanceSet); ok && (oldOwned || newOwned) {
+				// Ownership is an input to RBG's status aggregation. Enqueue
+				// adoption and release even if the RIS spec and status are unchanged.
+				if !reflect.DeepEqual(metav1.GetControllerOfNoCopy(e.ObjectOld), metav1.GetControllerOfNoCopy(e.ObjectNew)) {
+					return true
+				}
+			}
+			if !oldOwned || !newOwned {
 				return false
 			}
 

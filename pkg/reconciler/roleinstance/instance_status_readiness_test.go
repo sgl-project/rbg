@@ -27,6 +27,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceutils "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
@@ -149,6 +150,52 @@ func TestRecreatedInstanceReadyAfterOldPodIsReplaced(t *testing.T) {
 	// Repeated status updates must preserve readiness once the replacement
 	// really has an active, ready Pod controlled by its own UID.
 	checkReady(v1.ConditionTrue)
+}
+
+func TestBudgetRecoveryUsesSamePodReadinessObservation(t *testing.T) {
+	for _, policy := range []workloadsv1alpha2.RoleInstanceReadyPolicyType{workloadsv1alpha2.RoleInstanceReadyOnAllPodReady, ""} {
+		t.Run("policy="+string(policy), func(t *testing.T) {
+			ctx := context.Background()
+			live := newReadinessTestInstance()
+			live.Spec.ReadyPolicy = policy
+			live.Spec.Components = live.Spec.Components[:1]
+			live.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0),
+			}
+			cached := live.DeepCopy()
+			cached.Status.RestartBudgetExhausted = true
+			pod := newReadinessTestPod(live, "router")
+			podReads := 0
+			c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).
+				WithObjects(live, pod).WithStatusSubresource(live).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					err := c.Get(ctx, key, obj, opts...)
+					if p, ok := obj.(*v1.Pod); ok && err == nil {
+						podReads++
+						if podReads == 1 {
+							p.Status.Conditions[0].Status = v1.ConditionFalse
+						}
+					}
+					return err
+				},
+			}).Build()
+			status := &workloadsv1alpha2.RoleInstanceStatus{ObservedGeneration: live.Generation}
+			require.NoError(t, newStatusUpdater(c).UpdateInstanceStatus(ctx, cached, status, nil))
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(live), live))
+			got := map[workloadsv1alpha2.RoleInstanceConditionType]v1.ConditionStatus{}
+			for _, cond := range live.Status.Conditions {
+				got[cond.Type] = cond.Status
+			}
+			require.False(t, live.Status.RestartBudgetExhausted)
+			require.Equal(t, v1.ConditionFalse, got[workloadsv1alpha2.RoleInstanceReady])
+			if policy == workloadsv1alpha2.RoleInstanceReadyOnAllPodReady {
+				require.Equal(t, v1.ConditionFalse, got[workloadsv1alpha2.RoleInstanceAllPodsReady])
+			} else {
+				require.NotContains(t, got, workloadsv1alpha2.RoleInstanceAllPodsReady)
+			}
+			require.Equal(t, 1, podReads)
+		})
+	}
 }
 
 func readinessTestScheme(t *testing.T) *runtime.Scheme {

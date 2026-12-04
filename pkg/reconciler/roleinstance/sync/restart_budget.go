@@ -40,7 +40,7 @@ import (
 
 // GroupRestartBudgetExceeded is the reason reported by the RI circuit breaker.
 const (
-	GroupRestartBudgetExceeded = "GroupRestartBudgetExceeded"
+	GroupRestartBudgetExceeded = constants.ProgressingReasonGroupRestartBudgetExceeded
 	// GroupRestartBudgetMessage is shared by computed and persisted conditions.
 	GroupRestartBudgetMessage = "Automatic group recovery exhausted; annotate this RoleInstance with rbg.workloads.x-k8s.io/recover=true to recover"
 	// GroupRestartBudgetRecovered is emitted after an exhausted budget is reset.
@@ -103,6 +103,9 @@ func copyRestartBudgetStatus(to, from *workloadsv1alpha2.RoleInstance) {
 func setBudgetCondition(instance *workloadsv1alpha2.RoleInstance, typ workloadsv1alpha2.RoleInstanceConditionType, status v1.ConditionStatus) {
 	condition := workloadsv1alpha2.RoleInstanceCondition{Type: typ, Status: status,
 		Reason: GroupRestartBudgetExceeded, Message: GroupRestartBudgetMessage, LastTransitionTime: metav1.Now()}
+	if typ == workloadsv1alpha2.RoleInstanceProgressing {
+		condition.ObservedGeneration = instance.Generation
+	}
 	for i := range instance.Status.Conditions {
 		if instance.Status.Conditions[i].Type == typ {
 			if instance.Status.Conditions[i].Status == status {
@@ -130,6 +133,7 @@ func EnforceRestartBudgetConditions(instance *workloadsv1alpha2.RoleInstance) {
 		setBudgetCondition(instance, workloadsv1alpha2.RoleInstanceDegraded, v1.ConditionTrue)
 	}
 	setBudgetCondition(instance, workloadsv1alpha2.RoleInstanceReady, v1.ConditionFalse)
+	setBudgetCondition(instance, workloadsv1alpha2.RoleInstanceProgressing, v1.ConditionTrue)
 }
 
 // prepareGroupRestartBudget is the pure mutation seam for the accepted-restart
@@ -426,8 +430,18 @@ func (c *realControl) resetRestartBudget(ctx context.Context, instance, fresh *w
 	fresh.Status.GroupRestartCount = 0
 	fresh.Status.RestartBudgetExhausted = false
 	fresh.Status.Conditions = slices.DeleteFunc(fresh.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
-		return cond.Type == workloadsv1alpha2.RoleInstanceDegraded || (wasExhausted && cond.Type == workloadsv1alpha2.RoleInstanceRestarting)
+		return cond.Type == workloadsv1alpha2.RoleInstanceDegraded ||
+			(wasExhausted && cond.Type == workloadsv1alpha2.RoleInstanceRestarting) ||
+			(cond.Type == workloadsv1alpha2.RoleInstanceProgressing && cond.Reason == GroupRestartBudgetExceeded)
 	})
+	// The old group has drained, but a new group has not been created yet.
+	// Keep Ready=False without advertising an exhaustion that we just cleared.
+	for i := range fresh.Status.Conditions {
+		cond := &fresh.Status.Conditions[i]
+		if cond.Type == workloadsv1alpha2.RoleInstanceReady && cond.Reason == GroupRestartBudgetExceeded {
+			cond.Reason, cond.Message = "PodsNotReady", "NotReady"
+		}
+	}
 	// Preserve the old accepted wave and backoff on a non-exhausted revision
 	// change; #573 absorbs the controller's own Terminating-member triggers.
 	if wasExhausted {

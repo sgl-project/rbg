@@ -22,13 +22,17 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	workloadconstants "sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instancelisters "sigs.k8s.io/rbgs/client-go/listers/workloads/v1alpha2"
 )
@@ -81,7 +85,7 @@ func TestPersistRolloutReplacementState(t *testing.T) {
 				set.DeletionTimestamp = &now
 			}
 			state := &workloadsv1alpha2.RolloutReplacementState{UpdateRevision: testUpdateRev, Replicas: 1}
-			updater := NewRealStatefulInstanceSetStatusUpdater(c, nil)
+			updater := NewRealStatefulInstanceSetStatusUpdater(c, nil, nil)
 			err := updater.PersistRolloutReplacementState(ctx, set, state)
 			if (err == nil) != (name == "success") {
 				t.Fatalf("persistence error=%v for %s", err, name)
@@ -151,7 +155,7 @@ func TestStatusUpdateDoesNotOverwriteChangedRolloutScope(t *testing.T) {
 			if err := indexer.Add(latest); err != nil {
 				t.Fatal(err)
 			}
-			updater := NewRealStatefulInstanceSetStatusUpdater(c, instancelisters.NewRoleInstanceSetLister(indexer))
+			updater := NewRealStatefulInstanceSetStatusUpdater(c, instancelisters.NewRoleInstanceSetLister(indexer), nil)
 			desired := cached.Status.DeepCopy()
 			desired.ReadyReplicas = 1
 			err := updater.UpdateInstanceSetStatus(ctx, cached, desired)
@@ -212,7 +216,7 @@ func TestPersistRolloutReplacementStateRejectsChangedSet(t *testing.T) {
 						return nil
 					},
 				}).Build()
-			updater := NewRealStatefulInstanceSetStatusUpdater(c, nil)
+			updater := NewRealStatefulInstanceSetStatusUpdater(c, nil, nil)
 			if err := updater.PersistRolloutReplacementState(ctx, set, state); !errors.Is(err, errRolloutSpecChanged) {
 				t.Fatalf("expected spec-change interruption for %s, got %v", change, err)
 			}
@@ -250,7 +254,7 @@ func TestStatusUpdateTracksChangedRolloutStateResourceVersion(t *testing.T) {
 				desired.RolloutReplacementState = nil
 			}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(set).WithObjects(set).Build()
-			updater := NewRealStatefulInstanceSetStatusUpdater(c, nil)
+			updater := NewRealStatefulInstanceSetStatusUpdater(c, nil, nil)
 			if err := updater.UpdateInstanceSetStatus(ctx, set, desired); err != nil {
 				t.Fatal(err)
 			}
@@ -273,5 +277,63 @@ func assertRolloutStatusExpectation(t *testing.T, cached, stored *workloadsv1alp
 	}
 	if satisfied, _ := rolloutStatusExpectations.IsSatisfied(stored); !satisfied {
 		t.Fatalf("returned resourceVersion %q did not satisfy the status expectation", stored.ResourceVersion)
+	}
+}
+
+func TestStatusUpdatePreservesTransitionTimeOnConflict(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	earlier := metav1.NewTime(time.Now().Add(-5 * time.Minute).Truncate(time.Second))
+	later := metav1.NewTime(time.Now().Truncate(time.Second))
+
+	cached := newRevisionTestSet("nginx:1.0")
+	cached.ResourceVersion = "1"
+	cached.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionFalse,
+		Reason: workloadconstants.DegradedReasonAsExpected, LastTransitionTime: metav1.NewTime(earlier.Add(-time.Minute)),
+	}}
+
+	latest := cached.DeepCopy()
+	latest.ResourceVersion = "2"
+	latest.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionTrue,
+		Reason: workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, Message: "ri-0",
+		ObservedGeneration: latest.Generation, LastTransitionTime: earlier,
+	}}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(latest).WithObjects(latest).Build()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	if err := indexer.Add(latest); err != nil {
+		t.Fatal(err)
+	}
+	recorder := record.NewFakeRecorder(2)
+	updater := NewRealStatefulInstanceSetStatusUpdater(c, instancelisters.NewRoleInstanceSetLister(indexer), recorder)
+
+	desired := cached.Status.DeepCopy()
+	desired.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionTrue,
+		Reason: workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, Message: "ri-0, ri-1",
+		ObservedGeneration: cached.Generation, LastTransitionTime: later,
+	}}
+	if err := updater.UpdateInstanceSetStatus(ctx, cached, desired); err != nil {
+		t.Fatal(err)
+	}
+	stored := &workloadsv1alpha2.RoleInstanceSet{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cached), stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Status.Conditions) != 1 || !stored.Status.Conditions[0].LastTransitionTime.Equal(&earlier) {
+		t.Fatalf("stored LastTransitionTime = %v, want %v", stored.Status.Conditions, earlier)
+	}
+	if len(cached.Status.Conditions) != 1 || !cached.Status.Conditions[0].LastTransitionTime.Equal(&earlier) {
+		t.Fatalf("cached LastTransitionTime = %v, want %v", cached.Status.Conditions, earlier)
+	}
+	select {
+	case ev := <-recorder.Events:
+		t.Fatalf("unexpected repeated warning event: %s", ev)
+	default:
 	}
 }

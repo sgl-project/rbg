@@ -117,6 +117,50 @@ func TestRestartBudgetUnsetAndHealthyZero(t *testing.T) {
 	})
 }
 
+func TestRestartBudgetConditionsCommitWithBudget(t *testing.T) {
+	ctx := context.Background()
+	for _, reason := range []string{workloadsv1alpha2.ReasonInstanceRecovering, workloadsv1alpha2.ReasonPodUpdateForbidden} {
+		t.Run(reason, func(t *testing.T) {
+			c, instance, _ := budgetFixture(t, ptr.To[int32](0))
+			instance = liveBudgetInstance(t, c, instance)
+			previous := workloadsv1alpha2.RoleInstanceCondition{
+				Type: workloadsv1alpha2.RoleInstanceProgressing, Status: v1.ConditionTrue,
+				Reason: reason, ObservedGeneration: instance.Generation,
+				LastTransitionTime: metav1.NewTime(time.Unix(1700000000, 0)),
+			}
+			instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{previous}
+			require.NoError(t, c.Status().Update(ctx, instance))
+			selected := budgetTemplateRevision(t, instance)
+
+			// Inspect the persisted transaction without running the status updater.
+			require.NoError(t, c.exhaustRestartBudget(ctx, instance, selected))
+			live := liveBudgetInstance(t, c, instance)
+			require.True(t, live.Status.RestartBudgetExhausted)
+			i := slices.IndexFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+				return cond.Type == workloadsv1alpha2.RoleInstanceProgressing
+			})
+			require.GreaterOrEqual(t, i, 0)
+			progress := live.Status.Conditions[i]
+			require.Equal(t, GroupRestartBudgetExceeded, progress.Reason)
+			require.Equal(t, instance.Generation, progress.ObservedGeneration)
+			require.Equal(t, previous.LastTransitionTime, progress.LastTransitionTime)
+
+			// Exercise the drain and reset through the budget reconciler, without
+			// giving the generic status updater a chance to repair the result.
+			live.Annotations = map[string]string{constants.RoleInstanceRecoverAnnotationKey: "true"}
+			require.NoError(t, c.Client.Update(ctx, live))
+			blocked, err := c.reconcileRestartBudget(ctx, live, selected)
+			require.NoError(t, err)
+			require.True(t, blocked)
+			live = liveBudgetInstance(t, c, instance)
+			require.False(t, live.Status.RestartBudgetExhausted)
+			for _, cond := range live.Status.Conditions {
+				require.NotEqual(t, GroupRestartBudgetExceeded, cond.Reason)
+			}
+		})
+	}
+}
+
 func TestRestartBudgetGuardPersistsExhaustionBeforeTerminating(t *testing.T) {
 	ctx := context.Background()
 	c, instance, pods := budgetFixture(t, ptr.To[int32](0))

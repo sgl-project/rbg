@@ -25816,6 +25816,10 @@ spec:
     - jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: READY
       type: string
+    - description: Whether automatic recovery is exhausted
+      jsonPath: .status.conditions[?(@.type=='Degraded')].status
+      name: DEGRADED
+      type: string
     - description: Current progress or blocker reason
       jsonPath: .status.conditions[?(@.type=='Progressing')].reason
       name: PROGRESSING
@@ -98907,6 +98911,10 @@ spec:
       jsonPath: .status.conditions[?(@.type=='RoleInstanceReady')].status
       name: READY
       type: string
+    - description: Whether automatic recovery is exhausted
+      jsonPath: .status.conditions[?(@.type=='Degraded')].status
+      name: DEGRADED
+      type: string
     - description: Instance-level lifecycle phase
       jsonPath: .status.phase
       name: PHASE
@@ -99299,6 +99307,10 @@ spec:
       jsonPath: .status.readyReplicas
       name: READY
       type: integer
+    - description: Whether automatic recovery is exhausted
+      jsonPath: .status.conditions[?(@.type=='Degraded')].status
+      name: DEGRADED
+      type: string
     - description: The number of currently all RoleInstances.
       jsonPath: .status.replicas
       name: TOTAL

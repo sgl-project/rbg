@@ -147,6 +147,17 @@ workloads, not backing Deployment, StatefulSet or LeaderWorkerSet workloads.
 | `status.groupRestartRevision` | string — opaque budget revision identifying component topology and Pod templates, including sizes |
 | `status.restartBudgetExhausted` | bool — budget exhausted; automatic Pod creation and updates are suppressed until explicit recovery or a new topology/Pod-template revision |
 
+The RoleInstance condition `Degraded=True` with reason
+`GroupRestartBudgetExceeded` indicates that the automatic recovery budget is
+exhausted. The condition is present only while exhausted and is removed when the
+budget resets or recovers, so the `DEGRADED` printer column is empty for healthy
+RoleInstances (whereas RoleInstanceSets and all-RoleInstanceSet RoleBasedGroups report
+`Degraded=False` with reason `AsExpected` when healthy). While exhausted, the RI
+also reports `Progressing=True` with the same reason.
+Set `rbg.workloads.x-k8s.io/recover=true` on the affected RoleInstance
+after investigation. The parent RoleInstanceSet and RoleBasedGroup aggregate this
+fact through their own `Degraded` conditions.
+
 See [Bounded Group Recovery](../features/failure-handling.md#bounded-group-recovery)
 for examples, exhaustion behavior, recovery and configuration-change semantics.
 
@@ -192,6 +203,15 @@ wave-scoped `Restarting` guard semantics, backend support and upgrade/rollout co
 | `conditions` | []Condition — standard conditions |
 | `roleStatuses` | []RoleStatus — per-role status |
 
+For native RoleInstanceSet roles, `Degraded=True` with reason
+`GroupRestartBudgetExceeded` means at least one owned set reports exhaustion.
+Only current-generation RIS conditions are used. A confirmed exhaustion takes
+precedence over unreadable roles. `False` with reason `AsExpected` requires a current clearing
+from every created set (roles whose set has not been created yet solely because
+their `dependencies` are unmet do not prevent `False` once at least one owned set
+confirms clearing). Otherwise the group reports `Unknown` with reason
+`ObservationIncomplete`, including while an unblocked set is missing or awaiting adoption.
+
 ### RoleStatus
 
 | Field | Description |
@@ -199,6 +219,16 @@ wave-scoped `Restarting` guard semantics, backend support and upgrade/rollout co
 | `name` | string — role name |
 | `replicas` | int32 — desired replicas |
 | `readyReplicas` | int32 — ready replicas |
+
+## RoleInstanceSetStatus
+
+The `Degraded` condition is `True` with reason `GroupRestartBudgetExceeded` when a
+non-terminating owned RoleInstance has exhausted automatic recovery. A complete
+observation with no exhausted instance yields `False` with reason `AsExpected`.
+Invalid committed membership or failure to list or claim RoleInstances yields
+`Unknown` with reason `ObservationIncomplete`, except when a current-generation
+`Degraded=True` (`GroupRestartBudgetExceeded`) is already persisted, which is
+retained so exhaustion alerts remain active.
 
 ## RoleBasedGroupScalingAdapter (RBGSA)
 

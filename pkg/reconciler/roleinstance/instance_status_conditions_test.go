@@ -48,7 +48,6 @@ func TestMinReadySecondsTimingSurvivesStatusRewrites(t *testing.T) {
 
 	first := &workloadsv1alpha2.RoleInstanceStatus{CurrentRevision: "r1", UpdateRevision: "r1"}
 	updater.calculateStatus(instance, first, nil, pods)
-	updater.setInstanceConditions(instance, first, nil, pods)
 
 	// The instance became Ready 90 seconds ago.
 	becameReady := metav1.NewTime(time.Now().Add(-90 * time.Second))
@@ -63,7 +62,6 @@ func TestMinReadySecondsTimingSurvivesStatusRewrites(t *testing.T) {
 	// availability timing.
 	recomputed := &workloadsv1alpha2.RoleInstanceStatus{CurrentRevision: "r1", UpdateRevision: "r1"}
 	updater.calculateStatus(instance, recomputed, nil, pods)
-	updater.setInstanceConditions(instance, recomputed, nil, pods)
 	var preserved metav1.Time
 	for i := range recomputed.Conditions {
 		if recomputed.Conditions[i].Type == workloadsv1alpha2.RoleInstanceReady {

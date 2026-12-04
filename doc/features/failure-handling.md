@@ -361,6 +361,30 @@ Changing or removing the limit or tuning backoff on the same RI does **not**
 unfreeze it. Configuration changes through a RoleInstanceSet follow its normal
 rollout rules and may replace the RI, as noted above.
 
+The owning RoleInstanceSet exposes the same fact as `Degraded=True` with reason
+`GroupRestartBudgetExceeded` when any current RoleInstance has exhausted its budget.
+Current operation blockers take precedence in `Progressing`, followed by active
+creation, recovery, update and scaling. An exhausted instance waiting for recovery
+contributes no activity of its own. While its budget is exhausted, the RI reports
+`Progressing=True` with reason `GroupRestartBudgetExceeded`. When only readiness
+remains, the RIS reports `InstancesNotReady`. Instances being deleted are excluded
+from the exhaustion report.
+If the RIS cannot list or claim its instances, it reports `Degraded=Unknown` with
+reason `ObservationIncomplete` instead of reusing a previous `False`. It keeps
+any exhaustion already confirmed for the current RIS generation.
+
+An RBG reports `Degraded=True` when any owned RoleInstanceSet confirms exhaustion,
+even if another role cannot be observed. Each RIS condition must describe its current generation. If no exhaustion is
+confirmed and any role is missing (unless deliberately not yet created because its dependencies are unmet and at least one other owned set confirms clearing), unreadable, awaiting adoption, or has no current
+clearing, the condition is `Unknown`. Large reports show up to five names and the
+total. Inspect the individual RoleInstances for the complete list. The RI emits a Warning after persisting exhaustion. The RIS and RBG each
+emit a Warning when their persisted `Degraded` condition turns `True`. After explicit recovery or a new topology or
+template revision clears the exhausted RI state, the RI removes its `Degraded`
+condition (so the `DEGRADED` column is empty for healthy RoleInstances), while the parent RIS and RBG report
+`Degraded=False` with reason `AsExpected`.
+
+On upgrade, RoleInstances, RoleInstanceSets, and RoleBasedGroups that predate `Degraded` simply have no such condition. That absence is not `Unknown`. Healthy RoleInstances keep no `Degraded` condition (empty `DEGRADED` column) after upgrade, and only record `Degraded=True` with `Progressing=True` (`GroupRestartBudgetExceeded`) while their restart budget is exhausted. For RoleInstanceSets and all-RoleInstanceSet RoleBasedGroups, the upgraded controller writes `Degraded` from its next observation: `False` with reason `AsExpected` when recovery is available, `True` with reason `GroupRestartBudgetExceeded` when a budget is exhausted, or `Unknown` with reason `ObservationIncomplete` when the state cannot be confirmed. On rollback, legacy RoleInstanceSet status writers replace the full RIS status on their next write, dropping the RIS `Degraded` condition automatically. By contrast, a rolled-back controller does not write or clear the RoleBasedGroup `Degraded` condition, so a `Degraded=True` left behind on a RoleBasedGroup stays after the RoleInstance recovers until an operator deletes that condition from the RoleBasedGroup or until this controller is installed again and rewrites it from a fresh observation.
+
 Finalizers retain Pod **API objects and status**, not running containers. Kubelet's
 Kubernetes 1.27+ normal deletion flow transitions Pods to a terminal phase and
 releases scheduled resources (including GPUs); the controller never synthesizes

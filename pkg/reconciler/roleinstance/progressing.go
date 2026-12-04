@@ -332,6 +332,16 @@ func instanceProgressingActivityReason(phase workloadsv1alpha2.RoleInstancePhase
 // resourcesMessage is non-empty when a required Pod is confirmed unschedulable.
 func computeInstanceProgressingCondition(instance *workloadsv1alpha2.RoleInstance, phase workloadsv1alpha2.RoleInstancePhase,
 	instanceReady bool, newInnerConditions []workloadsv1alpha2.RoleInstanceCondition, resourcesMessage string) workloadsv1alpha2.RoleInstanceCondition {
+	if instance.Status.RestartBudgetExhausted {
+		return workloadsv1alpha2.RoleInstanceCondition{
+			Type:               workloadsv1alpha2.RoleInstanceProgressing,
+			Status:             v1.ConditionTrue,
+			LastTransitionTime: metav1.Now(),
+			Reason:             synccontrol.GroupRestartBudgetExceeded,
+			Message:            synccontrol.GroupRestartBudgetMessage,
+			ObservedGeneration: instance.Generation,
+		}
+	}
 	if blocker := instanceProgressingBlocker(newInnerConditions); blocker != nil {
 		// A confirmed blocker family is never replaced by an unclassifiable error.
 		// Unschedulable Pods confirm the resources family, which outranks

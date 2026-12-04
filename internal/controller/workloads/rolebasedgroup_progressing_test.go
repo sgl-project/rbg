@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -30,15 +31,29 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	workloadconstants "sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/reconciler"
 )
+
+func TestRoleInstanceSetOwnershipChangeEnqueuesRBG(t *testing.T) {
+	group := newProgressingRBG()
+	group.UID = "group"
+	orphan := &workloadsv1alpha2.RoleInstanceSet{}
+	owned := orphan.DeepCopy()
+	owned.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(group, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))}
+	predicate := WorkloadPredicate()
+	require.True(t, predicate.Update(event.UpdateEvent{ObjectOld: orphan, ObjectNew: owned}))
+	require.True(t, predicate.Update(event.UpdateEvent{ObjectOld: owned, ObjectNew: orphan}))
+	require.False(t, predicate.Update(event.UpdateEvent{ObjectOld: owned, ObjectNew: owned.DeepCopy()}))
+}
 
 func newProgressingRBG() *workloadsv1alpha2.RoleBasedGroup {
 	replicas := int32(2)
@@ -89,6 +104,289 @@ func convergedObservations() map[string]risObservation {
 
 func expectedRevisions() map[string]string {
 	return map[string]string{"prefill": "hash", "decode": "hash"}
+}
+
+// degradedObservation builds the observation of a role whose RoleInstanceSet
+// publishes the Degraded condition. setGeneration is the child's generation
+// and conditionGeneration the generation the condition was written for.
+func degradedObservation(status corev1.ConditionStatus, setGeneration, conditionGeneration int64) risObservation {
+	return risObservation{
+		exists:     true,
+		generation: setGeneration,
+		degraded: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+			Status:             status,
+			Reason:             workloadconstants.ProgressingReasonGroupRestartBudgetExceeded,
+			ObservedGeneration: conditionGeneration,
+		},
+	}
+}
+
+func TestUpdateRBGDegradedCondition(t *testing.T) {
+	cases := []struct {
+		name         string
+		observations map[string]risObservation
+		facts        rbgRuntimeFacts
+		wantStatus   metav1.ConditionStatus
+		wantReason   string
+		wantRoles    []string
+	}{
+		{
+			name: "a confirmed exhaustion is reported as degraded",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionTrue, 1, 1),
+				"decode":  degradedObservation(corev1.ConditionFalse, 1, 1),
+			},
+			wantStatus: metav1.ConditionTrue,
+			wantReason: workloadconstants.ProgressingReasonGroupRestartBudgetExceeded,
+			wantRoles:  []string{"prefill"},
+		},
+		{
+			name: "an exhaustion from an older child generation is unconfirmed",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionTrue, 2, 1),
+				"decode":  degradedObservation(corev1.ConditionFalse, 1, 1),
+			},
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: workloadconstants.DegradedReasonObservationIncomplete,
+			wantRoles:  []string{"prefill"},
+		},
+		{
+			name: "a confirmed exhaustion outranks an unconfirmed role",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionTrue, 1, 1),
+				"decode":  {},
+			},
+			wantStatus: metav1.ConditionTrue,
+			wantReason: workloadconstants.ProgressingReasonGroupRestartBudgetExceeded,
+			wantRoles:  []string{"prefill"},
+		},
+		{
+			name: "all children confirm that no budget is exhausted",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionFalse, 1, 1),
+				"decode":  degradedObservation(corev1.ConditionFalse, 1, 1),
+			},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: workloadconstants.DegradedReasonAsExpected,
+		},
+		{
+			name: "a child that has not confirmed its generation is not reported as available",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionFalse, 2, 1),
+				"decode":  degradedObservation(corev1.ConditionFalse, 1, 1),
+			},
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: workloadconstants.DegradedReasonObservationIncomplete,
+			wantRoles:  []string{"prefill"},
+		},
+		{
+			name: "a missing child leaves the state unknown",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionFalse, 1, 1),
+			},
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: workloadconstants.DegradedReasonObservationIncomplete,
+			wantRoles:  []string{"decode"},
+		},
+		{
+			name: "a dependency-gated role not yet created does not make degraded unknown",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionFalse, 1, 1),
+				"decode":  {},
+			},
+			facts:      rbgRuntimeFacts{depsNotReady: []string{"decode"}},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: workloadconstants.DegradedReasonAsExpected,
+		},
+		{
+			name: "a dependency-gated role that failed observation remains unknown",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionFalse, 1, 1),
+			},
+			facts:      rbgRuntimeFacts{depsNotReady: []string{"decode"}},
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: workloadconstants.DegradedReasonObservationIncomplete,
+			wantRoles:  []string{"decode"},
+		},
+		{
+			name: "a dependency-gated role with an existing stale child remains unknown",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionFalse, 1, 1),
+				"decode":  degradedObservation(corev1.ConditionFalse, 2, 1),
+			},
+			facts:      rbgRuntimeFacts{depsNotReady: []string{"decode"}},
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: workloadconstants.DegradedReasonObservationIncomplete,
+			wantRoles:  []string{"decode"},
+		},
+		{
+			name: "all roles dependency-gated and absent remain unknown without a confirmed set",
+			observations: map[string]risObservation{
+				"prefill": {},
+				"decode":  {},
+			},
+			facts:      rbgRuntimeFacts{depsNotReady: []string{"prefill", "decode"}},
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: workloadconstants.DegradedReasonObservationIncomplete,
+			wantRoles:  []string{"prefill", "decode"},
+		},
+		{
+			name: "a child without the condition leaves the state unknown",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionFalse, 1, 1),
+				"decode":  {exists: true, generation: 1},
+			},
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: workloadconstants.DegradedReasonObservationIncomplete,
+			wantRoles:  []string{"decode"},
+		},
+		{
+			name: "a child with an unknown condition leaves the state unknown",
+			observations: map[string]risObservation{
+				"prefill": degradedObservation(corev1.ConditionUnknown, 1, 1),
+				"decode":  degradedObservation(corev1.ConditionFalse, 1, 1),
+			},
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: workloadconstants.DegradedReasonObservationIncomplete,
+			wantRoles:  []string{"prefill"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rbg := newProgressingRBG()
+			r := &RoleBasedGroupReconciler{}
+			r.updateRBGDegradedCondition(rbg, tc.observations, tc.facts)
+			condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+			if condition == nil {
+				t.Fatal("no degraded condition")
+			}
+			if condition.Status != tc.wantStatus || condition.Reason != tc.wantReason {
+				t.Fatalf("got %s/%s, want %s/%s", condition.Status, condition.Reason, tc.wantStatus, tc.wantReason)
+			}
+			for _, role := range tc.wantRoles {
+				if !strings.Contains(condition.Message, role) {
+					t.Fatalf("message %q does not name role %s", condition.Message, role)
+				}
+			}
+		})
+	}
+}
+
+// TestUpdateRBGDegradedConditionOnReadFailure proves that a child that could
+// not be read leaves the degradation state unknown instead of claiming that
+// automatic recovery is available.
+func TestUpdateRBGDegradedConditionOnReadFailure(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
+					return apierrors.NewForbidden(
+						schema.GroupResource{Group: "workloads.x-k8s.io", Resource: "roleinstancesets"},
+						key.Name, stderrors.New("roleinstancesets is forbidden"))
+				}
+				return cc.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+	r.updateRBGWorkloadConditions(ctx, rbg, readyRoleStatuses(), expectedRevisions(), rbgRuntimeFacts{}, nil)
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+	if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != workloadconstants.DegradedReasonObservationIncomplete {
+		t.Fatalf("a failed child read must report Unknown/ObservationIncomplete, got %+v", condition)
+	}
+}
+
+func exhaustedRoleSet(rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) *workloadsv1alpha2.RoleInstanceSet {
+	return &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace, Generation: 1,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))},
+		},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+			Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, ObservedGeneration: 1,
+		}}},
+	}
+}
+
+func TestDegradedUsesOnlyControlledRoleSets(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	group := newProgressingRBG()
+	group.Name, group.Namespace, group.UID = "a", "default", "a-uid"
+	group.Spec.Roles = group.Spec.Roles[:1]
+	group.Spec.Roles[0].Name = "b-c"
+	set := exhaustedRoleSet(group, &group.Spec.Roles[0])
+	owner := set.OwnerReferences[0]
+	foreign := owner
+	foreign.Name, foreign.UID = "a-b", "a-b-uid"
+	set.OwnerReferences = []metav1.OwnerReference{foreign}
+	set.Labels = map[string]string{workloadconstants.GroupNameLabelKey: group.Name}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).Build()
+	r := &RoleBasedGroupReconciler{client: c}
+	check := func(want metav1.ConditionStatus) {
+		t.Helper()
+		r.updateRBGWorkloadConditions(ctx, group, nil, nil, rbgRuntimeFacts{}, nil)
+		cond := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+		require.NotNil(t, cond)
+		require.Equal(t, want, cond.Status)
+	}
+	check(metav1.ConditionUnknown)
+	set.OwnerReferences = nil
+	require.NoError(t, c.Update(ctx, set))
+	check(metav1.ConditionUnknown)
+	set.OwnerReferences = []metav1.OwnerReference{owner}
+	require.NoError(t, c.Update(ctx, set))
+	check(metav1.ConditionTrue)
+}
+
+func TestConfirmedExhaustionSurvivesOtherObservationErrors(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	for _, failedRole := range []string{"prefill", "decode"} {
+		t.Run(failedRole, func(t *testing.T) {
+			group := newProgressingRBG()
+			group.Namespace, group.UID = "default", "group-uid"
+			failedName := group.GetWorkloadName(&workloadsv1alpha2.RoleSpec{Name: failedRole})
+			var observedRole string
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			for i := range group.Spec.Roles {
+				role := &group.Spec.Roles[i]
+				if role.Name != failedRole {
+					observedRole = role.Name
+					builder.WithObjects(exhaustedRoleSet(group, role))
+				}
+			}
+			c := builder.WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if key.Name == failedName {
+						return stderrors.New("child read failed")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+			r := &RoleBasedGroupReconciler{client: c}
+			r.updateRBGWorkloadConditions(ctx, group, nil, nil, rbgRuntimeFacts{}, nil)
+			degraded := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+			require.NotNil(t, degraded)
+			require.Equal(t, metav1.ConditionTrue, degraded.Status)
+			require.Contains(t, degraded.Message, observedRole)
+			require.NotContains(t, degraded.Message, failedRole)
+			progress := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+			require.NotNil(t, progress)
+			require.Equal(t, metav1.ConditionUnknown, progress.Status)
+			require.Contains(t, progress.Message, failedRole)
+		})
+	}
 }
 
 func TestComputeRBGProgressingCondition(t *testing.T) {
@@ -423,6 +721,39 @@ func TestEntryBlockerCarryAndSnapshot(t *testing.T) {
 	})
 }
 
+func TestReportBlockerWithIncompleteChildObservation(t *testing.T) {
+	ctx := context.Background()
+	group := newProgressingRBG()
+	group.UID = "group"
+	set := exhaustedRoleSet(group, &group.Spec.Roles[1])
+	set.Status.Conditions = append(set.Status.Conditions, workloadsv1alpha2.RoleInstanceSetCondition{
+		Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+		Reason: workloadconstants.ProgressingReasonPermissionDenied, ObservedGeneration: set.Generation,
+	})
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Name != set.Name {
+				return stderrors.New("child unreadable")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		SubResourcePatch: func(_ context.Context, _ client.Client, subresource string, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+			require.Equal(t, "status", subresource)
+			return nil
+		},
+	}).Build()
+	r := &RoleBasedGroupReconciler{client: c, recorder: record.NewFakeRecorder(2)}
+	require.NoError(t, r.reportRBGProgressingBlocker(ctx, group, nil, workloadconstants.ProgressingReasonWaitingForQuota, "own quota error"))
+	got := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.Equal(t, workloadconstants.ProgressingReasonPermissionDenied, got.Reason)
+	require.NoError(t, r.reportRBGProgressingBlocker(ctx, group, nil, workloadconstants.ProgressingReasonInvalidSpec, "invalid spec"))
+	got = apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, got.Reason)
+	require.Equal(t, "invalid spec", got.Message)
+}
+
 func TestOwnBlockerCompetesWithFreshChildBlockers(t *testing.T) {
 	// A fresh child blocker with a higher-priority family must not be replaced
 	// by this controller's own lower-priority operation failure.
@@ -740,7 +1071,7 @@ func TestGangObservationReadErrorReportsIncomplete(t *testing.T) {
 	t.Run("read failure reports observation incomplete", func(t *testing.T) {
 		c := readErrClient(t, podGroupReadErr)
 		r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
-		r.updateRBGProgressingCondition(ctx, rbg, readyRoleStatuses(), expectedRevisions(), r.observeRuntimeFacts(ctx, rbg), nil)
+		r.updateRBGWorkloadConditions(ctx, rbg, readyRoleStatuses(), expectedRevisions(), r.observeRuntimeFacts(ctx, rbg), nil)
 		condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 		if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != "ObservationIncomplete" {
 			t.Fatalf("a failed PodGroup read must report Unknown/ObservationIncomplete, got %+v", condition)
@@ -863,4 +1194,329 @@ func TestClassifyGangIncompatibility(t *testing.T) {
 			t.Fatalf("classifyGangIncompatibility(%q) = %s, want %s", tc.message, got, tc.want)
 		}
 	}
+}
+
+func TestDependencyGatedRoleDoesNotReportDegradedUnknown(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Spec.Roles[1].Dependencies = []string{"prefill"}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	prefillSet := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace:       rbg.Namespace,
+			Generation:      1,
+			Labels:          map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To[int32](1)},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			Replicas:      1,
+			ReadyReplicas: 0,
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+				Status:             corev1.ConditionFalse,
+				Reason:             workloadconstants.DegradedReasonAsExpected,
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(prefillSet).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+	facts := r.observeRuntimeFacts(ctx, rbg)
+	r.updateRBGWorkloadConditions(ctx, rbg, []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 1, ReadyReplicas: 0},
+		{Name: "decode"},
+	}, expectedRevisions(), facts, nil)
+
+	degraded := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+	require.NotNil(t, degraded)
+	require.Equal(t, metav1.ConditionFalse, degraded.Status)
+	require.Equal(t, workloadconstants.DegradedReasonAsExpected, degraded.Reason)
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionTrue, progressing.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonWaitingForDependencies, progressing.Reason)
+}
+
+func TestReportRoleObservationErrorKeepsDependencyGatedDegradedFalse(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Spec.Roles[1].Dependencies = []string{"prefill"}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	prefillSet := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace:       rbg.Namespace,
+			Generation:      1,
+			Labels:          map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To[int32](1)},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			Replicas:      1,
+			ReadyReplicas: 0,
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+				Status:             corev1.ConditionFalse,
+				Reason:             workloadconstants.DegradedReasonAsExpected,
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(prefillSet).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	err := r.reportRoleObservationError(ctx, rbg, nil, stderrors.New("rollout status read failed"))
+	require.Error(t, err)
+
+	degraded := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+	require.NotNil(t, degraded)
+	require.Equal(t, metav1.ConditionFalse, degraded.Status)
+	require.Equal(t, workloadconstants.DegradedReasonAsExpected, degraded.Reason)
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionUnknown, progressing.Status)
+	require.Equal(t, workloadconstants.DegradedReasonObservationIncomplete, progressing.Reason)
+}
+
+func TestUpdateRBGWorkloadConditionsPreservesEvidenceOnPartialRead(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Status.RoleStatuses = []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1},
+		{Name: "decode", Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// prefill is a foreign RoleInstanceSet (causes readErr); decode is NotFound.
+	foreignPrefill := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace: rbg.Namespace,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignPrefill).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	preserved := r.updateRBGWorkloadConditions(ctx, rbg, nil, nil, rbgRuntimeFacts{}, nil)
+	require.True(t, preserved["decode"], "missing role with prior counters must stay preserved despite another role's read error")
+	require.False(t, preserved["prefill"], "unreadable role must not be classified as missing")
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionUnknown, progressing.Status)
+	require.Equal(t, workloadconstants.DegradedReasonObservationIncomplete, progressing.Reason)
+}
+
+func TestReportRoleObservationErrorRetainsConfirmedBlocker(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Status.ObservedGeneration = rbg.Generation
+	blocker := metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadconstants.ProgressingReasonWaitingForQuota,
+		Message:            "quota exceeded",
+		ObservedGeneration: rbg.Generation,
+	}
+	rbg.Status.Conditions = []metav1.Condition{blocker}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	err := r.reportRoleObservationError(ctx, rbg, &blocker, stderrors.New("transient rollout read error"))
+	require.Error(t, err)
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionTrue, progressing.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonWaitingForQuota, progressing.Reason)
+	require.Equal(t, "quota exceeded", progressing.Message)
+}
+
+func TestUpdateRBGWorkloadConditionsRetainsConfirmedBlockerOnObservationError(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	blocker := metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadconstants.ProgressingReasonWaitingForQuota,
+		Message:            "quota exceeded",
+		ObservedGeneration: rbg.Generation,
+	}
+	rbg.Status.Conditions = []metav1.Condition{blocker}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	// prefill is a foreign RoleInstanceSet, causing a read error.
+	foreignPrefill := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace: rbg.Namespace,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignPrefill).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	r.updateRBGWorkloadConditions(ctx, rbg, nil, nil, rbgRuntimeFacts{}, &blocker)
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, metav1.ConditionTrue, progressing.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonWaitingForQuota, progressing.Reason)
+	require.Equal(t, "quota exceeded", progressing.Message)
+}
+
+func TestUpdateRBGStatusClearsKEP502ConditionsForLegacyBackend(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Spec.Roles[0].Annotations = map[string]string{
+		workloadconstants.RoleWorkloadTypeAnnotationKey: workloadconstants.StatefulSetWorkloadType,
+	}
+	rbg.Status.ObservedGeneration = rbg.Generation
+	rbg.Status.Conditions = []metav1.Condition{
+		{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+			Status:             metav1.ConditionFalse,
+			Reason:             "RoleNotReady",
+			Message:            "Not all roles are ready",
+			ObservedGeneration: rbg.Generation,
+		},
+		{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+			Status:             metav1.ConditionFalse,
+			Reason:             workloadconstants.ProgressingReasonConverged,
+			ObservedGeneration: rbg.Generation,
+		},
+		{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupDegraded),
+			Status:             metav1.ConditionFalse,
+			Reason:             workloadconstants.DegradedReasonAsExpected,
+			ObservedGeneration: rbg.Generation,
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	var statusWrites int
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rbg).WithObjects(rbg).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, client client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if subResourceName == "status" {
+					statusWrites++
+				}
+				return client.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(2)}
+
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, nil, false, nil, nil))
+	require.Equal(t, 1, statusWrites, "removing stale KEP-502 conditions must persist a status patch")
+	require.Nil(t, apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded)))
+	require.Nil(t, apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing)))
+}
+
+func TestCollectRISObservationsJoinsAllReadErrors(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	// Both roles have foreign sets, so both reads fail.
+	foreignPrefill := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: rbg.GetWorkloadName(&rbg.Spec.Roles[0]), Namespace: rbg.Namespace},
+	}
+	foreignDecode := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: rbg.GetWorkloadName(&rbg.Spec.Roles[1]), Namespace: rbg.Namespace},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignPrefill, foreignDecode).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
+
+	_, err := r.collectRISObservations(ctx, rbg)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "role prefill")
+	require.Contains(t, err.Error(), "role decode")
+}
+
+func TestUpdateRBGStatusEmitsWarningOnUnknownToTrue(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+	rbg.Status.ObservedGeneration = rbg.Generation
+	rbg.Status.Conditions = []metav1.Condition{{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupDegraded),
+		Status:             metav1.ConditionUnknown,
+		Reason:             workloadconstants.DegradedReasonObservationIncomplete,
+		Message:            "automatic group recovery state of roles decode, prefill is not confirmed",
+		ObservedGeneration: rbg.Generation,
+	}}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	exhaustedSet := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			Namespace:       rbg.Namespace,
+			Generation:      1,
+			Labels:          map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))},
+		},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			ObservedGeneration: 1,
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+				Status:             corev1.ConditionTrue,
+				Reason:             workloadconstants.ProgressingReasonGroupRestartBudgetExceeded,
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rbg).WithObjects(rbg, exhaustedSet).Build()
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: recorder}
+
+	roleStatuses := []workloadsv1alpha2.RoleStatus{{Name: "prefill"}, {Name: "decode"}}
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, roleStatuses, false, nil, nil))
+
+	degraded := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+	require.NotNil(t, degraded)
+	require.Equal(t, metav1.ConditionTrue, degraded.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, degraded.Reason)
+	require.Len(t, recorder.Events, 1)
+	require.Contains(t, <-recorder.Events, "Warning GroupRestartBudgetExceeded")
+
+	// Subsequent status update while already Degraded=True must not emit another warning.
+	roleStatuses[0].Replicas = 1
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, roleStatuses, false, nil, nil))
+	require.Empty(t, recorder.Events)
 }

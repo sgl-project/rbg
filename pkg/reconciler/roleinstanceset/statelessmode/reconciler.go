@@ -55,7 +55,7 @@ func NewReconciler(mgr ctrl.Manager) reconcile.Reconciler {
 		scheme:                mgr.GetScheme(),
 		recorder:              recorder,
 		controllerHistory:     historyutil.NewHistory(c),
-		statusUpdater:         newStatusUpdater(c),
+		statusUpdater:         newStatusUpdater(c, recorder),
 		revisionControl:       revisioncontrol.NewRevisionControl(),
 		syncControl:           synccontrol.New(c, recorder),
 		revisionEqualityCache: lru.New(pkgutils.MaxRevisionEqualityCacheEntries),
@@ -81,10 +81,10 @@ type ReconcileInstanceSet struct {
 // and what is in the InstanceSet.Spec
 func (r *ReconcileInstanceSet) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	klog.Infof("Start syncing InstanceSet %s", request.String())
-	return r.doReconcile(request)
+	return r.doReconcile(ctx, request)
 }
 
-func (r *ReconcileInstanceSet) doReconcile(request reconcile.Request) (res reconcile.Result, retErr error) {
+func (r *ReconcileInstanceSet) doReconcile(ctx context.Context, request reconcile.Request) (res reconcile.Result, retErr error) {
 	startTime := time.Now()
 	defer func() {
 		if retErr == nil {
@@ -134,13 +134,13 @@ func (r *ReconcileInstanceSet) doReconcile(request reconcile.Request) (res recon
 	selector := setControl.Selector()
 	filteredInstances, err := r.getOwnedResource(set, selector)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, setprogressing.ReportSetDegradedObservationError(ctx, r.Client, set, err)
 	}
 
 	// release the Instances ownerRef
 	filteredInstances, err = r.claimInstances(set, filteredInstances, selector)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, setprogressing.ReportSetDegradedObservationError(ctx, r.Client, set, err)
 	}
 
 	// list all revisions and sort them
