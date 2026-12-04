@@ -72,9 +72,9 @@ wave is open, all Pod creation waits until the pre-restart generation drains, in
 members from a concurrent scale-up. Without a restart budget, deleting Pods the instance no
 longer wants (inactive Failed Pods, scale-in leftovers) still converges once the wave
 deletions have been issued; with a restart budget (`maxGroupRestarts` or budget status) the
-budget path handles the wave instead. If a pre-restart Pod stays past its deletion deadline
-(for example on a finalizer that is never removed), a `RestartWaveDrainStalled` Warning event
-names it.
+budget path handles the wave instead. Without a restart budget, if a pre-restart Pod stays past
+its deletion deadline (for example on a finalizer that is never removed), a
+`RestartWaveDrainStalled` Warning event names it.
 
 `activateAfter` is supported by native RoleInstanceSet workloads. LeaderWorkerSet-backed
 roles keep the policy they had; their behavior is already ungated (LWS recreates the group on

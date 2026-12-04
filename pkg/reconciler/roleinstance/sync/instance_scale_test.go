@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -3879,6 +3880,28 @@ func TestScaleHoldsReplacementsUntilWaveDrained(t *testing.T) {
 			assert.True(t, apierrors.IsNotFound(err), "the replacement of ordinal 0 must not exist yet, got %v", err)
 			assert.True(t, isInstanceRestarting(instance), "the wave must stay open")
 
+			// A member past its deletion deadline surfaces exactly one
+			// RestartWaveDrainStalled Warning through Scale, not one per requeue.
+			waveDrainStallReported.Delete(instanceKey(instance))
+			t.Cleanup(func() { waveDrainStallReported.Delete(instanceKey(instance)) })
+			stalled := terminating.DeepCopy()
+			stalled.ResourceVersion = ""
+			stalled.DeletionTimestamp = ptr.To(metav1.NewTime(time.Now().Add(-2 * restartWaveDrainRequeueAfter)))
+			_, stallControl := restartScaleClient(t, instance, []*corev1.Pod{stalled}, interceptor.Funcs{})
+			recorder := stallControl.recorder.(*record.FakeRecorder)
+			for i := 0; i < 2; i++ {
+				scaled, _, err = stallControl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{stalled}, nil)
+				require.NoError(t, err)
+				assert.False(t, scaled)
+			}
+			stallEvents := 0
+			for len(recorder.Events) > 0 {
+				if strings.Contains(<-recorder.Events, RestartWaveDrainStalled) {
+					stallEvents++
+				}
+			}
+			assert.Equal(t, 1, stallEvents, "a stalled drain must be reported once across repeated Scale calls")
+
 			// The whole pre-restart generation is gone: replacements are created.
 			c, control = restartScaleClient(t, instance, nil, interceptor.Funcs{})
 			scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil)
@@ -4022,6 +4045,27 @@ func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
 			assert.Equal(t, restartWaveDrainRequeueAfter, requeue,
 				"an already-terminating delete candidate must not displace the drain requeue")
 			assert.Zero(t, deletes, "no DELETE may be issued for an already-terminating Pod")
+
+			// An excess Pod whose DELETE this wave already issued, while the
+			// informer copy still lacks the DeletionTimestamp, is not actionable
+			// either: no repeated DELETE, and the drain requeue stays.
+			staleExcess := excess.DeepCopy()
+			staleExcess.ResourceVersion = ""
+			markWaveDeleteIssued(instance, staleExcess)
+			live = []*corev1.Pod{terminating, staleExcess}
+			deletes = 0
+			_, control = restartScaleClient(t, instance, live, interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					return cl.Delete(ctx, obj, opts...)
+				},
+			})
+			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, live, nil)
+			require.NoError(t, err)
+			assert.False(t, scaled)
+			assert.Equal(t, restartWaveDrainRequeueAfter, requeue,
+				"a delete candidate whose DELETE was already issued must not displace the drain requeue")
+			assert.Zero(t, deletes, "an already-issued DELETE must not be repeated while the informer lags")
 		})
 	}
 }
@@ -4057,6 +4101,16 @@ func TestReportStalledWaveDrain(t *testing.T) {
 	control.reportStalledWaveDrain(instance, []*corev1.Pod{recent}, now)
 	control.reportStalledWaveDrain(instance, []*corev1.Pod{recent, stuck}, now)
 	assert.Len(t, recorder.Events, 1, "a stall that reappears after clearing is reported again")
+	<-recorder.Events
+
+	// The informer list order varies per call: the same stalled set in a
+	// different order is not a new stall.
+	recent.DeletionTimestamp = ptr.To(metav1.NewTime(now.Add(-2 * restartWaveDrainRequeueAfter)))
+	control.reportStalledWaveDrain(instance, []*corev1.Pod{recent, stuck}, now)
+	require.Len(t, recorder.Events, 1)
+	<-recorder.Events
+	control.reportStalledWaveDrain(instance, []*corev1.Pod{stuck, recent}, now)
+	assert.Empty(t, recorder.Events, "a reordered stalled set must not be re-reported")
 }
 
 // TestDrainingWaveMembersMatchesDrainGate checks that the drain log lists only
@@ -4085,7 +4139,13 @@ func TestDrainingWaveMembersMatchesDrainGate(t *testing.T) {
 			replacement.CreationTimestamp = metav1.NewTime(restartTime.Add(time.Second))
 			live := []*corev1.Pod{replacement, old}
 
-			require.True(t, hasDrainingPreRestartPods(instance, live) || withMarker)
+			if withMarker {
+				marker, ok := restartingCache.Load(instanceKey(instance))
+				require.True(t, ok)
+				require.True(t, wavePodsRemaining(instance, marker.(sets.Set[string]), live))
+			} else {
+				require.True(t, hasDrainingPreRestartPods(instance, live))
+			}
 			assert.Equal(t, []string{old.Name + " (terminating)"},
 				drainingMemberNames(drainingWaveMembers(instance, nil, live)))
 

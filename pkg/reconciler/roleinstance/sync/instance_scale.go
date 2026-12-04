@@ -251,13 +251,17 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	toDeletePods = append(toDeletePods, deletePods...)
 
 	if holdCreations > 0 {
-		// Only creation is held. Delete candidates that are already terminating
-		// need no DELETE (deletePods skips them), so they must not displace the
-		// drain fallback requeue: otherwise a missed Pod Delete event would leave
-		// creation frozen with no requeue until the informer resync.
+		// Only creation is held. Delete candidates whose DELETE needs no
+		// (re)issuing must not displace the drain fallback requeue: otherwise a
+		// missed Pod event would leave creation frozen with no requeue until the
+		// informer resync. That covers Pods already terminating in the cache and
+		// Pods whose DELETE this wave already issued while the informer copy
+		// still lacks the DeletionTimestamp (re-deleting them would only repeat
+		// the DELETE and its SuccessfulDelete event on every reconcile).
+		issued := issuedWaveDeletes(updateInstance)
 		actionable := make([]*v1.Pod, 0, len(toDeletePods))
 		for _, p := range toDeletePods {
-			if p.DeletionTimestamp == nil {
+			if p.DeletionTimestamp == nil && (issued == nil || !issued.Has(restartWavePodKey(p))) {
 				actionable = append(actionable, p)
 			}
 		}
@@ -450,6 +454,9 @@ func (c *realControl) reportStalledWaveDrain(instance *workloadsv1alpha2.RoleIns
 		waveDrainStallReported.Delete(key)
 		return
 	}
+	// The Pod list comes from an informer index whose order varies per call;
+	// sort so the same stalled set always yields the same signature.
+	slices.Sort(stalled)
 	signature := strings.Join(stalled, ",")
 	if prev, ok := waveDrainStallReported.Load(key); ok && prev == signature {
 		return
