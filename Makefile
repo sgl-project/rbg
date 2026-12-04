@@ -95,11 +95,11 @@ test-coverage-html: test
 	go tool cover -html=cover.out -o cover.html
 
 .PHONY: test-chart
-test-chart: ## Render the Helm chart and the install manifests and check the deprecated-workload-types toggle, the manager health probes and preStop drain, and the manager PDB and topology spread. Requires helm; needs no cluster.
+test-chart: ## Render the Helm chart and the install manifests and check the v0.10.0 deprecated-workload cutoff, the manager health probes and preStop drain, and the manager PDB and topology spread. Requires helm; needs no cluster.
 	go test ./test/chart/ -v
 
 .PHONY: test-e2e-matrix-coverage
-test-e2e-matrix-coverage: ## Verify that the E2E matrix slices cover the legacy default suite and that test-e2e forwards its flags intact. Requires no cluster.
+test-e2e-matrix-coverage: ## Verify that the E2E matrix slices cover the default suite and that test-e2e forwards its flags intact. Requires no cluster.
 	go test ./test/e2e/ci -count=1 -v
 
 # TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
@@ -108,7 +108,7 @@ test-e2e-matrix-coverage: ## Verify that the E2E matrix slices cover the legacy 
 # - CERT_MANAGER_INSTALL_SKIP=true
 # No quotes in the value: the recipe already single-quotes it, and nested quotes would let
 # the shell split the go test command at the filter's `&&`.
-E2E_LABEL_FILTER ?= !volcano && !scheduler-plugins
+E2E_LABEL_FILTER ?= !volcano && !scheduler-plugins && !v1alpha1
 E2E_TIMEOUT ?= 45m
 E2E_FAIL_FAST ?= true
 # The e2e pods run nginx:latest unless E2E_DEFAULT_IMAGE is set; hack/preload-e2e-images.sh
@@ -126,10 +126,10 @@ test-e2e:  ## Run the full default-scheduler e2e suite by default; override E2E_
 		--ginkgo.json-report=artifacts/report.json \
 		-timeout $(E2E_TIMEOUT)
 
-# Runs against a cluster where the chart was installed with
-# controller.deprecatedWorkloadTypes.enabled=false. A BeforeSuite preflight fails fast
-# with setup instructions if that precondition is not met, so do not point this at an
-# ordinary (enabled) release. See test/e2e/apicompat.
+# Runs against a cluster where the chart renders the v0.10.0 no-op
+# --enable-deprecated-workload-types=false argument. A BeforeSuite preflight fails
+# fast with setup instructions if that precondition is not met. See
+# test/e2e/apicompat.
 .PHONY: test-e2e-deprecated-disabled
 test-e2e-deprecated-disabled: ## Run the deprecated-workload-types-disabled e2e suite.
 	mkdir -p test/e2e/apicompat/artifacts
@@ -336,7 +336,12 @@ helm-deploy: manifests ## Deploy controller via Helm to the K8s cluster specifie
 .PHONY: install-crds
 install-crds: manifests ## Install CRDs into the K8s cluster.
 	@echo "Installing CRDs..."
-	$(KUBECTL) apply --server-side -f config/crd/bases/
+	@for crd in config/crd/bases/*.yaml; do \
+		case "$$crd" in \
+			workloads.x-k8s.io_instances.yaml|workloads.x-k8s.io_instancesets.yaml) continue ;; \
+		esac; \
+		$(KUBECTL) apply --server-side -f "$$crd" || exit 1; \
+	done
 
 .PHONY: uninstall-crds
 uninstall-crds: ## Uninstall CRDs from the K8s cluster (WARNING: deletes all CR instances).

@@ -385,16 +385,6 @@ func (r *RoleSpec) GetWorkloadSpec() WorkloadSpec {
 			Kind:       wt[idx+1:],
 		}
 	}
-	// Fallback: derive default from the canonical constant to avoid drift.
-	defaultWT := constants.RoleInstanceSetWorkloadType
-	idx = strings.LastIndex(defaultWT, "/")
-	if idx > 0 {
-		return WorkloadSpec{
-			APIVersion: defaultWT[:idx],
-			Kind:       defaultWT[idx+1:],
-		}
-	}
-	// Defensive fallback if the default constant is ever malformed.
 	return WorkloadSpec{}
 }
 

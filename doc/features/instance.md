@@ -6,7 +6,7 @@ More importantly, the Instance supports the in-place update of its Pods.
 
 ![instanceset](../img/instanceset.jpeg)
 
-> **Note**: `Instance` is a v1alpha1 CRD described on this page. In v1alpha2, `RoleBasedGroup`'s `customComponentsPattern` uses its own `RoleInstanceSet`/`RoleInstance` resources rather than the v1alpha1 `Instance` resource. Users of v1alpha2 patterns typically work with the v1alpha2 APIs directly.
+> **Note**: `Instance` is a historical v1alpha1 CRD described on this page. `v0.10.0` removes the CRD after the migration preflight confirms that no objects remain. In v1alpha2, `RoleBasedGroup`'s `customComponentsPattern` uses its own `RoleInstanceSet`/`RoleInstance` resources rather than the v1alpha1 `Instance` resource.
 
 ## Instance Ready Status
 

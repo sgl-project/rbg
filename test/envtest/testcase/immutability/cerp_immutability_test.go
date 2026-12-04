@@ -358,7 +358,7 @@ var _ = Describe("Engine runtime profile immutability (KEP-531 Profile Mutabilit
 		})
 	})
 
-	Context("v1alpha1 round trip", func() {
+	PContext("historical v1alpha1 round trip (unserved in v0.10.0)", func() {
 		// The KEP-531 Test Plan pins the v1alpha2 → v1alpha1 update →
 		// v1alpha2 round trip keeping containerPatches and the tracking
 		// status fields: the v1alpha1 schema mirrors both, and a None-strategy

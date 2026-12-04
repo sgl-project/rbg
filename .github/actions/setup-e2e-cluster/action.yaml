@@ -227,20 +227,10 @@ runs:
         set -euo pipefail
         kubectl wait --for=condition=available --timeout=300s deployment/rbgs-controller-manager -n rbgs-system
 
-        # Manifest installs only contain the CRDs rendered into the consolidated
-        # installer. Helm installs run the CRD upgrader, whose image is built from
-        # every CRD under config/crd/bases.
-        if [ "${{ inputs.install_mode }}" = "manifest" ]; then
-          expected_crds=$(awk '
-            /^kind: CustomResourceDefinition$/ { in_crd = 1; next }
-            in_crd && /^  name:/ { print $2; in_crd = 0 }
-          ' deploy/kubectl/manifests.yaml | sort -u)
-        else
-          expected_crds=$(awk '
-            /^kind: CustomResourceDefinition$/ { in_crd = 1; next }
-            in_crd && /^  name:/ { print $2; in_crd = 0 }
-          ' config/crd/bases/*.yaml | sort -u)
-        fi
+        expected_crds=$(awk '
+          /^kind: CustomResourceDefinition$/ { in_crd = 1; next }
+          in_crd && /^  name:/ { print $2; in_crd = 0 }
+        ' deploy/kubectl/manifests.yaml | sort -u)
         if [ -z "$expected_crds" ]; then
           echo "::error::no expected CRDs found for readiness validation"
           exit 1

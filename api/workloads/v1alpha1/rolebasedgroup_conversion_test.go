@@ -1147,9 +1147,9 @@ func TestRoleBasedGroup_ConvertFrom_MalformedWorkloadAnnotation(t *testing.T) {
 
 	require.Len(t, dst.Spec.Roles, 1)
 	role := dst.Spec.Roles[0]
-	// Should fall back to the default (from src.GetWorkloadSpec())
-	assert.NotEmpty(t, role.Workload.APIVersion)
-	assert.NotEmpty(t, role.Workload.Kind)
+	// v0.10.0 no longer rewrites a malformed selector to RoleInstanceSet.
+	assert.Empty(t, role.Workload.APIVersion)
+	assert.Empty(t, role.Workload.Kind)
 }
 
 func TestRoleBasedGroup_RoundTrip_RoleTemplates(t *testing.T) {

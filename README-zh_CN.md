@@ -83,31 +83,22 @@ helm upgrade --install rbgs https://github.com/sgl-project/rbg/releases/download
 
 #### 已弃用的 workload 类型
 
-`v1alpha1` API 以及 `Deployment` / `StatefulSet` / `LeaderWorkerSet` 三种 workload 类型正在被弃用，
-由 `v1alpha2` 和 `RoleInstanceSet` 取代。Chart 参数 `controller.deprecatedWorkloadTypes.enabled`
-（对应控制器参数 `--enable-deprecated-workload-types`）决定控制器服务哪一套逻辑。v1alpha1
-`InstanceSet` 同属弃用类型，但它自 v0.7.0 起就没有 reconciler：
+`v0.10.0` 移除 `v1alpha1` API 与弃用的 workload 类型。控制器只服务
+`workloads.x-k8s.io/v1alpha2`，所有 role 必须使用
+`workloads.x-k8s.io/v1alpha2/RoleInstanceSet`。
 
-| 取值 | 行为 |
-|:-----|:-----|
-| `true`（chart 默认） | 兼容模式：`v1alpha1` 与 `v1alpha2` 的控制逻辑同时生效。已使用弃用 workload 类型的 role 继续可 reconcile（v1alpha1 `InstanceSet` 除外），但**新增使用会被拒绝**（包括在弃用类型之间切换）——请将这些 role 迁移到 `RoleInstanceSet`。 |
-| `false` | 严格模式：控制器直接拒绝已弃用的 workload 类型——不授予相关 RBAC、不 watch 这些资源，校验 webhook 拒绝任何使用了它们的创建与更新请求。 |
+控制器和 CRD 升级 hook 会执行 fail-closed 前置检查：如果
+`status.storedVersions` 仍包含 `v1alpha1`、仍有 role 选择非 RoleInstanceSet 的
+workload 类型或缺少部署 pattern、仍有 RBG-owned 的 Deployment / StatefulSet /
+LeaderWorkerSet，或仍存在 v1alpha1-only 的 `Instance` / `InstanceSet` 对象，升级或
+启动会被拒绝。
 
-每个 `v1alpha1` 请求都会返回弃用警告；`v1alpha1` 将在 `0.10.0` 移除。
-
-按集群是否仍有弃用 role 选择：
-
-- **全新安装**：使用 `false`。这是推荐的起点，只接受 `RoleInstanceSet`，且这一约束由控制器强制执行而非依赖约定。
-- **升级后迁移已完成的集群**：使用 `false`——已无弃用 role、reconcile 已完成，且旧的 RBG-owned workload 已删除。
-- **升级后仍有弃用 role 的集群**：保持 `true`，直到这些 role 迁移到 `RoleInstanceSet`、reconcile 完成且旧的 RBG-owned workload 已删除后再切换为 `false`。`true` 期间控制器保留 `Deployment`、`StatefulSet` 与 `LeaderWorkerSet` 的 RBAC、watch 与孤儿清理，这些存量 role 保持可 reconcile。
+`--enable-deprecated-workload-types` 仅作为兼容启动参数保留，实际不再生效。
+Chart 不再声明 `controller.deprecatedWorkloadTypes`；Helm 会忽略未知 values。
+控制器只保留旧 workload 的只读 RBAC 用于启动扫描，不再 reconcile 或清理这些
+workload。
 
 请阅读[手工 v1alpha1 到 v1alpha2 迁移指南](doc/zh/migration-v1alpha1-to-v1alpha2.md)，其中包含 role 盘点、逐 role rollout、RoleBasedGroupSet 顺序、回滚、InstanceSet 清理和存储版本迁移。
-
-> **v1alpha1 默认使用弃用 workload 类型。** `v1alpha1` schema 将 `spec.roles[].workload` 默认为
-> `apps/v1 StatefulSet`，因此从未设置 `workload` 的新 `v1alpha1` 对象在**两种模式下都会被拒绝**。
-> 要提交 `v1alpha1`，每个 role 都必须设置
-> `workload: {apiVersion: workloads.x-k8s.io/v1alpha2, kind: RoleInstanceSet}`；更推荐直接以
-> `v1alpha2` 提交——`RoleInstanceSet` 已是其默认值。
 
 ### 🎮 快速示例
 

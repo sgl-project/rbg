@@ -58,8 +58,6 @@ rules:
   - apps
   resources:
   - controllerrevisions
-  - deployments
-  - statefulsets
   verbs:
   - create
   - delete
@@ -72,8 +70,6 @@ rules:
   - apps
   resources:
   - controllerrevisions/status
-  - deployments/status
-  - statefulsets/status
   verbs:
   - get
   - patch
@@ -81,10 +77,11 @@ rules:
 - apiGroups:
   - apps
   resources:
-  - deployments/finalizers
-  - statefulsets/finalizers
+  - deployments
+  - statefulsets
   verbs:
-  - update
+  - get
+  - list
 - apiGroups:
   - authentication.k8s.io
   resources:
@@ -114,21 +111,8 @@ rules:
   resources:
   - leaderworkersets
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets/status
-  verbs:
-  - get
-  - patch
-  - update
 - apiGroups:
   - scheduling.volcano.sh
   - scheduling.x-k8s.io
@@ -157,8 +141,6 @@ rules:
   resources:
   - clusterengineruntimeprofiles/status
   - coordinatedpolicies/status
-  - instances/status
-  - instancesets/status
   - rolebasedgroups/status
   - rolebasedgroupscalingadapters/status
   - rolebasedgroupsets/status
@@ -173,8 +155,6 @@ rules:
   - workloads.x-k8s.io
   resources:
   - coordinatedpolicies
-  - instances
-  - instancesets
   - rolebasedgroups
   - rolebasedgroupscalingadapters
   - rolebasedgroupsets
@@ -192,7 +172,6 @@ rules:
 - apiGroups:
   - workloads.x-k8s.io
   resources:
-  - instancesets/finalizers
   - rolebasedgroups/finalizers
   - rolebasedgroupsets/finalizers
   - rolebasedgroupwarmups/finalizers

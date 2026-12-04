@@ -489,12 +489,12 @@ func TestRoleSpec_GetWorkloadSpec(t *testing.T) {
 			expectedKind:       "RoleInstanceSet",
 		},
 		{
-			name: "malformed annotation without slash - returns RoleInstanceSet defaults",
+			name: "malformed annotation without slash - returns an empty workload spec",
 			annotations: map[string]string{
 				constants.RoleWorkloadTypeAnnotationKey: "malformed-value",
 			},
-			expectedAPIVersion: "workloads.x-k8s.io/v1alpha2",
-			expectedKind:       "RoleInstanceSet",
+			expectedAPIVersion: "",
+			expectedKind:       "",
 		},
 		{
 			name: "empty annotation value - returns RoleInstanceSet defaults",
@@ -667,10 +667,8 @@ func TestRoleBasedGroupValidator_ValidateUpdateScalingAdapterReplicas(t *testing
 	)
 
 	makeRBG := func(replicas int32, enableScalingAdapter bool) *RoleBasedGroup {
-		role := RoleSpec{
-			Name:     roleName,
-			Replicas: ptr.To(replicas),
-		}
+		role := patternedRole(roleName)
+		role.Replicas = ptr.To(replicas)
 		if enableScalingAdapter {
 			role.ScalingAdapter = &ScalingAdapter{Enable: true}
 		}

@@ -111,7 +111,7 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 	})
 
 	Context("When creating a RoleBasedGroup", func() {
-		It("Should create child Deployment for each role", func() {
+		PIt("historical v1alpha1 child Deployment creation (unserved in v0.10.0)", func() {
 			rbgName := "test-rbg-basic"
 
 			rbg := &workloadsv1alpha1.RoleBasedGroup{
@@ -193,7 +193,7 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 			expectInvalidCreate(rbg)
 		})
 
-		It("Should reject v1alpha1 components with duplicate names", func() {
+		PIt("historical v1alpha1 duplicate component rejection (unserved in v0.10.0)", func() {
 			rbg := &workloadsv1alpha1.RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "duplicate-v1alpha1-components",
