@@ -151,6 +151,19 @@ func TestInconsistentBaselines(t *testing.T) {
 			new:      map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{},
 			expected: false,
 		},
+		{
+			// A PodUID-only change must still write the status: the stale
+			// incarnation UID would otherwise stay persisted and defeat the
+			// foreign-baseline guard.
+			name: "different PodUIDs only",
+			old: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				"pod-0": {"main": {RestartCount: 1, ImageID: "img-v1", PodUID: "uid-old"}},
+			},
+			new: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				"pod-0": {"main": {RestartCount: 1, ImageID: "img-v1", PodUID: "uid-new"}},
+			},
+			expected: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -597,7 +610,7 @@ func TestAuxiliaryOwnerReferencesDoNotBlockMemberRepair(t *testing.T) {
 	require.Empty(t, inactive)
 	control := synccontrol.New(c, c, record.NewFakeRecorder(20), nil)
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-	handled, _, err := control.Scale(ctx, instance, revision, revision, nil, active, inactive)
+	handled, _, err := control.Scale(ctx, instance, revision, revision, nil, active, inactive, nil)
 	require.NoError(t, err)
 	require.True(t, handled)
 	replacement := &v1.Pod{}
@@ -683,7 +696,7 @@ func TestReadinessLatchRequiresReadyTargetRevision(t *testing.T) {
 	control := synccontrol.New(c, c, record.NewFakeRecorder(20), nil)
 	t.Cleanup(func() { control.ClearRestarting(instance) })
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new"}}
-	handled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	handled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.False(t, handled, "the target generation has never been Ready, so its restart must not rebuild the group")
 	require.Zero(t, instance.Status.RestartCount)
@@ -934,7 +947,7 @@ func TestBudgetDrainStaleInformerStatusKeepsLiveGuard(t *testing.T) {
 	t.Cleanup(func() { control.ClearRestarting(instance) })
 	stale := instance.DeepCopy()
 	accepted := instance.DeepCopy()
-	handled, _, err := control.Scale(ctx, accepted, revision, revision, nil, pods[1:], pods[:1])
+	handled, _, err := control.Scale(ctx, accepted, revision, revision, nil, pods[1:], pods[:1], nil)
 	require.NoError(t, err)
 	require.True(t, handled)
 
@@ -1017,7 +1030,7 @@ func TestRestartBudgetUsesSelectedLegacyRevision(t *testing.T) {
 				current, selected, _, err := r.getActiveRevisions(instance, []*apps.ControllerRevision{legacy})
 				require.NoError(t, err)
 				require.Equal(t, legacy.Name, selected.Name, "semantic equality must retain the stored legacy name")
-				handled, _, err := control.Scale(ctx, instance, current, selected, []*apps.ControllerRevision{legacy}, pods[1:], pods[:1])
+				handled, _, err := control.Scale(ctx, instance, current, selected, []*apps.ControllerRevision{legacy}, pods[1:], pods[:1], nil)
 				require.NoError(t, err)
 				require.True(t, handled)
 				getLive := func() *workloadsv1alpha2.RoleInstance {
@@ -1248,7 +1261,7 @@ func TestBudgetRestartCommitResponseLostKeepsGuard(t *testing.T) {
 				// With no in-memory marker, the next serialized reconcile resumes the
 				// committed wave instead of exhausting the already-consumed budget.
 				retryControl := synccontrol.New(base, base, record.NewFakeRecorder(20), nil)
-				handled, _, err := retryControl.Scale(ctx, live, revision, revision, nil, pods[1:], pods[:1])
+				handled, _, err := retryControl.Scale(ctx, live, revision, revision, nil, pods[1:], pods[:1], nil)
 				require.NoError(t, err)
 				require.True(t, handled)
 				require.False(t, getLive().Status.RestartBudgetExhausted)

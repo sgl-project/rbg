@@ -101,15 +101,21 @@ Compatibility notes:
   and rollout; it does not promise unchanged runtime behavior.
 - Explicitly setting or changing `activateAfter` changes the serialized RoleInstance
   template and can roll the role, even when setting `Ready` where previously omitted.
-  `RecreatePod` can rebuild every RoleInstance and all its Pods; `InPlaceIfPossible` updates
-  RoleInstance specs in place without Pod restarts for a policy-only change.
+  `RecreatePod` moves the RoleInstance spec in place; member Pods restart only
+  when the revision changes a Pod-affecting field (`components`), so a
+  policy-only change takes effect without Pod restarts. Sets that still use
+  the legacy RoleInstanceSet lifecycle protocol and topology revisions also
+  replace the RoleInstance objects themselves, while other stateless and
+  stateful sets keep the RoleInstance identities. `InPlaceIfPossible`
+  updates RoleInstance specs in place without Pod restarts for a policy-only change.
 - Both served APIs accept the existing policy, but only v1alpha2 can express `activateAfter`.
   A v1alpha1 GET omits it from the response without changing persisted configuration or
   running behavior. A v1alpha1 read-modify-write drops it and resolves to `Ready`, just as it
   already drops backoff delays. An older writer, including a rolled-back controller, may
   drop the field when writing an object/template; the rollback alone does not rewrite stored
-  objects. Losing the serialized field on a write can roll the role again, rebuilding all
-  Pods with `RecreatePod`. See the [upgrade review](https://github.com/sgl-project/rbg/pull/559#issuecomment-6769631451).
+  objects. Losing the serialized field on a write can roll the role again: the spec moves
+  and member Pods restart only if the same write also changes a Pod-affecting field, so this
+  rollback-loss path typically restarts nothing by itself. See the [upgrade review](https://github.com/sgl-project/rbg/pull/559#issuecomment-6769631451).
 - LeaderWorkerSet-backed roles keep the policy they had. They are not offered
   `activateAfter` because their behavior is already ungated (LWS's
   `RecreateGroupOnPodRestart` fires on `ContainerRestarted(pod) || PodDeleted(pod)`

@@ -86,6 +86,8 @@ scheduler.
 | `rbg.workloads.x-k8s.io/role-instance-lifecycle-timestamp` | Identifies the timestamp of the most recent RoleInstance lifecycle state change. |
 | `rbg.workloads.x-k8s.io/inplace-update-state` | Identifies the in-place update state. |
 | `rbg.workloads.x-k8s.io/inplace-update-grace` | Identifies the in-place update grace period configuration. |
+| `rbg.workloads.x-k8s.io/inplace-update-grace-period-seconds` | Controller-managed carrier for the in-place update grace period in seconds; the fallback for `spec.updatePolicy.inPlaceUpdatePolicy.gracePeriodSeconds` when the RoleInstance CRD prunes the spec field. |
+| `rbg.workloads.x-k8s.io/update-policy` | Carries the controller-owned RoleInstance update policy type; the old-schema-compatible carrier for `spec.updatePolicy` during a RoleInstance CRD skew. |
 
 ## Environment Variables
 

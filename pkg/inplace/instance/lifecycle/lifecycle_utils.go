@@ -17,10 +17,12 @@ limitations under the License.
 package lifecycle
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,6 +38,10 @@ const (
 	// these keys for MarkNotReady Policy of group lifecycle
 	preparingDeleteHookKey = "preDeleteHook"
 	preparingUpdateHookKey = "preUpdateHook"
+
+	// lifecycleReadinessUserAgent is the user agent recorded by this package's
+	// MarkNotReady policy in the RoleInstanceCustomReady message list.
+	lifecycleReadinessUserAgent = "Lifecycle"
 )
 
 func newGroupReadinessControl(adp clientdapter.Adapter) readiness.Interface {
@@ -77,6 +83,34 @@ func IsLifecycleMarkRoleInstanceNotReady(lifecycle *workloadsv1alpha2.RoleInstan
 		return false
 	}
 	return IsHookMarkGroupNotReady(lifecycle.PreDelete) || IsHookMarkGroupNotReady(lifecycle.InPlaceUpdate)
+}
+
+// HasPreparingUpdateNotReadyKey reports whether RoleInstanceCustomReady still
+// carries the preUpdateHook NotReady key. A controller crash between the
+// readiness write and the lifecycle-label write of PreparingUpdate can leave
+// the key behind while the label already says Normal (or is empty); callers
+// use it to recover that partial state instead of gating only on the label.
+func HasPreparingUpdateNotReadyKey(instance *workloadsv1alpha2.RoleInstance) bool {
+	if instance == nil {
+		return false
+	}
+	for i := range instance.Status.Conditions {
+		condition := &instance.Status.Conditions[i]
+		if condition.Type != workloadsv1alpha2.RoleInstanceCustomReady ||
+			condition.Status == v1.ConditionTrue || condition.Message == "" {
+			continue
+		}
+		var messages []readiness.Message
+		if err := json.Unmarshal([]byte(condition.Message), &messages); err != nil {
+			return false
+		}
+		for _, message := range messages {
+			if message.UserAgent == lifecycleReadinessUserAgent && message.Key == preparingUpdateHookKey {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func SetRoleInstanceLifecycle(state constants.RoleInstanceLifecycleStateType) func(instance *workloadsv1alpha2.RoleInstance) {
@@ -228,5 +262,5 @@ func IsRoleInstanceAllHooked(hook *workloadsv1alpha2.RoleInstanceSetLifecycleHoo
 }
 
 func getReadinessMessage(key string) readiness.Message {
-	return readiness.Message{UserAgent: "Lifecycle", Key: key}
+	return readiness.Message{UserAgent: lifecycleReadinessUserAgent, Key: key}
 }

@@ -17,11 +17,16 @@ limitations under the License.
 package statefulmode
 
 import (
+	"encoding/json"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
@@ -203,5 +208,61 @@ func TestReplacementScopeRetainsFormerBaseAsSurgeAfterScaleDown(t *testing.T) {
 	}
 	if topo.inRollout || topo.endOrdinal != 2 {
 		t.Fatalf("topology=%+v, want surge released after remaining replacement is ready", topo)
+	}
+}
+
+func TestRevisionChangesComponentShape(t *testing.T) {
+	// Each entry is "name" or "name:size"; duplicated names are valid input
+	// for the comparison even though the API rejects them.
+	template := func(entries []string) workloadsv1alpha2.RoleInstanceTemplate {
+		components := make([]workloadsv1alpha2.RoleInstanceComponent, 0, len(entries))
+		for _, entry := range entries {
+			name, size, _ := strings.Cut(entry, ":")
+			if size == "" {
+				size = "1"
+			}
+			parsed, err := strconv.Atoi(size)
+			require.NoError(t, err)
+			s := int32(parsed)
+			components = append(components, workloadsv1alpha2.RoleInstanceComponent{Name: name, Size: &s})
+		}
+		return workloadsv1alpha2.RoleInstanceTemplate{
+			RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{Components: components},
+		}
+	}
+	makeRev := func(t *testing.T, tmpl workloadsv1alpha2.RoleInstanceTemplate) *apps.ControllerRevision {
+		data, err := json.Marshal(map[string]any{
+			"spec": map[string]any{
+				"roleInstanceTemplate": tmpl,
+			},
+		})
+		require.NoError(t, err)
+		return &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev"}, Data: runtime.RawExtension{Raw: data}}
+	}
+
+	tests := []struct {
+		name          string
+		oldComponents []string
+		newComponents []string
+		want          bool
+	}{
+		{name: "same shape", oldComponents: []string{"a"}, newComponents: []string{"a"}, want: false},
+		{name: "size change", oldComponents: []string{"a:1"}, newComponents: []string{"a:2"}, want: true},
+		{name: "component added", oldComponents: []string{"a"}, newComponents: []string{"a", "b"}, want: true},
+		{name: "component removed", oldComponents: []string{"a", "b"}, newComponents: []string{"a"}, want: true},
+		{name: "duplicated new name replacing a component", oldComponents: []string{"a", "b"}, newComponents: []string{"a", "a"}, want: true},
+		{name: "duplicated old name", oldComponents: []string{"a", "a"}, newComponents: []string{"a", "b"}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var oldRev, newRev *apps.ControllerRevision
+			if tt.oldComponents != nil {
+				oldRev = makeRev(t, template(tt.oldComponents))
+			}
+			newRev = makeRev(t, template(tt.newComponents))
+			if got := revisionChangesComponentShape(oldRev, newRev); got != tt.want {
+				t.Fatalf("revisionChangesComponentShape() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

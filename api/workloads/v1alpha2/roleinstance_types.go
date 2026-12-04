@@ -19,6 +19,7 @@ package v1alpha2
 import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // RoleInstanceSpec defines the desired state of RoleInstance
@@ -49,6 +50,58 @@ type RoleInstanceSpec struct {
 
 	// ReadinessGates is an optional list of PodReadinessGates for the whole RoleInstance.
 	ReadinessGates []RoleInstanceReadinessGate `json:"readinessGates,omitempty"`
+
+	// UpdatePolicy is the controller-owned policy snapshot stamped by the
+	// owning RoleInstanceSet controller; direct writes are overwritten.
+	// When unset, member Pods update in place when possible and recreate
+	// only the Pods that cannot be updated in place. The stateful backend
+	// stamps it on creation, and both backends re-stamp it on every
+	// propagated spec move.
+	// +optional
+	UpdatePolicy *RoleInstanceUpdatePolicy `json:"updatePolicy,omitempty"`
+}
+
+// RoleInstanceUpdatePolicyType selects how the RoleInstance controller moves
+// member Pods to a new target revision.
+// +kubebuilder:validation:Enum={InPlaceIfPossible,RecreatePod}
+type RoleInstanceUpdatePolicyType string
+
+const (
+	// RoleInstanceUpdatePolicyInPlaceIfPossible updates Pods in place when the
+	// target change allows it, and recreates only the Pods that cannot be
+	// updated in place.
+	RoleInstanceUpdatePolicyInPlaceIfPossible RoleInstanceUpdatePolicyType = "InPlaceIfPossible"
+
+	// RoleInstanceUpdatePolicyRecreatePod recreates all member Pods when the
+	// RoleInstance moves to a new target revision.
+	RoleInstanceUpdatePolicyRecreatePod RoleInstanceUpdatePolicyType = "RecreatePod"
+)
+
+// RoleInstanceUpdatePolicy is the update policy snapshot for a RoleInstance.
+// It is rendered from the owning RoleInstanceSet update strategy, not from the
+// RoleInstanceSet template, so changing the update strategy does not create a
+// new RoleInstanceSet ControllerRevision. RecreatePod rollouts on sets that
+// use the legacy lifecycle protocol replace the object instead of using this
+// snapshot to preserve identity.
+type RoleInstanceUpdatePolicy struct {
+	// Type selects the Pod update behavior for this RoleInstance.
+	// Default is InPlaceIfPossible.
+	// +optional
+	Type RoleInstanceUpdatePolicyType `json:"type,omitempty"`
+
+	// InPlaceUpdatePolicy configures in-place Pod updates.
+	// +optional
+	InPlaceUpdatePolicy *RoleInstanceInPlaceUpdatePolicy `json:"inPlaceUpdatePolicy,omitempty"`
+}
+
+// RoleInstanceInPlaceUpdatePolicy configures in-place Pod updates.
+type RoleInstanceInPlaceUpdatePolicy struct {
+	// GracePeriodSeconds is the timespan between setting the Pod status to
+	// not-ready and updating container images in the Pod spec. It is only used
+	// when Pods are updated in place.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	GracePeriodSeconds int32 `json:"gracePeriodSeconds,omitempty"`
 }
 
 // RoleInstanceReadinessGate contains the reference to a RoleInstance condition
@@ -67,6 +120,31 @@ func (s *RoleInstanceSpec) GetRestartPolicyConfig() RestartPolicyConfig {
 		return RestartPolicyConfig{}
 	}
 	return resolveRestartPolicyConfig(s.RestartPolicyConfig, s.RestartPolicy, "")
+}
+
+// GetUpdatePolicy returns the effective update policy. A nil policy keeps the
+// established behavior: update Pods in place when possible and recreate only
+// the Pods that cannot be updated in place.
+func (s *RoleInstanceSpec) GetUpdatePolicy() RoleInstanceUpdatePolicy {
+	if s == nil || s.UpdatePolicy == nil {
+		return RoleInstanceUpdatePolicy{}
+	}
+	return *s.UpdatePolicy
+}
+
+// RecreatesPods reports whether all member Pods must be recreated when the
+// RoleInstance moves to a new target revision.
+func (p RoleInstanceUpdatePolicy) RecreatesPods() bool {
+	return p.Type == RoleInstanceUpdatePolicyRecreatePod
+}
+
+// GetInPlaceUpdateGracePeriodSeconds returns the configured in-place update
+// grace period, or zero when no policy or no in-place update policy is set.
+func (p RoleInstanceUpdatePolicy) GetInPlaceUpdateGracePeriodSeconds() int32 {
+	if p.InPlaceUpdatePolicy == nil {
+		return 0
+	}
+	return p.InPlaceUpdatePolicy.GracePeriodSeconds
 }
 
 // GetRestartPolicy returns the effective restart policy type.
@@ -242,6 +320,13 @@ type ContainerUpdateBaseline struct {
 	// ImageID is the container's ImageID before the in-place update.
 	// Used to determine if the image actually changed for this container.
 	ImageID string `json:"imageID,omitempty"`
+	// PodUID identifies the Pod incarnation the baseline was recorded for;
+	// an empty value marks a baseline recorded before this field existed and
+	// keeps the legacy keep behavior. The baseline is name-keyed, so a
+	// recreated Pod with the same name must not inherit the previous
+	// incarnation's expected-restart allowance.
+	// +optional
+	PodUID types.UID `json:"podUID,omitempty"`
 }
 
 type RoleInstanceComponentStatus struct {
