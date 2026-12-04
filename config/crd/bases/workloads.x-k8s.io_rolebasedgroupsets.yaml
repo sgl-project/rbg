@@ -34046,9 +34046,9 @@ spec:
                                       - type: integer
                                       - type: string
                                       default: 0
-                                      description: Partition indicates the ordinal
-                                        at which the role should be partitioned for
-                                        updates.
+                                      description: |-
+                                        Partition indicates the ordinal at which the role should be partitioned for updates.
+                                        A percentage of replicas rounds up, and the result must be less than replicas (100% is rejected).
                                       x-kubernetes-int-or-string: true
                                     paused:
                                       description: Paused indicates that the InstanceSet
