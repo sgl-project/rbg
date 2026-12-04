@@ -132,6 +132,8 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 
 	// Process references
 	for _, ref := range config.References {
+		// References resolve within the current RoleInstance: the role segment
+		// is parsed for validation only and is not used for the lookup.
 		_, refComponentName, portName, err := ParseReference(ref.From)
 		if err != nil {
 			return fmt.Errorf("invalid reference %s: %w", ref.From, err)
@@ -142,10 +144,16 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 			return fmt.Errorf("cannot determine pod name for reference %s", ref.From)
 		}
 
+		// The referenced port is PodScoped (keyed by the target pod) or
+		// RoleScoped (keyed by the target component), as component discovery
+		// resolves portRefs.
 		key := FormatPodScopedPortKey(refPodName, portName)
 		portValue, exists := portAnnotations[key]
 		if !exists {
-			return fmt.Errorf("referenced port not found: %s (key: %s)", ref.From, key)
+			roleKey := FormatRoleScopedPortKey(refComponentName, portName)
+			if portValue, exists = portAnnotations[roleKey]; !exists {
+				return fmt.Errorf("referenced port not found: %s (keys: %s, %s)", ref.From, key, roleKey)
+			}
 		}
 
 		injectEnvVar(pod, ref.Env, portValue)

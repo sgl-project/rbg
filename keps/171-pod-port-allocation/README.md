@@ -291,8 +291,11 @@ It is not supported to reference ports from different roles currently.
    - Always reference the first Pod (id=0) of the target component
 
 **Port Lookup**:
-- Look up the key `<target-pod-name>.<port-name>` in the RoleInstance annotation
+- Look up the PodScoped key `<target-pod-name>.<port-name>` in the RoleInstance annotation first
+- If it is absent, fall back to the RoleScoped key `<component-name>.<port-name>`; a reference to a RoleScoped port therefore resolves to the value shared by the whole component, not to a first-Pod value
+- The PodScoped key takes precedence when both exist, matching how component discovery resolves `portRefs`
 - The port should already be allocated during RoleInstance creation
+- References resolve within the current RoleInstance: the role segment of `from` is not used for the lookup
 
 #### Port Release
 
