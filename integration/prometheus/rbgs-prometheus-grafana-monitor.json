@@ -1998,7 +1998,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Pod cache scope the controller runs with (--pod-cache-scope, chart value controller.podCacheScope). all keeps every Pod whole; filtered keeps Pods RBG does not manage as metadata stubs. During a rollout that changes the scope, both values show.",
+      "description": "Pod cache scope the controller runs with (--pod-cache-scope, chart value controller.podCacheScope). all keeps every Pod whole; filtered keeps only admitted Pods whole and stores unadmitted ones as metadata stubs. During a rollout that changes the scope, both values show.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2062,7 +2062,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Pods in the controller's Pod cache. whole: Pods kept whole (every Pod in the all scope, Pods RBG manages in the filtered scope). stub: Pods RBG does not manage, kept as metadata stubs in the filtered scope.",
+      "description": "Pods in the controller's Pod cache. A Pod is admitted when it has an RBG group, RoleInstance or warmup name label, rbg.workloads.x-k8s.io/managed=true or an owner reference in workloads.x-k8s.io. whole: Pods stored whole (every Pod in the all scope, admitted Pods in the filtered scope). stub: unadmitted Pods, stored as metadata stubs in the filtered scope.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2132,7 +2132,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Transform decisions per second in the filtered scope, by result: whole for Pods RBG manages, stub for the rest. Stays 0 in the all scope, which installs no transform.",
+      "description": "Transform decisions per second in the filtered scope, by result: whole for admitted Pods, stub for unadmitted ones. Stays 0 in the all scope, which installs no transform.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2202,7 +2202,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Pod metadata stubs returned by cached Pod List calls, by list method. It should stay 0: a non-zero value means stubs were surfaced to a reader, for example an unscoped or unrelated-pod-matching List.",
+      "description": "Pod metadata stubs returned by cached Pod List calls, per controller pod and list method. It should stay 0: a non-zero value means stubs were surfaced to a reader, for example an unscoped or unrelated-pod-matching List, and the pod shows which controller replica read them.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2258,8 +2258,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (method) (rate(rbg_pod_cache_stub_reads_total{job=~\"$job\", namespace=~\"$namespace\"}[$__rate_interval]))",
-          "legendFormat": "{{method}}",
+          "expr": "sum by (pod, method) (rate(rbg_pod_cache_stub_reads_total{job=~\"$job\", namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{pod}} {{method}}",
           "range": true,
           "refId": "A"
         }
