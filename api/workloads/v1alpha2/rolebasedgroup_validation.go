@@ -876,10 +876,12 @@ const maxWarningLength = 256
 func roleWarning(field, name, message string) string {
 	format := func(name string) string { return fmt.Sprintf("%s (role %q): %s", field, name, message) }
 	warning := format(name)
-	for runes := []rune(name); utf8.RuneCountInString(warning) > maxWarningLength && len(runes) > 0; {
-		cut := utf8.RuneCountInString(warning) - maxWarningLength + len("...")
-		runes = runes[:max(len(runes)-cut, 0)]
-		warning = format(string(runes) + "...")
+	// Each rune cut from the name takes at least one rune out of the %q-quoted
+	// name, so one cut is enough: the warning fits unless field and message alone
+	// don't, and then the name is just "...".
+	if over := utf8.RuneCountInString(warning) - maxWarningLength; over > 0 {
+		runes := []rune(name)
+		warning = format(string(runes[:max(len(runes)-over-len("..."), 0)]) + "...")
 	}
 	return warning
 }
