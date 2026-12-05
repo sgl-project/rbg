@@ -18,7 +18,9 @@ package webhook
 
 import (
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -94,6 +96,44 @@ var _ = Describe("Role instance pattern change warnings", func() {
 			`spec.roles[0] (role "worker"): switching the instance pattern from an unknown value to Stateless ` +
 				`can delete all its RoleInstances at once, and a later release will reject it; ` +
 				`remove and re-add the role in separate updates instead`)))
+	})
+
+	It("keeps long role name warnings whole when the API server cuts the response's warnings", func() {
+		// Once a response's warnings pass 4096 runes in total, the API server cuts each one
+		// to 256 runes. One more 256-rune warning than fits in 4096 turns that on.
+		const roleCount = 4096/256 + 1
+		roles := make([]workloadsv1alpha2.RoleSpec, 0, roleCount)
+		for i := range roleCount {
+			role := wrappers.BuildStandaloneRole(fmt.Sprintf("%02d-%s", i, strings.Repeat("ü", 100))).
+				WithReplicas(1).Obj()
+			setPattern(&role, constants.StatefulPattern)
+			roles = append(roles, role)
+		}
+		group := wrappers.BuildBasicRoleBasedGroup("group", namespace).WithRoles(roles).Obj()
+		Expect(c.Create(testutil.Ctx, group)).To(Succeed())
+		Expect(warnings.All()).To(BeEmpty())
+
+		updated := getRBG(group.Name, namespace)
+		for i := range updated.Spec.Roles {
+			setPattern(&updated.Spec.Roles[i], constants.StatelessPattern)
+		}
+		Expect(c.Update(testutil.Ctx, updated)).To(Succeed())
+
+		received := warnings.All()
+		Expect(received).To(HaveLen(roleCount))
+		total := 0
+		for i, warning := range received {
+			total += utf8.RuneCountInString(warning)
+			Expect(utf8.RuneCountInString(warning)).To(BeNumerically("<=", 256), warning)
+			// The two-byte "ü" takes every warning past 256 bytes.
+			Expect(len(warning)).To(BeNumerically(">", 256), warning)
+			Expect(warning).To(HavePrefix(fmt.Sprintf(`spec.roles[%d] (role "%02d-ü`, i, i)))
+			Expect(warning).To(ContainSubstring(`ü...")`))
+			Expect(warning).To(HaveSuffix(
+				`: switching the instance pattern from Stateful to Stateless deletes all its RoleInstances at once, ` +
+					`and a later release will reject it; remove and re-add the role in separate updates instead`))
+		}
+		Expect(total).To(BeNumerically(">", 4096), "the API server did not cut this response's warnings")
 	})
 
 	It("warns when a RoleBasedGroupSet template switches a role", func() {
