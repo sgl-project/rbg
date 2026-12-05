@@ -1,0 +1,289 @@
+# Kimi-K3 Prefill/Decode disaggregated inference on NVIDIA B300.
+#
+#   prefill: 1 instance = 2 Pods (leader + worker), 16x B300, PP4 x TP4
+#   decode : 1 Pod, 8x B300, TP8 + DCP8
+#   router : 1 Pod, sgl-router (lmsysorg/sgl-router), no GPU
+#
+# Engine flags follow the SGLang Kimi-K3 cookbook for Blackwell (parsers,
+# auto-selected attention / MoE backends, fp8 KV cache on both PD roles):
+# https://docs.sglang.io/cookbook/autoregressive/Moonshotai/Kimi-K3
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: kimi-k3-pd
+spec:
+  roleTemplates:
+    - name: sglang-base
+      template:
+        spec:
+          containers:
+            - name: sglang
+              image: lmsysorg/sglang:latest
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: POD_IP
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: status.podIP
+                # Advertise the Pod IP to the KV transfer engine.
+                - name: MOONCAKE_LOCAL_HOSTNAME
+                  value: "$(POD_IP)"
+                - name: MOONCAKE_PROTOCOL
+                  value: rdma
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: NCCL_DEBUG
+                  value: WARN
+              ports:
+                - name: http
+                  containerPort: 30000
+                - name: bootstrap
+                  containerPort: 8998
+                - name: dist
+                  containerPort: 20000
+              resources:
+                requests:
+                  nvidia.com/gpu: "8"
+                  rdma/hca: "1"
+                limits:
+                  nvidia.com/gpu: "8"
+                  rdma/hca: "1"
+              securityContext:
+                capabilities:
+                  add:
+                    - IPC_LOCK
+                    - SYS_NICE
+              volumeMounts:
+                - name: models
+                  mountPath: /models
+                - name: dshm
+                  mountPath: /dev/shm
+          terminationGracePeriodSeconds: 120
+          volumes:
+            - name: models
+              persistentVolumeClaim:
+                claimName: model-pvc
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi
+  roles:
+    - name: prefill
+      replicas: 1
+      servicePorts:
+        - name: http
+          port: 30000
+          targetPort: 30000
+      leaderWorkerPattern:
+        # Leader + 1 worker: 2 nodes x 8 GPUs = PP4 x TP4.
+        size: 2
+        restartPolicyConfig:
+          type: RecreateRoleInstanceOnPodRestart
+        sharedServiceSelection: LeaderOnly
+        templateRef:
+          name: sglang-base
+          patch:
+            spec:
+              containers:
+                - name: sglang
+                  env:
+                    - name: SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+                      value: "600"
+                  command:
+                    - sglang
+                    - serve
+                  args:
+                    - --model-path
+                    - /models/Kimi-K3
+                    - --served-model-name
+                    - moonshotai/Kimi-K3
+                    - --trust-remote-code
+                    - --host
+                    - 0.0.0.0
+                    - --port
+                    - "30000"
+                    - --dist-init-addr
+                    - $(RBG_LWP_LEADER_ADDRESS):20000
+                    - --nnodes
+                    - $(RBG_LWP_GROUP_SIZE)
+                    - --node-rank
+                    - $(RBG_LWP_WORKER_INDEX)
+                    - --tp-size
+                    - "4"
+                    - --pp-size
+                    - "4"
+                    # Must match the decode side.
+                    - --kv-cache-dtype
+                    - fp8_e4m3
+                    - --disable-custom-all-reduce
+                    - --enable-symm-mem
+                    - --mem-fraction-static
+                    - "0.82"
+                    - --chunked-prefill-size
+                    - "16384"
+                    - --max-prefill-tokens
+                    - "16384"
+                    # Sizes the mamba state pool against the full-attention KV
+                    # pool. Tune for your average request length (input +
+                    # output), see the cookbook's memory calculator.
+                    - --mamba-full-memory-ratio
+                    - "1.72"
+                    - --reasoning-parser
+                    - kimi_k3
+                    - --tool-call-parser
+                    - kimi_k3
+                    - --watchdog-timeout
+                    - "180"
+                    - --enable-metrics
+                    - --enable-cache-report
+                    - --disaggregation-mode
+                    - prefill
+                    - --disaggregation-transfer-backend
+                    - mooncake
+                    - --disaggregation-bootstrap-port
+                    - "8998"
+                    # Mooncake auto-detects the IB HCAs. Uncomment and list your
+                    # NICs only if it picks the wrong ones.
+                    # - --disaggregation-ib-device
+                    # - mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+        leaderTemplatePatch:
+          spec:
+            containers:
+              - name: sglang
+                startupProbe:
+                  httpGet:
+                    path: /health
+                    port: 30000
+                  periodSeconds: 30
+                  failureThreshold: 120
+                readinessProbe:
+                  httpGet:
+                    path: /health
+                    port: 30000
+                  periodSeconds: 10
+                  timeoutSeconds: 10
+                  failureThreshold: 3
+    - name: decode
+      replicas: 1
+      servicePorts:
+        - name: http
+          port: 30000
+          targetPort: 30000
+      standalonePattern:
+        templateRef:
+          name: sglang-base
+          patch:
+            spec:
+              containers:
+                - name: sglang
+                  env:
+                    - name: SGLANG_DISAGGREGATION_WAITING_TIMEOUT
+                      value: "600"
+                  command:
+                    - sglang
+                    - serve
+                  args:
+                    - --model-path
+                    - /models/Kimi-K3
+                    - --served-model-name
+                    - moonshotai/Kimi-K3
+                    - --trust-remote-code
+                    - --host
+                    - 0.0.0.0
+                    - --port
+                    - "30000"
+                    - --tp-size
+                    - "8"
+                    - --dcp-size
+                    - "8"
+                    - --kv-cache-dtype
+                    - fp8_e4m3
+                    - --mem-fraction-static
+                    - "0.92"
+                    - --max-running-requests
+                    - "72"
+                    - --disaggregation-decode-extra-slots
+                    - "16"
+                    - --mamba-full-memory-ratio
+                    - "1.24"
+                    - --reasoning-parser
+                    - kimi_k3
+                    - --tool-call-parser
+                    - kimi_k3
+                    - --watchdog-timeout
+                    - "180"
+                    - --enable-metrics
+                    - --enable-cache-report
+                    - --disaggregation-mode
+                    - decode
+                    - --disaggregation-transfer-backend
+                    - mooncake
+                    # - --disaggregation-ib-device
+                    # - mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+                  startupProbe:
+                    httpGet:
+                      path: /health
+                      port: 30000
+                    periodSeconds: 30
+                    failureThreshold: 120
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 30000
+                    periodSeconds: 10
+                    timeoutSeconds: 10
+                    failureThreshold: 3
+    - name: router
+      replicas: 1
+      dependencies: ["prefill", "decode"]
+      servicePorts:
+        - name: http
+          port: 8000
+          targetPort: 8000
+      standalonePattern:
+        template:
+          spec:
+            containers:
+              - name: router
+                image: lmsysorg/sgl-router:v0.1.0
+                imagePullPolicy: IfNotPresent
+                # The image entrypoint is the sgl-router binary. It reads each
+                # worker's /server_info, so prefill and decode are told apart
+                # (and the prefill bootstrap port is found) without extra flags.
+                # Only the prefill leader serves HTTP, so list the leader Pod.
+                args:
+                  - --host
+                  - 0.0.0.0
+                  - --port
+                  - "8000"
+                  - --model-id
+                  - moonshotai/Kimi-K3
+                  - --no-tokenizer
+                  - --worker-urls
+                  - http://kimi-k3-pd-prefill-0-0.s-kimi-k3-pd-prefill:30000
+                  - http://kimi-k3-pd-decode-0.s-kimi-k3-pd-decode:30000
+                  - --disable-circuit-breaker
+                  # Default is 600 s, which cuts off long reasoning streams.
+                  - --stale-request-timeout-secs
+                  - "3600"
+                ports:
+                  - name: http
+                    containerPort: 8000
+                resources:
+                  requests:
+                    cpu: "4"
+                    memory: 8Gi
+                  limits:
+                    cpu: "8"
+                    memory: 16Gi
+                readinessProbe:
+                  httpGet:
+                    path: /readyz
+                    port: 8000
+                  periodSeconds: 10
+                livenessProbe:
+                  httpGet:
+                    path: /healthz
+                    port: 8000
+                  initialDelaySeconds: 10
+                  periodSeconds: 30
