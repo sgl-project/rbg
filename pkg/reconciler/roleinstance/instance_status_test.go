@@ -1404,6 +1404,14 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	instance.Status.Conditions = append(instance.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{Type: workloadsv1alpha2.RoleInstanceCustomReady, Status: v1.ConditionFalse, Reason: "LiveExternal"})
 	synccontrol.EnforceRestartBudgetConditions(instance)
 	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
+	persistedLive := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), persistedLive))
+	liveTransitions := map[workloadsv1alpha2.RoleInstanceConditionType]metav1.Time{}
+	for _, condition := range persistedLive.Status.Conditions {
+		if condition.Reason == synccontrol.GroupRestartBudgetExceeded {
+			liveTransitions[condition.Type] = condition.LastTransitionTime
+		}
+	}
 	updater := &realStatusUpdater{Client: c, apiReader: c}
 	status := &workloadsv1alpha2.RoleInstanceStatus{ObservedGeneration: instance.Generation, Conditions: []workloadsv1alpha2.RoleInstanceCondition{
 		{Type: workloadsv1alpha2.RoleInstanceReady, Status: v1.ConditionTrue},
@@ -1422,6 +1430,11 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	}
 	require.Equal(t, v1.ConditionFalse, conditions[workloadsv1alpha2.RoleInstanceReady].Status)
 	require.Equal(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceDegraded].Reason)
+	for _, condition := range conditions {
+		if condition.Reason == synccontrol.GroupRestartBudgetExceeded {
+			require.Equal(t, liveTransitions[condition.Type], condition.LastTransitionTime)
+		}
+	}
 	// CustomReady is projected into computed status by main's status model, so
 	// it follows that ownership rule; only budget state is merged from live here.
 	require.Equal(t, "StaleExternal", conditions[workloadsv1alpha2.RoleInstanceCustomReady].Reason)
@@ -1436,6 +1449,15 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 	require.False(t, live.Status.RestartBudgetExhausted)
 	require.Zero(t, live.Status.GroupRestartCount)
+	require.False(t, slices.ContainsFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return cond.Type == workloadsv1alpha2.RoleInstanceProgressing &&
+			cond.Status == v1.ConditionTrue &&
+			cond.Reason == synccontrol.GroupRestartBudgetExceeded
+	}), "a live reset must clear the budget-owned Progressing blocker")
+	require.False(t, slices.ContainsFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return cond.Type == workloadsv1alpha2.RoleInstanceReady &&
+			cond.Reason == synccontrol.GroupRestartBudgetExceeded
+	}), "a live reset must clear the budget-owned Ready fact")
 	for _, cond := range live.Status.Conditions {
 		require.NotEqual(t, workloadsv1alpha2.RoleInstanceDegraded, cond.Type)
 	}

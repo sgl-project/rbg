@@ -116,6 +116,12 @@ const (
 	// ProgressingReasonSchedulerUnsupported reports a missing scheduler capability.
 	ProgressingReasonSchedulerUnsupported = "SchedulerUnsupported"
 
+	// ProgressingReasonRestartBudgetExceeded reports the RIS/RBG restart-budget
+	// blocker family: a child RoleInstance's group restart budget is exhausted,
+	// so creation or updates are suppressed until explicit recovery or a new
+	// target revision.
+	ProgressingReasonRestartBudgetExceeded = "RestartBudgetExceeded"
+
 	// ProgressingReasonIncompatibleGangConfig reports an unsatisfiable gang combination.
 	ProgressingReasonIncompatibleGangConfig = "IncompatibleGangConfig"
 
