@@ -1,0 +1,23 @@
+title: Scheduling Enhancement - Koordinator Backend and Network Topology-Aware Scheduling
+kep-number: 653
+authors:
+  - "@QIW9"
+status: provisional
+creation-date: 2026-12-05
+reviewers:
+  - "@TBD"
+approvers:
+  - "@TBD"
+
+see-also:
+  - "/keps/430-gang-scheduling"
+  - "/keps/351-inplace-scheduling"
+
+stage: alpha
+
+latest-milestone: "v0.10.0"
+
+milestone:
+  alpha: "v0.10.0"
+
+disable-supported: true
