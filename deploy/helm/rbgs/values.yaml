@@ -39,8 +39,9 @@ controller:
   # one Ready controller pod at a time (maxUnavailable: 1). Pods that are not
   # Ready can always be evicted. With replicaCount above 1 on a single-node
   # cluster, a drain therefore evicts one pod and then waits, because its
-  # replacement cannot schedule on the cordoned node: set enabled: false, or
-  # drain with `kubectl drain --disable-eviction`, to take that node down.
+  # replacement cannot schedule on the cordoned node. To take that node down,
+  # set enabled: false before the drain, or delete the controller pod left on
+  # that node and run the drain again.
   # With replicaCount: 1 the budget allows evicting the only pod, so neither
   # is needed.
   podDisruptionBudget:
