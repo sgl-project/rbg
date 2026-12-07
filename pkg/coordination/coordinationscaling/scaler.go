@@ -86,10 +86,20 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 
 	// Check if current batch satisfies progression requirement
 	if !s.canProceedToNextBatch(roleStates, progression) {
-		// Cannot proceed to next batch yet, keep current targets
+		// Cannot proceed to next batch yet: hold roles that are still scaling
+		// out at their current replicas. Scale-down is not limited by
+		// coordinated scaling, so roles at or above their desired replicas
+		// still move to desired. Holding them would keep surplus replicas
+		// (and the resources they occupy) while the other roles wait, which
+		// can keep the pending Pods from ever being scheduled.
 		result := make(map[string]int32)
 		for _, roleName := range roles {
-			result[roleName] = roleStates[roleName].CurrentReplicas
+			state := roleStates[roleName]
+			if state.CurrentReplicas >= state.DesiredReplicas {
+				result[roleName] = state.DesiredReplicas
+			} else {
+				result[roleName] = state.CurrentReplicas
+			}
 		}
 		return result, nil
 	}
