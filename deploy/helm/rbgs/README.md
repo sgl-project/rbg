@@ -137,7 +137,7 @@ kubectl -n rbgs-system get pods -l control-plane=rbgs-controller
 | `controller.tolerations` | Controller pod tolerations | `[]` |
 | `controller.affinity` | Controller pod affinity | `{}` |
 | `controller.topologySpreadConstraints` | Controller pod topology spread constraints. The default prefers one replica per node (`kubernetes.io/hostname`, `ScheduleAnyway`); `[]` removes it | see `values.yaml` |
-| `controller.podDisruptionBudget.enabled` | Create a PodDisruptionBudget for the controller pods (`maxUnavailable: 1`, `unhealthyPodEvictionPolicy: AlwaysAllow`). With `controller.replicaCount` above 1 on a single-node cluster, a drain evicts one pod and then waits, because its replacement cannot schedule on the cordoned node; set `false`, or drain with `kubectl drain --disable-eviction`, to take that node down. With one replica, the budget allows evicting the only pod, so neither is needed | `true` |
+| `controller.podDisruptionBudget.enabled` | Create a PodDisruptionBudget for the controller pods (`maxUnavailable: 1`, `unhealthyPodEvictionPolicy: AlwaysAllow`). With `controller.replicaCount` above 1 on a single-node cluster, a drain evicts one pod and then waits, because its replacement cannot schedule on the cordoned node; to take that node down, set `false` before the drain, or delete the controller pod left on that node and run the drain again. With one replica, the budget allows evicting the only pod, so neither is needed | `true` |
 | `controller.podAnnotations` | Controller pod annotations | `{}` |
 | `controller.podSecurityContext` | Controller pod security context | `{}` |
 | `controller.securityContext` | Controller container security context | `{}` |
