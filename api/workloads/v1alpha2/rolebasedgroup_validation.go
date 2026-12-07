@@ -205,14 +205,31 @@ func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []e
 				index, ru.Partition.String(),
 			))
 		} else if int32(partition) >= replicas {
-			errs = append(errs, fmt.Errorf(
-				"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: %d must be less than replicas %d",
-				index, partition, replicas,
-			))
+			errs = append(errs, partitionNotBelowReplicasError(index, ru.Partition, partition, replicas))
 		}
 	}
 
 	return errs
+}
+
+// partitionNotBelowReplicasError reports a role partition that resolves to replicas or more.
+// A percentage is rounded up, so the message names the input, what it resolved to, and the
+// largest percentage the role's replicas accept; paused is the way to hold every replica.
+func partitionNotBelowReplicasError(index int, input *intstr.IntOrString, partition int, replicas int32) error {
+	if input.Type == intstr.String {
+		maxPercent := int64(100) * int64(replicas-1) / int64(replicas)
+		return fmt.Errorf(
+			"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: %q of %d replicas rounds up to %d, "+
+				"which must be less than replicas %d; use at most %d%% or an absolute partition below %d, "+
+				"or set paused: true to hold the whole rollout",
+			index, input.StrVal, replicas, partition, replicas, maxPercent, replicas,
+		)
+	}
+	return fmt.Errorf(
+		"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: %d must be less than replicas %d; "+
+			"set paused: true to hold the whole rollout",
+		index, partition, replicas,
+	)
 }
 
 func ValidateScalingAdapterReplicas(ctx context.Context, reader client.Reader, oldRBG, newRBG *RoleBasedGroup) error {

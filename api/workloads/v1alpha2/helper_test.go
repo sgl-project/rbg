@@ -19,9 +19,11 @@ package v1alpha2
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -618,6 +620,108 @@ func TestValidateRollingUpdate_AllowsReplicasZero(t *testing.T) {
 	}
 
 	assert.NoError(t, ValidateRollingUpdate(rbg))
+}
+
+func TestValidateRollingUpdate_PartitionBelowReplicas(t *testing.T) {
+	tests := []struct {
+		name      string
+		replicas  int32
+		partition intstr.IntOrString
+		wantErr   string
+	}{
+		{
+			name:      "largest_accepted_percentage",
+			replicas:  3,
+			partition: intstr.FromString("66%"),
+		},
+		{
+			name:      "percentage_rounding_up_to_replicas",
+			replicas:  3,
+			partition: intstr.FromString("67%"),
+			wantErr: `spec.roles[0].rolloutStrategy.rollingUpdate.partition: "67%" of 3 replicas rounds up to 3, ` +
+				`which must be less than replicas 3; use at most 66% or an absolute partition below 3, ` +
+				`or set paused: true to hold the whole rollout`,
+		},
+		{
+			name:      "full_percentage",
+			replicas:  4,
+			partition: intstr.FromString("100%"),
+			wantErr: `spec.roles[0].rolloutStrategy.rollingUpdate.partition: "100%" of 4 replicas rounds up to 4, ` +
+				`which must be less than replicas 4; use at most 75% or an absolute partition below 4, ` +
+				`or set paused: true to hold the whole rollout`,
+		},
+		{
+			name:      "percentage_of_one_replica",
+			replicas:  1,
+			partition: intstr.FromString("1%"),
+			wantErr: `spec.roles[0].rolloutStrategy.rollingUpdate.partition: "1%" of 1 replicas rounds up to 1, ` +
+				`which must be less than replicas 1; use at most 0% or an absolute partition below 1, ` +
+				`or set paused: true to hold the whole rollout`,
+		},
+		{
+			name:      "absolute_partition_equal_to_replicas",
+			replicas:  3,
+			partition: intstr.FromInt32(3),
+			wantErr: "spec.roles[0].rolloutStrategy.rollingUpdate.partition: 3 must be less than replicas 3; " +
+				"set paused: true to hold the whole rollout",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rbg := &RoleBasedGroup{
+				Spec: RoleBasedGroupSpec{
+					Roles: []RoleSpec{
+						{
+							Name:     "worker",
+							Replicas: ptr.To(tt.replicas),
+							RolloutStrategy: &RolloutStrategy{
+								Type:          RollingUpdateStrategyType,
+								RollingUpdate: &RollingUpdate{Partition: ptr.To(tt.partition)},
+							},
+						},
+					},
+				},
+			}
+
+			err := ValidateRollingUpdate(rbg)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+// TestValidateRollingUpdate_SuggestedPercentageIsAccepted checks that the percentage the
+// partition error suggests is accepted and that the next percentage up is rejected.
+func TestValidateRollingUpdate_SuggestedPercentageIsAccepted(t *testing.T) {
+	build := func(replicas int32, percent int64) *RoleBasedGroup {
+		return &RoleBasedGroup{
+			Spec: RoleBasedGroupSpec{
+				Roles: []RoleSpec{
+					{
+						Name:     "worker",
+						Replicas: ptr.To(replicas),
+						RolloutStrategy: &RolloutStrategy{
+							Type: RollingUpdateStrategyType,
+							RollingUpdate: &RollingUpdate{
+								Partition: ptr.To(intstr.FromString(fmt.Sprintf("%d%%", percent))),
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	for replicas := int32(1); replicas <= 250; replicas++ {
+		maxPercent := int64(100) * int64(replicas-1) / int64(replicas)
+		require.NoError(t, ValidateRollingUpdate(build(replicas, maxPercent)), "replicas %d", replicas)
+		err := ValidateRollingUpdate(build(replicas, maxPercent+1))
+		require.ErrorContains(t, err, fmt.Sprintf("use at most %d%%", maxPercent), "replicas %d", replicas)
+	}
 }
 
 func TestRoleBasedGroupValidator_ValidateCreateName(t *testing.T) {
