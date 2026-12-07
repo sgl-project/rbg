@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -138,6 +140,11 @@ type expectationDiff struct {
 	// without performing any scaling actions (used by restart backoff).
 	requeueAfter time.Duration
 
+	// holdCreationsFor is set by calculateRestartDiff while a restart wave is
+	// open: ordinary deletions still proceed, but no Pod is created, and when
+	// nothing is left to delete the reconcile is requeued after this delay.
+	holdCreationsFor time.Duration
+
 	// waveStarted reports that this diff started a restart-policy recreation
 	// wave: updateRestartTracking ran, so the restart accounting must be
 	// propagated even when the deletion itself fails.
@@ -178,13 +185,27 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	allPods = append(allPods, inactivePods...)
 
 	restartDiff, err := c.calculateRestartDiff(ctx, updateInstance, allPods, pods, inactivePods, freshInstance, updateRevision)
-	if restartDiff != nil || err != nil {
+	if err != nil {
 		return restartDiff, err
+	}
+	var holdCreations time.Duration
+	if restartDiff != nil {
+		if restartDiff.holdCreationsFor == 0 {
+			return restartDiff, nil
+		}
+		// An open restart wave only holds replacement creation (#582); the
+		// ordinary deletions below (inactive Failed Pods, scale-in leftovers)
+		// still converge while the pre-restart generation drains.
+		holdCreations = restartDiff.holdCreationsFor
 	}
 
 	coreControl := instancecore.New(updateInstance)
 
-	if isGangSchedulingEnabled(updateInstance) {
+	// While a restart wave drains, skip the gang recreate decision: the wave is
+	// already deleting the whole pre-restart generation, and a delete-all diff
+	// here would bypass the issued/terminating filter and the drain requeue
+	// below. The decision is re-evaluated once the wave releases.
+	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) {
 		for i := range pods {
 			oldRevision := currentRevision
 			for _, r := range revisions {
@@ -222,14 +243,60 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	if err != nil {
 		return nil, err
 	}
-
-	// Build the per-component dependency graphs from template annotations.
-	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(updateInstance.Spec.Components)
+	scaleNum, scaleRoleIDs, deleteNum, deletePods, err := topologyScaleDiff(updateInstance, prt)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse component dependencies: %w", err)
+		return nil, err
+	}
+	toScaleNum += scaleNum
+	for name, ids := range scaleRoleIDs {
+		toScaleRoleIDS[name] = ids
+	}
+	toDeleteNum += deleteNum
+	toDeletePods = append(toDeletePods, deletePods...)
+
+	if holdCreations > 0 {
+		// Only creation is held. Delete candidates whose DELETE needs no
+		// (re)issuing must not displace the drain fallback requeue: otherwise a
+		// missed Pod event would leave creation frozen with no requeue until the
+		// informer resync. That covers Pods already terminating in the cache and
+		// Pods whose DELETE this wave already issued while the informer copy
+		// still lacks the DeletionTimestamp (re-deleting them would only repeat
+		// the DELETE and its SuccessfulDelete event on every reconcile).
+		issued := issuedWaveDeletes(updateInstance)
+		actionable := make([]*v1.Pod, 0, len(toDeletePods))
+		for _, p := range toDeletePods {
+			if p.DeletionTimestamp == nil && (issued == nil || !issued.Has(restartWavePodKey(p))) {
+				actionable = append(actionable, p)
+			}
+		}
+		if len(actionable) == 0 {
+			return &expectationDiff{requeueAfter: holdCreations}, nil
+		}
+		return &expectationDiff{toDeleteNum: len(actionable), toDeletePod: actionable}, nil
 	}
 
-	hasDeps := componentdiscovery.HasAnyDependency(updateInstance.Spec.Components)
+	return &expectationDiff{
+		toDeleteNum:    toDeleteNum,
+		toScaleNum:     toScaleNum,
+		toScaleRoleIDS: toScaleRoleIDS,
+		toDeletePod:    toDeletePods,
+	}, nil
+}
+
+// topologyScaleDiff computes the per-component scale-out and scale-in work for
+// the observed topology: dependency-gated when the components declare
+// startAfter/deleteAfter ordering (and the graphs are acyclic), otherwise all
+// components in parallel.
+func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instancecore.ComponentsTopology) (
+	toScaleNum int, toScaleRoleIDS map[string]sets.Set[int32], toDeleteNum int, toDeletePods []*v1.Pod, err error) {
+	toScaleRoleIDS = make(map[string]sets.Set[int32])
+	// Build the per-component dependency graphs from template annotations.
+	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(instance.Spec.Components)
+	if err != nil {
+		return 0, nil, 0, nil, fmt.Errorf("failed to parse component dependencies: %w", err)
+	}
+
+	hasDeps := componentdiscovery.HasAnyDependency(instance.Spec.Components)
 	if hasDeps {
 		// Build the final deletion-gate graph (union of reverse-of-start and explicit deleteAfter).
 		deletionGates := componentdiscovery.BuildDeletionGates(startDeps, deleteDeps)
@@ -237,7 +304,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		// Cycle detection: a cycle in either graph causes a deadlock — fall back to parallel.
 		if componentdiscovery.DetectCycle(startDeps) || componentdiscovery.DetectCycle(deletionGates) {
 			klog.ErrorS(nil, "component-depends-on graph has a cycle; falling back to parallel (no ordering)",
-				"instance", klog.KObj(updateInstance))
+				"instance", klog.KObj(instance))
 			hasDeps = false
 		}
 
@@ -252,7 +319,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			// have ReadyReplicas == Size in the instance's componentStatuses.
 			for _, rg := range prt.Topologies {
 				if rg.ToScaleIDs.Len() > 0 {
-					if allNamedComponentsReady(startDeps[rg.Name], updateInstance.Status.ComponentStatuses) {
+					if allNamedComponentsReady(startDeps[rg.Name], instance.Status.ComponentStatuses) {
 						toScaleNum += rg.ToScaleIDs.Len()
 						toScaleRoleIDS[rg.Name] = rg.ToScaleIDs
 					}
@@ -286,12 +353,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		}
 	}
 
-	return &expectationDiff{
-		toDeleteNum:    toDeleteNum,
-		toScaleNum:     toScaleNum,
-		toScaleRoleIDS: toScaleRoleIDS,
-		toDeletePod:    toDeletePods,
-	}, nil
+	return toScaleNum, toScaleRoleIDS, toDeleteNum, toDeletePods, nil
 }
 
 func (c *realControl) calculateRestartDiff(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, allPods, activePods, inactivePods []*v1.Pod, fresh *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision) (*expectationDiff, error) {
@@ -313,7 +375,7 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 		}
 	}
 	// Release the guard against actual Pod state, never the pending synthetic list.
-	c.releaseCompletedRestartWave(instance, fresh, allPods)
+	waveOpen := c.releaseCompletedRestartWave(instance, fresh, allPods)
 	if delay := c.checkRestartBackoff(instance, fresh, activePods, inactivePods); delay > 0 {
 		return &expectationDiff{requeueAfter: delay}, nil
 	}
@@ -343,7 +405,129 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	if pending := pendingWaveDeletions(instance, allPods); len(pending) > 0 {
 		return &expectationDiff{toDeleteNum: len(pending), toDeletePod: pending}, nil
 	}
+	// Delete-all completes before any replacement is created (#582). While a
+	// pre-restart member is still present, creating the replacement of an
+	// ordinal whose old Pod is already gone would let a new member dial a
+	// terminating peer of the old generation and join a doomed ring. Pod
+	// deletion events requeue the instance; the delay is only a fallback. Only
+	// creation is held: deletions of Pods the instance no longer wants proceed.
+	if waveOpen {
+		members := drainingWaveMembers(instance, fresh, allPods)
+		if logger := klog.V(2); logger.Enabled() {
+			logger.InfoS("Restart wave waiting for the pre-restart generation to drain before creating Pods",
+				"roleInstance", klog.KObj(instance), "drainingWaveMembers", drainingMemberNames(members),
+				"requeueAfter", restartWaveDrainRequeueAfter)
+		}
+		c.reportStalledWaveDrain(instance, members, time.Now())
+		return &expectationDiff{holdCreationsFor: restartWaveDrainRequeueAfter}, nil
+	}
 	return nil, nil
+}
+
+// RestartWaveDrainStalled is the Warning event reason emitted when a
+// pre-restart member is still present well past its deletion deadline, so Pod
+// creation for the open restart wave cannot proceed (e.g. a foreign finalizer
+// that is never removed).
+const RestartWaveDrainStalled = "RestartWaveDrainStalled"
+
+// waveDrainStallReported remembers, per instance, the set of stalled members
+// last reported by reportStalledWaveDrain so the Warning event is emitted on
+// transitions only, not on every drain requeue. Cleared with the wave.
+var waveDrainStallReported sync.Map
+
+// stalledWaveMembers returns the names of draining members whose deletion
+// deadline (DeletionTimestamp already includes the grace period) passed more
+// than restartWaveDrainRequeueAfter ago.
+func stalledWaveMembers(members []*v1.Pod, now time.Time) []string {
+	var names []string
+	for _, pod := range members {
+		if pod.DeletionTimestamp != nil && now.Sub(pod.DeletionTimestamp.Time) > restartWaveDrainRequeueAfter {
+			names = append(names, pod.Name)
+		}
+	}
+	return names
+}
+
+// reportStalledWaveDrain emits a Warning event when the set of stalled draining
+// members changes to a non-empty set, so operators see a drain that will not
+// finish on its own instead of only a V(2) log and Restarting=True.
+func (c *realControl) reportStalledWaveDrain(instance *workloadsv1alpha2.RoleInstance, members []*v1.Pod, now time.Time) {
+	key := instanceKey(instance)
+	stalled := stalledWaveMembers(members, now)
+	if len(stalled) == 0 {
+		waveDrainStallReported.Delete(key)
+		return
+	}
+	// The Pod list comes from an informer index whose order varies per call;
+	// sort so the same stalled set always yields the same signature.
+	slices.Sort(stalled)
+	signature := strings.Join(stalled, ",")
+	if prev, ok := waveDrainStallReported.Load(key); ok && prev == signature {
+		return
+	}
+	waveDrainStallReported.Store(key, signature)
+	if c.recorder != nil {
+		c.recorder.Eventf(instance, v1.EventTypeWarning, RestartWaveDrainStalled,
+			"Restart wave is waiting for %d pre-restart Pod(s) past their deletion deadline before creating Pods: %s; "+
+				"finalizers or unfinished Pod termination may block progress", len(stalled), signature)
+	}
+}
+
+// drainingMemberNames formats draining members for logging.
+func drainingMemberNames(members []*v1.Pod) []string {
+	names := make([]string, 0, len(members))
+	for _, pod := range members {
+		if pod.DeletionTimestamp != nil {
+			names = append(names, pod.Name+" (terminating)")
+		} else {
+			names = append(names, pod.Name)
+		}
+	}
+	return names
+}
+
+// drainingWaveMembers returns the live Pods that hold the restart wave open,
+// evaluated the same way as releaseCompletedRestartWave: with the in-memory
+// marker, the recorded marker UIDs whose desired membership is checked against
+// instance (as wavePodsRemaining does); without it, the marker-less fallback of
+// hasDrainingPreRestartPods evaluated against fresh when available (desired
+// members created strictly before LastRestartTime, plus terminating ones
+// created in that same second). A live replacement created mid-wave is not
+// returned; a terminating replacement created in the restart's second cannot be
+// told apart from an old peer by the fallback and is conservatively included,
+// as the gate does.
+func drainingWaveMembers(instance, fresh *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) []*v1.Pod {
+	var members []*v1.Pod
+	if v, ok := restartingCache.Load(instanceKey(instance)); ok {
+		oldPods, valid := v.(sets.Set[string])
+		if !valid {
+			return nil
+		}
+		for _, pod := range pods {
+			if oldPods.Has(restartWavePodKey(pod)) && isDesiredMember(instance, pod) {
+				members = append(members, pod)
+			}
+		}
+		return members
+	}
+	waveInstance := instance
+	if fresh != nil {
+		waveInstance = fresh
+	}
+	lastRestart := waveInstance.Status.LastRestartTime
+	if lastRestart == nil {
+		return nil
+	}
+	for _, pod := range pods {
+		if !isDesiredMember(waveInstance, pod) {
+			continue
+		}
+		if pod.CreationTimestamp.Before(lastRestart) ||
+			(pod.DeletionTimestamp != nil && !pod.CreationTimestamp.After(lastRestart.Time)) {
+			members = append(members, pod)
+		}
+	}
+	return members
 }
 
 func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, expectedCreations map[string]sets.Set[int32], updateRevision string) (bool, error) {
@@ -792,31 +976,44 @@ func (c *realControl) isAlreadyRestarting(ctx context.Context, instance *workloa
 	if !isInstanceRestarting(fresh) {
 		return false
 	}
-	// Persisted wave whose marker was lost (controller restart): only Pods created
-	// strictly before the last restart belong to the pre-restart generation.
-	return hasPreRestartPods(fresh, pods)
+	// Persisted wave whose marker was lost (controller restart): Pods created
+	// strictly before the last restart belong to the pre-restart generation, and
+	// so may a terminating Pod created in the same second (see
+	// hasDrainingPreRestartPods). The guard and the drain check agree, so that
+	// Pod's deletion is absorbed instead of starting another wave.
+	return hasDrainingPreRestartPods(fresh, pods)
 }
 
+// restartWaveDrainRequeueAfter is the fallback requeue while replacement creation
+// waits for the pre-restart generation of a restart wave to be deleted. Pod
+// deletion events requeue the instance as the generation drains, so this only
+// bounds a missed event; it matches RestartBudgetRequeueAfter so a slow or
+// finalizer-held drain does not turn every open wave into a frequent reconcile.
+const restartWaveDrainRequeueAfter = RestartBudgetRequeueAfter
+
 // releaseCompletedRestartWave completes the pre-restart deletion phase of a restart
-// wave once every pre-restart Pod is gone. Completion is independent of readiness
+// wave once every pre-restart Pod is gone, and reports whether the wave is still
+// open, i.e. a pre-restart desired member is still present. The return value only
+// covers a valid marker or the persisted fallback: an unknown marker value reports
+// false and is left to the Ready/deletion cleanup paths. Completion is independent of readiness
 // and does not imply that replacement creation has finished; the guard must stop
 // absorbing the pre-restart deletion triggers at this point. It removes
 // the in-memory marker and flips the Restarting condition to False (reason
 // RestartCompleted) on the revision-patched copy and the fresh API copy. The same
 // reconcile's backoff and recreation decisions observe the flip immediately, and
 // syncInstance propagates the completed condition into the persisted status.
-func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.RoleInstance, fresh *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
+func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.RoleInstance, fresh *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
 	if v, ok := restartingCache.Load(instanceKey(instance)); ok {
 		oldPods, valid := v.(sets.Set[string])
 		if !valid {
 			// Unknown marker value: leave it to the Ready/deletion cleanup paths.
-			return
+			return false
 		}
 		if wavePodsRemaining(instance, oldPods, pods) {
-			return
+			return true
 		}
 		completeRestartWave(instance, fresh)
-		return
+		return false
 	}
 	// No in-memory marker (controller restart mid-wave): use the persisted
 	// Restarting condition plus the creation-time heuristic.
@@ -825,16 +1022,44 @@ func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.Ro
 		restarting = isInstanceRestarting(fresh)
 	}
 	if !restarting {
-		return
+		return false
 	}
 	waveInstance := instance
 	if fresh != nil {
 		waveInstance = fresh
 	}
-	if hasPreRestartPods(waveInstance, pods) {
-		return
+	if hasDrainingPreRestartPods(waveInstance, pods) {
+		return true
 	}
 	completeRestartWave(instance, fresh)
+	return false
+}
+
+// hasDrainingPreRestartPods is the drain check of the marker-less fallback: it
+// keeps a persisted wave open while a desired member may still belong to the
+// pre-restart generation. Besides the members hasPreRestartPods finds (created
+// strictly before LastRestartTime), it counts a terminating member created in the
+// same second as LastRestartTime: CreationTimestamp has second granularity, so
+// such a Pod may be an old peer still shutting down. The wave waits for it only
+// while its deletion is in progress, i.e. until the deletion completes (which a
+// finalizer may delay), whereas a live same-second Pod is taken to be a
+// replacement so the wave cannot stall on it.
+func hasDrainingPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
+	if hasPreRestartPods(instance, pods) {
+		return true
+	}
+	if instance.Status.LastRestartTime == nil {
+		return false
+	}
+	for _, pod := range pods {
+		if pod.DeletionTimestamp == nil || pod.CreationTimestamp.After(instance.Status.LastRestartTime.Time) {
+			continue
+		}
+		if isDesiredMember(instance, pod) {
+			return true
+		}
+	}
+	return false
 }
 
 // completeRestartWave marks a restart wave complete: forget the in-memory marker
@@ -843,6 +1068,7 @@ func (c *realControl) releaseCompletedRestartWave(instance *workloadsv1alpha2.Ro
 func completeRestartWave(instance *workloadsv1alpha2.RoleInstance, fresh *workloadsv1alpha2.RoleInstance) {
 	restartingCache.Delete(instanceKey(instance))
 	waveDeletesIssued.Delete(instanceKey(instance))
+	waveDrainStallReported.Delete(instanceKey(instance))
 	completeRestartingCondition(instance)
 	if fresh != nil {
 		completeRestartingCondition(fresh)
@@ -956,10 +1182,9 @@ func restartWavePodKey(pod *v1.Pod) string {
 // restart and therefore belongs to the pre-restart generation. This is the fallback
 // for a persisted wave whose in-memory marker was lost (controller restart).
 // CreationTimestamp has second granularity, so a Pod created within the same second
-// as the restart counts as a replacement. That can release the guard while such a
-// Pod is still terminating: backoff delays the re-trigger, but a deletion that
-// outlasts the backoff window (finalizers, long grace periods) may allow one
-// extra recreation.
+// as the restart counts as a replacement here; the wave guard and drain check use
+// hasDrainingPreRestartPods, which also holds the wave for such a Pod while it is
+// terminating.
 func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
 	if instance.Status.LastRestartTime == nil {
 		return false
@@ -1290,6 +1515,7 @@ func updateRestartTracking(instance *workloadsv1alpha2.RoleInstance) {
 func (c *realControl) ClearRestarting(instance *workloadsv1alpha2.RoleInstance) {
 	restartingCache.Delete(instanceKey(instance))
 	waveDeletesIssued.Delete(instanceKey(instance))
+	waveDrainStallReported.Delete(instanceKey(instance))
 }
 
 // instanceKey returns a unique key for the instance used in the restarting cache.
