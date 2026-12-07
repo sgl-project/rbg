@@ -108,7 +108,7 @@ func TestBuildWarmupPodCustomizedActionMetadata(t *testing.T) {
 		}},
 	}
 
-	pod, conflict := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, conflict, _ := r.buildWarmupPod(warmup, "node-1", actions)
 	if conflict {
 		t.Fatal("unexpected volume conflict")
 	}
@@ -143,7 +143,7 @@ func TestBuildWarmupPodCustomizedActionMetadataDeduplicatesIdentities(t *testing
 		}}},
 	}
 
-	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, _, _ := r.buildWarmupPod(warmup, "node-1", actions)
 	if pod.Spec.ActiveDeadlineSeconds != nil {
 		t.Fatalf("expected no deadline, got %d", *pod.Spec.ActiveDeadlineSeconds)
 	}
@@ -177,7 +177,7 @@ func TestBuildWarmupPodCustomizedActionMetadataMarshalFailureFallsBack(t *testin
 		}}},
 	}}
 
-	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, _, _ := r.buildWarmupPod(warmup, "node-1", actions)
 	if pod.Annotations[AnnotationCustomizedActionContainers] != "" {
 		t.Fatalf("expected mapping annotation to be omitted, got %#v", pod.Annotations)
 	}

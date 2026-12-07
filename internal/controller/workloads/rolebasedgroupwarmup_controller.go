@@ -251,6 +251,15 @@ func (r *RoleBasedGroupWarmupReconciler) reconcileUnfinished(ctx context.Context
 		return ctrl.Result{}, err
 	}
 
+	// Actions merged onto the same node share one Pod, so their pod-level
+	// settings must agree before any Pod is created. Actions on different nodes
+	// are independent.
+	if err := validateMergedWarmupPodSettings(desiredNodes); err != nil {
+		logger.Error(err, "conflicting warmup Pod settings")
+		return ctrl.Result{}, r.failWarmupJob(ctx, warmup, activePods, succeededPods, failedPods, desiredNodes,
+			"InvalidWarmupSpec", err.Error())
+	}
+
 	// Check every expected Pod in the selected roles before creating any warmup
 	// Pods. The expected count comes from the target RBG's spec, so a newly created
 	// RBG whose controller has not created Pods yet waits instead of completing as
@@ -761,7 +770,11 @@ func (r *RoleBasedGroupWarmupReconciler) createPodsForNodes(
 		nodeName := pendingNodes[i]
 		actions := desiredNodes[nodeName]
 		logger.Info("Creating warmup Pod", "node", nodeName)
-		pod, volumeConflict := r.buildWarmupPod(warmup, nodeName, actions)
+		pod, volumeConflict, err := r.buildWarmupPod(warmup, nodeName, actions)
+		if err != nil {
+			logger.Error(err, "Invalid warmup Pod settings", "node", nodeName)
+			return activePods, fmt.Errorf("build warmup Pod for node %q: %w", nodeName, err)
+		}
 		attempt := nextAttempts[nodeName]
 		if attempt == 0 {
 			attempt = 1
@@ -1126,7 +1139,12 @@ func (r *RoleBasedGroupWarmupReconciler) listWarmupPods(ctx context.Context, war
 
 // buildWarmupPod constructs a Pod specification for warming up images on a specific node.
 // The Pod succeeds when all containers complete successfully.
-func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha2.RoleBasedGroupWarmup, nodeName string, actions []workloadsv1alpha2.WarmupActions) (*corev1.Pod, bool) {
+func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha2.RoleBasedGroupWarmup, nodeName string, actions []workloadsv1alpha2.WarmupActions) (*corev1.Pod, bool, error) {
+	settings, err := mergeWarmupPodSettings(actions)
+	if err != nil {
+		return nil, false, err
+	}
+
 	var containers []corev1.Container
 	var volumes []corev1.Volume
 	hasVolumeConflict := false
@@ -1148,22 +1166,6 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 				Command:         []string{"sh", "-c", "exit 0"},
 				ImagePullPolicy: corev1.PullIfNotPresent,
 			})
-		}
-	}
-
-	// Collect pull secrets (pod-level, deduplicated)
-	var imagePullSecrets []corev1.LocalObjectReference
-	secretSet := map[string]bool{}
-	for _, action := range actions {
-		if action.ImagePreload == nil {
-			continue
-		}
-		for _, ps := range action.ImagePreload.PullSecrets {
-			if secretSet[ps.Name] {
-				continue
-			}
-			secretSet[ps.Name] = true
-			imagePullSecrets = append(imagePullSecrets, ps)
 		}
 	}
 
@@ -1223,12 +1225,15 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 			},
 		},
 		Spec: corev1.PodSpec{
-			Containers:            containers,
-			Volumes:               volumes,
-			ImagePullSecrets:      imagePullSecrets,
-			RestartPolicy:         corev1.RestartPolicyNever,
-			Tolerations:           warmup.Spec.Tolerations,
-			ActiveDeadlineSeconds: minimumCustomizedActionTimeout(actions),
+			Containers:                   containers,
+			Volumes:                      volumes,
+			ImagePullSecrets:             settings.imagePullSecrets,
+			ServiceAccountName:           settings.serviceAccountName,
+			SecurityContext:              settings.securityContext,
+			AutomountServiceAccountToken: settings.automountServiceAccountToken,
+			RestartPolicy:                corev1.RestartPolicyNever,
+			Tolerations:                  warmup.Spec.Tolerations,
+			ActiveDeadlineSeconds:        minimumCustomizedActionTimeout(actions),
 			NodeSelector: map[string]string{
 				"kubernetes.io/hostname": nodeName,
 			},
@@ -1246,7 +1251,7 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 		}
 	}
 
-	return pod, hasVolumeConflict
+	return pod, hasVolumeConflict, nil
 }
 
 // updateEmptyDesiredPhase decides the phase when the current desired node set is

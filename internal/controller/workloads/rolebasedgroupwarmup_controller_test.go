@@ -19,12 +19,15 @@ package workloads
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -106,7 +109,7 @@ func TestBuildWarmupPod_ImagePreload(t *testing.T) {
 		},
 	}
 
-	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, _, _ := r.buildWarmupPod(warmup, "node-1", actions)
 	if pod.Labels[constants.ManagedLabelKey] != "true" {
 		t.Fatal("created Warmup Pod is missing the managed marker")
 	}
@@ -164,7 +167,7 @@ func TestBuildWarmupPod_ImageDedup(t *testing.T) {
 		{ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"nginx:latest", "busybox:1"}}},
 	}
 
-	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, _, _ := r.buildWarmupPod(warmup, "node-1", actions)
 
 	// nginx:latest should be deduplicated
 	if len(pod.Spec.Containers) != 3 {
@@ -189,7 +192,7 @@ func TestBuildWarmupPod_PullSecretDedup(t *testing.T) {
 		}},
 	}
 
-	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, _, _ := r.buildWarmupPod(warmup, "node-1", actions)
 
 	if len(pod.Spec.ImagePullSecrets) != 3 {
 		t.Fatalf("expected 3 pull secrets (a, b, c deduplicated), got %d", len(pod.Spec.ImagePullSecrets))
@@ -213,7 +216,7 @@ func TestBuildWarmupPod_CustomizedAction(t *testing.T) {
 		}},
 	}
 
-	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, _, _ := r.buildWarmupPod(warmup, "node-1", actions)
 
 	if len(pod.Spec.Containers) != 1 {
 		t.Fatalf("expected 1 container, got %d", len(pod.Spec.Containers))
@@ -245,7 +248,7 @@ func TestBuildWarmupPod_VolumeConflict(t *testing.T) {
 		}},
 	}
 
-	pod, volumeConflict := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, volumeConflict, _ := r.buildWarmupPod(warmup, "node-1", actions)
 
 	if !volumeConflict {
 		t.Fatal("expected volume conflict to be detected")
@@ -275,7 +278,7 @@ func TestBuildWarmupPod_ContainerHashDedup(t *testing.T) {
 		}},
 	}
 
-	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, _, _ := r.buildWarmupPod(warmup, "node-1", actions)
 
 	// Same spec (name excluded from hash) → only 1 container
 	if len(pod.Spec.Containers) != 1 {
@@ -298,7 +301,7 @@ func TestBuildWarmupPod_MixedImageAndCustom(t *testing.T) {
 		},
 	}
 
-	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	pod, _, _ := r.buildWarmupPod(warmup, "node-1", actions)
 
 	// 1 image preload + 1 custom
 	if len(pod.Spec.Containers) != 2 {
@@ -309,6 +312,265 @@ func TestBuildWarmupPod_MixedImageAndCustom(t *testing.T) {
 	}
 	if pod.Spec.Containers[1].Name != "custom-1" {
 		t.Errorf("expected second container name 'custom-1', got %s", pod.Spec.Containers[1].Name)
+	}
+}
+
+func customWarmupAction(settings func(*workloadsv1alpha2.CustomizedAction)) workloadsv1alpha2.WarmupActions {
+	action := &workloadsv1alpha2.CustomizedAction{
+		Containers: []corev1.Container{{Name: "warm", Image: "busybox", Command: []string{"true"}}},
+	}
+	settings(action)
+	return workloadsv1alpha2.WarmupActions{CustomizedAction: action}
+}
+
+func TestMergeWarmupPodSettings(t *testing.T) {
+	getRunAsNonRoot := func(v bool) *corev1.PodSecurityContext {
+		return &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(v)}
+	}
+	tests := []struct {
+		name                   string
+		actions                []workloadsv1alpha2.WarmupActions
+		wantImagePullSecrets   []string
+		wantServiceAccountName string
+		wantAutomountToken     *bool
+		wantSecurityContext    *corev1.PodSecurityContext
+		wantErr                string
+	}{
+		{
+			name: "nothing configured",
+			actions: []workloadsv1alpha2.WarmupActions{
+				{ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"nginx:latest"}}},
+				customWarmupAction(func(*workloadsv1alpha2.CustomizedAction) {}),
+			},
+		},
+		{
+			name: "preload secrets come first, customized secrets are unioned",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom-b"}, {Name: "shared"}}
+				}),
+				{ImagePreload: &workloadsv1alpha2.ImagePreloadAction{
+					Images:      []string{"nginx:latest"},
+					PullSecrets: []corev1.LocalObjectReference{{Name: "preload"}, {Name: "shared"}},
+				}},
+			},
+			wantImagePullSecrets: []string{"preload", "shared", "custom-b"},
+		},
+		{
+			name: "matching values are accepted",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.ServiceAccountName = "model-reader"
+					action.AutomountServiceAccountToken = ptr.To(false)
+					action.SecurityContext = getRunAsNonRoot(true)
+				}),
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.ServiceAccountName = "model-reader"
+					action.AutomountServiceAccountToken = ptr.To(false)
+					action.SecurityContext = getRunAsNonRoot(true)
+				}),
+			},
+			wantServiceAccountName: "model-reader",
+			wantAutomountToken:     ptr.To(false),
+			wantSecurityContext:    getRunAsNonRoot(true),
+		},
+		{
+			name: "absent token setting does not conflict with explicit false",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(*workloadsv1alpha2.CustomizedAction) {}),
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.AutomountServiceAccountToken = ptr.To(false)
+				}),
+			},
+			wantAutomountToken: ptr.To(false),
+		},
+		{
+			name: "conflicting service account",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) { action.ServiceAccountName = "a" }),
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) { action.ServiceAccountName = "b" }),
+			},
+			wantErr: "serviceAccountName conflicts",
+		},
+		{
+			name: "conflicting token settings",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.AutomountServiceAccountToken = ptr.To(true)
+				}),
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.AutomountServiceAccountToken = ptr.To(false)
+				}),
+			},
+			wantErr: "automountServiceAccountToken conflicts",
+		},
+		{
+			name: "security contexts must match as a whole",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.SecurityContext = &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true)}
+				}),
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.SecurityContext = &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))}
+				}),
+			},
+			wantErr: "securityContext conflicts",
+		},
+		{
+			name: "empty security context differs from a populated one",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.SecurityContext = &corev1.PodSecurityContext{}
+				}),
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.SecurityContext = &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))}
+				}),
+			},
+			wantErr: "securityContext conflicts",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			settings, err := mergeWarmupPodSettings(tt.actions)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var secretNames []string
+			for _, secret := range settings.imagePullSecrets {
+				secretNames = append(secretNames, secret.Name)
+			}
+			if !slices.Equal(secretNames, tt.wantImagePullSecrets) {
+				t.Errorf("imagePullSecrets = %v, want %v", secretNames, tt.wantImagePullSecrets)
+			}
+			if settings.serviceAccountName != tt.wantServiceAccountName {
+				t.Errorf("serviceAccountName = %q, want %q", settings.serviceAccountName, tt.wantServiceAccountName)
+			}
+			if !reflect.DeepEqual(settings.automountServiceAccountToken, tt.wantAutomountToken) {
+				t.Errorf("automountServiceAccountToken = %v, want %v", settings.automountServiceAccountToken, tt.wantAutomountToken)
+			}
+			if !apiequality.Semantic.DeepEqual(settings.securityContext, tt.wantSecurityContext) {
+				t.Errorf("securityContext = %#v, want %#v", settings.securityContext, tt.wantSecurityContext)
+			}
+		})
+	}
+}
+
+func TestMergeWarmupPodSettingsDoesNotAliasInput(t *testing.T) {
+	token := false
+	action := customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+		action.ServiceAccountName = "model-reader"
+		action.AutomountServiceAccountToken = &token
+		action.SecurityContext = &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))}
+		action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom"}}
+	})
+	actions := []workloadsv1alpha2.WarmupActions{action}
+
+	settings, err := mergeWarmupPodSettings(actions)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	*settings.automountServiceAccountToken = true
+	*settings.securityContext.FSGroup = 2000
+	settings.imagePullSecrets[0].Name = "changed"
+
+	if token != false {
+		t.Errorf("token input was aliased: %v", token)
+	}
+	if *action.CustomizedAction.SecurityContext.FSGroup != 1000 {
+		t.Errorf("security context input was aliased: %v", *action.CustomizedAction.SecurityContext.FSGroup)
+	}
+	if action.CustomizedAction.ImagePullSecrets[0].Name != "custom" {
+		t.Errorf("imagePullSecrets input was aliased: %v", action.CustomizedAction.ImagePullSecrets)
+	}
+}
+
+func TestValidateMergedWarmupPodSettingsChecksOnlyColocatedActions(t *testing.T) {
+	conflicting := customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+		action.ServiceAccountName = "a"
+	})
+	desiredNodes := map[string][]workloadsv1alpha2.WarmupActions{
+		"node-1": {conflicting},
+		"node-2": {
+			customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) { action.ServiceAccountName = "b" }),
+		},
+	}
+	if err := validateMergedWarmupPodSettings(desiredNodes); err != nil {
+		t.Fatalf("different nodes must not conflict: %v", err)
+	}
+
+	desiredNodes["node-2"] = append(desiredNodes["node-2"], conflicting)
+	err := validateMergedWarmupPodSettings(desiredNodes)
+	if err == nil || !strings.Contains(err.Error(), `node "node-2"`) {
+		t.Fatalf("expected conflict on node-2, got %v", err)
+	}
+}
+
+func TestBuildWarmupPod_PodSettings(t *testing.T) {
+	r := newWarmupReconciler()
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "uid-1"},
+	}
+	actions := []workloadsv1alpha2.WarmupActions{
+		{ImagePreload: &workloadsv1alpha2.ImagePreloadAction{
+			Images:      []string{"nginx:latest"},
+			PullSecrets: []corev1.LocalObjectReference{{Name: "preload"}},
+		}},
+		customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+			action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom"}}
+			action.ServiceAccountName = "model-reader"
+			action.AutomountServiceAccountToken = ptr.To(false)
+			action.SecurityContext = &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))}
+		}),
+	}
+
+	pod, _, err := r.buildWarmupPod(warmup, "node-1", actions)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pod.Spec.ImagePullSecrets) != 2 ||
+		pod.Spec.ImagePullSecrets[0].Name != "preload" || pod.Spec.ImagePullSecrets[1].Name != "custom" {
+		t.Errorf("unexpected imagePullSecrets: %v", pod.Spec.ImagePullSecrets)
+	}
+	if pod.Spec.ServiceAccountName != "model-reader" {
+		t.Errorf("serviceAccountName = %q, want model-reader", pod.Spec.ServiceAccountName)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Errorf("expected automountServiceAccountToken=false, got %v", pod.Spec.AutomountServiceAccountToken)
+	}
+	if !apiequality.Semantic.DeepEqual(pod.Spec.SecurityContext,
+		&corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))}) {
+		t.Errorf("unexpected security context: %#v", pod.Spec.SecurityContext)
+	}
+	// The customized containers still land alongside the preload containers.
+	if len(pod.Spec.Containers) != 2 || pod.Spec.Containers[1].Name != "custom-1" {
+		t.Errorf("unexpected containers: %v", pod.Spec.Containers)
+	}
+}
+
+func TestBuildWarmupPod_UnsetPodSettingsStayEmpty(t *testing.T) {
+	r := newWarmupReconciler()
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "uid-1"},
+	}
+	actions := []workloadsv1alpha2.WarmupActions{
+		customWarmupAction(func(*workloadsv1alpha2.CustomizedAction) {}),
+	}
+
+	pod, _, err := r.buildWarmupPod(warmup, "node-1", actions)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if pod.Spec.ServiceAccountName != "" || pod.Spec.SecurityContext != nil ||
+		pod.Spec.AutomountServiceAccountToken != nil || pod.Spec.ImagePullSecrets != nil {
+		t.Fatalf("unset settings must stay empty: %#v", pod.Spec)
 	}
 }
 
@@ -1232,6 +1494,224 @@ func TestReconcile_InvalidSpecCleansUpExistingPods(t *testing.T) {
 	}
 	if err := r.Get(ctx, types.NamespacedName{Name: activePod.Name, Namespace: activePod.Namespace}, &corev1.Pod{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected active warmup pod to be deleted, got err=%v", err)
+	}
+}
+
+func roleTargetPod(name, rbgName, roleName, nodeName string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.GroupNameLabelKey: rbgName,
+				constants.RoleNameLabelKey:  roleName,
+			},
+		},
+		Spec:   corev1.PodSpec{NodeName: nodeName},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+}
+
+func targetRBGWithRoles(name string, roles ...string) *workloadsv1alpha2.RoleBasedGroup {
+	specs := make([]workloadsv1alpha2.RoleSpec, 0, len(roles))
+	for _, role := range roles {
+		specs = append(specs, workloadsv1alpha2.RoleSpec{Name: role, Replicas: ptr.To(int32(1))})
+	}
+	return &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: specs},
+	}
+}
+
+func TestReconcile_ConflictingMergedPodSettingsFailsWarmup(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "conflicting-settings", Namespace: "default", UID: "uid-conflicting-settings"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetRoleBasedGroup: &workloadsv1alpha2.TargetRoleBasedGroup{
+				Name: "conflict-rbg",
+				Roles: map[string]workloadsv1alpha2.WarmupActions{
+					"prefill": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.ServiceAccountName = "prefill-sa"
+					}),
+					"decode": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.ServiceAccountName = "decode-sa"
+					}),
+				},
+			},
+		},
+	}
+	r := newWarmupReconciler(warmup,
+		targetRBGWithRoles("conflict-rbg", "prefill", "decode"),
+		roleTargetPod("conflict-rbg-prefill-0", "conflict-rbg", "prefill", "node-1"),
+		roleTargetPod("conflict-rbg-decode-0", "conflict-rbg", "decode", "node-1"),
+	)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+
+	updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(warmup), updated); err != nil {
+		t.Fatalf("get warmup: %v", err)
+	}
+	if updated.Status.Phase != workloadsv1alpha2.WarmupJobPhaseFailed {
+		t.Fatalf("expected Failed phase, got %q", updated.Status.Phase)
+	}
+	if cond := apimeta.FindStatusCondition(updated.Status.Conditions, "Failed"); cond == nil ||
+		cond.Reason != "InvalidWarmupSpec" || !strings.Contains(cond.Message, "serviceAccountName conflicts") {
+		t.Fatalf("expected InvalidWarmupSpec with the conflicting field, got %#v", updated.Status.Conditions)
+	}
+
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+		t.Fatalf("list warmup pods: %v", err)
+	}
+	if len(pods.Items) != 0 {
+		t.Fatalf("conflicting settings must not create warmup pods, got %d", len(pods.Items))
+	}
+}
+
+func TestReconcile_ConflictingSettingsCleansUpExistingPods(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "conflict-cleanup", Namespace: "default", UID: "uid-conflict-cleanup"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetRoleBasedGroup: &workloadsv1alpha2.TargetRoleBasedGroup{
+				Name: "conflict-cleanup-rbg",
+				Roles: map[string]workloadsv1alpha2.WarmupActions{
+					"prefill": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.SecurityContext = &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true)}
+					}),
+					"decode": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.SecurityContext = &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(false)}
+					}),
+				},
+			},
+		},
+	}
+	activePod := makeWarmupPod("conflict-cleanup-node-1", "default", warmup.Name, string(warmup.UID), "node-1", corev1.PodRunning)
+	r := newWarmupReconciler(warmup,
+		targetRBGWithRoles("conflict-cleanup-rbg", "prefill", "decode"),
+		roleTargetPod("conflict-cleanup-prefill-0", "conflict-cleanup-rbg", "prefill", "node-1"),
+		roleTargetPod("conflict-cleanup-decode-0", "conflict-cleanup-rbg", "decode", "node-1"),
+		activePod,
+	)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+
+	updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(warmup), updated); err != nil {
+		t.Fatalf("get warmup: %v", err)
+	}
+	if updated.Status.Phase != workloadsv1alpha2.WarmupJobPhaseFailed || updated.Status.Active != 0 {
+		t.Fatalf("expected Failed with no active pods, got phase=%q active=%d",
+			updated.Status.Phase, updated.Status.Active)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(activePod), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected active warmup pod to be deleted, got err=%v", err)
+	}
+}
+
+func TestReconcile_DifferentMergedPodSettingsOnDifferentNodes(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "per-node-settings", Namespace: "default", UID: "uid-per-node-settings"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetRoleBasedGroup: &workloadsv1alpha2.TargetRoleBasedGroup{
+				Name: "per-node-rbg",
+				Roles: map[string]workloadsv1alpha2.WarmupActions{
+					"prefill": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.ServiceAccountName = "prefill-sa"
+					}),
+					"decode": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.ServiceAccountName = "decode-sa"
+					}),
+				},
+			},
+		},
+	}
+	r := newWarmupReconciler(warmup,
+		targetRBGWithRoles("per-node-rbg", "prefill", "decode"),
+		roleTargetPod("per-node-rbg-prefill-0", "per-node-rbg", "prefill", "node-1"),
+		roleTargetPod("per-node-rbg-decode-0", "per-node-rbg", "decode", "node-2"),
+	)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+
+	updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(warmup), updated); err != nil {
+		t.Fatalf("get warmup: %v", err)
+	}
+	if updated.Status.Phase == workloadsv1alpha2.WarmupJobPhaseFailed {
+		t.Fatalf("settings on different nodes must not fail the warmup: %#v", updated.Status.Conditions)
+	}
+
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+		t.Fatalf("list warmup pods: %v", err)
+	}
+	if len(pods.Items) != 2 {
+		t.Fatalf("expected one warmup pod per node, got %d", len(pods.Items))
+	}
+	serviceAccounts := map[string]string{}
+	for _, pod := range pods.Items {
+		serviceAccounts[pod.Labels[LabelNodeName]] = pod.Spec.ServiceAccountName
+	}
+	if serviceAccounts["node-1"] != "prefill-sa" || serviceAccounts["node-2"] != "decode-sa" {
+		t.Fatalf("unexpected per-node service accounts: %v", serviceAccounts)
+	}
+}
+
+func TestReconcile_ConflictPreventsCreationOutsideParallelismBudget(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "budget-conflict", Namespace: "default", UID: "uid-budget-conflict"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			Policies: &workloadsv1alpha2.WarmupPolicies{Parallelism: ptr.To(int32(1))},
+			TargetRoleBasedGroup: &workloadsv1alpha2.TargetRoleBasedGroup{
+				Name: "budget-rbg",
+				Roles: map[string]workloadsv1alpha2.WarmupActions{
+					"prefill": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.AutomountServiceAccountToken = ptr.To(true)
+					}),
+					"decode": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.AutomountServiceAccountToken = ptr.To(false)
+					}),
+					"worker": {ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}}},
+				},
+			},
+		},
+	}
+	r := newWarmupReconciler(warmup,
+		targetRBGWithRoles("budget-rbg", "prefill", "decode", "worker"),
+		roleTargetPod("budget-rbg-prefill-0", "budget-rbg", "prefill", "node-1"),
+		roleTargetPod("budget-rbg-decode-0", "budget-rbg", "decode", "node-1"),
+		roleTargetPod("budget-rbg-worker-0", "budget-rbg", "worker", "node-2"),
+	)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+
+	updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(warmup), updated); err != nil {
+		t.Fatalf("get warmup: %v", err)
+	}
+	if updated.Status.Phase != workloadsv1alpha2.WarmupJobPhaseFailed {
+		t.Fatalf("expected Failed phase, got %q", updated.Status.Phase)
+	}
+
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+		t.Fatalf("list warmup pods: %v", err)
+	}
+	if len(pods.Items) != 0 {
+		t.Fatalf("a conflict on any node must prevent all pod creation, got %d pods", len(pods.Items))
 	}
 }
 

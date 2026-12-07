@@ -168,6 +168,16 @@ func RunWarmupTestCases(f *framework.Framework) {
 					"pod %s should be pinned to node %s", pod.Name, nodeName)
 			}
 
+			ginkgo.By("Creating pull secrets for the merged warmup Pod")
+			for _, name := range []string{"warmup-preload-pull", "warmup-custom-pull"} {
+				secret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+					Type:       corev1.SecretTypeDockerConfigJson,
+					Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+				}
+				gomega.Expect(f.Client.Create(f.Ctx, secret)).Should(gomega.Succeed())
+			}
+
 			ginkgo.By("Creating warmup CR with targetRoleBasedGroup mode")
 			warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
 				ObjectMeta: metav1.ObjectMeta{
@@ -183,7 +193,8 @@ func RunWarmupTestCases(f *framework.Framework) {
 						Roles: map[string]workloadsv1alpha2.WarmupActions{
 							"prefill": {
 								ImagePreload: &workloadsv1alpha2.ImagePreloadAction{
-									Images: []string{utils.DefaultImage},
+									Images:      []string{utils.DefaultImage},
+									PullSecrets: []corev1.LocalObjectReference{{Name: "warmup-preload-pull"}},
 								},
 							},
 							"decode": {
@@ -196,6 +207,10 @@ func RunWarmupTestCases(f *framework.Framework) {
 											Command:         []string{"sh", "-c", "exit 0"},
 										},
 									},
+									ImagePullSecrets:             []corev1.LocalObjectReference{{Name: "warmup-custom-pull"}},
+									ServiceAccountName:           "default",
+									AutomountServiceAccountToken: ptr.To(false),
+									SecurityContext:              &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(false)},
 								},
 							},
 						},
@@ -232,6 +247,17 @@ func RunWarmupTestCases(f *framework.Framework) {
 
 			// Verify 2 containers (1 image-preload from prefill + 1 customized action from decode)
 			gomega.Expect(warmupPod.Spec.Containers).To(gomega.HaveLen(2))
+
+			// Pod-level settings from both roles land on the one merged Pod.
+			gomega.Expect(warmupPod.Spec.ImagePullSecrets).To(gomega.ConsistOf(
+				corev1.LocalObjectReference{Name: "warmup-preload-pull"},
+				corev1.LocalObjectReference{Name: "warmup-custom-pull"},
+			))
+			gomega.Expect(warmupPod.Spec.ServiceAccountName).To(gomega.Equal("default"))
+			gomega.Expect(warmupPod.Spec.AutomountServiceAccountToken).ToNot(gomega.BeNil())
+			gomega.Expect(*warmupPod.Spec.AutomountServiceAccountToken).To(gomega.BeFalse())
+			gomega.Expect(warmupPod.Spec.SecurityContext).To(gomega.Equal(
+				&corev1.PodSecurityContext{RunAsNonRoot: ptr.To(false)}))
 
 			// Verify status
 			gomega.Expect(warmup.Status.Desired).To(gomega.Equal(int32(1)))
