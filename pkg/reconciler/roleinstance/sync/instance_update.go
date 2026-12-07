@@ -144,6 +144,8 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 			// reconcile, triggered by those deletions, releases this layer. A
 			// stuck gate Pod would never fire another event, so requeue as a
 			// backstop.
+			logger.V(2).Info("Deferring RecreatePod member deletion until the gate Pods disappear; requeueing as a backstop",
+				"instance", klog.KObj(instance), "component", componentName)
 			requeueDuration.Update(DeletionGateRequeueAfter)
 			continue
 		}
@@ -302,7 +304,11 @@ func validateWavePortConfigs(instance *workloadsv1alpha2.RoleInstance, wavePods 
 			}
 		}
 	}
-	return nil
+	// A reference whose target allocation was removed must fail closed while
+	// every old Pod survives: the stale instance annotation is never pruned,
+	// so Pods created after the deletion would silently inject the obsolete
+	// value. Fixing the reference then converges through RemovedPortInjections.
+	return portallocator.ValidateReferencesResolvable(instance)
 }
 
 // revisionComponentPortConfig extracts the component's port-allocator config

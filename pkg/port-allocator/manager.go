@@ -160,7 +160,8 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 // currently assigned to the RoleInstance. A Pod created before an allocation
 // was added (or before a missing key was filled) does not carry the env,
 // containerPort, or annotation; the member-Pod in-place updater only patches
-// pod metadata, so such a Pod must be recreated to converge. Missing RoleInstance
+// container images and pod metadata, so such a Pod must be recreated to
+// converge. Missing RoleInstance
 // keys are reported as an error: the Pod cannot be created or validated against
 // an unassigned allocation.
 func PodMissingAllocatedPorts(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstance, config *PortAllocatorConfig, componentName string) (bool, error) {
@@ -219,8 +220,8 @@ func PodMissingAllocatedPorts(pod *corev1.Pod, instance *workloadsv1alpha2.RoleI
 // RemovedPortInjections reports whether any allocation or reference that
 // oldConfig would inject is absent from newConfig. A Pod created under
 // oldConfig carries its env, containerPort, and annotation, and a member-Pod
-// in-place update can only patch pod metadata, so such stale injections can
-// only converge by recreating the Pod.
+// in-place update can only patch container images and pod metadata, so such
+// stale injections can only converge by recreating the Pod.
 func RemovedPortInjections(oldConfig, newConfig *PortAllocatorConfig) bool {
 	if oldConfig == nil {
 		return false
@@ -237,6 +238,62 @@ func RemovedPortInjections(oldConfig, newConfig *PortAllocatorConfig) bool {
 		}
 	}
 	return false
+}
+
+// ValidateReferencesResolvable reports whether every reference declared by
+// any component config still targets a PodScoped allocation declared by the
+// referenced component in the same RoleInstance spec. Pod-scoped instance
+// annotations are never pruned when an allocation is removed, so a surviving
+// reference to a removed allocation would keep resolving against the stale
+// annotation key and silently inject an obsolete port value into new Pods.
+// Callers should run this before deleting Pods so the invalid configuration
+// fails closed while the old Pods survive.
+func ValidateReferencesResolvable(instance *workloadsv1alpha2.RoleInstance) error {
+	if instance == nil {
+		return nil
+	}
+	configs := map[string]*PortAllocatorConfig{}
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		if !HasPortAllocatorConfig(&component.Template) {
+			continue
+		}
+		config, err := ParsePortAllocatorConfigFromTemplate(&component.Template)
+		if err != nil {
+			return fmt.Errorf("component %s has an invalid port-allocator config: %w", component.Name, err)
+		}
+		configs[component.Name] = config
+	}
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		config := configs[component.Name]
+		if config == nil {
+			continue
+		}
+		for _, ref := range config.References {
+			_, refComponentName, portName, err := ParseReference(ref.From)
+			if err != nil {
+				return fmt.Errorf("component %s has an invalid reference %s: %w", component.Name, ref.From, err)
+			}
+			refConfig, exists := configs[refComponentName]
+			if !exists {
+				return fmt.Errorf("reference %s targets component %s, which declares no port-allocator config",
+					ref.From, refComponentName)
+			}
+			found := false
+			for _, alloc := range refConfig.Allocations {
+				if alloc.Scope == PodScoped && alloc.Name == portName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("reference %s targets a pod-scoped allocation %s that component %s no longer declares",
+					ref.From, portName, refComponentName)
+			}
+		}
+	}
+	return nil
 }
 
 // allocationDescriptor identifies everything that determines where an
@@ -562,6 +619,15 @@ func EnsurePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSe
 			port, exists := instanceSet.Annotations[key]
 			if !exists {
 				return fmt.Errorf("role-scoped port %s for component %s is not allocated on the RoleInstanceSet", alloc.Name, component.Name)
+			}
+			// Validate the set value before copying it into the instance: a
+			// malformed or zero value must abort the spec move before
+			// persistence, because a later fix on the set annotation does not
+			// re-trigger a spec move for an instance already at the target
+			// revision.
+			if portValue, err := strconv.ParseUint(port, 10, 16); err != nil || portValue == 0 {
+				return fmt.Errorf("role-scoped port %s for component %s has an invalid value on the RoleInstanceSet (key: %s): %q",
+					alloc.Name, component.Name, key, port)
 			}
 			instance.Annotations[key] = port
 		}

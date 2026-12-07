@@ -1361,8 +1361,9 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	moveSpec bool,
 ) (bool, error) {
 	// The spec replacement below always re-stamps the controller-owned policy
-	// snapshot and set-owned annotations; moveSpec additionally fills missing
-	// port annotations. The revision shape check below and the component-size
+	// snapshot and set-owned annotations, and fills missing port annotations
+	// through the same PostPatchSpecFuncs for both the moveSpec and legacy
+	// in-place paths. The revision shape check below and the component-size
 	// check in CalculateSpec keep topology revisions on the replacement path.
 	opts := &instanceinplace.UpdateOptions{}
 	opts = instanceinplace.SetOptionsDefaults(opts)

@@ -1335,6 +1335,86 @@ func TestUpdateInvalidLaterOrderedPortConfigKeepsAllOldPods(t *testing.T) {
 	}
 }
 
+func TestUpdateStaleReferenceTargetFailsClosed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	// The consumer references target.http, but target no longer declares the
+	// allocation: the stale instance annotation key would let new consumer
+	// Pods inject an obsolete value, so the update must fail before deleting
+	// any member Pod.
+	targetConfig := `{"allocations":[{"name":"rpc","env":"RPC_PORT","scope":"PodScoped"}]}`
+	referenceConfig := `{"references":[{"from":"stale-ref.target.http","env":"TARGET_PORT"}]}`
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "stale-ref-0", Namespace: "default", UID: "stale-ref-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "target", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: targetConfig,
+					}},
+				}},
+				{Name: "consumer", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: referenceConfig,
+					}},
+				}},
+			},
+		},
+	}
+	newOwnedPod := func(name string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: "rev-old",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+		}
+	}
+	targetPod := newOwnedPod("stale-ref-0-target-0")
+	consumerPod := newOwnedPod("stale-ref-0-consumer-0")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(targetPod, consumerPod).
+		Build()
+	ctrl := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeInplaceControl{},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}, updateRevision}
+
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{targetPod, consumerPod}, nil)
+	if err == nil {
+		t.Fatal("a reference to a removed allocation must fail the update")
+	}
+	if !strings.Contains(err.Error(), "no longer declares") {
+		t.Fatalf("the error must identify the stale reference target, got %q", err.Error())
+	}
+	for _, pod := range []*v1.Pod{targetPod, consumerPod} {
+		if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+			t.Fatalf("no old Pod may be deleted while a reference targets a removed allocation (%s): %v", pod.Name, getErr)
+		}
+	}
+}
+
 func TestUpdateInvalidComponentDependencyFailsClosed(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = v1.AddToScheme(scheme)
@@ -1543,6 +1623,95 @@ func TestScaleGangInvalidPortConfigKeepsAllPods(t *testing.T) {
 	}
 	if len(podList.Items) != 2 {
 		t.Fatalf("no member Pod may be deleted while the port config is invalid, got %d pods", len(podList.Items))
+	}
+}
+
+func TestScaleGangStaleReferenceTargetKeepsAllPods(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	targetConfig := `{"allocations":[{"name":"rpc","env":"RPC_PORT","scope":"PodScoped"}]}`
+	referenceConfig := `{"references":[{"from":"gang-stale-ref.target.http","env":"TARGET_PORT"}]}`
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-stale-ref-0",
+			Namespace: "default",
+			UID:       "gang-stale-ref-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "target", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: targetConfig,
+					}},
+				}},
+				{Name: "consumer", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: referenceConfig,
+					}},
+				}},
+			},
+		},
+	}
+	newOwnedPod := func(name, revision string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Spec:   v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+			Status: v1.PodStatus{Phase: v1.PodRunning},
+		}
+	}
+	targetPod := newOwnedPod("gang-stale-ref-0-target-0", "rev-old")
+	consumerPod := newOwnedPod("gang-stale-ref-0-consumer-0", "rev-old")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(targetPod, consumerPod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*v1.Pod{targetPod, consumerPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	if err == nil {
+		t.Fatal("a reference to a removed allocation must fail the gang batch before any deletion")
+	}
+	if !strings.Contains(err.Error(), "no longer declares") {
+		t.Fatalf("the error must identify the stale reference target, got %q", err.Error())
+	}
+	podList := &v1.PodList{}
+	if listErr := fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)); listErr != nil {
+		t.Fatalf("failed to list pods: %v", listErr)
+	}
+	if len(podList.Items) != 2 {
+		t.Fatalf("no member Pod may be deleted while a reference targets a removed allocation, got %d pods", len(podList.Items))
 	}
 }
 

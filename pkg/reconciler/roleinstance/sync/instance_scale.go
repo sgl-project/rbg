@@ -578,6 +578,12 @@ func (c *realControl) gangBatchRecreateDiff(
 		return nil, nil
 	}
 	recreatesPods := instancepolicy.EffectiveUpdatePolicy(updateInstance).RecreatesPods()
+	// A reference whose target allocation was removed must fail closed before
+	// the batch deletes any member Pod: the replacements would silently inject
+	// the stale value from the unpruned instance annotation.
+	if err := portallocator.ValidateReferencesResolvable(updateInstance); err != nil {
+		return nil, err
+	}
 	for i := range pods {
 		if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
 			continue
@@ -647,6 +653,8 @@ func (c *realControl) gangBatchRecreateDiff(
 		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
 			continue
 		}
+		klog.V(2).InfoS("Deferring gang batch replacement until the outdated terminating member disappears; requeueing as a backstop",
+			"instance", klog.KObj(updateInstance), "pod", klog.KObj(pod))
 		return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
 	}
 	// No member waits for the target revision any more: the batch state ended,

@@ -475,6 +475,138 @@ func TestEnsurePortsForInstanceCopiesReAllocatedRoleScopedPort(t *testing.T) {
 	}
 }
 
+func TestEnsurePortsForInstanceRejectsInvalidRoleScopedSetValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "non-numeric value", value: "http"},
+		{name: "zero value", value: "0"},
+		{name: "value above uint16 range", value: "65536"},
+		{name: "empty value", value: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			portAllocator = newTestAllocator(30000, 2768)
+
+			configJSON := `{"allocations":[{"name":"role-port","env":"ROLE_PORT","scope":"RoleScoped"}]}`
+			size := int32(1)
+			instance := &workloadsv1alpha2.RoleInstance{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-set-value-0", Namespace: "default"},
+				Spec: workloadsv1alpha2.RoleInstanceSpec{
+					Components: []workloadsv1alpha2.RoleInstanceComponent{{
+						Name: "comp",
+						Size: &size,
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{PortAllocatorAnnotationKey: configJSON},
+							},
+						},
+					}},
+				},
+			}
+			instanceSet := &workloadsv1alpha2.RoleInstanceSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "bad-set-value",
+					Namespace: "default",
+					Annotations: map[string]string{
+						FormatRoleScopedPortKey("comp", "role-port"): tt.value,
+					},
+				},
+			}
+
+			err := EnsurePortsForInstance(instance, instanceSet)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid value on the RoleInstanceSet")
+			assert.NotContains(t, instance.Annotations, FormatRoleScopedPortKey("comp", "role-port"),
+				"an invalid set value must not be copied into the instance")
+		})
+	}
+}
+
+func TestValidateReferencesResolvable(t *testing.T) {
+	targetConfig := func(portName string) string {
+		return `{"allocations":[{"name":"` + portName + `","env":"TARGET_PORT","scope":"PodScoped"}]}`
+	}
+	referenceConfig := `{"references":[{"from":"ri-0.target.http","env":"TARGET_PORT"}]}`
+
+	newInstance := func(targetPortName string) *workloadsv1alpha2.RoleInstance {
+		size := int32(1)
+		return &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{Name: "ri-0", Namespace: "default"},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				Components: []workloadsv1alpha2.RoleInstanceComponent{
+					{
+						Name: "target",
+						Size: &size,
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{PortAllocatorAnnotationKey: targetConfig(targetPortName)},
+							},
+						},
+					},
+					{
+						Name: "consumer",
+						Size: &size,
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{PortAllocatorAnnotationKey: referenceConfig},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("resolvable reference passes", func(t *testing.T) {
+		instance := newInstance("http")
+		require.NoError(t, ValidateReferencesResolvable(instance))
+	})
+
+	t.Run("removed target allocation fails closed", func(t *testing.T) {
+		instance := newInstance("rpc")
+		err := ValidateReferencesResolvable(instance)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no longer declares")
+	})
+
+	t.Run("role-scoped target allocation fails closed", func(t *testing.T) {
+		instance := newInstance("http")
+		instance.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] =
+			`{"allocations":[{"name":"http","env":"TARGET_PORT","scope":"RoleScoped"}]}`
+		err := ValidateReferencesResolvable(instance)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no longer declares")
+	})
+
+	t.Run("missing target component config fails closed", func(t *testing.T) {
+		size := int32(1)
+		instance := &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{Name: "ri-0", Namespace: "default"},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				Components: []workloadsv1alpha2.RoleInstanceComponent{{
+					Name: "consumer",
+					Size: &size,
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Annotations: map[string]string{PortAllocatorAnnotationKey: referenceConfig},
+						},
+					},
+				}},
+			},
+		}
+		err := ValidateReferencesResolvable(instance)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "declares no port-allocator config")
+	})
+
+	t.Run("nil instance passes", func(t *testing.T) {
+		require.NoError(t, ValidateReferencesResolvable(nil))
+	})
+}
+
 func TestParsePortAllocatorConfigFromAnnotations(t *testing.T) {
 	tests := []struct {
 		name        string
