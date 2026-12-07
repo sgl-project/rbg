@@ -605,6 +605,40 @@ func TestValidateReferencesResolvable(t *testing.T) {
 	t.Run("nil instance passes", func(t *testing.T) {
 		require.NoError(t, ValidateReferencesResolvable(nil))
 	})
+
+	t.Run("empty target annotation value fails closed instead of panicking", func(t *testing.T) {
+		size := int32(1)
+		instance := &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{Name: "ri-0", Namespace: "default"},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				Components: []workloadsv1alpha2.RoleInstanceComponent{
+					{
+						Name: "target",
+						Size: &size,
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								// Key present but empty: HasPortAllocatorConfig
+								// is true while the parsed config is nil.
+								Annotations: map[string]string{PortAllocatorAnnotationKey: ""},
+							},
+						},
+					},
+					{
+						Name: "consumer",
+						Size: &size,
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{PortAllocatorAnnotationKey: referenceConfig},
+							},
+						},
+					},
+				},
+			},
+		}
+		err := ValidateReferencesResolvable(instance)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "declares no port-allocator config")
+	})
 }
 
 func TestParsePortAllocatorConfigFromAnnotations(t *testing.T) {

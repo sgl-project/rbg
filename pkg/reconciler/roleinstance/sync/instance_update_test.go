@@ -1715,6 +1715,359 @@ func TestScaleGangStaleReferenceTargetKeepsAllPods(t *testing.T) {
 	}
 }
 
+func TestScaleStaleReferenceBlocksRestartRecreation(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	newRestartInstance := func(targetPortName string) *workloadsv1alpha2.RoleInstance {
+		return &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "stale-restart-0",
+				Namespace:  "default",
+				UID:        "stale-restart-uid",
+				Generation: 1,
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				RestartPolicyConfig: &workloadsv1alpha2.RestartPolicyConfig{
+					Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				},
+				Components: []workloadsv1alpha2.RoleInstanceComponent{
+					{Name: "target", Size: &size, Template: v1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+							portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"` + targetPortName + `","env":"TARGET_PORT","scope":"PodScoped"}]}`,
+						}},
+					}},
+					{Name: "consumer", Size: &size, Template: v1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+							portallocator.PortAllocatorAnnotationKey: `{"references":[{"from":"stale-restart-0.target.http","env":"TARGET_PORT"}]}`,
+						}},
+					}},
+				},
+			},
+			Status: workloadsv1alpha2.RoleInstanceStatus{
+				ObservedGeneration: 1,
+				Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceReady,
+					Status: v1.ConditionTrue,
+				}},
+			},
+		}
+	}
+	newOwnedPod := func(name string, phase v1.PodPhase) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       "stale-restart-0",
+					UID:        "stale-restart-uid",
+					Controller: ptr.To(true),
+				}},
+			},
+			Spec:   v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+			Status: v1.PodStatus{Phase: phase},
+		}
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// Control: the reference is resolvable, so the restart-policy trigger
+	// owns the diff and deletes the member Pods.
+	instance := newRestartInstance("http")
+	targetPod := newOwnedPod("stale-restart-0-target-0", v1.PodRunning)
+	failedPod := newOwnedPod("stale-restart-0-consumer-0", v1.PodFailed)
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance, targetPod, failedPod).Build()
+	ctrl := &realControl{Client: fakeClient, apiReader: fakeClient, inplaceControl: &fakeInplaceControl{}, recorder: record.NewFakeRecorder(10)}
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*v1.Pod{targetPod}, []*v1.Pod{failedPod}, &workloadsv1alpha2.RoleInstanceStatus{})
+	if err != nil {
+		t.Fatalf("resolvable reference must not block restart recreation: %v", err)
+	}
+	if getErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(targetPod), &v1.Pod{}); getErr == nil {
+		t.Fatal("the control case must prove the restart path deletes member Pods")
+	}
+
+	// A stale reference must fail closed before the restart policy deletes
+	// the member Pods: the replacements would inject the stale value from
+	// the unpruned instance annotation.
+	instance = newRestartInstance("rpc")
+	targetPod = newOwnedPod("stale-restart-0-target-0", v1.PodRunning)
+	failedPod = newOwnedPod("stale-restart-0-consumer-0", v1.PodFailed)
+	fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance, targetPod, failedPod).Build()
+	ctrl = &realControl{Client: fakeClient, apiReader: fakeClient, inplaceControl: &fakeInplaceControl{}, recorder: record.NewFakeRecorder(10)}
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*v1.Pod{targetPod}, []*v1.Pod{failedPod}, &workloadsv1alpha2.RoleInstanceStatus{})
+	if err == nil {
+		t.Fatal("a stale reference must block restart-policy recreation")
+	}
+	if !strings.Contains(err.Error(), "no longer declares") {
+		t.Fatalf("the error must identify the stale reference target, got %q", err.Error())
+	}
+	for _, pod := range []*v1.Pod{targetPod, failedPod} {
+		if getErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+			t.Fatalf("no member Pod may be deleted while a reference targets a removed allocation (%s): %v", pod.Name, getErr)
+		}
+	}
+}
+
+func TestScaleStaleReferenceBlocksFailedPodCleanup(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	newInstance := func(targetPortName string) *workloadsv1alpha2.RoleInstance {
+		return &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "stale-failed-0",
+				Namespace: "default",
+				UID:       "stale-failed-uid",
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				Components: []workloadsv1alpha2.RoleInstanceComponent{
+					{Name: "target", Size: &size, Template: v1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+							portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"` + targetPortName + `","env":"TARGET_PORT","scope":"PodScoped"}]}`,
+						}},
+					}},
+					{Name: "consumer", Size: &size, Template: v1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+							portallocator.PortAllocatorAnnotationKey: `{"references":[{"from":"stale-failed-0.target.http","env":"TARGET_PORT"}]}`,
+						}},
+					}},
+				},
+			},
+		}
+	}
+	newOwnedPod := func(name, revision string, phase v1.PodPhase) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       "stale-failed-0",
+					UID:        "stale-failed-uid",
+					Controller: ptr.To(true),
+				}},
+			},
+			Spec:   v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+			Status: v1.PodStatus{Phase: phase},
+		}
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// Control: the failed outdated Pod is cleaned up when the reference is
+	// resolvable.
+	instance := newInstance("http")
+	activePod := newOwnedPod("stale-failed-0-target-0", "rev-old", v1.PodRunning)
+	failedPod := newOwnedPod("stale-failed-0-consumer-0", "rev-old", v1.PodFailed)
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(activePod, failedPod).Build()
+	ctrl := &realControl{Client: fakeClient, apiReader: fakeClient, inplaceControl: &fakeInplaceControl{}, recorder: record.NewFakeRecorder(10)}
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*v1.Pod{activePod}, []*v1.Pod{failedPod}, &workloadsv1alpha2.RoleInstanceStatus{})
+	if err != nil {
+		t.Fatalf("resolvable reference must not block failed-Pod cleanup: %v", err)
+	}
+	if getErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(failedPod), &v1.Pod{}); getErr == nil {
+		t.Fatal("the control case must prove the failed Pod is cleaned up")
+	}
+
+	// A stale reference must fail closed before the failed outdated Pod is
+	// deleted: its replacement would inject the stale annotation value.
+	instance = newInstance("rpc")
+	activePod = newOwnedPod("stale-failed-0-target-0", "rev-old", v1.PodRunning)
+	failedPod = newOwnedPod("stale-failed-0-consumer-0", "rev-old", v1.PodFailed)
+	fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(activePod, failedPod).Build()
+	ctrl = &realControl{Client: fakeClient, apiReader: fakeClient, inplaceControl: &fakeInplaceControl{}, recorder: record.NewFakeRecorder(10)}
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*v1.Pod{activePod}, []*v1.Pod{failedPod}, &workloadsv1alpha2.RoleInstanceStatus{})
+	if err == nil {
+		t.Fatal("a stale reference must block failed-Pod cleanup")
+	}
+	if !strings.Contains(err.Error(), "no longer declares") {
+		t.Fatalf("the error must identify the stale reference target, got %q", err.Error())
+	}
+	for _, pod := range []*v1.Pod{activePod, failedPod} {
+		if getErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+			t.Fatalf("no Pod may be deleted while a reference targets a removed allocation (%s): %v", pod.Name, getErr)
+		}
+	}
+}
+
+func TestScaleGangStaleReferenceFailsClosedAtTargetRevision(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-steady-0",
+			Namespace: "default",
+			UID:       "gang-steady-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "target", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"rpc","env":"RPC_PORT","scope":"PodScoped"}]}`,
+					}},
+				}},
+				{Name: "consumer", Size: &size, Template: v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						portallocator.PortAllocatorAnnotationKey: `{"references":[{"from":"gang-steady-0.target.http","env":"TARGET_PORT"}]}`,
+					}},
+				}},
+			},
+		},
+	}
+	newOwnedPod := func(name, revision string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Spec:   v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+			Status: v1.PodStatus{Phase: v1.PodRunning},
+		}
+	}
+	targetPod := newOwnedPod("gang-steady-0-target-0", "rev-new")
+	consumerPod := newOwnedPod("gang-steady-0-consumer-0", "rev-new")
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(targetPod, consumerPod).Build()
+	ctrl := &realControl{Client: fakeClient, apiReader: fakeClient, inplaceControl: &fakeInplaceControl{}, recorder: record.NewFakeRecorder(10)}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// Pin the fail-closed semantics: the target spec is invalid, so Scale
+	// keeps reporting the blocker even when every member is already at the
+	// target revision and no batch would be selected. This state cannot be
+	// produced through controller flows once every deletion/creation path is
+	// validated; the persistent error is the defensive contract.
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*v1.Pod{targetPod, consumerPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	if err == nil {
+		t.Fatal("an invalid reference in the target spec must stay a blocker at the target revision")
+	}
+	if !strings.Contains(err.Error(), "no longer declares") {
+		t.Fatalf("the error must identify the stale reference target, got %q", err.Error())
+	}
+	podList := &v1.PodList{}
+	if listErr := fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)); listErr != nil {
+		t.Fatalf("failed to list pods: %v", listErr)
+	}
+	if len(podList.Items) != 2 {
+		t.Fatalf("no member Pod may be deleted, got %d pods", len(podList.Items))
+	}
+}
+
+func TestUpdateRecoversAfterRollbackFromStaleReference(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = apps.AddToScheme(scheme)
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	size := int32(1)
+	newInstance := func(targetConfig string) *workloadsv1alpha2.RoleInstance {
+		return &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{Name: "rollback-stale-0", Namespace: "default", UID: "rollback-stale-uid"},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+					Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+				},
+				Components: []workloadsv1alpha2.RoleInstanceComponent{
+					{Name: "target", Size: &size, Template: v1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+							portallocator.PortAllocatorAnnotationKey: targetConfig,
+						}},
+					}},
+					{Name: "consumer", Size: &size, Template: v1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+							portallocator.PortAllocatorAnnotationKey: `{"references":[{"from":"rollback-stale-0.target.http","env":"TARGET_PORT"}]}`,
+						}},
+					}},
+				},
+			},
+		}
+	}
+	newOwnedPod := func(name, revision string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       "rollback-stale-0",
+					UID:        "rollback-stale-uid",
+					Controller: ptr.To(true),
+				}},
+			},
+		}
+	}
+	targetPod := newOwnedPod("rollback-stale-0-target-0", "rev-old")
+	consumerPod := newOwnedPod("rollback-stale-0-consumer-0", "rev-old")
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(targetPod, consumerPod).Build()
+	ctrl := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeInplaceControl{},
+		recorder:         record.NewFakeRecorder(10),
+		lifecycleControl: &fakeLifecycleControl{},
+	}
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	badRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-bad"}}
+	revisions := []*apps.ControllerRevision{oldRevision, badRevision}
+
+	// The invalid update revision fails closed without deleting any member.
+	instance := newInstance(`{"allocations":[{"name":"rpc","env":"RPC_PORT","scope":"PodScoped"}]}`)
+	_, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, badRevision, revisions, []*v1.Pod{targetPod, consumerPod}, nil)
+	if err == nil {
+		t.Fatal("the stale reference must fail the update revision")
+	}
+
+	// Rolling the target back to the valid revision unblocks the rollout:
+	// validation passes and the already-converged member Pods need no work.
+	instance = newInstance(`{"allocations":[{"name":"http","env":"TARGET_PORT","scope":"PodScoped"}]}`)
+	_, err = ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, oldRevision, revisions, []*v1.Pod{targetPod, consumerPod}, nil)
+	if err != nil {
+		t.Fatalf("rolling back to a valid revision must unblock the rollout: %v", err)
+	}
+	for _, pod := range []*v1.Pod{targetPod, consumerPod} {
+		if getErr := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+			t.Fatalf("rollback recovery must not delete converged member Pods (%s): %v", pod.Name, getErr)
+		}
+	}
+}
+
 func TestUpdateGangInvalidPortConfigSurfacesErrorWithoutDeletion(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = v1.AddToScheme(scheme)

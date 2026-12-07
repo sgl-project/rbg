@@ -275,8 +275,11 @@ func ValidateReferencesResolvable(instance *workloadsv1alpha2.RoleInstance) erro
 			if err != nil {
 				return fmt.Errorf("component %s has an invalid reference %s: %w", component.Name, ref.From, err)
 			}
+			// An annotation key with an empty value makes
+			// HasPortAllocatorConfig true but parses to a nil config; treat
+			// that like a missing config rather than dereferencing nil.
 			refConfig, exists := configs[refComponentName]
-			if !exists {
+			if !exists || refConfig == nil {
 				return fmt.Errorf("reference %s targets component %s, which declares no port-allocator config",
 					ref.From, refComponentName)
 			}

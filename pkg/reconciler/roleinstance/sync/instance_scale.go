@@ -192,6 +192,19 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (*expectationDiff, error) {
 
+	// Validate cross-component port references before every deletion or
+	// creation path that this diff can produce: restart-policy recreation,
+	// failed-Pod cleanup, the gang batch, scale-up pod creation, and (via the
+	// Scale error short-circuit) the update wave. Pod-scoped instance
+	// annotations are never pruned, so a reference whose target allocation was
+	// removed would otherwise resolve against the stale key and inject an
+	// obsolete port value into the replacement Pods. The spec at the target
+	// revision is authoritative, and an invalid reference fails closed as a
+	// persistent blocker until the configuration is fixed or rolled back.
+	if err := portallocator.ValidateReferencesResolvable(updateInstance); err != nil {
+		return nil, err
+	}
+
 	// Read fresh restart tracking from API server once, before any restart-policy
 	// logic. The informer cache may be stale for RestartCount, LastRestartTime,
 	// and the Restarting condition. A single fresh read is shared between
@@ -240,7 +253,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 
 	var (
 		toDeleteNum  = 0
-		toDeletePods []*v1.Pod
+		toDeletePods = make([]*v1.Pod, 0, len(pods)+len(inactivePods))
 
 		toScaleNum     = 0
 		toScaleRoleIDS = make(map[string]sets.Set[int32])
@@ -578,12 +591,6 @@ func (c *realControl) gangBatchRecreateDiff(
 		return nil, nil
 	}
 	recreatesPods := instancepolicy.EffectiveUpdatePolicy(updateInstance).RecreatesPods()
-	// A reference whose target allocation was removed must fail closed before
-	// the batch deletes any member Pod: the replacements would silently inject
-	// the stale value from the unpruned instance annotation.
-	if err := portallocator.ValidateReferencesResolvable(updateInstance); err != nil {
-		return nil, err
-	}
 	for i := range pods {
 		if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
 			continue
