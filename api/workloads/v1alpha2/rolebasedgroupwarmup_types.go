@@ -91,6 +91,13 @@ type CustomizedAction struct {
 	// +optional
 	Volumes []corev1.Volume `json:"volumes,omitempty"`
 
+	// ImagePullSecrets are references to secrets used for pulling customized action
+	// images. They are merged with imagePreload pull secrets for the same node and
+	// apply to the whole merged warmup Pod. The secrets must be in the Warmup namespace.
+	// Use the container-level securityContext in Containers for container settings.
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
 	// TimeoutSeconds limits execution of the merged warmup Pod, including image
 	// pulls and co-located image preload containers. When multiple actions target
 	// the same node, the smallest configured timeout is used.

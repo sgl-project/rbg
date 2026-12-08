@@ -151,10 +151,13 @@ At least one of `imagePreload` or `customizedAction` must be specified (enforced
 
 **CustomizedAction:**
 
-| Field        | Type                   | Description                                      |
-|--------------|------------------------|--------------------------------------------------|
-| `containers` | `[]Container` (min: 1) | Containers to run for custom warmup logic. Each container's `image` is validated by the controller (not by the CRD); see [Customized container image validation](#customized-container-image-validation). |
-| `volumes`    | `[]Volume`             | Volumes to mount into the customized containers. |
+| Field              | Type                     | Description                                      |
+|--------------------|--------------------------|--------------------------------------------------|
+| `containers`       | `[]Container` (min: 1)   | Containers to run for custom warmup logic. Each container's `image` is validated by the controller (not by the CRD); see [Customized container image validation](#customized-container-image-validation). |
+| `volumes`          | `[]Volume`               | Volumes to mount into the customized containers. |
+| `imagePullSecrets` | `[]LocalObjectReference` | Pull secrets for customized action images, unioned by name with `imagePreload.pullSecrets` for the same node. |
+
+`imagePullSecrets` is the only Pod-level field. Container settings such as `securityContext`, `env` and `resources` are configured on each entry of `containers`.
 
 #### Customized container image validation
 
@@ -237,6 +240,8 @@ spec:
         volumeMounts:
         - name: kernel-cache
           mountPath: /cache
+      imagePullSecrets:
+      - name: compiler-registry-secret
       volumes:
       - name: kernel-cache
         hostPath:
@@ -330,7 +335,11 @@ Each warmup Pod contains:
 3. **Pod-level settings:**
    - `restartPolicy: Never` — failed Pods are preserved for failure counting and log inspection.
    - `tolerations` from `spec.tolerations` — allows scheduling on tainted nodes (e.g., GPU nodes with `nvidia.com/gpu` taint).
-   - `imagePullSecrets` — deduplicated from all `imagePreload.pullSecrets`.
+   - `imagePullSecrets` — deduplicated union of `imagePreload.pullSecrets` and `customizedAction.imagePullSecrets` on the node.
+
+The pull secrets apply to the entire merged Pod, including preload containers and containers contributed by other roles. The controller does not expose a Pod-level `serviceAccountName` or `securityContext`, and leaves those PodSpec fields unset: the Pod runs under the namespace's `default` ServiceAccount, and container settings come from each `containers[]` entry. Explicit `imagePullSecrets` do not automatically merge with the ServiceAccount's `imagePullSecrets`: as with any Pod, the ServiceAccount list is copied only when the Pod's own list is empty.
+
+The field is optional with no schema default, so a Warmup that does not set it renders exactly as before. An older controller ignores it, so downgrading after it is in use silently drops the setting; upgrade every controller before relying on it.
 
 All warmup containers (both image preload and customized actions) run as regular containers, not init containers. This allows concurrent image pulling — with multiple large AI inference images (20-30GB each), serial pulling via init containers would significantly increase total warmup time. Actual concurrency is subject to the container runtime's configuration (e.g., containerd's `max_concurrent_downloads`, which defaults to 3), but concurrent pulls up to that limit are strictly better than the fully serial behavior of init containers.
 
@@ -343,7 +352,7 @@ In `targetRoleBasedGroup` mode, when multiple roles map to the same node, their 
 | Component                    | Dedup Key                           | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 |------------------------------|-------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Image preload containers     | Image reference string              | One container per unique image. Same image referenced by multiple roles produces one container.                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Pull secrets                 | Secret name                         | All secrets referenced by any role are attached at the Pod level (`imagePullSecrets`), deduplicated by name. Kubelet builds a merged credential set from all referenced secrets and chooses matching credentials by registry when pulling.                                                                                                                                                                                                                                                              |
+| Pull secrets                 | Secret name                         | All secrets referenced by `imagePreload.pullSecrets` or `customizedAction.imagePullSecrets` on the node are attached at the Pod level (`imagePullSecrets`), deduplicated by name. Kubelet builds a merged credential set from all referenced secrets and chooses matching credentials by registry when pulling.                                                                                                                                                                                              |
 | Customized action containers | Content hash (FNV32, name excluded) | Containers are deduplicated by hashing their spec with the `name` field cleared, so two containers with identical specs but different user-provided names are treated as one. User-provided names are overwritten with `custom-<index>`. Two containers with different specs always produce two containers.                                                                                                                                                                                             |
 | Volumes                      | Volume name (first-wins)            | Deduplicated by name. If two roles define the same volume name with different specs, the first definition is used. The controller emits a `VolumeConflict` warning event and sets a `VolumeConflict` status condition so that the mismatch is visible via both `kubectl describe` and `kubectl get`. Containers from the losing role will see the winning role's volume spec, which may not match their `volumeMounts` expectations. Users should use distinct volume names across roles to avoid this. |
 
@@ -428,7 +437,7 @@ The warmup controller requires the following RBAC permissions (auto-generated fr
 | `nodes`                            | get, list, watch                                |
 | `events`                           | create, patch                                   |
 
-Warmup Pods run under the `default` service account in the target namespace. The current API does not expose `serviceAccountName`.
+Warmup Pods run under the `default` service account in the target namespace. The API does not expose `serviceAccountName`. Referenced pull secrets must exist in the Warmup's namespace; the controller does not read their contents.
 
 ### Coordination with RBG Upgrades
 

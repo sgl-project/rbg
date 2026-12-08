@@ -153,6 +153,64 @@ func TestGeneratedWarmupCRDDoesNotValidateContainerImages(t *testing.T) {
 	}
 }
 
+// TestGeneratedWarmupCRDCustomizedActionPullSecrets guards the API contract of
+// customizedAction.imagePullSecrets: both target branches expose it as an
+// optional field without a schema default, so objects that don't set it keep
+// their value unset instead of being defaulted on read.
+func TestGeneratedWarmupCRDCustomizedActionPullSecrets(t *testing.T) {
+	manifest, err := os.ReadFile("../../../config/crd/bases/workloads.x-k8s.io_rolebasedgroupwarmups.yaml")
+	if err != nil {
+		t.Fatalf("read generated Warmup CRD: %v", err)
+	}
+	var crd apiextensionsv1.CustomResourceDefinition
+	if err := yaml.Unmarshal(manifest, &crd); err != nil {
+		t.Fatalf("decode generated Warmup CRD: %v", err)
+	}
+
+	expectedTypes := map[string]string{
+		"imagePullSecrets": "array",
+	}
+	for _, version := range crd.Spec.Versions {
+		spec := schemaProperty(t, version.Schema.OpenAPIV3Schema.Properties, "spec")
+		targetNodes := schemaProperty(t, spec.Properties, "targetNodes")
+		roles := schemaProperty(t, spec.Properties, "targetRoleBasedGroup", "roles")
+		if roles.AdditionalProperties == nil || roles.AdditionalProperties.Schema == nil {
+			t.Fatalf("version %q: roles additionalProperties schema is missing", version.Name)
+		}
+		actionSchemas := map[string]apiextensionsv1.JSONSchemaProps{
+			"targetNodes":                targetNodes,
+			"targetRoleBasedGroup.roles": *roles.AdditionalProperties.Schema,
+		}
+		for targetPath, actions := range actionSchemas {
+			customized := schemaProperty(t, actions.Properties, "customizedAction")
+			for field, wantType := range expectedTypes {
+				prop, ok := customized.Properties[field]
+				if !ok {
+					t.Fatalf("version %q path %s: customizedAction.%s is missing", version.Name, targetPath, field)
+				}
+				if prop.Type != wantType {
+					t.Errorf("version %q path %s: customizedAction.%s type = %q, want %q",
+						version.Name, targetPath, field, prop.Type, wantType)
+				}
+				if prop.Default != nil {
+					t.Errorf("version %q path %s: customizedAction.%s must not have a schema default",
+						version.Name, targetPath, field)
+				}
+				if slices.Contains(customized.Required, field) {
+					t.Errorf("version %q path %s: customizedAction.%s must stay optional",
+						version.Name, targetPath, field)
+				}
+			}
+			imagePullSecrets := schemaProperty(t, customized.Properties, "imagePullSecrets")
+			if imagePullSecrets.Items == nil || imagePullSecrets.Items.Schema == nil ||
+				imagePullSecrets.Items.Schema.Type != "object" {
+				t.Errorf("version %q path %s: customizedAction.imagePullSecrets must be an array of object references",
+					version.Name, targetPath)
+			}
+		}
+	}
+}
+
 // schemaProperty follows a path through a JSON schema's properties map.
 func schemaProperty(t *testing.T, props map[string]apiextensionsv1.JSONSchemaProps, path ...string) apiextensionsv1.JSONSchemaProps {
 	t.Helper()

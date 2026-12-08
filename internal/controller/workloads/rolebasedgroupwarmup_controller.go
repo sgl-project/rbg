@@ -1151,22 +1151,6 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 		}
 	}
 
-	// Collect pull secrets (pod-level, deduplicated)
-	var imagePullSecrets []corev1.LocalObjectReference
-	secretSet := map[string]bool{}
-	for _, action := range actions {
-		if action.ImagePreload == nil {
-			continue
-		}
-		for _, ps := range action.ImagePreload.PullSecrets {
-			if secretSet[ps.Name] {
-				continue
-			}
-			secretSet[ps.Name] = true
-			imagePullSecrets = append(imagePullSecrets, ps)
-		}
-	}
-
 	// Collect customized action containers and volumes
 	ctrHashToMapping := map[string]int{}
 	customizedMappings := make([]customizedActionContainerMapping, 0)
@@ -1225,7 +1209,7 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 		Spec: corev1.PodSpec{
 			Containers:            containers,
 			Volumes:               volumes,
-			ImagePullSecrets:      imagePullSecrets,
+			ImagePullSecrets:      mergedWarmupPullSecrets(actions),
 			RestartPolicy:         corev1.RestartPolicyNever,
 			Tolerations:           warmup.Spec.Tolerations,
 			ActiveDeadlineSeconds: minimumCustomizedActionTimeout(actions),

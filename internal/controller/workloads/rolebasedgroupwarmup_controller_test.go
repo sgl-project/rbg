@@ -19,6 +19,7 @@ package workloads
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -309,6 +310,128 @@ func TestBuildWarmupPod_MixedImageAndCustom(t *testing.T) {
 	}
 	if pod.Spec.Containers[1].Name != "custom-1" {
 		t.Errorf("expected second container name 'custom-1', got %s", pod.Spec.Containers[1].Name)
+	}
+}
+
+func customWarmupAction(mutate func(*workloadsv1alpha2.CustomizedAction)) workloadsv1alpha2.WarmupActions {
+	action := &workloadsv1alpha2.CustomizedAction{
+		Containers: []corev1.Container{{Name: "warm", Image: "busybox", Command: []string{"true"}}},
+	}
+	mutate(action)
+	return workloadsv1alpha2.WarmupActions{CustomizedAction: action}
+}
+
+func TestMergedWarmupPullSecrets(t *testing.T) {
+	tests := []struct {
+		name    string
+		actions []workloadsv1alpha2.WarmupActions
+		want    []string
+	}{
+		{
+			name: "nothing configured",
+			actions: []workloadsv1alpha2.WarmupActions{
+				{ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"nginx:latest"}}},
+				customWarmupAction(func(*workloadsv1alpha2.CustomizedAction) {}),
+			},
+		},
+		{
+			name: "preload secrets come first, customized secrets are unioned",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom-b"}, {Name: "shared"}}
+				}),
+				{ImagePreload: &workloadsv1alpha2.ImagePreloadAction{
+					Images:      []string{"nginx:latest"},
+					PullSecrets: []corev1.LocalObjectReference{{Name: "preload"}, {Name: "shared"}},
+				}},
+			},
+			want: []string{"preload", "shared", "custom-b"},
+		},
+		{
+			name: "customized only",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom"}}
+				}),
+			},
+			want: []string{"custom"},
+		},
+		{
+			name: "duplicates within customized actions are collapsed",
+			actions: []workloadsv1alpha2.WarmupActions{
+				customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+					action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom"}, {Name: "custom"}}
+				}),
+			},
+			want: []string{"custom"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var secretNames []string
+			for _, secret := range mergedWarmupPullSecrets(tt.actions) {
+				secretNames = append(secretNames, secret.Name)
+			}
+			if !slices.Equal(secretNames, tt.want) {
+				t.Errorf("imagePullSecrets = %v, want %v", secretNames, tt.want)
+			}
+		})
+	}
+}
+
+func TestMergedWarmupPullSecretsDoesNotAliasInput(t *testing.T) {
+	action := customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+		action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom"}}
+	})
+	actions := []workloadsv1alpha2.WarmupActions{action}
+
+	secrets := mergedWarmupPullSecrets(actions)
+	secrets[0].Name = "changed"
+
+	if action.CustomizedAction.ImagePullSecrets[0].Name != "custom" {
+		t.Errorf("imagePullSecrets input was aliased: %v", action.CustomizedAction.ImagePullSecrets)
+	}
+}
+
+func TestBuildWarmupPod_CustomizedPullSecrets(t *testing.T) {
+	r := newWarmupReconciler()
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "uid-1"},
+	}
+	actions := []workloadsv1alpha2.WarmupActions{
+		{ImagePreload: &workloadsv1alpha2.ImagePreloadAction{
+			Images:      []string{"nginx:latest"},
+			PullSecrets: []corev1.LocalObjectReference{{Name: "preload"}},
+		}},
+		customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+			action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom"}, {Name: "preload"}}
+		}),
+	}
+
+	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	if len(pod.Spec.ImagePullSecrets) != 2 ||
+		pod.Spec.ImagePullSecrets[0].Name != "preload" || pod.Spec.ImagePullSecrets[1].Name != "custom" {
+		t.Errorf("unexpected imagePullSecrets: %v", pod.Spec.ImagePullSecrets)
+	}
+	// The customized containers still land alongside the preload containers.
+	if len(pod.Spec.Containers) != 2 || pod.Spec.Containers[1].Name != "custom-1" {
+		t.Errorf("unexpected containers: %v", pod.Spec.Containers)
+	}
+}
+
+func TestBuildWarmupPod_UnsetPullSecretsStayEmpty(t *testing.T) {
+	r := newWarmupReconciler()
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "uid-1"},
+	}
+	actions := []workloadsv1alpha2.WarmupActions{
+		customWarmupAction(func(*workloadsv1alpha2.CustomizedAction) {}),
+	}
+
+	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
+	if pod.Spec.ImagePullSecrets != nil {
+		t.Fatalf("imagePullSecrets = %v, want nil", pod.Spec.ImagePullSecrets)
 	}
 }
 
@@ -1232,6 +1355,85 @@ func TestReconcile_InvalidSpecCleansUpExistingPods(t *testing.T) {
 	}
 	if err := r.Get(ctx, types.NamespacedName{Name: activePod.Name, Namespace: activePod.Namespace}, &corev1.Pod{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected active warmup pod to be deleted, got err=%v", err)
+	}
+}
+
+func roleTargetPod(name, rbgName, roleName, nodeName string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.GroupNameLabelKey: rbgName,
+				constants.RoleNameLabelKey:  roleName,
+			},
+		},
+		Spec:   corev1.PodSpec{NodeName: nodeName},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+}
+
+func targetRBGWithRoles(name string, roles ...string) *workloadsv1alpha2.RoleBasedGroup {
+	specs := make([]workloadsv1alpha2.RoleSpec, 0, len(roles))
+	for _, role := range roles {
+		specs = append(specs, workloadsv1alpha2.RoleSpec{Name: role, Replicas: ptr.To(int32(1))})
+	}
+	return &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: specs},
+	}
+}
+
+func TestReconcile_MergesPullSecretsAcrossRoles(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "merged-pull-secrets", Namespace: "default", UID: "uid-merged-pull-secrets"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetRoleBasedGroup: &workloadsv1alpha2.TargetRoleBasedGroup{
+				Name: "merged-secrets-rbg",
+				Roles: map[string]workloadsv1alpha2.WarmupActions{
+					"prefill": {ImagePreload: &workloadsv1alpha2.ImagePreloadAction{
+						Images:      []string{"busybox:1.36"},
+						PullSecrets: []corev1.LocalObjectReference{{Name: "preload-secret"}},
+					}},
+					"decode": customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+						action.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "custom-secret"}}
+					}),
+				},
+			},
+		},
+	}
+	r := newWarmupReconciler(warmup,
+		targetRBGWithRoles("merged-secrets-rbg", "prefill", "decode"),
+		roleTargetPod("merged-secrets-rbg-prefill-0", "merged-secrets-rbg", "prefill", "node-1"),
+		roleTargetPod("merged-secrets-rbg-decode-0", "merged-secrets-rbg", "decode", "node-1"),
+	)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+
+	updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(warmup), updated); err != nil {
+		t.Fatalf("get warmup: %v", err)
+	}
+	if updated.Status.Phase == workloadsv1alpha2.WarmupJobPhaseFailed {
+		t.Fatalf("pull secrets must merge instead of failing: %#v", updated.Status.Conditions)
+	}
+
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+		t.Fatalf("list warmup pods: %v", err)
+	}
+	if len(pods.Items) != 1 {
+		t.Fatalf("expected one merged warmup pod, got %d", len(pods.Items))
+	}
+	secretNames := make([]string, 0, len(pods.Items[0].Spec.ImagePullSecrets))
+	for _, secret := range pods.Items[0].Spec.ImagePullSecrets {
+		secretNames = append(secretNames, secret.Name)
+	}
+	if !slices.Equal(secretNames, []string{"preload-secret", "custom-secret"}) {
+		t.Fatalf("unexpected merged pull secrets: %v", secretNames)
 	}
 }
 

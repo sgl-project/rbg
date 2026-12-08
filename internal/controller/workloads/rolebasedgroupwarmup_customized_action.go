@@ -78,6 +78,39 @@ func minimumCustomizedActionTimeout(actions []workloadsv1alpha2.WarmupActions) *
 	return minimum
 }
 
+// mergedWarmupPullSecrets returns the Pod-level pull secrets for the actions
+// merged onto one node. Preload secrets keep their previous order; customized
+// action secrets are appended and deduplicated by name.
+func mergedWarmupPullSecrets(actions []workloadsv1alpha2.WarmupActions) []corev1.LocalObjectReference {
+	var secrets []corev1.LocalObjectReference
+	secretNames := make(map[string]bool)
+	for i := range actions {
+		if actions[i].ImagePreload == nil {
+			continue
+		}
+		for _, secret := range actions[i].ImagePreload.PullSecrets {
+			if secretNames[secret.Name] {
+				continue
+			}
+			secretNames[secret.Name] = true
+			secrets = append(secrets, secret)
+		}
+	}
+	for i := range actions {
+		if actions[i].CustomizedAction == nil {
+			continue
+		}
+		for _, secret := range actions[i].CustomizedAction.ImagePullSecrets {
+			if secretNames[secret.Name] {
+				continue
+			}
+			secretNames[secret.Name] = true
+			secrets = append(secrets, secret)
+		}
+	}
+	return secrets
+}
+
 func customizedActionMappingsFromPod(pod *corev1.Pod) ([]customizedActionContainerMapping, error) {
 	raw := pod.Annotations[AnnotationCustomizedActionContainers]
 	if raw == "" {

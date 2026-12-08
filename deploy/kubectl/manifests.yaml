@@ -93836,6 +93836,27 @@ spec:
                           type: object
                         minItems: 1
                         type: array
+                      imagePullSecrets:
+                        description: |-
+                          ImagePullSecrets are references to secrets used for pulling customized action
+                          images. They are merged with imagePreload pull secrets for the same node and
+                          apply to the whole merged warmup Pod.
+                        items:
+                          description: |-
+                            LocalObjectReference contains enough information to let you locate the
+                            referenced object inside the same namespace.
+                          properties:
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        type: array
                       timeoutSeconds:
                         description: |-
                           TimeoutSeconds limits execution of the merged warmup Pod, including image
@@ -96934,6 +96955,27 @@ spec:
                                 - name
                                 type: object
                               minItems: 1
+                              type: array
+                            imagePullSecrets:
+                              description: |-
+                                ImagePullSecrets are references to secrets used for pulling customized action
+                                images. They are merged with imagePreload pull secrets for the same node and
+                                apply to the whole merged warmup Pod.
+                              items:
+                                description: |-
+                                  LocalObjectReference contains enough information to let you locate the
+                                  referenced object inside the same namespace.
+                                properties:
+                                  name:
+                                    default: ""
+                                    description: |-
+                                      Name of the referent.
+                                      This field is effectively required, but due to backwards compatibility is
+                                      allowed to be empty. Instances of this type with an empty value here are
+                                      almost certainly wrong.
+                                    type: string
+                                type: object
+                                x-kubernetes-map-type: atomic
                               type: array
                             timeoutSeconds:
                               description: |-
