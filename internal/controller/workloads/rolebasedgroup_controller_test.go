@@ -3033,7 +3033,11 @@ func TestUpdateRBGStatusUpdatedReplicas(t *testing.T) {
 			// otherwise be treated as prior-establishment evidence to preserve.
 			for _, role := range rbg.Spec.Roles {
 				set := &workloadsv1alpha2.RoleInstanceSet{
-					ObjectMeta: metav1.ObjectMeta{Name: rbg.GetWorkloadName(&role), Namespace: rbg.Namespace},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      rbg.GetWorkloadName(&role),
+						Namespace: rbg.Namespace,
+						Labels:    map[string]string{constants.GroupNameLabelKey: rbg.Name},
+					},
 				}
 				if err := c.Create(ctx, set); err != nil {
 					t.Fatal(err)
