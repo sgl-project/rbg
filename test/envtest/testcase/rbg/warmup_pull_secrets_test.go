@@ -33,7 +33,7 @@ var _ = Describe("RoleBasedGroupWarmup customized action pull secrets", func() {
 	var testNs string
 
 	BeforeEach(func() {
-		testNs = fmt.Sprintf("test-warmup-settings-%d", time.Now().UnixNano())
+		testNs = fmt.Sprintf("test-warmup-pull-secrets-%d", time.Now().UnixNano())
 		testutil.CreateNamespace(testNs)
 	})
 
@@ -43,7 +43,7 @@ var _ = Describe("RoleBasedGroupWarmup customized action pull secrets", func() {
 
 	It("stores configured pull secrets without pruning or defaulting them", func() {
 		warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
-			ObjectMeta: metav1.ObjectMeta{Name: "warmup-settings", Namespace: testNs},
+			ObjectMeta: metav1.ObjectMeta{Name: "warmup-pull-secrets", Namespace: testNs},
 			Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
 				TargetNodes: &workloadsv1alpha2.TargetNodes{
 					NodeNames: []string{"node-1"},
@@ -66,7 +66,7 @@ var _ = Describe("RoleBasedGroupWarmup customized action pull secrets", func() {
 
 	It("leaves unset pull secrets unset on objects that never set them", func() {
 		warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
-			ObjectMeta: metav1.ObjectMeta{Name: "warmup-legacy-settings", Namespace: testNs},
+			ObjectMeta: metav1.ObjectMeta{Name: "warmup-legacy-pull-secrets", Namespace: testNs},
 			Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
 				TargetNodes: &workloadsv1alpha2.TargetNodes{
 					NodeNames: []string{"node-1"},

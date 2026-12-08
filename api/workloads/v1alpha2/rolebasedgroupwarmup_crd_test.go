@@ -153,11 +153,11 @@ func TestGeneratedWarmupCRDDoesNotValidateContainerImages(t *testing.T) {
 	}
 }
 
-// TestGeneratedWarmupCRDCustomizedActionPodSettings guards the API contract of
-// the pod-level settings added to customized actions: both target branches expose
-// them as optional fields without schema defaults, so objects that don't set them
-// keep their value unset instead of being defaulted on read.
-func TestGeneratedWarmupCRDCustomizedActionPodSettings(t *testing.T) {
+// TestGeneratedWarmupCRDCustomizedActionPullSecrets guards the API contract of
+// customizedAction.imagePullSecrets: both target branches expose it as an
+// optional field without a schema default, so objects that don't set it keep
+// their value unset instead of being defaulted on read.
+func TestGeneratedWarmupCRDCustomizedActionPullSecrets(t *testing.T) {
 	manifest, err := os.ReadFile("../../../config/crd/bases/workloads.x-k8s.io_rolebasedgroupwarmups.yaml")
 	if err != nil {
 		t.Fatalf("read generated Warmup CRD: %v", err)

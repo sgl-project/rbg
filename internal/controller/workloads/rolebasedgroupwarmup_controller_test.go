@@ -313,11 +313,11 @@ func TestBuildWarmupPod_MixedImageAndCustom(t *testing.T) {
 	}
 }
 
-func customWarmupAction(settings func(*workloadsv1alpha2.CustomizedAction)) workloadsv1alpha2.WarmupActions {
+func customWarmupAction(mutate func(*workloadsv1alpha2.CustomizedAction)) workloadsv1alpha2.WarmupActions {
 	action := &workloadsv1alpha2.CustomizedAction{
 		Containers: []corev1.Container{{Name: "warm", Image: "busybox", Command: []string{"true"}}},
 	}
-	settings(action)
+	mutate(action)
 	return workloadsv1alpha2.WarmupActions{CustomizedAction: action}
 }
 
@@ -432,7 +432,7 @@ func TestBuildWarmupPod_UnsetPullSecretsStayEmpty(t *testing.T) {
 	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
 	if pod.Spec.ServiceAccountName != "" || pod.Spec.SecurityContext != nil ||
 		pod.Spec.AutomountServiceAccountToken != nil || pod.Spec.ImagePullSecrets != nil {
-		t.Fatalf("unset settings must stay empty: %#v", pod.Spec)
+		t.Fatalf("unset fields must stay empty: %#v", pod.Spec)
 	}
 }
 
