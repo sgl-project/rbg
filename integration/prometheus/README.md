@@ -10,7 +10,7 @@ controller Deployment; apply it next to your existing Prometheus and Grafana.
 | ---- | ------- |
 | `scrape-config.yaml` | Bare Prometheus scrape config (`scrape_configs` only) for `rbgs-controller-manager` pods |
 | `rbac.yaml` | RBAC that lets Prometheus discover controller pods (a namespaced Role) and read the authenticated `/metrics` endpoint (a ClusterRole) |
-| `rbgs-prometheus-grafana-monitor.json` | Grafana dashboard for the controller-runtime metrics exposed by the RBG controller |
+| `rbgs-prometheus-grafana-monitor.json` | Grafana dashboard for the controller-runtime and Pod cache metrics exposed by the RBG controller |
 
 ## How the scrape works
 
@@ -146,8 +146,10 @@ controller pod.
 
 ## Dashboard contents
 
-The dashboard is built from the metrics controller-runtime exposes on
-`/metrics`; RBG does not yet export custom business metrics. Panels cover:
+The dashboard is built from the metrics the controller exposes on `/metrics`:
+controller-runtime's and the RBG Pod cache metrics
+([KEP-284](../../doc/features/monitoring.md#pod-cache-metrics-kep-284)).
+Panels cover:
 
 - Reconciliation: rate, errors, terminal errors, panics, duration quantiles,
   active workers and max concurrent reconciles per controller.
@@ -160,6 +162,9 @@ The dashboard is built from the metrics controller-runtime exposes on
   admission and conversion panics.
 - Controller process: leader election status, goroutines, resident memory and
   CPU usage.
+- Pod cache: the active scope, cached Pods by form (whole or stub), transform
+  decisions, stub reads (which should stay 0) and the initial sync duration per
+  controller pod.
 
 The `job` and `namespace` variables are derived from the `up` metric, which
 Prometheus maintains for every discovered target even while scrapes are
