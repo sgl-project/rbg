@@ -1326,7 +1326,8 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 // signal for the same loss, but it only means loss when every member is known to
 // have existed in the current group:
 //
-//   - readyPolicy AllPodReady, under which Ready requires a Pod in every slot;
+//   - readyPolicy AllPodReady (or empty/unknown, which readiness treats the same),
+//     under which Ready requires a Pod in every slot;
 //   - status.lastReadyGeneration equals the generation, so the slots match the
 //     spec that was Ready (creation, scale-up and spec changes create Pods first);
 //   - no Restarting condition. A recreation wave sets it before deleting the group,
@@ -1336,7 +1337,9 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 // The caller's generation and revision guards still apply. While a backoff is
 // pending the slot stays empty, and the instance is recreated once it expires.
 func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (string, bool) {
-	if policy := instance.Spec.ReadyPolicy; policy != "" && policy != workloadsv1alpha2.RoleInstanceReadyOnAllPodReady {
+	// Resolve the policy like the readiness computation does: only None skips the
+	// all-Pods check, and an empty or unknown value means AllPodReady.
+	if instance.Spec.ReadyPolicy == workloadsv1alpha2.RoleInstanceReadyPolicyTypeNone {
 		return "", false
 	}
 	if instance.Status.LastReadyGeneration != instance.Generation {

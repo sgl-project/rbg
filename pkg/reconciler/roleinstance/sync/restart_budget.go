@@ -423,6 +423,14 @@ func (c *realControl) migrateGroupRestartRevision(ctx context.Context, instance,
 	return nil
 }
 
+// IsGroupRecoveryRestartCondition reports whether cond is the completed
+// Restarting condition that budget recovery records before the new group is
+// created. It must survive until a group created after it becomes Ready.
+func IsGroupRecoveryRestartCondition(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+	return cond.Type == workloadsv1alpha2.RoleInstanceRestarting && cond.Status == v1.ConditionFalse &&
+		cond.Reason == restartCompletedReason && cond.Message == groupRecoveryRestartMessage
+}
+
 // resetRestartBudget commits a new topology budget after any exhausted group
 // has drained. A non-exhausted revision change leaves the wave/backoff intact.
 func (c *realControl) resetRestartBudget(ctx context.Context, instance, fresh *workloadsv1alpha2.RoleInstance, recovering bool, selectedRevision string) error {

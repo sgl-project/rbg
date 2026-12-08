@@ -1759,3 +1759,52 @@ func TestRestartBudgetDrainSkipsRedundantPodReads(t *testing.T) {
 		require.True(t, liveBudgetInstance(t, c, instance).Status.RestartBudgetExhausted)
 	}
 }
+
+// missingMemberBudgetFixture returns a budgeted instance that was Ready at its
+// generation and lost member 0 without ever being observed Terminating.
+func missingMemberBudgetFixture(t *testing.T, limit *int32) (*realControl, *workloadsv1alpha2.RoleInstance, *v1.Pod, *v1.Pod) {
+	t.Helper()
+	ctx := context.Background()
+	c, instance, pods := budgetFixture(t, limit)
+	instance.Status.LastReadyGeneration = instance.Generation
+	require.NoError(t, c.Status().Update(ctx, instance))
+	require.NoError(t, c.Delete(ctx, pods[0], client.GracePeriodSeconds(0)))
+	return c, instance, pods[0], pods[1]
+}
+
+func TestBudgetMissingMemberBelowLimitStartsCountedGroupRestart(t *testing.T) {
+	ctx := context.Background()
+	c, instance, missing, survivor := missingMemberBudgetFixture(t, ptr.To[int32](1))
+	require.True(t, shouldRecreateInstance(instance, []*v1.Pod{survivor}, nil))
+	recorder := c.recorder.(*record.FakeRecorder)
+	toDelete, accepted, err := c.acceptBudgetRestart(ctx, instance, budgetTemplateRevision(t, instance))
+	require.NoError(t, err)
+	require.True(t, accepted, "a missing member below the limit is a budgeted group restart")
+	require.Len(t, toDelete, 1)
+	require.Equal(t, survivor.UID, toDelete[0].UID, "the surviving member is part of the rebuilt group")
+	live := liveBudgetInstance(t, c, instance)
+	require.EqualValues(t, 1, live.Status.GroupRestartCount)
+	require.False(t, live.Status.RestartBudgetExhausted)
+	select {
+	case event := <-recorder.Events:
+		require.Contains(t, event, "reason=MemberMissing, pod="+missing.Name)
+	default:
+		t.Fatal("accepted budget restart must name the missing member")
+	}
+}
+
+func TestBudgetMissingMemberAtLimitPersistsExhaustionBeforeRepair(t *testing.T) {
+	ctx := context.Background()
+	c, instance, _, survivor := missingMemberBudgetFixture(t, ptr.To[int32](0))
+	_, accepted, err := c.acceptBudgetRestart(ctx, instance, budgetTemplateRevision(t, instance))
+	require.NoError(t, err)
+	require.False(t, accepted)
+	live := liveBudgetInstance(t, c, instance)
+	require.True(t, live.Status.RestartBudgetExhausted, "exhaustion must be durable before any slot is repaired")
+	require.Zero(t, live.Status.GroupRestartCount)
+	pods := &v1.PodList{}
+	require.NoError(t, c.List(ctx, pods, client.InNamespace(instance.Namespace)))
+	require.Len(t, pods.Items, 1, "the missing slot must not be refilled at the limit")
+	require.Equal(t, survivor.UID, pods.Items[0].UID)
+	require.NotNil(t, pods.Items[0].DeletionTimestamp, "the exhausted group is torn down")
+}

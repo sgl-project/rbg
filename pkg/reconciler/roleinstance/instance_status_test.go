@@ -1645,3 +1645,74 @@ func TestInconsistentConditionDetectsObservedGenerationChange(t *testing.T) {
 	newConds[0].ObservedGeneration = 2
 	require.True(t, inconsistentCondition(oldConds, newConds))
 }
+
+// Budget recovery records a completed Restarting condition from a live read
+// before the new group exists. A status write computed from an informer
+// snapshot that still shows the drained group as Ready must not drop it, or the
+// missing-member trigger would take the empty slots for lost and start another
+// counted wave instead of recreating the group.
+func TestBudgetRecoveryGuardSurvivesStaleReadySnapshot(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Spec.ReadinessGates = nil
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+		ActivateAfter:    workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+		MaxGroupRestarts: ptr.To[int32](1),
+	}
+	revision, err := revisioncontrol.NewRevisionControl().NewRevision(instance, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	instance.Status.ObservedGeneration = instance.Generation
+	instance.Status.LastReadyGeneration = instance.Generation
+	instance.Status.CurrentRevision, instance.Status.UpdateRevision = revision.Name, revision.Name
+	instance.Status.GroupRestartRevision = "recovered-revision"
+	recovered := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+	instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{
+		Type: workloadsv1alpha2.RoleInstanceRestarting, Status: v1.ConditionFalse, LastTransitionTime: recovered,
+		Reason: "RestartCompleted", Message: "Group restart budget recovered; waiting for the recreated group to become Ready",
+	}}
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
+	updater := newStatusUpdater(c, c)
+	readyPods := func(created time.Time) []*v1.Pod {
+		pods := []*v1.Pod{newReadinessTestPod(instance, "router"), newReadinessTestPod(instance, "sidecar")}
+		for i, pod := range pods {
+			pod.CreationTimestamp = metav1.NewTime(created)
+			pod.Labels = map[string]string{
+				constants.RoleInstanceNameLabelKey:  instance.Name,
+				constants.ComponentNameLabelKey:     instance.Spec.Components[i].Name,
+				constants.ComponentIDLabelKey:       "0",
+				apps.ControllerRevisionHashLabelKey: revision.Name,
+			}
+		}
+		return pods
+	}
+	guard := func() bool {
+		live := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
+		return slices.ContainsFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+			return cond.Type == workloadsv1alpha2.RoleInstanceRestarting && cond.Reason == "RestartCompleted"
+		})
+	}
+
+	// The informer still lists the drained group, Ready and created before recovery.
+	drained := readyPods(recovered.Add(-time.Hour))
+	for _, pod := range drained {
+		require.NoError(t, c.Create(ctx, pod))
+	}
+	stale := instance.DeepCopy()
+	computed := stale.Status.DeepCopy()
+	require.NoError(t, updater.UpdateInstanceStatus(ctx, stale, computed, drained))
+	require.True(t, guard(), "a Ready snapshot of the drained group must not clear the recovery guard")
+
+	// Once the recreated group is Ready, the guard is dropped as usual.
+	recreated := readyPods(recovered.Add(time.Second))
+	for i, pod := range recreated {
+		require.NoError(t, c.Delete(ctx, drained[i]))
+		require.NoError(t, c.Create(ctx, pod))
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
+	computed = live.Status.DeepCopy()
+	require.NoError(t, updater.UpdateInstanceStatus(ctx, live, computed, recreated))
+	require.False(t, guard(), "the recreated group becoming Ready completes recovery")
+}

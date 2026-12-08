@@ -428,3 +428,27 @@ func TestMissingDesiredMember(t *testing.T) {
 		require.Equal(t, instanceutil.FormatComponentPodName("test", "worker", 1, instance.GetRoleTemplateType()), name)
 	})
 }
+
+// readyPolicy has no CRD enum. The readiness computation treats an unknown value
+// as AllPodReady, so the missing-member trigger must agree; only None skips it.
+func TestMissingDesiredMemberResolvesReadyPolicyLikeReadiness(t *testing.T) {
+	for policy, want := range map[workloadsv1alpha2.RoleInstanceReadyPolicyType]bool{
+		"": true,
+		workloadsv1alpha2.RoleInstanceReadyOnAllPodReady: true,
+		"AllPodsReady": true,
+		workloadsv1alpha2.RoleInstanceReadyPolicyTypeNone: false,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			instance := &workloadsv1alpha2.RoleInstance{
+				ObjectMeta: metav1.ObjectMeta{Name: "ri", Namespace: "default", Generation: 1},
+				Spec: workloadsv1alpha2.RoleInstanceSpec{
+					ReadyPolicy: policy,
+					Components:  []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: ptr.To[int32](1)}},
+				},
+				Status: workloadsv1alpha2.RoleInstanceStatus{LastReadyGeneration: 1},
+			}
+			_, missing := missingDesiredMember(instance, nil)
+			require.Equal(t, want, missing)
+		})
+	}
+}
