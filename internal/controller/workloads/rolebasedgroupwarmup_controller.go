@@ -1072,8 +1072,18 @@ func (r *RoleBasedGroupWarmupReconciler) getDesiredNodesToWarmup(ctx context.Con
 			roleToNodes[roleName] = append(roleToNodes[roleName], pod.Spec.NodeName)
 		}
 
-		// For each role, apply the corresponding warmup actions to its nodes
-		for roleName, nodes := range roleToNodes {
+		// For each role, apply the corresponding warmup actions to its nodes.
+		// Visit roles in name order: buildWarmupPod merges a node's actions
+		// first-wins (for example a volume name that two roles define
+		// differently), so ranging over the map would let the winner change
+		// between reconciles, retries and controller restarts.
+		roleNames := make([]string, 0, len(roleToNodes))
+		for roleName := range roleToNodes {
+			roleNames = append(roleNames, roleName)
+		}
+		sort.Strings(roleNames)
+		for _, roleName := range roleNames {
+			nodes := roleToNodes[roleName]
 			// Get warmup actions for this role
 			actions, exists := rbgTarget.Roles[roleName]
 			if !exists {

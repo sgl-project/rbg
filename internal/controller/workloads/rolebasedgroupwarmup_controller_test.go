@@ -1437,6 +1437,67 @@ func TestReconcile_MergesPullSecretsAcrossRoles(t *testing.T) {
 	}
 }
 
+// TestGetDesiredNodes_MergesRoleActionsInRoleNameOrder pins the order in which
+// roles sharing a node contribute their actions. buildWarmupPod merges them
+// first-wins, so when two roles define the same volume name differently the
+// winner must not depend on map iteration order: otherwise a retry or a
+// controller restart can build the Pod for the same node with another volume.
+func TestGetDesiredNodes_MergesRoleActionsInRoleNameOrder(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	roles := []string{"decode", "prefill", "router", "scheduler"}
+	roleActions := make(map[string]workloadsv1alpha2.WarmupActions, len(roles))
+	targetPods := make([]corev1.Pod, 0, len(roles))
+	for _, role := range roles {
+		hostPath := "/mnt/" + role
+		roleActions[role] = customWarmupAction(func(action *workloadsv1alpha2.CustomizedAction) {
+			action.Containers[0].Name = "warm-" + role
+			action.Containers[0].Command = []string{"echo", role}
+			action.Volumes = []corev1.Volume{{
+				Name:         "model",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath}},
+			}}
+		})
+		targetPods = append(targetPods, *roleTargetPod("ordered-rbg-"+role+"-0", "ordered-rbg", role, "node-1"))
+	}
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "ordered", Namespace: "default", UID: "uid-ordered"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetRoleBasedGroup: &workloadsv1alpha2.TargetRoleBasedGroup{Name: "ordered-rbg", Roles: roleActions},
+		},
+	}
+	r := newWarmupReconciler()
+
+	for i := 0; i < 64; i++ {
+		desired, err := r.getDesiredNodesToWarmup(ctx, *warmup, targetPods)
+		if err != nil {
+			t.Fatalf("getDesiredNodesToWarmup: %v", err)
+		}
+		actions := desired["node-1"]
+		if len(actions) != len(roles) {
+			t.Fatalf("expected %d merged actions on node-1, got %d", len(roles), len(actions))
+		}
+		got := make([]string, 0, len(actions))
+		for _, action := range actions {
+			got = append(got, action.CustomizedAction.Containers[0].Name)
+		}
+		want := []string{"warm-decode", "warm-prefill", "warm-router", "warm-scheduler"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("iteration %d: actions merged in order %v, want role-name order %v", i, got, want)
+		}
+
+		// Each conflicting volume emits a warning event; use a fresh recorder so
+		// the buffered fake recorder never blocks.
+		r.Recorder = record.NewFakeRecorder(len(roles))
+		pod, conflict := r.buildWarmupPod(warmup, "node-1", actions)
+		if !conflict {
+			t.Fatalf("iteration %d: expected a volume conflict", i)
+		}
+		if len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].HostPath.Path != "/mnt/decode" {
+			t.Fatalf("iteration %d: expected the first role by name to win the volume, got %#v", i, pod.Spec.Volumes)
+		}
+	}
+}
+
 func TestGetDesiredNodes_UsesAPIReaderAfterCachedRBGMiss(t *testing.T) {
 	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
 	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
