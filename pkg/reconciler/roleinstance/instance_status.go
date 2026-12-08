@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
@@ -130,6 +131,7 @@ func controllerFailureConditionTypes() sets.Set[workloadsv1alpha2.RoleInstanceCo
 // Pod and operation observations stay fixed across status-write retries. The
 // budget and in-place readiness gate come from the RoleInstance being written.
 type instanceConditionInputs struct {
+	pods                  []*v1.Pod
 	podsReady             *workloadsv1alpha2.RoleInstanceCondition
 	operationConditions   []workloadsv1alpha2.RoleInstanceCondition
 	insufficientResources string
@@ -173,26 +175,51 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 	}
 	if newStatusUpdatedReplicas == newStatusReplicas && newStatusReplicas == componentSize {
 		newStatus.CurrentRevision = newStatus.UpdateRevision
-		// Garbage-collect in-place update baselines for pods that no longer exist.
-		// Keep baselines for existing pods so that the expected restart (RestartCount
-		// = baseline+1) remains protected against false recreation on subsequent
-		// reconciles. Baselines are naturally overwritten on the next in-place update.
-		if newStatus.InPlaceUpdateContainerBaselines != nil {
-			activePodNames := make(map[string]bool, len(pods))
+		// Garbage-collect baselines for pods that no longer exist, and prune
+		// container entries whose container is missing from the active Pod or
+		// whose RestartCount dropped below the recorded baseline (proving the
+		// Pod was recreated with the same name).
+		// Keep valid baselines for existing pods so expected restarts (from
+		// in-place updates or pre-Ready startup under activateAfter=Ready)
+		// remain protected against false recreation on subsequent reconciles.
+		if baselines := deepCopyBaselines(newStatus.GetRestartContainerBaselines()); baselines != nil {
+			activePods := make(map[string]*v1.Pod, len(pods))
 			for _, pod := range pods {
-				activePodNames[pod.Name] = true
+				activePods[pod.Name] = pod
 			}
-			for podName := range newStatus.InPlaceUpdateContainerBaselines {
-				if !activePodNames[podName] {
-					delete(newStatus.InPlaceUpdateContainerBaselines, podName)
+			for podName, containerBaselines := range baselines {
+				pod, exists := activePods[podName]
+				if !exists {
+					delete(baselines, podName)
+					continue
+				}
+				restartCounts := make(map[string]int32, len(pod.Status.ContainerStatuses))
+				for _, cs := range pod.Status.ContainerStatuses {
+					restartCounts[cs.Name] = cs.RestartCount
+				}
+				for cName, baseline := range containerBaselines {
+					if rc, ok := restartCounts[cName]; !ok || rc < baseline.RestartCount {
+						delete(containerBaselines, cName)
+					}
+				}
+				if len(containerBaselines) == 0 {
+					delete(baselines, podName)
 				}
 			}
-			if len(newStatus.InPlaceUpdateContainerBaselines) == 0 {
-				newStatus.InPlaceUpdateContainerBaselines = nil
-			}
+			newStatus.SetRestartContainerBaselines(baselines)
 		}
 	}
-	return r.setInstanceConditions(instance, newStatus, operations, pods)
+	inputs := r.setInstanceConditions(instance, newStatus, operations, pods)
+	// Under activateAfter=Ready, when an unarmed generation becomes Ready for the
+	// first time, record any container that already restarted before Ready so
+	// arming does not immediately trigger a delayed whole-instance recreation on
+	// the next reconcile (which would also race with RoleInstanceSet advancing
+	// maxUnavailable rollouts).
+	if newStatus.LastReadyGeneration == instance.Generation &&
+		shouldRecordReadyRestartBaselines(instance, newStatus.Conditions) {
+		recordReadyRestartBaselines(newStatus, pods)
+	}
+	return inputs
 }
 
 func (r *realStatusUpdater) setInstanceConditions(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
@@ -275,7 +302,85 @@ func (r *realStatusUpdater) setInstanceConditions(instance *workloadsv1alpha2.Ro
 	}
 	conditions = append(conditions, customInstanceConditions...)
 	newStatus.Conditions = conditions
-	return instanceConditionInputs{podsReady: podsReadyCondition, operationConditions: operations, insufficientResources: resources}
+	return instanceConditionInputs{pods: pods, podsReady: podsReadyCondition, operationConditions: operations, insufficientResources: resources}
+}
+
+// shouldRecordReadyRestartBaselines reports whether this reconcile is newly
+// transitioning an unarmed activateAfter=Ready instance into the Ready state
+// for its current generation. Only on this transition should pre-Ready container
+// restarts be snapshotted into baselines so arming does not immediately trigger
+// a delayed recreation from historical startup restarts.
+func shouldRecordReadyRestartBaselines(instance *workloadsv1alpha2.RoleInstance, conditions []workloadsv1alpha2.RoleInstanceCondition) bool {
+	if instance.Spec.GetRestartPolicy() != workloadsv1alpha2.RecreateRoleInstanceOnPodRestart {
+		return false
+	}
+	if instance.Spec.GetRestartPolicyConfig().GetActivateAfter() != workloadsv1alpha2.RestartPolicyActivateAfterReady {
+		return false
+	}
+	if instance.Status.LastReadyGeneration >= instance.Generation {
+		return false
+	}
+	// If the instance was already Ready (e.g. upgraded object with
+	// LastReadyGeneration == 0) or already armed via a recent restart, or if
+	// Scale() just started a restart wave on this same reconcile, do not absorb
+	// container restarts as baselines.
+	if hasConditionTrue(instance.Status.Conditions, workloadsv1alpha2.RoleInstanceReady) {
+		return false
+	}
+	if hasConditionTrue(conditions, workloadsv1alpha2.RoleInstanceRestarting) {
+		return false
+	}
+	if synccontrol.HasRecentRestart(instance) {
+		return false
+	}
+	return true
+}
+
+// recordReadyRestartBaselines records any container that already restarted
+// before the instance first became Ready into RestartContainerBaselines (and
+// mirrors to legacy InPlaceUpdateContainerBaselines) with its current
+// RestartCount and ImageID. Because ImageID matches, isContainerRestartExpected
+// grants zero extra restart allowance: existing pre-Ready restarts will not
+// trigger recreation, while any subsequent crash (RestartCount > baseline)
+// still triggers full instance recreation.
+func recordReadyRestartBaselines(newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) {
+	baselines := deepCopyBaselines(newStatus.GetRestartContainerBaselines())
+	changed := false
+	for _, pod := range pods {
+		if pod.Annotations != nil && pod.Annotations[constants.RestartTriggerPolicyAnnotationKey] == constants.RestartTriggerPolicyIgnore {
+			continue
+		}
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.RestartCount == 0 {
+				continue
+			}
+			if baselines == nil {
+				baselines = make(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline)
+			}
+			podBaselines := baselines[pod.Name]
+			if podBaselines == nil {
+				podBaselines = make(map[string]workloadsv1alpha2.ContainerUpdateBaseline)
+				baselines[pod.Name] = podBaselines
+			}
+			podBaselines[cs.Name] = workloadsv1alpha2.ContainerUpdateBaseline{
+				RestartCount: cs.RestartCount,
+				ImageID:      cs.ImageID,
+			}
+			changed = true
+		}
+	}
+	if changed {
+		newStatus.SetRestartContainerBaselines(baselines)
+	}
+}
+
+func hasConditionTrue(conditions []workloadsv1alpha2.RoleInstanceCondition, condType workloadsv1alpha2.RoleInstanceConditionType) bool {
+	for _, c := range conditions {
+		if c.Type == condType && c.Status == v1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *realStatusUpdater) getInstancePodsReadyCondition(instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.RoleInstanceCondition {
@@ -431,10 +536,12 @@ func (r *realStatusUpdater) inconsistentStatus(instance *workloadsv1alpha2.RoleI
 	if inconsistentCondition(oldStatus.Conditions, newStatus.Conditions) {
 		return true
 	}
-	return inconsistentBaselines(oldStatus.InPlaceUpdateContainerBaselines, newStatus.InPlaceUpdateContainerBaselines)
+	// Old CRDs prune the new field; compare effective values to avoid repeated writes.
+	return inconsistentBaselines(oldStatus.GetRestartContainerBaselines(), newStatus.GetRestartContainerBaselines()) ||
+		inconsistentBaselines(oldStatus.InPlaceUpdateContainerBaselines, newStatus.InPlaceUpdateContainerBaselines)
 }
 
-// inconsistentBaselines checks whether InPlaceUpdateContainerBaselines has changed.
+// inconsistentBaselines checks whether a container baseline map has changed.
 func inconsistentBaselines(old, new map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) bool {
 	if len(old) != len(new) {
 		return true
@@ -531,6 +638,11 @@ func (r *realStatusUpdater) refreshBudgetDependentConditions(live *workloadsv1al
 	status.LastReadyGeneration = max(status.LastReadyGeneration, live.Status.LastReadyGeneration)
 	if isReady && status.UpdateRevision != "" && status.CurrentRevision == status.UpdateRevision {
 		status.LastReadyGeneration = max(status.LastReadyGeneration, live.Generation)
+		// Budget recovery can make this the first Ready observation. Commit its
+		// baseline in the same write, just as calculateStatus does.
+		if shouldRecordReadyRestartBaselines(live, status.Conditions) {
+			recordReadyRestartBaselines(status, observed.pods)
+		}
 	}
 	// Ready was computed using the live in-place gate. Keep that writer's
 	// fact rather than persisting the old snapshot's gate alongside it.
@@ -622,19 +734,41 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 		clone.Status.GroupRestartRevision = liveBudget.GroupRestartRevision
 		clone.Status.RestartBudgetExhausted = liveBudget.RestartBudgetExhausted
 		clone.Status.Conditions = append(clone.Status.Conditions, liveCustomConditions...)
-		// Latches only advance, including when Scale used an older snapshot.
-		clone.Status.LastReadyGeneration = max(clone.Status.LastReadyGeneration, liveBudget.LastReadyGeneration)
+		restartTrackingModified := restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveBudget.LastRestartTime)
+		preserveReadyStatus(&instance.Status, &liveBudget, &clone.Status, restartTrackingModified)
 		clone.Status.LastPhaseCompleteGeneration = max(clone.Status.LastPhaseCompleteGeneration, liveBudget.LastPhaseCompleteGeneration)
 		if budgetManaged {
 			synccontrol.EnforceRestartBudgetConditions(clone)
 		}
 		// Preserve live restart tracking unless this reconcile intentionally changed it.
-		if !restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveBudget.LastRestartTime) {
+		if !restartTrackingModified {
 			clone.Status.RestartCount = liveBudget.RestartCount
 			clone.Status.LastRestartTime = liveBudget.LastRestartTime
 		}
 		return r.Status().Update(ctx, clone)
 	})
+}
+
+// preserveReadyStatus keeps a newer committed Ready generation and its baselines.
+// calculateStatus may already have advanced a stale snapshot to the same generation;
+// its repeated baseline snapshot must not absorb post-Ready crashes. It also
+// preserves same-generation live baselines when an unrelated status write is built
+// from a stale informer snapshot that did not intentionally modify baselines.
+func preserveReadyStatus(cachedStatus, liveStatus, newStatus *workloadsv1alpha2.RoleInstanceStatus, restartTrackingModified bool) {
+	liveReadyAhead := liveStatus.LastReadyGeneration > newStatus.LastReadyGeneration ||
+		(liveStatus.LastReadyGeneration == newStatus.LastReadyGeneration && liveStatus.LastReadyGeneration > cachedStatus.LastReadyGeneration)
+	if liveReadyAhead {
+		newStatus.LastReadyGeneration = liveStatus.LastReadyGeneration
+		if !restartTrackingModified {
+			newStatus.SetRestartContainerBaselines(liveStatus.GetRestartContainerBaselines())
+		}
+		return
+	}
+	if !restartTrackingModified &&
+		!inconsistentBaselines(cachedStatus.GetRestartContainerBaselines(), newStatus.GetRestartContainerBaselines()) &&
+		inconsistentBaselines(newStatus.GetRestartContainerBaselines(), liveStatus.GetRestartContainerBaselines()) {
+		newStatus.SetRestartContainerBaselines(liveStatus.GetRestartContainerBaselines())
+	}
 }
 
 func (r *realStatusUpdater) updatePodsLifeCycle(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) error {

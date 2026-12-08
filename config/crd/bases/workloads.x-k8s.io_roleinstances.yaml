@@ -303,17 +303,16 @@ spec:
                 additionalProperties:
                   additionalProperties:
                     description: |-
-                      ContainerUpdateBaseline records the pre-update state of a container for
-                      distinguishing expected restarts (from in-place image changes) from real crashes.
+                      ContainerUpdateBaseline records a container's baseline state for ignoring
+                      expected restarts from in-place image updates or pre-Ready startup.
                     properties:
                       imageID:
-                        description: |-
-                          ImageID is the container's ImageID before the in-place update.
-                          Used to determine if the image actually changed for this container.
+                        description: ImageID is the container's baseline ImageID;
+                          a later image change grants +1 restart.
                         type: string
                       restartCount:
-                        description: RestartCount is the container's RestartCount
-                          before the in-place update.
+                        description: RestartCount is the container's baseline RestartCount
+                          (pre-update or first-Ready).
                         format: int32
                         type: integer
                     required:
@@ -321,9 +320,8 @@ spec:
                     type: object
                   type: object
                 description: |-
-                  InPlaceUpdateContainerBaselines records the pre-update baseline for
-                  containers that were in-place updated. Outer key is pod name, inner key
-                  is container name.
+                  InPlaceUpdateContainerBaselines is a legacy mirror of RestartContainerBaselines,
+                  dual-written for rollback compatibility. Deprecated: Use RestartContainerBaselines instead.
                 type: object
               labelSelector:
                 description: LabelSelector of a RoleInstance is a label query over
@@ -366,6 +364,31 @@ spec:
                   RestartBudgetExhausted suppresses creation and updates until explicit recovery
                   or a new Pod-template revision, even if the budget is changed or removed.
                 type: boolean
+              restartContainerBaselines:
+                additionalProperties:
+                  additionalProperties:
+                    description: |-
+                      ContainerUpdateBaseline records a container's baseline state for ignoring
+                      expected restarts from in-place image updates or pre-Ready startup.
+                    properties:
+                      imageID:
+                        description: ImageID is the container's baseline ImageID;
+                          a later image change grants +1 restart.
+                        type: string
+                      restartCount:
+                        description: RestartCount is the container's baseline RestartCount
+                          (pre-update or first-Ready).
+                        format: int32
+                        type: integer
+                    required:
+                    - restartCount
+                    type: object
+                  type: object
+                description: |-
+                  RestartContainerBaselines records per-container restart baselines (pod to
+                  container) for expected in-place update or pre-Ready restarts. Authoritative
+                  over InPlaceUpdateContainerBaselines.
+                type: object
               restartCount:
                 description: |-
                   RestartCount tracks the number of times the restart policy has triggered

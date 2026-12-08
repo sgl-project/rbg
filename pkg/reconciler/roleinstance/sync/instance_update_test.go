@@ -176,9 +176,33 @@ func TestUpdatePod(t *testing.T) {
 			}
 
 			newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
+			newStatus.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				pod.Name:  {"main": {RestartCount: 0, ImageID: "v1"}},
+				"sibling": {"main": {RestartCount: 2, ImageID: "v1"}},
+			})
 			_, err := ctrl.updatePod(context.Background(), instance, newStatus, updateRevision, revisions, pod)
 			if err != nil {
 				t.Fatalf("updatePod returned unexpected error: %v", err)
+			}
+
+			if tt.expectPodDeleted {
+				if _, ok := newStatus.GetRestartContainerBaselines()[pod.Name]; ok {
+					t.Error("recreated Pod must not inherit a zero-count baseline")
+				}
+				if len(newStatus.RestartContainerBaselines["sibling"]) != 1 || len(newStatus.InPlaceUpdateContainerBaselines["sibling"]) != 1 {
+					t.Error("clearing one Pod must preserve both sibling baseline mirrors")
+				}
+				replacement := pod.DeepCopy()
+				replacement.UID = "replacement"
+				replacement.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", ImageID: "v2", RestartCount: 1}}
+				armed := instance.DeepCopy()
+				armed.Generation = 1
+				armed.Status.ObservedGeneration = 1
+				armed.Status.LastReadyGeneration = 1
+				armed.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+				if !shouldRecreateInstance(armed, []*v1.Pod{replacement}, newStatus.GetRestartContainerBaselines()) {
+					t.Error("first crash after replacement must trigger instance recreation")
+				}
 			}
 
 			// Check if pod was deleted
@@ -209,8 +233,12 @@ func TestRecordInPlaceUpdateBaselines(t *testing.T) {
 		newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
 		recordInPlaceUpdateBaselines(pod, newStatus, []string{"main"})
 
-		if newStatus.InPlaceUpdateContainerBaselines == nil {
-			t.Fatal("expected baselines to be set")
+		if newStatus.RestartContainerBaselines == nil || newStatus.InPlaceUpdateContainerBaselines == nil {
+			t.Fatal("expected both RestartContainerBaselines and legacy InPlaceUpdateContainerBaselines to be set")
+		}
+		if newStatus.RestartContainerBaselines["pod-0"]["main"] != newStatus.InPlaceUpdateContainerBaselines["pod-0"]["main"] {
+			t.Fatalf("expected dual-written baselines to match, got new=%+v legacy=%+v",
+				newStatus.RestartContainerBaselines["pod-0"]["main"], newStatus.InPlaceUpdateContainerBaselines["pod-0"]["main"])
 		}
 		baselines := newStatus.InPlaceUpdateContainerBaselines["pod-0"]
 		if baselines == nil {

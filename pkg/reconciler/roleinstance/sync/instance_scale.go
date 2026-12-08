@@ -379,7 +379,7 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	if delay := c.checkRestartBackoff(instance, fresh, activePods, inactivePods); delay > 0 {
 		return &expectationDiff{requeueAfter: delay}, nil
 	}
-	if c.shouldRecreateInstanceGuarded(ctx, instance, allPods, instance.Status.InPlaceUpdateContainerBaselines, fresh) {
+	if c.shouldRecreateInstanceGuarded(ctx, instance, allPods, instance.Status.GetRestartContainerBaselines(), fresh) {
 		if budgeted {
 			livePods, accepted, err := c.acceptBudgetRestart(ctx, instance, selectedControllerRevision(target))
 			if errors.Is(err, errRestartBudgetGenerationChanged) {
@@ -396,7 +396,7 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 		setRestartingCondition(instance)
 		rememberRestartWave(instance, allPods)
 		updateRestartTracking(instance)
-		reason, podName := recreateTriggerReason(instance, allPods, instance.Status.InPlaceUpdateContainerBaselines)
+		reason, podName := recreateTriggerReason(instance, allPods, instance.Status.GetRestartContainerBaselines())
 		c.recorder.Event(instance, v1.EventTypeNormal, "ReCreateInstance",
 			fmt.Sprintf("RestartPolicy is RecreateInstanceOnPodRestart, recreate all pods of instance: %v (reason=%s, pod=%s, restartCount=%d)",
 				klog.KObj(instance), reason, podName, instance.Status.RestartCount))
@@ -833,7 +833,7 @@ func (c *realControl) checkRestartBackoff(instance *workloadsv1alpha2.RoleInstan
 	// However, when shouldRecreateInstance returned false due to a rolling
 	// update or spec change (Generation/Revision mismatch), we must NOT apply
 	// backoff — doing so would freeze updates until the backoff window expires.
-	if !shouldRecreateInstance(instance, allPods, instance.Status.InPlaceUpdateContainerBaselines) {
+	if !shouldRecreateInstance(instance, allPods, instance.Status.GetRestartContainerBaselines()) {
 		// Skip backoff when a spec change or rolling update is in progress
 		if instance.Generation != instance.Status.ObservedGeneration ||
 			instance.Status.CurrentRevision != instance.Status.UpdateRevision {
@@ -1236,7 +1236,7 @@ func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.
 // This applies when restartPolicy = RecreateRoleInstanceOnPodRestart AND any trigger fires:
 //   - A desired member Pod is observed Terminating (member loss),
 //   - Any Pod is in Failed phase,
-//   - Any container has restarted (RestartCount > 0) beyond what an in-place update explains.
+//   - Any container has restarted (RestartCount > 0) beyond the recorded restart baselines (in-place update or first-Ready).
 //
 // Triggers fire only while the instance is armed: stable at its current generation and not
 // in the middle of a rollout. restartPolicyConfig.activateAfter decides when arming starts.
@@ -1294,7 +1294,7 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		if isPodInPlaceUpdating(p) {
 			continue
 		}
-		// Check if any container has restarted beyond what's expected from in-place updates.
+		// Check for restarts beyond the recorded in-place-update or first-Ready baseline.
 		if containerRestarted(p) && !isContainerRestartExpected(p, baselines) {
 			return true
 		}
@@ -1363,11 +1363,11 @@ func isPodInPlaceUpdating(pod *v1.Pod) bool {
 }
 
 // isContainerRestartExpected checks whether all container restarts in this pod
-// are accounted for by a recent in-place update, using the pre-update baselines
-// recorded in RoleInstance status.
+// are accounted for by recorded restart baselines (in-place update or first-Ready)
+// in RoleInstance status.
 // A container is granted +1 restart allowance only if its ImageID actually changed
 // (indicating the in-place update pulled a new image). Non-updated containers
-// tracked in baselines get no allowance — any restart on them is a real crash.
+// tracked in baselines get no extra allowance — an increase beyond the baseline is a crash.
 func isContainerRestartExpected(pod *v1.Pod, baselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) bool {
 	if baselines == nil {
 		return false
@@ -1380,9 +1380,9 @@ func isContainerRestartExpected(pod *v1.Pod, baselines map[string]map[string]wor
 		if cs.RestartCount == 0 {
 			continue
 		}
-		baseline, wasUpdated := containerBaselines[cs.Name]
-		if !wasUpdated {
-			// Container was not in-place updated but has restarted → real crash
+		baseline, recorded := containerBaselines[cs.Name]
+		if !recorded {
+			// No baseline explains this container restart.
 			return false
 		}
 		if cs.RestartCount < baseline.RestartCount {
@@ -1488,6 +1488,13 @@ func hasRecentRestart(instance *workloadsv1alpha2.RoleInstance) bool {
 		return false
 	}
 	return time.Since(instance.Status.LastRestartTime.Time) <= stableThreshold(instance.Spec.GetMaxDelaySeconds())
+}
+
+// HasRecentRestart reports whether the instance had a restart within the stable
+// threshold. Exported so status reconciliation shares the exact same arming
+// boundary as restartTriggersArmed.
+func HasRecentRestart(instance *workloadsv1alpha2.RoleInstance) bool {
+	return hasRecentRestart(instance)
 }
 
 // updateRestartTracking increments RestartCount and updates LastRestartTime
