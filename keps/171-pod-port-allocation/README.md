@@ -284,11 +284,11 @@ When a Pod references a port from another Pod (e.g., `prefill.leader.leader-port
 It is not supported to reference ports from different roles currently.
 
 **Reference Resolution Logic**:
-1. Extract the prefix from the current Pod name (everything before the last two hyphens)
-   - `rbg-prefill-0-worker-2` → prefix: `rbg-prefill-0`
-2. Construct the target Pod name: `<prefix>-<component-name>-0`
-   - For reference `prefill.leader.leader-port`: target Pod is `rbg-prefill-0-leader-0`
-   - Always reference the first Pod (id=0) of the target component
+1. Resolve the target Pod name from the current RoleInstance, not from the Pod name: `GetReferencePodName` returns `FormatComponentPodName(<roleinstance-name>, <component-name>, 0, <role template type>)`
+   - CustomComponents pattern: `<roleinstance-name>-<component-name>-0`; for reference `prefill.leader.leader-port` in RoleInstance `rbg-prefill-0`, the target Pod is `rbg-prefill-0-leader-0`
+   - LeaderWorkerSet pattern: `<roleinstance-name>-0` for the leader and `<roleinstance-name>-1` for `worker`, whose index is shifted by one
+   - Other patterns: the RoleInstance name itself
+2. The target Pod name only keys PodScoped ports, which resolve to the first Pod (id=0) of the target component. A RoleScoped port belongs to the whole component, so a reference to it resolves to the component-wide value through the fallback below
 
 **Port Lookup**:
 - Look up the PodScoped key `<target-pod-name>.<port-name>` in the RoleInstance annotation first

@@ -210,6 +210,10 @@ func buildWorkerComponent() workloadsv1alpha2.InstanceComponent {
 				{
 					"env": "LEADER_ADDR_PORT",
 					"from": "prefill.leader.leader-port"
+				},
+				{
+					"env": "LEADER_STATIC_PORT",
+					"from": "prefill.leader.leader-port-static"
 				}
 			]
 		}`,
@@ -385,10 +389,39 @@ func verifyLeaderPodHasPorts(f *framework.Framework, rbg *workloadsv1alpha2.Role
 	}, utils.Timeout, utils.Interval).Should(gomega.BeTrue())
 }
 
+// roleScopedPortValue returns the value of the RoleScoped port annotation key on the
+// RBG's RoleInstanceSets, or "" if none carries it yet.
+func roleScopedPortValue(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup, key string) string {
+	risList := &workloadsv1alpha2.RoleInstanceSetList{}
+	if err := f.Client.List(f.Ctx, risList,
+		client.InNamespace(rbg.Namespace),
+		client.MatchingLabels{
+			constants.GroupNameLabelKey: rbg.Name,
+		},
+	); err != nil {
+		log.FromContext(f.Ctx).Error(err, "Failed to list RoleInstanceSets")
+		return ""
+	}
+	for i := range risList.Items {
+		if value := risList.Items[i].Annotations[key]; value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func verifyWorkerPodHasPorts(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup) {
 	logger := log.FromContext(f.Ctx)
 
 	gomega.Eventually(func() bool {
+		// A reference to a RoleScoped port has no PodScoped key to resolve, so it
+		// falls back to the value shared by the whole leader component.
+		expectedStaticPort := roleScopedPortValue(f, rbg, "leader.leader-port-static")
+		if expectedStaticPort == "" {
+			logger.V(1).Info("RoleScoped leader.leader-port-static annotation not found yet")
+			return false
+		}
+
 		podList := &corev1.PodList{}
 		err := f.Client.List(f.Ctx, podList,
 			client.InNamespace(rbg.Namespace),
@@ -408,8 +441,12 @@ func verifyWorkerPodHasPorts(f *framework.Framework, rbg *workloadsv1alpha2.Role
 
 			foundReferencePort := false
 			foundWorkerPort := false
+			staticReferencePort := ""
 			for _, container := range pod.Spec.Containers {
 				for _, envVar := range container.Env {
+					if envVar.Name == "LEADER_STATIC_PORT" {
+						staticReferencePort = envVar.Value
+					}
 					if envVar.Name == "LEADER_ADDR_PORT" && envVar.Value != "" {
 						foundReferencePort = true
 						logger.V(1).Info("Found LEADER_ADDR_PORT env var in worker pod",
@@ -430,6 +467,13 @@ func verifyWorkerPodHasPorts(f *framework.Framework, rbg *workloadsv1alpha2.Role
 					"pod", pod.Name,
 					"foundReferencePort", foundReferencePort,
 					"foundWorkerPort", foundWorkerPort)
+				return false
+			}
+			if staticReferencePort != expectedStaticPort {
+				logger.V(1).Info("Worker pod RoleScoped reference does not match the leader's RoleScoped port",
+					"pod", pod.Name,
+					"LEADER_STATIC_PORT", staticReferencePort,
+					"leader.leader-port-static", expectedStaticPort)
 				return false
 			}
 
