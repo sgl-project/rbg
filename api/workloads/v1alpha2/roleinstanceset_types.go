@@ -196,7 +196,8 @@ type RoleInstanceSetStatus struct {
 	CurrentRevision string `json:"currentRevision,omitempty"`
 
 	// RolloutReplacementState protects existing surge while early-rollback base
-	// replacements are in flight, including across controller restarts.
+	// transitions — in-place spec moves or replacements — are in flight,
+	// including across controller restarts.
 	// +optional
 	RolloutReplacementState *RolloutReplacementState `json:"rolloutReplacementState,omitempty"`
 
@@ -212,27 +213,31 @@ type RoleInstanceSetStatus struct {
 	LabelSelector string `json:"labelSelector,omitempty"`
 }
 
-// RolloutReplacementState identifies an early rollback's replacement scope.
-// It is persisted before replacing a base instance when surge is enabled.
-// Existing surge is retained until every base instance in [Partition, Replicas)
-// is ready at UpdateRevision and its generation has been observed, including
-// instances that were not replaced. A non-ready unrelated instance in this
-// scope can therefore retain surge after the actual replacements are ready.
+// RolloutReplacementState identifies an early rollback's protected transition
+// scope. It is persisted before moving a base instance to the target revision
+// or replacing it when surge is enabled. Existing surge is retained until every
+// base instance in [Partition, Replicas) is ready at UpdateRevision and its
+// generation has been observed, including instances that were not transitioned.
+// A non-ready unrelated instance in this scope can therefore retain surge after
+// the actual transitions are ready.
 // Changes to replicas or partition restrict completion checks to the overlap
 // with the current update range; those changes alone do not extend the recorded
 // scope. Starting additional replacement work can extend the recorded scope.
 // The state is cleared when that overlap is empty, every instance in it has
 // converged, or the target revision changes. Pausing retains the protection.
 type RolloutReplacementState struct {
-	// UpdateRevision is the revision that the replacements must reach.
+	// UpdateRevision is the revision that the protected base transitions must
+	// reach, whether they are in-place spec moves or replacements.
 	// +kubebuilder:validation:MinLength=1
 	UpdateRevision string `json:"updateRevision"`
 	// Replicas is the exclusive upper ordinal bound of the recorded scope.
-	// It starts at the desired replica count and can increase for additional replacements.
+	// It starts at the desired replica count and can increase for additional
+	// transition work.
 	// +kubebuilder:validation:Minimum=0
 	Replicas int32 `json:"replicas"`
 	// Partition is the inclusive lower ordinal bound of the recorded scope.
-	// It starts at the resolved partition and can decrease for additional replacements.
+	// It starts at the resolved partition and can decrease for additional
+	// transition work.
 	// +kubebuilder:validation:Minimum=0
 	Partition int32 `json:"partition"`
 }

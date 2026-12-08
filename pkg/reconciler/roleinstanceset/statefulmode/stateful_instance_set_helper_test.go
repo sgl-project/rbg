@@ -17,6 +17,7 @@ limitations under the License.
 package statefulmode
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -153,4 +154,75 @@ func TestSetMatchesRevision(t *testing.T) {
 			"corrupted revision data should return false, not panic")
 		assert.Equal(t, 0, cache.Len())
 	})
+}
+
+func TestSetMatchesRevisionAbsorbsLegacyTemplateUpdatePolicy(t *testing.T) {
+	set := buildSet("legacy-template-policy", 1, nil, nil)
+	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "worker",
+		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "worker", Image: "rbg:v1"}},
+		}},
+	}}
+	proposedPatch, err := getPatch(set)
+	require.NoError(t, err)
+	proposed := &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "proposed-rev"},
+		Data:       runtime.RawExtension{Raw: proposedPatch},
+	}
+
+	// A stored revision written before the strip still embeds a template
+	// updatePolicy; applying it and regenerating the patch must compare equal.
+	var raw map[string]interface{}
+	require.NoError(t, json.Unmarshal(proposed.Data.Raw, &raw))
+	template := raw["spec"].(map[string]interface{})["roleInstanceTemplate"].(map[string]interface{})
+	template["updatePolicy"] = map[string]interface{}{"type": "RecreatePod"}
+	legacyRaw, err := json.Marshal(raw)
+	require.NoError(t, err)
+	existing := &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-rev", ResourceVersion: "200"},
+		Data:       runtime.RawExtension{Raw: legacyRaw},
+	}
+
+	cache := lru.New(maxRevisionEqualityCacheEntries)
+	assert.True(t, SetMatchesRevision(set, proposed, existing, cache),
+		"a stored revision with a template updatePolicy must match the stripped proposal")
+}
+
+func TestGetPatchExcludesTemplateUpdatePolicy(t *testing.T) {
+	base := buildSet("revision-template-policy", 1, nil, nil)
+	base.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "worker",
+		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "worker", Image: "rbg:v1"}},
+		}},
+	}}
+	patchDefault, err := getPatch(base)
+	require.NoError(t, err)
+	assert.NotContains(t, string(patchDefault), "updatePolicy",
+		"the controller-owned snapshot must not enter the set revision patch even when absent from the template")
+
+	templatePolicy := base.DeepCopy()
+	templatePolicy.Spec.RoleInstanceTemplate.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+	}
+	patchTemplatePolicy, err := getPatch(templatePolicy)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(patchDefault), string(patchTemplatePolicy),
+		"a template-provided updatePolicy is a no-op: it must not cut a new RoleInstanceSet ControllerRevision or roll member Pods")
+}
+
+func TestGetPatchIgnoresUpdateStrategy(t *testing.T) {
+	base := buildSet("revision-policy", 1, nil, nil)
+	patchDefault, err := getPatch(base)
+	require.NoError(t, err)
+
+	recreate := base.DeepCopy()
+	recreate.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+	patchRecreate, err := getPatch(recreate)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(patchDefault), string(patchRecreate),
+		"the set-level update strategy must not enter the RoleInstanceSet ControllerRevision")
 }

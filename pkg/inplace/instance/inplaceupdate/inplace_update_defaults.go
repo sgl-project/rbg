@@ -74,9 +74,12 @@ func defaultPatchUpdateSpecToRoleInstance(instance *workloadsv1alpha2.RoleInstan
 	return instance, nil
 }
 
-// defaultCalculateInPlaceUpdateSpec calculates diff between old and update revisions.
-// If the diff just contains replace operation of spec.containers[x].image, it will returns an UpdateSpec.
-// Otherwise, it returns nil which means can not use in-place update.
+// defaultCalculateInPlaceUpdateSpec calculates the diff between the old and
+// update revisions. As long as the component topology (component names and
+// sizes) is unchanged it returns an UpdateSpec carrying both templates, so
+// the RoleInstance spec can move while each member Pod converges through the
+// Pod-level updater or a rebuild. A topology change returns nil, which means
+// the RoleInstance must be replaced instead.
 func defaultCalculateInPlaceUpdateSpec(oldRevision, newRevision *apps.ControllerRevision, opts *UpdateOptions) *UpdateSpec {
 	if oldRevision == nil || newRevision == nil {
 		return nil
@@ -138,22 +141,39 @@ func defaultCheckInPlaceUpdateCompleted(instance *workloadsv1alpha2.RoleInstance
 }
 
 func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanceTemplate) bool {
-	return componentSizeChanges(newTemplate.Components, oldTemplate.Components)
+	return ComponentShapeChanges(newTemplate.Components, oldTemplate.Components)
 }
 
-func componentSizeChanges(oldComponents, newComponents []workloadsv1alpha2.RoleInstanceComponent) bool {
-	if len(oldComponents) != len(newComponents) {
+// ComponentShapeChanges reports whether the component topology changes between
+// two component lists: the set of component names, their sizes, or the
+// validity of the topology itself (a duplicated name on either side is not a
+// valid topology). A zero size is a real size, so a rename between two
+// zero-size components must be detected through key membership rather than
+// comparing against the map's zero value.
+func ComponentShapeChanges(newComponents, oldComponents []workloadsv1alpha2.RoleInstanceComponent) bool {
+	oldSizes := componentSizeMap(oldComponents)
+	newSizes := componentSizeMap(newComponents)
+	if len(oldSizes) != len(oldComponents) || len(newSizes) != len(newComponents) {
+		// A duplicated name on either side is not a valid topology.
 		return true
 	}
-	oldComponentSize := make(map[string]int32, len(oldComponents))
-	for _, component := range oldComponents {
-		oldComponentSize[component.Name] = inplaceutil.GetComponentSize(&component)
+	if len(oldSizes) != len(newSizes) {
+		// A component was added or removed.
+		return true
 	}
-	for _, component := range newComponents {
-		size, ok := oldComponentSize[component.Name]
-		if !ok || size != inplaceutil.GetComponentSize(&component) {
+	for name, size := range oldSizes {
+		newSize, ok := newSizes[name]
+		if !ok || newSize != size {
 			return true
 		}
 	}
 	return false
+}
+
+func componentSizeMap(components []workloadsv1alpha2.RoleInstanceComponent) map[string]int32 {
+	sizes := make(map[string]int32, len(components))
+	for i := range components {
+		sizes[components[i].Name] = inplaceutil.GetComponentSize(&components[i])
+	}
+	return sizes
 }

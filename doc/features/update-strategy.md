@@ -38,8 +38,74 @@ rolloutStrategy:
     maxUnavailable: 1
 ```
 
-Stateful RoleInstanceSet recreate rollouts and scale-down honor
-`spec.lifecycle.preDelete`. To hold deletion, the consumer must add a label
+For RoleInstanceSets without the legacy `spec.lifecycle` protocol — both the
+stateful and the stateless backend — a `RecreatePod` rollout keeps each
+**RoleInstance** object and replaces its member Pods: the RoleInstanceSet
+moves the instance spec to the update revision and the RoleInstance controller
+deletes and recreates the member Pods. The RoleInstance UID and its
+controller-owned annotations survive; only the Pod identities change.
+
+For revisions that keep the component names and sizes unchanged, the rebuild
+covers any Pod-affecting field inside `components`, such as an image or a port
+allocation. A revision that
+changes only controller-side fields (`restartPolicyConfig`, `readinessGates` —
+neither renders into a Pod spec) still moves the RoleInstance spec, and the
+new policy governs subsequent reconciles immediately, but member Pods are not
+restarted: a restart has no functional effect for these fields. This mirrors
+the Deployment behavior where only pod-template changes restart Pods. To force
+a full restart of an otherwise unchanged template, change a Pod-affecting
+field or delete the Pods.
+
+Two paths still replace the RoleInstance object itself:
+
+- Sets that use the legacy `spec.lifecycle` protocol keep the established
+  delete-and-recreate behavior so the deletion hooks keep their original
+  semantics: the pre-delete hook is the only lifecycle hook stateful mode
+  historically honored, and stateless RecreatePod users otherwise have no
+  hook that fires during an update.
+- Topology revisions — a changed component set or component replica count —
+  keep the replacement path so a new size revision receives fresh per-group
+  restart budgets and no member Pod runs with template state derived from the
+  old group size.
+
+The instance-level behavior is carried by `spec.updatePolicy` on each
+RoleInstance. It is a controller-owned snapshot rendered from the set-level
+update strategy, not part of the revision template, so changing the strategy
+does not create a new RoleInstanceSet ControllerRevision. It is stamped when
+the strategy is `RecreatePod` or a grace period is configured. For a default
+strategy the field remains unset — unset means the default `InPlaceIfPossible`
+behavior — and any stale directly written value is cleared by the next
+propagated spec move.
+
+Update the RoleInstance CRD together with the controller. An outdated CRD
+prunes the field on write, but the controller also stamps the policy type into
+the `rbg.workloads.x-k8s.io/update-policy` annotation, which
+survives structural pruning, so a `RecreatePod` rollout that changes
+Pod-affecting fields still rebuilds the member Pods during a controller/CRD
+skew (the legacy grace-period annotation
+fallback applies the same way). The reverse skew matters too: an older
+controller performing read-modify-writes on the RoleInstance can drop a stored
+snapshot, which the next propagated spec move re-stamps. The field is optional
+and not part of any revision hash, so installing the CRD alone rolls nothing.
+
+Under gang scheduling, a `RecreatePod` rollout selects all member Pods of an
+instance for replacement in the same rollout step instead of deleting them one
+by one, so the controller never leaves a partially rebuilt podgroup behind and
+the gang scheduler dispatches the replacement subGroup as a whole.
+
+With a stateless `maxSurge`, the final set keeps `replicas - maxSurge`
+original identities plus `maxSurge` new ones: when the number of instances at
+the update revision (including not-yet-ready ones) reaches `replicas`, the
+last `maxSurge` old instances that were never updated are deleted without
+replacement and the instances created at the update revision take their place.
+With `maxSurge = 0` every stateless instance is moved and all identities are
+preserved. Stateful rollouts preserve all base identities and recycle the
+surge.
+
+RoleInstanceSet object-replacement paths — legacy-lifecycle recreate rollouts,
+topology revisions and scale-down — honor `spec.lifecycle.preDelete`. The
+identity-preserving `RecreatePod` path deletes member Pods directly and does
+not invoke the set-level pre-delete hook. To hold deletion, the consumer must add a label
 matching `labelsHandler` or a finalizer listed in `finalizersHandler` to the
 RoleInstance before it enters `PreparingDelete`. The controller waits until
 the matching markers are removed before requesting deletion.
@@ -60,10 +126,11 @@ rolloutStrategy:
 
 **Supported in-place updates**:
 - Container image changes
-- Resource requests/limits changes
-- Certain environment variable changes
+- Pod metadata changes (labels and annotations)
 
 **Not supported for in-place**:
+- Resource requests/limits changes
+- Environment variable changes
 - Pod spec changes (volumes, ports, etc.)
 - New containers added
 - Requires pod recreation
@@ -100,9 +167,10 @@ rollingUpdate:
 
 For stateful RoleInstanceSets, an early rollback (A → B → A before B has
 finished rolling out) retains existing surge while base instances are being
-replaced. The controller records the replacement scope in
-`status.rolloutReplacementState` before replacing an instance when `maxSurge`
-is greater than zero. This protects the surge across controller restarts.
+moved to the rollback revision or replaced. The controller records the
+affected scope in `status.rolloutReplacementState` before moving or replacing
+an instance when `maxSurge` is greater than zero. This protects the surge
+across controller restarts.
 
 Surge is released once every base instance in the current update range is
 Ready at the rollback revision, is not terminating, and has observed its current
@@ -117,7 +185,7 @@ gaps have been filled.
 
 Changing `partition` or `replicas` can consequently retain surge while newly
 eligible or unrelated members are missing or unhealthy, even after the original
-replacement recovers. Members outside the current update range do not delay
+transition recovers. Members outside the current update range do not delay
 completion. During scale-down, a healthy former base instance can serve as the
 remaining surge. Pausing retains unfinished protection; an empty current update
 range or a different target revision ends it.

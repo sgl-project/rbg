@@ -17,6 +17,7 @@ limitations under the License.
 package revision
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -66,6 +67,48 @@ func newRevisionTestSet(image string) *workloadsv1alpha2.RoleInstanceSet {
 			},
 		},
 	}
+}
+
+func TestSetMatchesRevisionAbsorbsLegacyTemplateUpdatePolicy(t *testing.T) {
+	control := NewRevisionControl()
+	set := newRevisionTestSet("nginx:1.0")
+	proposed, err := control.NewRevision(set, 1, ptr.To(int32(0)))
+	require.NoError(t, err)
+
+	// A stored revision written before the strip still embeds a template
+	// updatePolicy. Applying it and regenerating the patch must still compare
+	// equal, so the upgrade does not cut a new revision.
+	var raw map[string]interface{}
+	require.NoError(t, json.Unmarshal(proposed.Data.Raw, &raw))
+	template := raw["spec"].(map[string]interface{})["roleInstanceTemplate"].(map[string]interface{})
+	template["updatePolicy"] = map[string]interface{}{"type": "RecreatePod"}
+	legacyRaw, err := json.Marshal(raw)
+	require.NoError(t, err)
+	existing := &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "existing-rev", ResourceVersion: "200"},
+		Data:       runtime.RawExtension{Raw: legacyRaw},
+	}
+
+	cache := lru.New(maxRevisionEqualityCacheEntries)
+	assert.True(t, control.SetMatchesRevision(set, proposed, existing, cache),
+		"a stored revision with a template updatePolicy must match the stripped proposal")
+}
+
+func TestNewRevisionIgnoresTemplateUpdatePolicy(t *testing.T) {
+	control := NewRevisionControl()
+	set := newRevisionTestSet("nginx:1.0")
+	withoutPolicy, err := control.NewRevision(set, 1, ptr.To(int32(0)))
+	require.NoError(t, err)
+	assert.NotContains(t, string(withoutPolicy.Data.Raw), "updatePolicy")
+
+	withPolicy := set.DeepCopy()
+	withPolicy.Spec.RoleInstanceTemplate.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+	}
+	withRevision, err := control.NewRevision(withPolicy, 1, ptr.To(int32(0)))
+	require.NoError(t, err)
+	assert.Equal(t, string(withoutPolicy.Data.Raw), string(withRevision.Data.Raw),
+		"a template-provided updatePolicy is a no-op and must not cut a new set revision")
 }
 
 func TestSetMatchesRevision(t *testing.T) {

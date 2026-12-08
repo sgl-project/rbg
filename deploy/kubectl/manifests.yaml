@@ -99072,6 +99072,32 @@ spec:
                     recreate policy
                   rule: '!has(self.maxGroupRestarts) || (has(self.type) && self.type
                     != ''None'')'
+              updatePolicy:
+                description: |-
+                  UpdatePolicy is the controller-owned policy snapshot stamped by the
+                  owning RoleInstanceSet controller; direct writes are overwritten.
+                properties:
+                  inPlaceUpdatePolicy:
+                    description: InPlaceUpdatePolicy configures in-place Pod updates.
+                    properties:
+                      gracePeriodSeconds:
+                        description: |-
+                          GracePeriodSeconds is the timespan between setting the Pod status to
+                          not-ready and updating container images in the Pod spec. It is only used
+                          when Pods are updated in place.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                    type: object
+                  type:
+                    description: |-
+                      Type selects the Pod update behavior for this RoleInstance.
+                      Default is InPlaceIfPossible.
+                    enum:
+                    - InPlaceIfPossible
+                    - RecreatePod
+                    type: string
+                type: object
             required:
             - components
             type: object
@@ -99193,6 +99219,12 @@ spec:
                         description: |-
                           ImageID is the container's ImageID before the in-place update.
                           Used to determine if the image actually changed for this container.
+                        type: string
+                      podUID:
+                        description: |-
+                          PodUID identifies the Pod incarnation the baseline was recorded for;
+                          an empty value marks a baseline recorded before this field existed and
+                          keeps the legacy keep behavior.
                         type: string
                       restartCount:
                         description: RestartCount is the container's RestartCount
@@ -99630,25 +99662,29 @@ spec:
               rolloutReplacementState:
                 description: |-
                   RolloutReplacementState protects existing surge while early-rollback base
-                  replacements are in flight, including across controller restarts.
+                  transitions — in-place spec moves or replacements — are in flight,
+                  including across controller restarts.
                 properties:
                   partition:
                     description: |-
                       Partition is the inclusive lower ordinal bound of the recorded scope.
-                      It starts at the resolved partition and can decrease for additional replacements.
+                      It starts at the resolved partition and can decrease for additional
+                      transition work.
                     format: int32
                     minimum: 0
                     type: integer
                   replicas:
                     description: |-
                       Replicas is the exclusive upper ordinal bound of the recorded scope.
-                      It starts at the desired replica count and can increase for additional replacements.
+                      It starts at the desired replica count and can increase for additional
+                      transition work.
                     format: int32
                     minimum: 0
                     type: integer
                   updateRevision:
-                    description: UpdateRevision is the revision that the replacements
-                      must reach.
+                    description: |-
+                      UpdateRevision is the revision that the protected base transitions must
+                      reach, whether they are in-place spec moves or replacements.
                     minLength: 1
                     type: string
                 required:

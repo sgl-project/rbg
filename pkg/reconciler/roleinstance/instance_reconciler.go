@@ -91,6 +91,9 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	instance := new(workloadsv1alpha2.RoleInstance)
 	if err := r.Get(ctx, request.NamespacedName, instance); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.syncControl.ClearGangBatchEvents(&workloadsv1alpha2.RoleInstance{
+				ObjectMeta: metav1.ObjectMeta{Namespace: request.Namespace, Name: request.Name},
+			})
 			r.syncControl.ClearRestarting(&workloadsv1alpha2.RoleInstance{
 				ObjectMeta: metav1.ObjectMeta{Namespace: request.Namespace, Name: request.Name},
 			})
@@ -103,6 +106,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	// Skip reconcile if the instance is being deleted to avoid StorageError
 	// caused by precondition failures when the object's UID becomes empty during foreground deletion.
 	if instance.DeletionTimestamp != nil {
+		r.syncControl.ClearGangBatchEvents(instance)
 		r.syncControl.ClearRestarting(instance)
 		return reconcile.Result{}, r.syncControl.CleanupRestartBudget(ctx, instance)
 	}
@@ -212,7 +216,7 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	)
 
 	var scaleRequeue time.Duration
-	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
+	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods, newStatus)
 	// Remove a stale Restarting condition from the informer copy when the
 	// revision-patched copy (synced with the fresh API state) holds none:
 	// setInstanceConditions carries conditions not present in newStatus forward
@@ -279,7 +283,7 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 		return syncResult{requeue: scaleRequeue}
 	}
 
-	requeueDuration, podsUpdateErr = r.syncControl.Update(ctx, instance, newStatus, currentRevision, updateRevision, revisions, filteredPods)
+	requeueDuration, podsUpdateErr = r.syncControl.Update(ctx, instance, newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
 	if podsUpdateErr != nil {
 		updateReason := classifyPodOperationError("Update", podsUpdateErr)
 		r.emitOperationFailureEvent(instance, updateReason, podsUpdateErr)

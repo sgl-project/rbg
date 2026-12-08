@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 )
 
 // TestShouldRecreateInstance tests the shouldRecreateInstance function
@@ -3435,7 +3437,7 @@ func TestScaleErrorsAndCreatesAfterOrphanPodGC(t *testing.T) {
 	}
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaling, requeue, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaling, requeue, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, nil)
 	assert.ErrorContains(t, err, "is not controlled by RoleInstance")
 	assert.False(t, scaling)
 	assert.Zero(t, requeue,
@@ -3453,7 +3455,7 @@ func TestScaleErrorsAndCreatesAfterOrphanPodGC(t *testing.T) {
 	assert.Len(t, podList.Items, 1, "the foreign same-name Pod must not be adopted or replaced before GC")
 
 	assert.NoError(t, fakeClient.Delete(ctx, oldPod))
-	scaling, requeue, err = ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaling, requeue, err = ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, nil)
 	assert.NoError(t, err)
 	assert.True(t, scaling)
 	assert.Zero(t, requeue)
@@ -3462,6 +3464,301 @@ func TestScaleErrorsAndCreatesAfterOrphanPodGC(t *testing.T) {
 	assert.Len(t, podList.Items, 1, "the replacement Pod must be created after the old Pod is removed")
 	assert.Equal(t, instance.Name, podList.Items[0].Name)
 	assert.True(t, metav1.IsControlledBy(&podList.Items[0], instance))
+}
+
+func TestScaleDropsForeignBaselineBeforeRestartDecision(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "restart-foreign-0",
+			Namespace:  "default",
+			UID:        "restart-foreign-uid",
+			Generation: 1,
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			RestartPolicyConfig: &workloadsv1alpha2.RestartPolicyConfig{
+				Type:          workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			ObservedGeneration: 1,
+			CurrentRevision:    "rev-1",
+			UpdateRevision:     "rev-1",
+			// The persisted baseline belongs to the previous incarnation: its
+			// status write was lost after the replacement was created.
+			InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				"restart-foreign-0-main-0": {"main": {RestartCount: 1, ImageID: "registry/rbg:v1", PodUID: "pod-uid-old"}},
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "restart-foreign-0-main-0",
+			Namespace: instance.Namespace,
+			UID:       "pod-uid-new",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-1",
+				constants.ComponentNameLabelKey:     "main",
+				constants.ComponentIDLabelKey:       "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		// The replacement crashed once; only the stale foreign baseline can
+		// make that restart look expected.
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "main", RestartCount: 1, ImageID: "registry/rbg:v1"}},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(pod).
+		Build()
+	ctrl := &realControl{
+		Client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-1"}}
+
+	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{pod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.True(t, scaling, "the foreign baseline must not suppress the restart recreation in the same Scale pass")
+	assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})),
+		"the crashed replacement must trigger the recreation wave immediately")
+}
+
+func TestScaleDropsBaselineForForeignPodIncarnation(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "uid-baseline-0",
+			Namespace: "default",
+			UID:       "uid-baseline-instance-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: ptr.To(int32(2)),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	podName := "uid-baseline-0-main-0"
+	sameUIDPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      podName,
+			Namespace: instance.Namespace,
+			UID:       "pod-uid-current",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "revision-1",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(sameUIDPod).
+		Build()
+	ctrl := &realControl{
+		Client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	// The status write carrying the baseline deletion was lost after the
+	// replacement (a different incarnation of the same name) already existed.
+	newStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			podName: {"main": {RestartCount: 0, ImageID: "registry/rbg:old", PodUID: "pod-uid-old"}},
+		},
+	}
+	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{sameUIDPod}, nil, newStatus)
+	assert.NoError(t, err)
+	assert.NotContains(t, newStatus.InPlaceUpdateContainerBaselines, podName,
+		"a baseline from a previous Pod incarnation must be dropped once the replacement is observed")
+
+	// The current incarnation's own baseline survives.
+	ownStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			podName: {"main": {RestartCount: 0, ImageID: "registry/rbg:old", PodUID: "pod-uid-current"}},
+		},
+	}
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{sameUIDPod}, nil, ownStatus)
+	assert.NoError(t, err)
+	assert.Contains(t, ownStatus.InPlaceUpdateContainerBaselines, podName,
+		"the observed incarnation's baseline must survive")
+
+	// A legacy baseline recorded before PodUID existed keeps the old behavior.
+	legacyStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			podName: {"main": {RestartCount: 0, ImageID: "registry/rbg:old"}},
+		},
+	}
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{sameUIDPod}, nil, legacyStatus)
+	assert.NoError(t, err)
+	assert.Contains(t, legacyStatus.InPlaceUpdateContainerBaselines, podName,
+		"a legacy baseline without a PodUID must be kept")
+}
+
+func TestScaleCreateDropsStaleBaselineForReplacedPodName(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// A size larger than the initial create batch exercises the concurrent
+	// closure path, so a shared-map mutation inside it would fail under -race.
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "create-baseline-0",
+			Namespace: "default",
+			UID:       "create-baseline-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: ptr.To(int32(4)),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		Build()
+	ctrl := &realControl{
+		Client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	// The old incarnations were deleted before a controller restart lost the
+	// baseline drops; the replacements are created now, and their names must
+	// not inherit the old incarnations' in-place update baselines.
+	baselines := make(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline, 4)
+	for id := int32(0); id < 4; id++ {
+		name := fmt.Sprintf("create-baseline-0-main-%d", id)
+		baselines[name] = map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			"main": {RestartCount: 0, ImageID: "registry/rbg:old"},
+		}
+	}
+	newStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: baselines,
+	}
+	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, newStatus)
+	assert.NoError(t, err)
+	assert.True(t, scaling)
+	assert.Empty(t, newStatus.InPlaceUpdateContainerBaselines, "newly created Pod incarnations must not inherit old baselines")
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Len(t, podList.Items, 4, "the replacement Pods must be created")
+}
+
+func TestScaleDeletesPodsOfRemovedComponents(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "role-0",
+			Namespace: "default",
+			UID:       "role-instance-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "keep",
+				Size: ptr.To(int32(1)),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+
+	newPod := func(name string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+		}
+	}
+	keepPod := newPod("role-0-keep-0")
+	orphanPod := newPod("role-0-gone-0")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(keepPod, orphanPod).
+		Build()
+	ctrl := &realControl{
+		Client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{keepPod, orphanPod}, nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, scaling)
+
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Len(t, podList.Items, 1, "the Pod of the removed component must be deleted")
+	assert.Equal(t, keepPod.Name, podList.Items[0].Name)
 }
 
 func TestScaleCreatesNonCollidingSiblingsDuringNameCollision(t *testing.T) {
@@ -3516,7 +3813,7 @@ func TestScaleCreatesNonCollidingSiblingsDuringNameCollision(t *testing.T) {
 	}
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaling, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, nil)
 	assert.ErrorContains(t, err, "is not controlled by RoleInstance")
 	assert.True(t, scaling, "non-colliding sibling pods should still be created")
 
@@ -3534,7 +3831,7 @@ func TestScaleCreatesNonCollidingSiblingsDuringNameCollision(t *testing.T) {
 	}
 
 	assert.NoError(t, fakeClient.Delete(ctx, oldPod))
-	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, nil, nil, nil)
 	assert.NoError(t, err)
 
 	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
@@ -3605,7 +3902,7 @@ func TestScaleDoesNotRecreateForTerminatingScaleInPod(t *testing.T) {
 			c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
 			t.Cleanup(func() { control.ClearRestarting(instance) })
 			revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-			handled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], pods[1:])
+			handled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], pods[1:], nil)
 			require.NoError(t, err)
 			require.False(t, handled)
 			require.Zero(t, instance.Status.RestartCount)
@@ -3663,7 +3960,7 @@ func TestScaleRetriesPendingWaveDeletions(t *testing.T) {
 
 	// First attempt: the DELETE fails transiently. The wave stays armed and the
 	// instance keeps its restart tracking.
-	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.ErrorContains(t, err, "transient conflict")
 	require.False(t, scaled, "the failed deletion is not handled; the reconcile requeues with the error")
 	require.Equal(t, int32(1), instance.Status.RestartCount, "a failed deletion must not start a new wave")
@@ -3673,7 +3970,7 @@ func TestScaleRetriesPendingWaveDeletions(t *testing.T) {
 
 	// Retry: the still-running wave member is deleted again. This is the same
 	// deletion, not a new wave: RestartCount is not incremented again.
-	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.Equal(t, 1, retriedDeletes, "the pending wave deletion must be retried")
@@ -3715,7 +4012,7 @@ func TestScaleRetriesPendingWaveDeletionsAfterControllerRestart(t *testing.T) {
 	})
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.Equal(t, 1, deletes, "only the pre-restart member must be deleted")
@@ -3784,14 +4081,14 @@ func TestWaveDeletionNotReissuedForLaggingInformer(t *testing.T) {
 	t.Cleanup(func() { control.ClearRestarting(instance) })
 
 	// Wave starts: both pre-restart Pods are deleted.
-	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.Equal(t, 2, deletes)
 
 	// The next reconcile still sees the stale informer view of both Pods (no
 	// DeletionTimestamp) even though the DELETEs already went through.
-	_, _, err = control.Scale(ctx, instance, revision, revision, nil, pods, nil)
+	_, _, err = control.Scale(ctx, instance, revision, revision, nil, pods, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, 2, deletes, "an already-accepted DELETE must not be re-issued")
 }
@@ -3815,7 +4112,7 @@ func TestDeletePodsTreatsGoneAndTerminatingMembersAsHandled(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				},
 			})
-			handled, err := control.deletePods(context.Background(), instance, pods[:1])
+			handled, err := control.deletePods(context.Background(), instance, pods[:1], nil)
 			require.NoError(t, err)
 			require.True(t, handled, "already deleting or absent members still count as handled")
 			if state == "terminating" {
@@ -3872,7 +4169,7 @@ func TestScaleHoldsReplacementsUntilWaveDrained(t *testing.T) {
 			c, control := restartScaleClient(t, instance, []*corev1.Pod{terminating}, interceptor.Funcs{})
 			revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-			scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil)
+			scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 			require.NoError(t, err)
 			assert.False(t, scaled, "no replacement may be created while a pre-restart member is present")
 			assert.Greater(t, requeue, time.Duration(0), "the instance must be requeued while the wave drains")
@@ -3890,7 +4187,7 @@ func TestScaleHoldsReplacementsUntilWaveDrained(t *testing.T) {
 			_, stallControl := restartScaleClient(t, instance, []*corev1.Pod{stalled}, interceptor.Funcs{})
 			recorder := stallControl.recorder.(*record.FakeRecorder)
 			for i := 0; i < 2; i++ {
-				scaled, _, err = stallControl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{stalled}, nil)
+				scaled, _, err = stallControl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{stalled}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 				require.NoError(t, err)
 				assert.False(t, scaled)
 			}
@@ -3904,7 +4201,7 @@ func TestScaleHoldsReplacementsUntilWaveDrained(t *testing.T) {
 
 			// The whole pre-restart generation is gone: replacements are created.
 			c, control = restartScaleClient(t, instance, nil, interceptor.Funcs{})
-			scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+			scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 			require.NoError(t, err)
 			assert.True(t, scaled, "replacements must be created once the wave is drained")
 			assert.False(t, isInstanceRestarting(instance), "the wave must be complete")
@@ -3945,7 +4242,7 @@ func TestScaleHoldsReplacementsForSameSecondTerminatingPod(t *testing.T) {
 	c, control := restartScaleClient(t, instance, []*corev1.Pod{terminating}, interceptor.Funcs{})
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil)
+	scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 	require.NoError(t, err)
 	assert.False(t, scaled, "no replacement may be created while a same-second member is terminating")
 	assert.Equal(t, restartWaveDrainRequeueAfter, requeue, "the drain fallback requeue must be used")
@@ -4007,7 +4304,7 @@ func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
 			c, control := restartScaleClient(t, instance, live, interceptor.Funcs{})
 			revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-			scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, live, nil)
+			scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, live, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 			require.NoError(t, err)
 			assert.True(t, scaled, "the excess Pod must be deleted while the wave drains")
 			assert.Zero(t, requeue)
@@ -4018,7 +4315,7 @@ func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
 			assert.True(t, isInstanceRestarting(instance), "the wave must stay open")
 
 			// Nothing is left to delete: the hold falls back to the drain requeue.
-			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil)
+			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 			require.NoError(t, err)
 			assert.False(t, scaled)
 			assert.Equal(t, restartWaveDrainRequeueAfter, requeue)
@@ -4039,7 +4336,7 @@ func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
 					return cl.Delete(ctx, obj, opts...)
 				},
 			})
-			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, live, nil)
+			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, live, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 			require.NoError(t, err)
 			assert.False(t, scaled)
 			assert.Equal(t, restartWaveDrainRequeueAfter, requeue,
@@ -4060,7 +4357,7 @@ func TestScaleDeletesExcessPodWhileWaveDrains(t *testing.T) {
 					return cl.Delete(ctx, obj, opts...)
 				},
 			})
-			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, live, nil)
+			scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, live, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 			require.NoError(t, err)
 			assert.False(t, scaled)
 			assert.Equal(t, restartWaveDrainRequeueAfter, requeue,
@@ -4110,7 +4407,7 @@ func TestScaleHoldsScaleUpWhileWaveDrains(t *testing.T) {
 			c, control := restartScaleClient(t, instance, []*corev1.Pod{terminating}, interceptor.Funcs{})
 			revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-			scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil)
+			scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{terminating}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 			require.NoError(t, err)
 			assert.False(t, scaled, "no Pod may be created while a pre-restart member is present")
 			assert.Equal(t, restartWaveDrainRequeueAfter, requeue, "the drain fallback requeue must be kept")
@@ -4122,7 +4419,7 @@ func TestScaleHoldsScaleUpWhileWaveDrains(t *testing.T) {
 
 			// The pre-restart generation is gone: all three ordinals are created.
 			c, control = restartScaleClient(t, instance, nil, interceptor.Funcs{})
-			scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+			scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 			require.NoError(t, err)
 			assert.True(t, scaled, "Pods must be created once the wave is drained")
 			assert.False(t, isInstanceRestarting(instance), "the wave must be complete")
@@ -4182,7 +4479,7 @@ func TestScaleSkipsGangRecreateWhileWaveDrains(t *testing.T) {
 	recorder := control.recorder.(*record.FakeRecorder)
 
 	for i := 0; i < 2; i++ {
-		scaled, requeue, err := control.Scale(ctx, instance, current, update, nil, live, nil)
+		scaled, requeue, err := control.Scale(ctx, instance, current, update, nil, live, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 		require.NoError(t, err)
 		assert.False(t, scaled)
 		assert.Equal(t, restartWaveDrainRequeueAfter, requeue, "the drain fallback requeue must be kept")
@@ -4289,4 +4586,1467 @@ func TestDrainingWaveMembersMatchesDrainGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScaleGangRecreatePodRebuildsInstancePodsAsOneBatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	newInstance := func(policy *workloadsv1alpha2.RoleInstanceUpdatePolicy) *workloadsv1alpha2.RoleInstance {
+		return &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "gang-0",
+				Namespace: "default",
+				UID:       "gang-instance-uid",
+				Annotations: map[string]string{
+					constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+				},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				UpdatePolicy: policy,
+				Components: []workloadsv1alpha2.RoleInstanceComponent{{
+					Name: "main",
+					Size: &size,
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+						},
+					},
+				}},
+			},
+		}
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       "gang-0",
+					UID:        "gang-instance-uid",
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+
+	oldPod := newOwnedPod("gang-0-main-0", "rev-old")
+	currentPod := newOwnedPod("gang-0-main-1", "rev-new")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(oldPod, currentPod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// RecreatePod rebuilds every outdated member Pod; under gang scheduling the
+	// whole podgroup is deleted in one batch, including the up-to-date Pod.
+	instance := newInstance(&workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+	})
+	newStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		// Recorded by an earlier in-place update; the batch-recreated Pods are
+		// new incarnations and must not inherit the old baselines.
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			oldPod.Name:     {"main": {RestartCount: 0, ImageID: "registry/rbg:old"}},
+			currentPod.Name: {"main": {RestartCount: 0, ImageID: "registry/rbg:old"}},
+		},
+	}
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{oldPod, currentPod}, nil, newStatus)
+	assert.NoError(t, err)
+	assert.Empty(t, newStatus.InPlaceUpdateContainerBaselines, "batch-recreated Pods are new incarnations and must not inherit old baselines")
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Empty(t, podList.Items, "all member Pods must be deleted in one batch under gang scheduling")
+
+	// Pods already at the target revision select nothing: rebuilding again
+	// would loop, so the guard must stay closed.
+	rebuilt0 := newOwnedPod("gang-0-main-0", "rev-new")
+	rebuilt1 := newOwnedPod("gang-0-main-1", "rev-new")
+	fakeClient = fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rebuilt0, rebuilt1).
+		Build()
+	ctrl.Client = fakeClient
+	ctrl.apiReader = fakeClient
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{rebuilt0, rebuilt1}, nil, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Len(t, podList.Items, 2, "pods at the target revision must not be batch-rebuilt again")
+}
+
+func TestScaleGangEventReArmsAfterGangAnnotationRemoval(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-annotation-flip-0",
+			Namespace: "default",
+			UID:       "gang-annotation-flip-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	pod := newOwnedPod("gang-annotation-flip-0-main-0", "rev-old")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		Build()
+	recorder := record.NewFakeRecorder(20)
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{},
+		recorder:       recorder,
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	countEvents := func() int {
+		count := 0
+		for {
+			select {
+			case event := <-recorder.Events:
+				if strings.Contains(event, "ReCreateInstance") {
+					count++
+				}
+			default:
+				return count
+			}
+		}
+	}
+
+	// First pass: the gang batch transition emits the event once.
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{pod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "the batch transition must emit one ReCreateInstance event")
+
+	// The gang annotation is removed mid-batch while the outdated Pod still
+	// exists: the non-gang return must clear the dedup key.
+	delete(instance.Annotations, constants.RoleInstanceGangSchedulingAnnotationKey)
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{pod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Zero(t, countEvents(), "a non-gang reconcile emits no batch event")
+
+	// Gang scheduling is re-enabled on the same target revision: the cleared
+	// key must let the next batch transition emit again instead of staying
+	// suppressed by the stale key.
+	instance.Annotations[constants.RoleInstanceGangSchedulingAnnotationKey] = "true"
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{pod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "re-enabling gang on the same revision must re-arm the transition event")
+}
+
+func TestScaleGangWaitsForTerminatingOldMembersBeforeCreatingReplacements(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-draining-0",
+			Namespace: "default",
+			UID:       "gang-draining-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	// The batch delete accepted the whole old podgroup: one member is already
+	// gone, the other is still terminating. No active Pod remains. The
+	// DeletionTimestamp is set after the fake client is built: the fake client
+	// rejects objects that are already deleting, while the diff input must
+	// observe the terminating state.
+	terminating := newOwnedPod("gang-draining-0-main-1", "rev-old")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(terminating).
+		Build()
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	handled, requeue, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, nil, []*corev1.Pod{terminating}, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.False(t, handled, "the draining gang batch must not fall through to the normal scale path")
+	assert.Equal(t, DeletionGateRequeueAfter, requeue, "the draining gang batch must requeue until every old member is gone")
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Len(t, podList.Items, 1, "no replacement may be created while a terminating old member still exists")
+}
+
+func TestScaleGangUnknownRevisionRebuildsInstancePodsAsOneBatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-unknown-rev-0",
+			Namespace: "default",
+			UID:       "gang-unknown-rev-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		// Default InPlaceIfPossible policy with an in-place-capable member:
+		// only the member's unknown revision forces the batch rebuild.
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	unknownRevisionPod := newOwnedPod("gang-unknown-rev-0-main-0", "rev-missing")
+	currentPod := newOwnedPod("gang-unknown-rev-0-main-1", "rev-new")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(unknownRevisionPod, currentPod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// The update path recreates a Pod on an unknown revision through
+	// RevisionNotFound; under gang scheduling that recreation must happen as
+	// one batch, never a per-Pod deletion.
+	handled, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{unknownRevisionPod, currentPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.True(t, handled)
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Empty(t, podList.Items, "an unknown-revision member must rebuild the whole podgroup in one batch")
+}
+
+func TestScaleGangInPlaceImpossibleRebuildsInstancePodsAsOneBatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-inplace-fail-0",
+			Namespace: "default",
+			UID:       "gang-inplace-fail-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		// Default InPlaceIfPossible policy: the member Pods cannot be updated
+		// in place, so the gang batch must still delete them together instead
+		// of falling back to per-Pod deletion.
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	outdatedPod := newOwnedPod("gang-inplace-fail-0-main-0", "rev-old")
+	currentPod := newOwnedPod("gang-inplace-fail-0-main-1", "rev-new")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(outdatedPod, currentPod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: false},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	handled, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod, currentPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.True(t, handled)
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Empty(t, podList.Items, "an in-place-impossible member must rebuild the whole podgroup in one batch")
+}
+
+func TestScaleGangMissingPortsRebuildsInstancePodsAsOneBatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(2)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-port-0",
+			Namespace: "default",
+			UID:       "gang-port-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+				// The new revision added a role-scoped allocation; the set
+				// controller filled the assignment on this instance.
+				"main.http": "32000",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						"rolebasedgroup.workloads.x-k8s.io/port-allocator": `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP_PORT","protocol":"TCP"}]}`,
+					}},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}}},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			// Both Pods predate the port allocation: neither carries the
+			// injected env, containerPort, or annotation.
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	outdatedPod := newOwnedPod("gang-port-0-main-0", "rev-old")
+	currentPod := newOwnedPod("gang-port-0-main-1", "rev-new")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(outdatedPod, currentPod).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// In-place updates are possible, but the missing ports still require Pod
+	// recreation. Gang scheduling must rebuild the whole podgroup as one batch.
+	handled, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod, currentPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.True(t, handled)
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	assert.Empty(t, podList.Items, "all member Pods must be recreated in one batch when ports are missing")
+}
+
+func TestScaleGangBatchEventEmittedOnlyOnTransition(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-event-0",
+			Namespace: "default",
+			UID:       "gang-event-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}}},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	oldPod := newOwnedPod("gang-event-0-main-0", "rev-old")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(oldPod).
+		Build()
+	recorder := record.NewFakeRecorder(20)
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{},
+		recorder:       recorder,
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	countEvents := func() int {
+		count := 0
+		for {
+			select {
+			case event := <-recorder.Events:
+				if strings.HasPrefix(event, "Normal ReCreateInstance") {
+					count++
+				} else {
+					t.Logf("other event: %s", event)
+				}
+			default:
+				return count
+			}
+		}
+	}
+
+	// First pass: the batch transition starts and emits exactly one event.
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{oldPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "the batch transition must emit one ReCreateInstance event")
+
+	// Second pass: the informer still shows the same outdated member (lag or a
+	// slow termination). Recomputing the same diff must not repeat the event.
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{oldPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Zero(t, countEvents(), "a recomputed gang diff must not repeat the transition event")
+
+	// The batch state ends once no member waits for the target revision, so a
+	// later rollout of the same instance emits its own transition event.
+	// The first pass already removed the old Pod from the fake client.
+	updatedPod := newOwnedPod("gang-event-0-main-0", "rev-new")
+	assert.NoError(t, fakeClient.Create(ctx, updatedPod))
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{updatedPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Zero(t, countEvents(), "no outdated member means no event")
+
+	outdatedPod := newOwnedPod("gang-event-0-main-0", "rev-old")
+	assert.NoError(t, fakeClient.Delete(ctx, updatedPod))
+	assert.NoError(t, fakeClient.Create(ctx, outdatedPod))
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "a new batch transition emits again")
+
+	// Deleting the instance clears its event state, so a later instance with
+	// the same name emits its own transition instead of staying suppressed.
+	ctrl.ClearGangBatchEvents(instance)
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "clearing the instance's event state re-arms the transition event")
+}
+
+func TestScaleGangBatchDeleteFailureSkipsPerPodPath(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-fail-0",
+			Namespace: "default",
+			UID:       "gang-fail-uid",
+			Annotations: map[string]string{
+				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "main",
+				Size: &size,
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-fail-0-main-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "rev-old",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+				Kind:       "RoleInstance",
+				Name:       instance.Name,
+				UID:        instance.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// The first DELETE fails; the batch must still be reported as handled so
+	// syncInstance skips the per-Pod Update path.
+	deleteCalls := 0
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				deleteCalls++
+				return apierrors.NewConflict(corev1.Resource("pods"), obj.GetName(), errors.New("transient"))
+			},
+		}).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	newStatus := &workloadsv1alpha2.RoleInstanceStatus{
+		InPlaceUpdateContainerBaselines: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			pod.Name: {"main": {RestartCount: 0, ImageID: "old"}},
+		},
+	}
+
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	scaling, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{pod}, nil, newStatus)
+	assert.Error(t, err, "the transient DELETE failure should be surfaced")
+	assert.True(t, scaling, "a failed gang batch DELETE must still report scaled=true so the per-Pod Update path is skipped")
+	assert.Equal(t, 1, deleteCalls, "the batch delete was attempted once")
+	// The pod still exists (delete failed) — the next reconcile retries the batch.
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}))
+}
+
+func TestScaleGatesOrphanComponentDeletionsOnDependents(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: leader's deletion is gated by worker, even
+	// after the leader component itself was removed from the spec.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gated-0",
+			Namespace: "default",
+			UID:       "gated-instance-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	worker0 := newOwnedPod("gated-0-worker-0")
+	// Excess worker pod: worker is scaling in from 2 to 1, so the leader
+	// orphan must wait for the worker teardown to finish.
+	worker1 := newOwnedPod("gated-0-worker-1")
+	orphanLeader := newOwnedPod("gated-0-leader-0")
+	for _, pod := range []*corev1.Pod{worker0, worker1, orphanLeader} {
+		pod.Labels = map[string]string{apps.ControllerRevisionHashLabelKey: "revision-1"}
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(worker0, worker1, orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1, orphanLeader}, nil, nil)
+	assert.NoError(t, err)
+
+	orphanLeaderErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{})
+	assert.NoError(t, orphanLeaderErr, "the removed leader pod must survive while its dependent worker still has excess pods")
+	excessWorkerErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(worker1), &corev1.Pod{})
+	assert.True(t, apierrors.IsNotFound(excessWorkerErr), "the excess worker pod must be deleted first")
+
+	// Once the worker reached its target size, the leader orphan is released.
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, orphanLeader}, nil, nil)
+	assert.NoError(t, err)
+	orphanLeaderErr = fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{})
+	assert.True(t, apierrors.IsNotFound(orphanLeaderErr), "the removed leader pod must be deleted once the worker teardown completed")
+}
+
+func TestScaleGatesScaleInOnOrphanDeleteAfterDependencies(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker waits for leader through deleteAfter. The leader component was
+	// removed from the spec, so worker's scale-in must wait until the orphan
+	// leader Pods are gone instead of inverting the declared deletion order.
+	dependsOn := `{"deleteAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "deleteafter-0",
+			Namespace: "default",
+			UID:       "deleteafter-instance-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	worker0 := newOwnedPod("deleteafter-0-worker-0")
+	worker1 := newOwnedPod("deleteafter-0-worker-1")
+	orphanLeader := newOwnedPod("deleteafter-0-leader-0")
+	for _, pod := range []*corev1.Pod{worker0, worker1, orphanLeader} {
+		pod.Labels = map[string]string{apps.ControllerRevisionHashLabelKey: "revision-1"}
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(worker0, worker1, orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	// The orphan leader is released (nothing gates it), but the worker's
+	// scale-in must wait for the leader Pods to disappear first.
+	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1, orphanLeader}, nil, nil)
+	assert.NoError(t, err)
+	orphanLeaderErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{})
+	assert.True(t, apierrors.IsNotFound(orphanLeaderErr), "the removed leader pod must be deleted")
+	excessWorkerErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(worker1), &corev1.Pod{})
+	assert.NoError(t, excessWorkerErr, "the worker's excess pod must survive while the orphan leader pod still exists")
+
+	// Once the leader orphan is gone, the worker's scale-in proceeds.
+	_, _, err = ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{worker0, worker1}, nil, nil)
+	assert.NoError(t, err)
+	excessWorkerErr = fakeClient.Get(ctx, client.ObjectKeyFromObject(worker1), &corev1.Pod{})
+	assert.True(t, apierrors.IsNotFound(excessWorkerErr), "the worker's excess pod must be deleted after the orphan leader is gone")
+}
+
+func TestScaleGatesOrphanDeletionOnUpdateWave(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: leader's deletion is gated by worker. The
+	// leader component was removed from the spec while the worker template
+	// changed, so worker's outdated Pods are torn down by the update wave.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "wave-gated-0",
+			Namespace: "default",
+			UID:       "wave-gated-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	workerOld := newOwnedPod("wave-gated-0-worker-0", "rev-old")
+	orphanLeader := newOwnedPod("wave-gated-0-leader-0", "rev-old")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(workerOld, orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// The worker's old generation is still being replaced by the update wave:
+	// the removed leader's Pods must not be deleted before it disappears.
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{workerOld, orphanLeader}, nil, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{}),
+		"the removed leader pod must survive while its dependent's old generation is being replaced")
+
+	// Once the worker reaches the update revision, the orphan leader is
+	// released and its Pod is cleaned up.
+	workerNew := newOwnedPod("wave-gated-0-worker-0", "rev-new")
+	assert.NoError(t, fakeClient.Delete(ctx, workerOld))
+	assert.NoError(t, fakeClient.Create(ctx, workerNew))
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{workerNew, orphanLeader}, nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{})),
+		"the removed leader pod must be deleted once the dependent reached the update revision")
+}
+
+func TestScaleFallsThroughToUpdateWhenGateHolderIsActiveOutdated(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: the leader component was removed from the
+	// spec while the worker's ACTIVE outdated Pod still runs. The gate
+	// correctly blocks the orphan leader deletion, but requeueing here would
+	// skip the update path — the only component that can advance the worker
+	// Pod and release the gate. Scale must fall through (no requeue, no
+	// deletion) so Update runs.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "active-gate-0",
+			Namespace: "default",
+			UID:       "active-gate-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	activeOutdatedWorker := newOwnedPod("active-gate-0-worker-0", "rev-old")
+	orphanLeader := newOwnedPod("active-gate-0-leader-0", "rev-old")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(activeOutdatedWorker, orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	scaling, delay, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{activeOutdatedWorker, orphanLeader}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Zero(t, delay, "an active outdated gate holder must fall through to the update path, not requeue")
+	assert.False(t, scaling, "the gated orphan deletion is correctly deferred")
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{}),
+		"the gated orphan deletion must not execute while the dependent is outdated")
+}
+
+func TestScaleRequeuesWhenGatedDeletionIsOnlyPendingWork(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: the leader component was removed from the
+	// spec, and the worker's outdated Pod is terminating — inactive, already
+	// deleting, and unable to fire another event. The blocked orphan deletion
+	// is the only pending work, so Scale must requeue as a backstop.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "requeue-gate-0",
+			Namespace: "default",
+			UID:       "requeue-gate-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string, terminating bool) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		if terminating {
+			now := metav1.Now()
+			pod.DeletionTimestamp = &now
+		}
+		return pod
+	}
+	terminatingWorker := newOwnedPod("requeue-gate-0-worker-0", "rev-old", true)
+	orphanLeader := newOwnedPod("requeue-gate-0-leader-0", "rev-old", false)
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	scaling, delay, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{orphanLeader}, []*corev1.Pod{terminatingWorker}, nil)
+	assert.NoError(t, err)
+	assert.False(t, scaling, "no deletion was executed")
+	assert.Equal(t, DeletionGateRequeueAfter, delay, "a blocked scale-side deletion must requeue as a backstop")
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{}))
+}
+
+func TestScaleGatesOrphanDeletionOnFailedOutdatedPod(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: leader's deletion is gated by worker. The
+	// worker's only Pod is Failed and non-terminating — inactive, but still an
+	// old-generation member the update wave owns replacing.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "failed-gate-0",
+			Namespace: "default",
+			UID:       "failed-gate-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string, failed bool) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		if failed {
+			pod.Status.Phase = corev1.PodFailed
+		}
+		return pod
+	}
+	failedWorker := newOwnedPod("failed-gate-0-worker-0", "rev-old", true)
+	orphanLeader := newOwnedPod("failed-gate-0-leader-0", "rev-old", false)
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// The Failed worker Pod counts as update-wave evidence on the scale side:
+	// the removed leader's Pod must not be deleted while it remains.
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{orphanLeader}, []*corev1.Pod{failedWorker}, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{}),
+		"the removed leader pod must survive while its dependent has a Failed outdated Pod")
+}
+
+func TestScaleGatesOrphanDeletionOnPodWithUnknownRevision(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: leader's deletion is gated by worker. The
+	// worker's Pod carries a revision hash that matches no known revision, so
+	// the member-Pod update path treats it as a guaranteed recreation
+	// (RevisionNotFound). The scale-side gate must hold the same evidence.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "unknown-rev-0",
+			Namespace: "default",
+			UID:       "unknown-rev-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: &size,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	unknownRevisionPod := newOwnedPod("unknown-rev-0-worker-0", "rev-unknown")
+	orphanLeader := newOwnedPod("unknown-rev-0-leader-0", "rev-old")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(unknownRevisionPod, orphanLeader).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{unknownRevisionPod, orphanLeader}, nil, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{}),
+		"the removed leader pod must survive while its dependent still has a Pod on an unknown revision")
+}
+
+func TestScaleGatesScaleInOnUpdateWave(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: leader's scale-in is gated by worker. The
+	// worker template changed at the same time, so the leader's excess Pod
+	// must wait until the worker's old generation is gone.
+	dependsOn := `{"startAfter":["leader"]}`
+	leaderSize := int32(1)
+	workerSize := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "wave-scalein-0",
+			Namespace: "default",
+			UID:       "wave-scalein-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "leader", Size: &leaderSize},
+				{Name: "worker", Size: &workerSize, Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				}},
+			},
+		},
+	}
+	newOwnedPod := func(name, revision string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	workerOld := newOwnedPod("wave-scalein-0-worker-0", "rev-old")
+	leader0 := newOwnedPod("wave-scalein-0-leader-0", "rev-new")
+	leader1 := newOwnedPod("wave-scalein-0-leader-1", "rev-new")
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(workerOld, leader0, leader1).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// The worker's old generation is still being replaced: the leader's excess
+	// Pod must survive even though nothing else blocks the leader scale-in.
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{workerOld, leader0, leader1}, nil, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(leader1), &corev1.Pod{}),
+		"the leader's excess pod must survive while its dependent's old generation is being replaced")
+
+	// Once the worker reaches the update revision, the leader scale-in
+	// proceeds and the excess Pod is deleted.
+	workerNew := newOwnedPod("wave-scalein-0-worker-0", "rev-new")
+	assert.NoError(t, fakeClient.Delete(ctx, workerOld))
+	assert.NoError(t, fakeClient.Create(ctx, workerNew))
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{workerNew, leader0, leader1}, nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(leader1), &corev1.Pod{})),
+		"the leader's excess pod must be deleted once the dependent reached the update revision")
+}
+
+func TestScaleDeletesInactiveOrphanPodsOfRemovedComponents(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "role-1",
+			Namespace: "default",
+			UID:       "role-instance-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "keep",
+				Size: ptr.To(int32(1)),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					},
+				},
+			}},
+		},
+	}
+	newOwnedPod := func(name string, phase corev1.PodPhase) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+		}
+		if phase != "" {
+			pod.Status.Phase = phase
+		}
+		return pod
+	}
+	keepPod := newOwnedPod("role-1-keep-0", corev1.PodRunning)
+	succeededOrphan := newOwnedPod("role-1-gone-0", corev1.PodSucceeded)
+	terminatingOrphan := newOwnedPod("role-1-gone-1", corev1.PodSucceeded)
+	terminatingOrphan.DeletionTimestamp = ptr.To(metav1.Now())
+	terminatingOrphan.Finalizers = []string{"example.com/hold"}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(keepPod, succeededOrphan, terminatingOrphan).
+		Build()
+	ctrl := &realControl{
+		Client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+	}
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	_, _, err := ctrl.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{keepPod}, []*corev1.Pod{succeededOrphan, terminatingOrphan}, nil)
+	assert.NoError(t, err)
+
+	podList := &corev1.PodList{}
+	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	names := make([]string, 0, len(podList.Items))
+	for _, pod := range podList.Items {
+		names = append(names, pod.Name)
+	}
+	assert.ElementsMatch(t, []string{keepPod.Name, terminatingOrphan.Name}, names,
+		"the Succeeded inactive orphan of the removed component must be deleted; terminating and kept members must remain")
 }

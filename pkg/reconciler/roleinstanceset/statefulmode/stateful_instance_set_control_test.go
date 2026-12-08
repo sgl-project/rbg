@@ -25,10 +25,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
@@ -576,10 +580,15 @@ func (f *fakeInplaceControl) CanUpdateInPlace(_, _ *apps.ControllerRevision, _ *
 	f.canUpdateCalls++
 	return f.canUpdateInPlace
 }
-func (f *fakeInplaceControl) Update(_ *workloadsv1alpha2.RoleInstance, _, _ *apps.ControllerRevision, _ *instanceinplace.UpdateOptions) instanceinplace.UpdateResult {
+func (f *fakeInplaceControl) Update(instance *workloadsv1alpha2.RoleInstance, _, _ *apps.ControllerRevision, opts *instanceinplace.UpdateOptions) instanceinplace.UpdateResult {
 	f.updateCalls++
 	if f.beforeUpdate != nil {
 		f.beforeUpdate()
+	}
+	for _, fn := range opts.PostPatchSpecFuncs {
+		if err := fn(instance); err != nil {
+			return instanceinplace.UpdateResult{InPlaceUpdate: f.canUpdateInPlace, UpdateErr: err}
+		}
 	}
 	return instanceinplace.UpdateResult{InPlaceUpdate: f.canUpdateInPlace}
 }
@@ -587,12 +596,60 @@ func (f *fakeInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance, _ *insta
 	return instanceinplace.RefreshResult{}
 }
 
-func TestApplyTargetUpdateRecreatePodSkipsInPlace(t *testing.T) {
-	set := buildSet("s", 1, nil, nil)
-	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
-	target := buildInst("s", 0, testOldRev, true, true)
+func TestApplyTargetUpdateShapeChangeFallsBackToReplacement(t *testing.T) {
+	oldSet := buildSet("shape-fallback", 1, nil, nil)
+	oldSet.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "worker",
+		Size: ptr.To(int32(1)),
+		Template: v1.PodTemplateSpec{Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "worker", Image: "rbg:v1"}},
+		}},
+	}}
+	updateSet := oldSet.DeepCopy()
+	updateSet.Spec.RoleInstanceTemplate.Components[0].Size = ptr.To(int32(2))
+	updateSet.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+
+	oldPatch, err := getPatch(oldSet)
+	require.NoError(t, err)
+	updatePatch, err := getPatch(updateSet)
+	require.NoError(t, err)
+	currentRevision := &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: testOldRev},
+		Data:       runtime.RawExtension{Raw: oldPatch},
+	}
+	updateRevision := &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: testUpdateRev},
+		Data:       runtime.RawExtension{Raw: updatePatch},
+	}
+
+	target := buildInst("shape-fallback", 0, testOldRev, true, true)
 	objectManager := &fakeInstanceObjectManager{}
-	inplaceControl := &fakeInplaceControl{}
+	inplaceControl := &fakeInplaceControl{canUpdateInPlace: true}
+	control := &defaultStatefulInstanceSetControl{
+		instanceControl: NewStatefulInstanceControlFromManager(objectManager, record.NewFakeRecorder(10)),
+		inplaceControl:  inplaceControl,
+	}
+
+	transitioned, err := control.applyTargetUpdate(
+		context.Background(), updateSet, &workloadsv1alpha2.RoleInstanceSetStatus{},
+		target, currentRevision, updateRevision,
+		[]*apps.ControllerRevision{currentRevision, updateRevision},
+		false, false,
+	)
+	require.NoError(t, err)
+	assert.True(t, transitioned, "a topology revision must transition through the replacement path")
+	assert.Zero(t, inplaceControl.updateCalls, "no spec move may run for a component-size change")
+	assert.Contains(t, objectManager.deleted, target.Name, "the target must be replaced through the delete path")
+}
+
+func TestApplyTargetUpdateRecreatePodMovesSpecInPlace(t *testing.T) {
+	// A unique set name keeps updateExpectations isolated from other tests
+	// that reuse the "s" key.
+	set := buildSet("policy-move", 1, nil, nil)
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+	target := buildInst("policy-move", 0, testOldRev, true, true)
+	objectManager := &fakeInstanceObjectManager{}
+	inplaceControl := &fakeInplaceControl{canUpdateInPlace: true}
 	control := &defaultStatefulInstanceSetControl{
 		instanceControl: NewStatefulInstanceControlFromManager(objectManager, record.NewFakeRecorder(10)),
 		inplaceControl:  inplaceControl,
@@ -611,7 +668,130 @@ func TestApplyTargetUpdateRecreatePodSkipsInPlace(t *testing.T) {
 		t.Fatalf("applyTargetUpdate() error = %v", err)
 	}
 	if !transitioned {
-		t.Fatal("expected target to transition via recreate")
+		t.Fatal("expected target to transition via spec move")
+	}
+	if inplaceControl.canUpdateCalls != 1 || inplaceControl.updateCalls != 1 {
+		t.Fatalf("expected in-place control called once, got canUpdate=%d update=%d", inplaceControl.canUpdateCalls, inplaceControl.updateCalls)
+	}
+	if len(objectManager.deleted) != 0 {
+		t.Fatalf("expected target not deleted, got %v", objectManager.deleted)
+	}
+	if target.Spec.GetUpdatePolicy().Type != workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod {
+		t.Fatalf("expected RecreatePod policy stamped on instance, got %+v", target.Spec.UpdatePolicy)
+	}
+}
+
+func TestApplyTargetUpdateLegacyLifecycleRestampsUpdatePolicy(t *testing.T) {
+	// Legacy lifecycle keeps RecreatePod on the replacement path, but an
+	// InPlaceIfPossible rollout still moves the spec in place. The propagated
+	// spec replacement must re-stamp the controller-owned policy snapshot:
+	// the revision template does not carry it, so without the re-stamp the
+	// snapshot would be silently dropped after the first revision move.
+	set := buildSet("legacy-inplace", 1, nil, nil)
+	set.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceSetLifecycle{}
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+	set.Spec.UpdateStrategy.InPlaceUpdateStrategy = &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{
+		GracePeriodSeconds: 30,
+	}
+	target := buildInst("legacy-inplace", 0, testOldRev, true, true)
+	objectManager := &fakeInstanceObjectManager{}
+	inplaceControl := &fakeInplaceControl{canUpdateInPlace: true}
+	control := &defaultStatefulInstanceSetControl{
+		instanceControl: NewStatefulInstanceControlFromManager(objectManager, record.NewFakeRecorder(10)),
+		inplaceControl:  inplaceControl,
+	}
+
+	transitioned, err := control.applyTargetUpdate(
+		context.Background(), set, &workloadsv1alpha2.RoleInstanceSetStatus{},
+		target,
+		&apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: testOldRev}},
+		&apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: testUpdateRev}},
+		[]*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: testOldRev}}},
+		false,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("applyTargetUpdate() error = %v", err)
+	}
+	if !transitioned {
+		t.Fatal("expected target to transition via the legacy in-place move")
+	}
+	if inplaceControl.updateCalls != 1 {
+		t.Fatalf("expected in-place update called once, got %d", inplaceControl.updateCalls)
+	}
+	if len(objectManager.deleted) != 0 {
+		t.Fatalf("expected target not deleted, got %v", objectManager.deleted)
+	}
+	policy := target.Spec.GetUpdatePolicy()
+	if policy.Type != workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible {
+		t.Fatalf("expected InPlaceIfPossible policy stamped on instance, got %+v", target.Spec.UpdatePolicy)
+	}
+	if policy.InPlaceUpdatePolicy == nil || policy.InPlaceUpdatePolicy.GracePeriodSeconds != 30 {
+		t.Fatalf("expected grace period 30 to survive the legacy spec move, got %+v", target.Spec.UpdatePolicy)
+	}
+}
+
+func TestApplyTargetUpdateLegacyLifecycleClearsStalePolicy(t *testing.T) {
+	// A default strategy renders no policy snapshot, so a directly written
+	// stale value must be cleared by the next propagated spec move instead of
+	// surviving on the instance.
+	set := buildSet("legacy-clear", 1, nil, nil)
+	set.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceSetLifecycle{}
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+	target := buildInst("legacy-clear", 0, testOldRev, true, true)
+	target.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+	}
+	objectManager := &fakeInstanceObjectManager{}
+	inplaceControl := &fakeInplaceControl{canUpdateInPlace: true}
+	control := &defaultStatefulInstanceSetControl{
+		instanceControl: NewStatefulInstanceControlFromManager(objectManager, record.NewFakeRecorder(10)),
+		inplaceControl:  inplaceControl,
+	}
+
+	_, err := control.applyTargetUpdate(
+		context.Background(), set, &workloadsv1alpha2.RoleInstanceSetStatus{},
+		target,
+		&apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: testOldRev}},
+		&apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: testUpdateRev}},
+		[]*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: testOldRev}}},
+		false,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("applyTargetUpdate() error = %v", err)
+	}
+	if target.Spec.UpdatePolicy != nil {
+		t.Fatalf("default strategy must clear a stale directly written policy, got %+v", target.Spec.UpdatePolicy)
+	}
+}
+
+func TestApplyTargetUpdateLegacyLifecycleKeepsReplacement(t *testing.T) {
+	set := buildSet("legacy-replace", 1, nil, nil)
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+	set.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceSetLifecycle{}
+	target := buildInst("legacy-replace", 0, testOldRev, true, true)
+	objectManager := &fakeInstanceObjectManager{}
+	inplaceControl := &fakeInplaceControl{canUpdateInPlace: true}
+	control := &defaultStatefulInstanceSetControl{
+		instanceControl: NewStatefulInstanceControlFromManager(objectManager, record.NewFakeRecorder(10)),
+		inplaceControl:  inplaceControl,
+	}
+
+	transitioned, err := control.applyTargetUpdate(
+		context.Background(), set, &workloadsv1alpha2.RoleInstanceSetStatus{},
+		target,
+		&apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: testOldRev}},
+		&apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: testUpdateRev}},
+		[]*apps.ControllerRevision{{ObjectMeta: metav1.ObjectMeta{Name: testOldRev}}},
+		false,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("applyTargetUpdate() error = %v", err)
+	}
+	if !transitioned {
+		t.Fatal("expected target to transition via replacement")
 	}
 	if inplaceControl.canUpdateCalls != 0 || inplaceControl.updateCalls != 0 {
 		t.Fatalf("expected in-place control not called, got canUpdate=%d update=%d", inplaceControl.canUpdateCalls, inplaceControl.updateCalls)

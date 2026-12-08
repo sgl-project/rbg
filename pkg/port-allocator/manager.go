@@ -21,6 +21,7 @@ import (
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	roleinstanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
@@ -154,6 +155,220 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 	return nil
 }
 
+// PodMissingAllocatedPorts reports whether the running Pod lacks any port
+// allocation or reference that InjectPortsIntoPod would inject with the values
+// currently assigned to the RoleInstance. A Pod created before an allocation
+// was added (or before a missing key was filled) does not carry the env,
+// containerPort, or annotation; the member-Pod in-place updater only patches
+// container images and pod metadata, so such a Pod must be recreated to
+// converge. Missing RoleInstance
+// keys are reported as an error: the Pod cannot be created or validated against
+// an unassigned allocation.
+func PodMissingAllocatedPorts(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstance, config *PortAllocatorConfig, componentName string) (bool, error) {
+	if config == nil || pod == nil || instance == nil {
+		return false, nil
+	}
+	if len(pod.Spec.Containers) == 0 {
+		return true, nil
+	}
+	for _, alloc := range config.Allocations {
+		var key string
+		if alloc.Scope == PodScoped {
+			key = FormatPodScopedPortKey(pod.Name, alloc.Name)
+		} else {
+			key = FormatRoleScopedPortKey(componentName, alloc.Name)
+		}
+		portValue, exists := instance.Annotations[key]
+		if !exists {
+			return false, fmt.Errorf("port not found for allocation %s (key: %s)", alloc.Name, key)
+		}
+		port, err := strconv.ParseUint(portValue, 10, 16)
+		if err != nil || port == 0 {
+			return false, fmt.Errorf("invalid port value for allocation %s (key: %s): %q", alloc.Name, key, portValue)
+		}
+		if !podDeclaresContainerPort(pod, int32(port), alloc.Protocol) {
+			return true, nil
+		}
+		if alloc.Env != "" && !allContainersHaveEnv(pod, alloc.Env, portValue) {
+			return true, nil
+		}
+		if alloc.AnnotationKey != "" && pod.Annotations[alloc.AnnotationKey] != portValue {
+			return true, nil
+		}
+	}
+	for _, ref := range config.References {
+		_, refComponentName, portName, err := ParseReference(ref.From)
+		if err != nil {
+			return false, fmt.Errorf("invalid reference %s: %w", ref.From, err)
+		}
+		refPodName := GetReferencePodName(instance, refComponentName)
+		if refPodName == "" {
+			return false, fmt.Errorf("cannot determine pod name for reference %s", ref.From)
+		}
+		key := FormatPodScopedPortKey(refPodName, portName)
+		portValue, exists := instance.Annotations[key]
+		if !exists {
+			return false, fmt.Errorf("referenced port not found: %s (key: %s)", ref.From, key)
+		}
+		if ref.Env != "" && !allContainersHaveEnv(pod, ref.Env, portValue) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// RemovedPortInjections reports whether any allocation or reference that
+// oldConfig would inject is absent from newConfig. A Pod created under
+// oldConfig carries its env, containerPort, and annotation, and a member-Pod
+// in-place update can only patch container images and pod metadata, so such
+// stale injections can only converge by recreating the Pod.
+func RemovedPortInjections(oldConfig, newConfig *PortAllocatorConfig) bool {
+	if oldConfig == nil {
+		return false
+	}
+	current := injectionDescriptors(newConfig)
+	for _, alloc := range oldConfig.Allocations {
+		if !current.Has(allocationDescriptor(alloc)) {
+			return true
+		}
+	}
+	for _, ref := range oldConfig.References {
+		if !current.Has(referenceDescriptor(ref)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateReferencesResolvable reports whether every reference declared by
+// any component config still targets a PodScoped allocation declared by the
+// referenced component in the same RoleInstance spec. Pod-scoped instance
+// annotations are never pruned when an allocation is removed, so a surviving
+// reference to a removed allocation would keep resolving against the stale
+// annotation key and silently inject an obsolete port value into new Pods.
+// Callers should run this before deleting Pods so the invalid configuration
+// fails closed while the old Pods survive.
+func ValidateReferencesResolvable(instance *workloadsv1alpha2.RoleInstance) error {
+	if instance == nil {
+		return nil
+	}
+	configs := map[string]*PortAllocatorConfig{}
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		if !HasPortAllocatorConfig(&component.Template) {
+			continue
+		}
+		config, err := ParsePortAllocatorConfigFromTemplate(&component.Template)
+		if err != nil {
+			return fmt.Errorf("component %s has an invalid port-allocator config: %w", component.Name, err)
+		}
+		configs[component.Name] = config
+	}
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		config := configs[component.Name]
+		if config == nil {
+			continue
+		}
+		for _, ref := range config.References {
+			_, refComponentName, portName, err := ParseReference(ref.From)
+			if err != nil {
+				return fmt.Errorf("component %s has an invalid reference %s: %w", component.Name, ref.From, err)
+			}
+			// An annotation key with an empty value makes
+			// HasPortAllocatorConfig true but parses to a nil config; treat
+			// that like a missing config rather than dereferencing nil.
+			refConfig, exists := configs[refComponentName]
+			if !exists || refConfig == nil {
+				return fmt.Errorf("reference %s targets component %s, which declares no port-allocator config",
+					ref.From, refComponentName)
+			}
+			found := false
+			for _, alloc := range refConfig.Allocations {
+				if alloc.Scope == PodScoped && alloc.Name == portName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("reference %s targets a pod-scoped allocation %s that component %s no longer declares",
+					ref.From, portName, refComponentName)
+			}
+		}
+	}
+	return nil
+}
+
+// allocationDescriptor identifies everything that determines where an
+// allocation's port value is injected: the assignment key (scope and name),
+// the env name, and the annotation key. A change to any of them leaves an
+// injection on the old Pod that the new configuration no longer owns.
+func allocationDescriptor(alloc PortAllocation) string {
+	return "alloc/" + string(alloc.Scope) + "/" + alloc.Name + "/" + alloc.Env + "/" + alloc.AnnotationKey
+}
+
+func referenceDescriptor(ref PortReference) string {
+	return "ref/" + ref.From + "/" + ref.Env
+}
+
+func injectionDescriptors(config *PortAllocatorConfig) sets.Set[string] {
+	descriptors := sets.New[string]()
+	if config == nil {
+		return descriptors
+	}
+	for _, alloc := range config.Allocations {
+		descriptors.Insert(allocationDescriptor(alloc))
+	}
+	for _, ref := range config.References {
+		descriptors.Insert(referenceDescriptor(ref))
+	}
+	return descriptors
+}
+
+// podDeclaresContainerPort mirrors injectContainerPort's reuse rule: the port
+// may be declared by any regular container.
+func podDeclaresContainerPort(pod *corev1.Pod, port int32, protocol corev1.Protocol) bool {
+	for ci := range pod.Spec.Containers {
+		for pi := range pod.Spec.Containers[ci].Ports {
+			existing := &pod.Spec.Containers[ci].Ports[pi]
+			if normalizeProtocol(existing.Protocol) != normalizeProtocol(protocol) || existing.ContainerPort != port {
+				continue
+			}
+			// Host-network Pods reserve the allocated port through HostPort;
+			// a matching declaration without it has not converged.
+			if pod.Spec.HostNetwork && existing.HostPort != port {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// allContainersHaveEnv mirrors injectEnvVar's injection rule: the variable is
+// present with the assigned value in every regular and init container.
+func allContainersHaveEnv(pod *corev1.Pod, envName, value string) bool {
+	hasEnv := func(envs []corev1.EnvVar) bool {
+		for i := range envs {
+			if envs[i].Name == envName {
+				return envs[i].Value == value
+			}
+		}
+		return false
+	}
+	for ci := range pod.Spec.Containers {
+		if !hasEnv(pod.Spec.Containers[ci].Env) {
+			return false
+		}
+	}
+	for ci := range pod.Spec.InitContainers {
+		if !hasEnv(pod.Spec.InitContainers[ci].Env) {
+			return false
+		}
+	}
+	return len(pod.Spec.Containers) > 0
+}
+
 // injectContainerPort declares the allocated port on the first regular container.
 // For host-network Pods, hostPort is set to the allocated port so the scheduler's
 // NodePorts plugin can account for it. For regular Pods, hostPort remains unset;
@@ -261,6 +476,35 @@ func GetReferencePodName(instance *workloadsv1alpha2.RoleInstance, componentName
 	return roleinstanceutil.FormatComponentPodName(instance.Name, componentName, 0, roleTemplateType)
 }
 
+// AllocateMissingRoleScopedPorts returns the role-scoped ports for a component:
+// keys already present in existing keep their value so existing assignments
+// stay stable, while keys requested by the config but not yet allocated are
+// newly allocated. A set update uses it to converge when a revision requests
+// new role-scoped allocations instead of leaving the keys unallocated.
+func AllocateMissingRoleScopedPorts(existing map[string]string, config *PortAllocatorConfig, componentName string) (map[string]string, error) {
+	result := make(map[string]string)
+	missing := make([]PortAllocation, 0, len(config.GetRoleScopedAllocations()))
+	for _, alloc := range config.GetRoleScopedAllocations() {
+		key := FormatRoleScopedPortKey(componentName, alloc.Name)
+		if port, exists := existing[key]; exists {
+			result[key] = port
+			continue
+		}
+		missing = append(missing, alloc)
+	}
+	if len(missing) > 0 {
+		ports, err := AllocateBatch(int32(len(missing)))
+		if err != nil {
+			return nil, fmt.Errorf("failed to allocate role-scoped ports: %w", err)
+		}
+		for i, alloc := range missing {
+			key := FormatRoleScopedPortKey(componentName, alloc.Name)
+			result[key] = strconv.Itoa(int(ports[i]))
+		}
+	}
+	return result, nil
+}
+
 // CollectRoleScopedPortsFromInstanceSet collects RoleScoped ports from InstanceSet annotation for a specific component
 func CollectRoleScopedPortsFromInstanceSet(instanceSetAnnotations map[string]string, componentName string, config *PortAllocatorConfig) map[string]string {
 	if instanceSetAnnotations == nil || config == nil {
@@ -329,4 +573,95 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 			}
 		}
 	}
+}
+
+// EnsurePortsForInstance fills in missing port annotations for an existing
+// RoleInstance. Pod-scoped keys are never overwritten: they are stable per
+// pod name, and re-allocating them would change the environment of running
+// Pods. Requested role-scoped keys instead always copy the RoleInstanceSet
+// value, which is the role-wide allocation authority. It runs after every
+// propagated spec move — for example when a same-shape revision changed the
+// port-allocator configuration or an earlier assignment is missing — never
+// when a topology revision replaces the object. Convergence therefore happens
+// on the next propagated spec move: a remove/re-add cycle that returns to an
+// identical template can reuse the existing content-based ControllerRevision,
+// so surviving instances keep their previous values until the set controller
+// propagates a spec move again (or the revision changes).
+//
+// Retry semantics: callers run this inside the conflict-retry closure of a
+// RoleInstance in-place update, so a retried attempt re-fetches a clone whose
+// annotations still lack the keys and allocates again. The shipped random
+// allocator is stateless (Release is a no-op and no registry tracks previous
+// batches), so a failed attempt leaks nothing, and only the values of the
+// attempt whose update persists ever reach a Pod. A future stateful allocator
+// implementation must tolerate this re-allocation or callers must hoist the
+// assignments out of the retry loop.
+func EnsurePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) error {
+	if instance.Annotations == nil {
+		instance.Annotations = make(map[string]string)
+	}
+
+	for _, component := range instance.Spec.Components {
+		if !HasPortAllocatorConfig(&component.Template) {
+			continue
+		}
+		config, err := ParsePortAllocatorConfigFromTemplate(&component.Template)
+		if err != nil {
+			return fmt.Errorf("component %s has an invalid port-allocator config: %w", component.Name, err)
+		}
+
+		// RoleScoped ports are shared across the whole role, so the
+		// InstanceSet annotation is the allocation authority: copy the set
+		// value for every requested key, including when the instance already
+		// carries one. A remove/re-add cycle can re-allocate a different value
+		// at the set level; keeping the stale instance value would split the
+		// role-wide port between old and newly created instances. A changed
+		// value converges through the member-Pod recreation path.
+		for _, alloc := range config.GetRoleScopedAllocations() {
+			key := FormatRoleScopedPortKey(component.Name, alloc.Name)
+			port, exists := instanceSet.Annotations[key]
+			if !exists {
+				return fmt.Errorf("role-scoped port %s for component %s is not allocated on the RoleInstanceSet", alloc.Name, component.Name)
+			}
+			// Validate the set value before copying it into the instance: a
+			// malformed or zero value must abort the spec move before
+			// persistence, because a later fix on the set annotation does not
+			// re-trigger a spec move for an instance already at the target
+			// revision.
+			if portValue, err := strconv.ParseUint(port, 10, 16); err != nil || portValue == 0 {
+				return fmt.Errorf("role-scoped port %s for component %s has an invalid value on the RoleInstanceSet (key: %s): %q",
+					alloc.Name, component.Name, key, port)
+			}
+			instance.Annotations[key] = port
+		}
+
+		// PodScoped ports are stable per pod name; allocate only keys that are
+		// still missing so existing Pods keep their assigned ports.
+		size := instanceutil.GetComponentSize(&component)
+		for id := int32(0); id < size; id++ {
+			roleTemplateType := instance.GetRoleTemplateType()
+			podName := roleinstanceutil.FormatComponentPodName(instance.Name, component.Name, id, roleTemplateType)
+			podScopedAllocs := config.GetPodScopedAllocations()
+			if len(podScopedAllocs) == 0 {
+				continue
+			}
+			missing := make([]PortAllocation, 0, len(podScopedAllocs))
+			for _, alloc := range podScopedAllocs {
+				if _, exists := instance.Annotations[FormatPodScopedPortKey(podName, alloc.Name)]; !exists {
+					missing = append(missing, alloc)
+				}
+			}
+			if len(missing) == 0 {
+				continue
+			}
+			ports, err := AllocateBatch(int32(len(missing)))
+			if err != nil {
+				return fmt.Errorf("failed to allocate pod-scoped ports for %s: %w", podName, err)
+			}
+			for i, alloc := range missing {
+				instance.Annotations[FormatPodScopedPortKey(podName, alloc.Name)] = strconv.Itoa(int(ports[i]))
+			}
+		}
+	}
+	return nil
 }

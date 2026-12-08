@@ -48,6 +48,14 @@ const (
 	// RestartBudgetRequeueAfter is a safety backstop; RI/Pod watches drive normal progress.
 	RestartBudgetRequeueAfter = 30 * time.Second
 
+	// DeletionGateRequeueAfter backs up deferrals whose own state has no watch
+	// event: update-path Pod deletions waiting on component-depends-on gates,
+	// scale-path gated deletions, and a gang batch still draining outdated
+	// terminating members. A stuck terminating Pod (finalizer, unreachable
+	// node) can otherwise park a rollout silently, so a periodic re-check is
+	// the only backstop.
+	DeletionGateRequeueAfter = 30 * time.Second
+
 	recoveryAnnotationValue       = "true"
 	restartPolicyTriggeredReason  = "RestartPolicyTriggered"
 	restartPolicyTriggeredMessage = "Instance is being recreated due to restart policy"
@@ -384,6 +392,7 @@ func (c *realControl) reconcileRestartBudgetAtLimit(ctx context.Context, instanc
 	if err != nil {
 		return true, err
 	}
+	dropForeignInPlaceBaselines(&fresh.Status, pods, nil)
 	if !shouldRecreateInstance(fresh, pods, fresh.Status.InPlaceUpdateContainerBaselines) {
 		return false, nil
 	}
@@ -469,6 +478,7 @@ func (c *realControl) exhaustRestartBudget(ctx context.Context, fresh *workloads
 	if err := c.patchBudgetStatus(ctx, fresh, base); err != nil {
 		return err
 	}
+	dropForeignInPlaceBaselines(&fresh.Status, pods, nil)
 	reason, podName := recreateTriggerReason(fresh, pods, fresh.Status.InPlaceUpdateContainerBaselines)
 	c.recorder.Eventf(fresh, v1.EventTypeWarning, GroupRestartBudgetExceeded,
 		"Automatic group recovery exhausted (reason=%s, pod=%s, count=%d, limit=%d); annotate the RoleInstance with %s=true to recover",
@@ -488,7 +498,7 @@ func (c *realControl) resumeBudgetRestartWave(ctx context.Context, instance, fre
 		if len(pending) == 0 {
 			return nil
 		}
-		_, err := c.deletePods(ctx, fresh, pending)
+		_, err := c.deletePods(ctx, fresh, pending, statusUnderConstructionFrom(ctx))
 		return err
 	}
 	base := fresh.DeepCopy()
@@ -519,6 +529,7 @@ func (c *realControl) acceptBudgetRestart(ctx context.Context, instance *workloa
 	if err != nil {
 		return nil, false, err
 	}
+	dropForeignInPlaceBaselines(&fresh.Status, pods, nil)
 	if !shouldRecreateInstance(fresh, pods, fresh.Status.InPlaceUpdateContainerBaselines) {
 		return nil, false, nil
 	}

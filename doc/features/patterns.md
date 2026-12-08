@@ -276,6 +276,16 @@ customComponentsPattern:
 
 **Start order**: leader/worker (parallel) → router  
 **Delete order**: router first → leader/worker (parallel)  
+Under gang scheduling, a member that must be rebuilt — a `RecreatePod`
+revision that changes Pod-affecting fields, a member that cannot be updated in
+place, a missing newly assigned port, or a member on an unknown revision —
+rebuilds all member Pods of the instance in one batch and intentionally
+bypasses this deletion ordering: podgroup integrity takes precedence over
+per-component gates. A revision that changes only controller-side policy fields
+does not restart Pods under either strategy, except for sets that still use the
+legacy `spec.lifecycle` protocol: those keep the object-replacement route, which
+rebuilds the RoleInstance and its Pods.
+
 
 *This annotation is only meaningful within `CustomComponentsPattern` roles. It is ignored on `StandalonePattern` and `LeaderWorkerPattern`.*
 
