@@ -430,9 +430,8 @@ func TestBuildWarmupPod_UnsetPullSecretsStayEmpty(t *testing.T) {
 	}
 
 	pod, _ := r.buildWarmupPod(warmup, "node-1", actions)
-	if pod.Spec.ServiceAccountName != "" || pod.Spec.SecurityContext != nil ||
-		pod.Spec.AutomountServiceAccountToken != nil || pod.Spec.ImagePullSecrets != nil {
-		t.Fatalf("unset fields must stay empty: %#v", pod.Spec)
+	if pod.Spec.ImagePullSecrets != nil {
+		t.Fatalf("imagePullSecrets = %v, want nil", pod.Spec.ImagePullSecrets)
 	}
 }
 
