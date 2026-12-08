@@ -1877,14 +1877,26 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 			})
 
 			// With the fix: slow path detects revision mismatch → returns 0
-			// → controller creates a replacement pod.
+			// → the controller acts on the failed pod and deletes it.
 			// Without the fix: slow path computes backoff (120s) → returns requeue
-			// → all scaling frozen, no replacement pod within 30s.
-			Eventually(func() int {
+			// → all scaling frozen, the failed pod is still there after 30s.
+			//
+			// The simulated mismatch lasts a single reconcile: the controller
+			// recomputes UpdateRevision from the live revision right away. Once the
+			// revisions agree again the instance is back at a Ready generation with
+			// an empty member slot, which is member loss (#566) and waits for the
+			// pending backoff like any other fault. So only the deletion is the
+			// signal here, not a replacement Pod in that slot.
+			Eventually(func() bool {
 				podList := listRolePods(rbgName, roleName)
-				return len(getActivePods(podList))
-			}, 30*time.Second, interval).Should(BeNumerically(">=", 1),
-				"replacement pod should be created when revision mismatch overrides backoff")
+				for i := range podList.Items {
+					if podList.Items[i].UID == secondUID && podList.Items[i].DeletionTimestamp == nil {
+						return false
+					}
+				}
+				return true
+			}, 30*time.Second, interval).Should(BeTrue(),
+				"the failed pod should be handled when revision mismatch overrides backoff")
 		})
 	})
 })
