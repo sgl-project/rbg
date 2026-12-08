@@ -707,6 +707,7 @@ type RoleStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:storageversion
 // +kubebuilder:printcolumn:name="READY",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
+// +kubebuilder:printcolumn:name="DEGRADED",type="string",JSONPath=".status.conditions[?(@.type=='Degraded')].status",description="Whether automatic recovery is exhausted"
 // +kubebuilder:printcolumn:name="PROGRESSING",type="string",JSONPath=".status.conditions[?(@.type=='Progressing')].reason",description="Current progress or blocker reason"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:resource:shortName={rbg}
@@ -726,6 +727,10 @@ type RoleBasedGroupConditionType string
 const (
 	// RoleBasedGroupReady means the rbg is available.
 	RoleBasedGroupReady RoleBasedGroupConditionType = "Ready"
+
+	// RoleBasedGroupDegraded indicates that automatic recovery is exhausted for
+	// one or more current-generation RoleInstanceSets.
+	RoleBasedGroupDegraded RoleBasedGroupConditionType = "Degraded"
 
 	// RoleBasedGroupProgressing means rbg is progressing.
 	RoleBasedGroupProgressing RoleBasedGroupConditionType = "Progressing"

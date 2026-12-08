@@ -21,6 +21,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,17 +39,19 @@ type StatusUpdater interface {
 	UpdateInstanceSetStatus(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) error
 }
 
-func newStatusUpdater(c client.Client) StatusUpdater {
-	return &realStatusUpdater{Client: c}
+func newStatusUpdater(c client.Client, recorder record.EventRecorder) StatusUpdater {
+	return &realStatusUpdater{Client: c, recorder: recorder}
 }
 
 type realStatusUpdater struct {
 	client.Client
+	recorder record.EventRecorder
 }
 
 func (r *realStatusUpdater) UpdateInstanceSetStatus(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) error {
 	r.calculateStatus(set, newStatus, instances)
 	setprogressing.ApplySetProgressingCondition(set, newStatus, instances)
+	setprogressing.ApplySetDegradedCondition(set, newStatus, instances)
 	if r.inconsistentStatus(set, newStatus) {
 		klog.Infof("To update InstanceSet status for  %s/%s, replicas=%d ready=%d available=%d updated=%d updatedReady=%d, revisions current=%s update=%s",
 			set.Namespace, set.Name, newStatus.Replicas, newStatus.ReadyReplicas, newStatus.AvailableReplicas, newStatus.UpdatedReplicas, newStatus.UpdatedReadyReplicas, newStatus.CurrentRevision, newStatus.UpdateRevision)
@@ -74,12 +77,19 @@ func (r *realStatusUpdater) updateStatus(set *workloadsv1alpha2.RoleInstanceSet,
 			}
 			return err
 		}
-		// Re-check deletion timestamp after refreshing from API server
-		if clone.DeletionTimestamp != nil {
+		// Retry only against the same object and desired spec. The refreshed
+		// resourceVersion alone cannot protect status computed from an older set.
+		if clone.UID != set.UID || clone.Generation != set.Generation || clone.DeletionTimestamp != nil {
 			return nil
 		}
-		clone.Status = *newStatus
-		return r.Status().Update(context.TODO(), clone)
+		previousConditions := clone.Status.Conditions
+		clone.Status = *newStatus.DeepCopy()
+		setprogressing.PreserveConditionTransitionTimes(previousConditions, &clone.Status)
+		if err := r.Status().Update(context.TODO(), clone); err != nil {
+			return err
+		}
+		setprogressing.EmitSetDegradedEvent(r.recorder, clone, previousConditions, &clone.Status)
+		return nil
 	})
 }
 

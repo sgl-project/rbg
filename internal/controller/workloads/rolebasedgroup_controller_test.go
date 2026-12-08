@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -40,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	coreapplyv1 "k8s.io/client-go/applyconfigurations/core/v1"
@@ -52,6 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -399,6 +403,12 @@ func TestWithoutConflicts(t *testing.T) {
 	wrapped := fmt.Errorf("role decode: %w", conflict)
 	if got := withoutConflicts(wrapped); len(got) != 0 {
 		t.Fatalf("wrapped conflict must be filtered, got %v", got)
+	}
+
+	wrappedJoin := fmt.Errorf("read role status: %w", joined)
+	aggregate := kerrors.NewAggregate([]error{conflict, wrappedJoin})
+	if got := withoutConflicts(aggregate); len(got) != 1 || got[0] != forbidden {
+		t.Fatalf("non-conflict error must survive a wrapped join inside an aggregate, got %v", got)
 	}
 
 	if got := withoutConflicts(nil); len(got) != 0 {
@@ -3126,4 +3136,358 @@ func TestUpdateRBGStatusPreservesMissingChildEvidence(t *testing.T) {
 	if !reflect.DeepEqual(appliedRoleStatuses, want) {
 		t.Fatalf("applied role statuses = %+v, want %+v", appliedRoleStatuses, want)
 	}
+}
+
+func TestBudgetStatusPatch(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("set KUBEBUILDER_ASSETS to run the API server status test")
+	}
+	ctx := context.Background()
+	env := &envtest.Environment{
+		UseExistingCluster: ptr.To(false), ErrorIfCRDPathMissing: true,
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "..", "config", "crd", "bases", "workloads.x-k8s.io_rolebasedgroups.yaml"),
+			filepath.Join("..", "..", "..", "config", "crd", "bases", "workloads.x-k8s.io_roleinstancesets.yaml"),
+			filepath.Join("..", "..", "..", "config", "crd", "bases", "workloads.x-k8s.io_coordinatedpolicies.yaml"),
+		},
+	}
+	cfg, err := env.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, env.Stop()) })
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	direct, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+
+	createGroup := func(t *testing.T, name string, count int) *workloadsv1alpha2.RoleBasedGroup {
+		t.Helper()
+		group := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+		for i := 0; i < count; i++ {
+			role := workloadsv1alpha2.RoleSpec{Name: fmt.Sprintf("role-%04d-%s", i, strings.Repeat("x", 37)), Replicas: ptr.To[int32](1)}
+			role.StandalonePattern = &workloadsv1alpha2.StandalonePattern{TemplateSource: workloadsv1alpha2.TemplateSource{Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test/image"}}},
+			}}}
+			group.Spec.Roles = append(group.Spec.Roles, role)
+		}
+		require.NoError(t, direct.Create(ctx, group))
+		return group
+	}
+	newReconciler := func(children client.Reader, recorder record.EventRecorder) *RoleBasedGroupReconciler {
+		// Inject only child reads. Group status is persisted by the API server.
+		c := interceptor.NewClient(direct, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
+					return children.Get(ctx, key, obj, opts...)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		return &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme, recorder: recorder, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		count int
+		want  metav1.ConditionStatus
+	}{
+		{"missing", 6, metav1.ConditionUnknown},
+		{"exhausted", 6, metav1.ConditionTrue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := createGroup(t, tc.name, tc.count)
+			stale := group.DeepCopy()
+			var children []client.Object
+			var statuses []workloadsv1alpha2.RoleStatus
+			for _, role := range group.Spec.Roles {
+				statuses = append(statuses, workloadsv1alpha2.RoleStatus{Name: role.Name})
+				if tc.want == metav1.ConditionTrue {
+					children = append(children, exhaustedRoleSet(group, &role))
+				}
+			}
+			recorder := record.NewFakeRecorder(8)
+			r := newReconciler(fake.NewClientBuilder().WithScheme(scheme).WithObjects(children...).Build(), recorder)
+			require.NoError(t, r.updateRBGStatus(ctx, group, statuses, false, nil, nil))
+			require.True(t, apierrors.IsConflict(r.updateRBGStatus(ctx, stale, statuses, false, nil, nil)))
+			if tc.want == metav1.ConditionTrue {
+				require.Len(t, recorder.Events, 1)
+				require.Contains(t, <-recorder.Events, "Warning GroupRestartBudgetExceeded")
+			}
+			require.Empty(t, recorder.Events)
+
+			require.NoError(t, direct.Get(ctx, client.ObjectKeyFromObject(group), group))
+			require.Len(t, group.Status.RoleStatuses, tc.count)
+			total := fmt.Sprintf("(%d total)", tc.count)
+			progress := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+			require.NotNil(t, progress)
+			require.Equal(t, metav1.ConditionTrue, progress.Status)
+			require.Contains(t, progress.Message, group.Spec.Roles[tc.count-1].Name)
+			degraded := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+			require.NotNil(t, degraded)
+			require.Equal(t, tc.want, degraded.Status)
+			require.Contains(t, degraded.Message, total)
+			require.NotContains(t, degraded.Message, group.Spec.Roles[5].Name)
+		})
+	}
+
+	t.Run("partial-read", func(t *testing.T) {
+		group := createGroup(t, "partial-read", 2)
+		failedName := group.GetWorkloadName(&group.Spec.Roles[0])
+		exhausted := &group.Spec.Roles[1]
+		children := fake.NewClientBuilder().WithScheme(scheme).WithObjects(exhaustedRoleSet(group, exhausted)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if key.Name == failedName {
+						return errors.New("child read failed")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+		r := newReconciler(children, record.NewFakeRecorder(8))
+		_, err := r.constructAndUpdateRoleStatuses(ctx, group, nil, nil)
+		require.ErrorContains(t, err, "child read failed")
+
+		require.NoError(t, direct.Get(ctx, client.ObjectKeyFromObject(group), group))
+		require.Equal(t, group.Generation, group.Status.ObservedGeneration)
+		progress := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+		require.NotNil(t, progress)
+		require.Equal(t, metav1.ConditionUnknown, progress.Status)
+		require.Contains(t, progress.Message, "child read failed")
+		degraded := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+		require.NotNil(t, degraded)
+		require.Equal(t, metav1.ConditionTrue, degraded.Status)
+		require.Contains(t, degraded.Message, exhausted.Name)
+	})
+
+	t.Run("RIS-list-error", func(t *testing.T) {
+		group := createGroup(t, "ris-list-error", 1)
+		role := &group.Spec.Roles[0]
+		selector := map[string]string{"app": role.Name}
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: group.GetWorkloadName(role), Namespace: group.Namespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(group, utils.GetRbgGVK())},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+				Replicas: role.Replicas,
+				Selector: &metav1.LabelSelector{MatchLabels: selector},
+				RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Components: []workloadsv1alpha2.RoleInstanceComponent{{
+						Name: role.Name, Size: ptr.To[int32](1), Labels: selector, Template: *role.StandalonePattern.Template.DeepCopy(),
+					}},
+				}},
+			},
+		}
+		require.NoError(t, direct.Create(ctx, set))
+		set.Status = workloadsv1alpha2.RoleInstanceSetStatus{
+			ObservedGeneration: set.Generation, Replicas: 1, ReadyReplicas: 1, CurrentRevision: "target", UpdateRevision: "target",
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+				Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionFalse,
+				Reason: constants.DegradedReasonAsExpected, ObservedGeneration: set.Generation, LastTransitionTime: metav1.Now(),
+			}},
+		}
+		require.NoError(t, direct.Status().Update(ctx, set))
+		before := set.DeepCopy()
+		groupReconciler := newReconciler(direct, record.NewFakeRecorder(8))
+		roleStatuses := []workloadsv1alpha2.RoleStatus{{Name: role.Name, Replicas: 1, ReadyReplicas: 1}}
+		require.NoError(t, groupReconciler.updateRBGStatus(ctx, group, roleStatuses, true, nil, nil))
+		degradedType := string(workloadsv1alpha2.RoleBasedGroupDegraded)
+		require.True(t, apimeta.IsStatusConditionFalse(group.Status.Conditions, degradedType))
+
+		listErr := errors.New("RoleInstance list failed")
+		setReconciler := &RoleInstanceSetReconciler{client: interceptor.NewClient(direct, interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return listErr
+			},
+		})}
+		key := client.ObjectKeyFromObject(set)
+		_, err := setReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.ErrorIs(t, err, listErr)
+		require.NoError(t, direct.Get(ctx, key, set))
+		require.Len(t, set.Status.Conditions, 1)
+		require.Equal(t, corev1.ConditionUnknown, set.Status.Conditions[0].Status)
+		require.Equal(t, constants.DegradedReasonObservationIncomplete, set.Status.Conditions[0].Reason)
+		require.Equal(t, set.Generation, set.Status.Conditions[0].ObservedGeneration)
+		require.True(t, WorkloadPredicate().Update(event.UpdateEvent{ObjectOld: before, ObjectNew: set}))
+		before.Status.Conditions = set.Status.Conditions
+		require.Equal(t, before.Status, set.Status, "incomplete observation must not change counts or rollout status")
+
+		require.NoError(t, groupReconciler.updateRBGStatus(ctx, group, roleStatuses, true, nil, nil))
+		require.NoError(t, direct.Get(ctx, client.ObjectKeyFromObject(group), group))
+		groupDegraded := apimeta.FindStatusCondition(group.Status.Conditions, degradedType)
+		require.NotNil(t, groupDegraded)
+		require.Equal(t, metav1.ConditionUnknown, groupDegraded.Status)
+		require.Equal(t, constants.DegradedReasonObservationIncomplete, groupDegraded.Reason)
+	})
+}
+
+func TestReconcileStatusConflictRequeuesBenignly(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(testScheme))
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("stale-rbg", "default").Obj()
+	rbg.Generation = 1
+
+	var statusPatchAttempts int
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbg).
+		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(
+				ctx context.Context,
+				c client.Client,
+				subResourceName string,
+				obj client.Object,
+				patch client.Patch,
+				opts ...client.SubResourcePatchOption,
+			) error {
+				if subResourceName == "status" {
+					statusPatchAttempts++
+					if statusPatchAttempts == 1 {
+						return apierrors.NewConflict(
+							workloadsv1alpha2.GroupVersion.WithResource("rolebasedgroups").GroupResource(),
+							rbg.Name,
+							errors.New("stale resourceVersion"),
+						)
+					}
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+
+	recorder := record.NewFakeRecorder(16)
+	r := &RoleBasedGroupReconciler{
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           recorder,
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+	ctx := ctrl.LoggerInto(context.Background(), zap.New().WithValues("env", "unit-test"))
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}}
+
+	// First reconcile hits 409 against a stale cached resourceVersion: must return a
+	// benign requeue without emitting FailedUpdateStatus or failing the reconcile.
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.False(t, res.IsZero())
+	require.Zero(t, res.RequeueAfter, "status conflicts must use the workqueue's backoff")
+	require.Equal(t, 1, statusPatchAttempts)
+	for len(recorder.Events) > 0 {
+		event := <-recorder.Events
+		require.NotContains(t, event, FailedUpdateStatus)
+		require.NotContains(t, event, constants.ProgressingReasonGroupRestartBudgetExceeded)
+	}
+
+	// Next reconcile sees the fresh resourceVersion and completes normally.
+	res, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.True(t, res.IsZero())
+	require.GreaterOrEqual(t, statusPatchAttempts, 2)
+
+	stored := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, stored))
+	require.Equal(t, rbg.Generation, stored.Status.ObservedGeneration)
+}
+
+func TestReconcileReturnsObservationErrorAlongsideStatusConflict(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("mixed-status-errors", "default").Obj()
+	rbg.Generation = 1
+	observationErr := errors.New("RoleInstanceSet observation timed out")
+	conflict := apierrors.NewConflict(workloadsv1alpha2.Resource("rolebasedgroups"), rbg.Name, errors.New("stale resourceVersion"))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rbg).WithStatusSubresource(rbg).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+				return conflict
+			},
+		}).Build()
+	apiReader := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
+				return observationErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &RoleBasedGroupReconciler{
+		client: c, apiReader: apiReader, scheme: scheme, recorder: record.NewFakeRecorder(16),
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+	result, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rbg)})
+	require.ErrorIs(t, err, observationErr)
+	require.ErrorIs(t, err, conflict)
+	require.True(t, result.IsZero())
+}
+
+func TestReconcileRequeuesConflictClearingRoleBlocker(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("clear-blocker", "default").Obj()
+	rbg.Generation = 1
+	role := &rbg.Spec.Roles[0]
+	role.Replicas = ptr.To[int32](0)
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rbg)}
+	progressingType := string(workloadsv1alpha2.RoleBasedGroupProgressing)
+	var injectConflict bool
+	var conflicts int
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rbg).
+		WithStatusSubresource(rbg, &workloadsv1alpha2.RoleInstanceSet{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if injectConflict && subresource == "status" && obj.GetName() == rbg.Name {
+					data, err := patch.Data(obj)
+					require.NoError(t, err)
+					var candidate workloadsv1alpha2.RoleBasedGroup
+					require.NoError(t, json.Unmarshal(data, &candidate))
+					progressing := apimeta.FindStatusCondition(candidate.Status.Conditions, progressingType)
+					if progressing != nil && progressing.Reason != constants.ProgressingReasonPermissionDenied {
+						require.True(t, apimeta.IsStatusConditionFalse(candidate.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress)))
+						conflicts++
+						injectConflict = false
+						return apierrors.NewConflict(workloadsv1alpha2.Resource("rolebasedgroups"), rbg.Name, errors.New("concurrent status write"))
+					}
+				}
+				return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupReconciler{
+		client: c, apiReader: c, scheme: scheme, recorder: record.NewFakeRecorder(16),
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}, set))
+	set.Status.ObservedGeneration = set.Generation
+	require.NoError(t, c.Status().Update(ctx, set))
+
+	stored := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, c.Get(ctx, req.NamespacedName, stored))
+	apimeta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type: progressingType, Status: metav1.ConditionTrue, Reason: constants.ProgressingReasonPermissionDenied,
+		ObservedGeneration: rbg.Generation, Message: "previous role operation was denied",
+	})
+	require.NoError(t, c.Status().Update(ctx, stored))
+
+	injectConflict = true
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 1, conflicts)
+	require.False(t, result.IsZero(), "clearing a persisted blocker must be retried even when rollout is complete")
+	require.Zero(t, result.RequeueAfter, "status conflicts must use the workqueue's backoff")
+	require.NoError(t, c.Get(ctx, req.NamespacedName, stored))
+	require.Equal(t, constants.ProgressingReasonPermissionDenied, apimeta.FindStatusCondition(stored.Status.Conditions, progressingType).Reason)
+
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.True(t, result.IsZero())
+	require.NoError(t, c.Get(ctx, req.NamespacedName, stored))
+	require.NotEqual(t, constants.ProgressingReasonPermissionDenied, apimeta.FindStatusCondition(stored.Status.Conditions, progressingType).Reason)
 }

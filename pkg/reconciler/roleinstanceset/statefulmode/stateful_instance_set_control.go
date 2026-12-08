@@ -288,6 +288,7 @@ func (ssc *defaultStatefulInstanceSetControl) performUpdate(
 		})
 	}
 	setprogressing.ApplySetProgressingCondition(set, currentStatus, instances)
+	setprogressing.ApplySetDegradedCondition(set, currentStatus, instances)
 
 	// make sure to update the latest status even if there is an error with non-nil currentStatus
 	updateStatusErr := ssc.updateInstanceSetStatus(ctx, set, currentStatus)

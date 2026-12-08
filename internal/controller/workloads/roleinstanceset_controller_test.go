@@ -18,11 +18,14 @@ package workloads
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -32,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -54,7 +58,10 @@ func TestValidateCommittedMembershipReplacesProgressing(t *testing.T) {
 			},
 			Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: &replicas},
 			Status: workloadsv1alpha2.RoleInstanceSetStatus{
-				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{prior},
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{prior, {
+					Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionFalse,
+					Reason: constants.DegradedReasonAsExpected, ObservedGeneration: 5,
+				}},
 			},
 		}
 	}
@@ -101,11 +108,23 @@ func TestValidateCommittedMembershipReplacesProgressing(t *testing.T) {
 			if patched == nil {
 				t.Fatal("status patch expected")
 			}
-			var progressing []workloadsv1alpha2.RoleInstanceSetCondition
+			var progressing, degraded []workloadsv1alpha2.RoleInstanceSetCondition
 			for _, condition := range patched.Status.Conditions {
-				if condition.Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+				switch condition.Type {
+				case workloadsv1alpha2.RoleInstanceSetProgressing:
 					progressing = append(progressing, condition)
+				case workloadsv1alpha2.RoleInstanceSetDegraded:
+					degraded = append(degraded, condition)
 				}
+			}
+			if len(degraded) != 1 || degraded[0].Status != corev1.ConditionUnknown ||
+				degraded[0].Reason != constants.DegradedReasonObservationIncomplete || degraded[0].ObservedGeneration != set.Generation {
+				t.Fatalf("invalid membership must invalidate the old healthy verdict, got %+v", degraded)
+			}
+			persisted := patched
+			patched = nil
+			if err := r.validateCommittedMembership(ctx, persisted); err == nil || patched != nil {
+				t.Fatal("repeated validation must return the blocker without rewriting status")
 			}
 			if len(progressing) != 1 {
 				t.Fatalf("exactly one Progressing condition expected, got %d", len(progressing))
@@ -119,12 +138,96 @@ func TestValidateCommittedMembershipReplacesProgressing(t *testing.T) {
 			}
 			// The preflight returns before the normal status path, so the
 			// overall observedGeneration must advance with the blocker.
-			if patched.Status.ObservedGeneration != set.Generation {
-				t.Fatalf("status observedGeneration = %d, want %d", patched.Status.ObservedGeneration, set.Generation)
+			if persisted.Status.ObservedGeneration != set.Generation {
+				t.Fatalf("status observedGeneration = %d, want %d", persisted.Status.ObservedGeneration, set.Generation)
 			}
 			if tc.wantLastTimeKept && !progressing[0].LastTransitionTime.Equal(&priorTime) {
 				t.Fatalf("lastTransitionTime must be preserved for a True→True transition, got %v", progressing[0].LastTransitionTime)
 			}
+		})
+	}
+}
+
+func TestRoleInstanceSetCleanupListFailureReportsDegraded(t *testing.T) {
+	const generation int64 = 4
+	listErr := errors.New("RoleInstance list failed")
+	exhausted := workloadsv1alpha2.RoleInstanceSetCondition{
+		Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionTrue,
+		Reason: constants.ProgressingReasonGroupRestartBudgetExceeded, ObservedGeneration: generation,
+		LastTransitionTime: metav1.Unix(100, 0), Message: "automatic recovery exhausted",
+	}
+	stale := exhausted
+	stale.ObservedGeneration--
+	healthy := exhausted
+	healthy.Status, healthy.Reason, healthy.Message = corev1.ConditionFalse, constants.DegradedReasonAsExpected, ""
+	for _, tt := range []struct {
+		name       string
+		prior      workloadsv1alpha2.RoleInstanceSetCondition
+		race       bool
+		wantStatus corev1.ConditionStatus
+	}{
+		{name: "healthy", prior: healthy, wantStatus: corev1.ConditionUnknown},
+		{name: "stale exhaustion", prior: stale, wantStatus: corev1.ConditionUnknown},
+		{name: "confirmed exhaustion", prior: exhausted, wantStatus: corev1.ConditionTrue},
+		{name: "concurrent exhaustion", prior: healthy, race: true, wantStatus: corev1.ConditionTrue},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			set := &workloadsv1alpha2.RoleInstanceSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "ris", Namespace: "default", UID: "ris-uid", Generation: generation},
+				Spec:       workloadsv1alpha2.RoleInstanceSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "worker"}}},
+				Status: workloadsv1alpha2.RoleInstanceSetStatus{
+					ObservedGeneration: generation, Replicas: 3, ReadyReplicas: 2, UpdateRevision: "target",
+					RolloutReplacementState: &workloadsv1alpha2.RolloutReplacementState{UpdateRevision: "target", Replicas: 3, Partition: 1},
+					Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{tt.prior, {
+						Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+						Reason: constants.ProgressingReasonRoleInstanceUpdated, LastTransitionTime: metav1.Unix(200, 0),
+					}},
+				},
+			}
+			scheme := runtime.NewScheme()
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithStatusSubresource(set).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+						return listErr
+					},
+					SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if tt.race {
+							live := &workloadsv1alpha2.RoleInstanceSet{}
+							require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(set), live))
+							live.Status.Conditions[0] = exhausted
+							require.NoError(t, c.Status().Update(ctx, live))
+						}
+						return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
+			r := &RoleInstanceSetReconciler{client: c}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+
+			_, err := r.Reconcile(ctx, req)
+			require.ErrorIs(t, err, listErr)
+			require.Equal(t, tt.race, apierrors.IsConflict(err))
+			got := &workloadsv1alpha2.RoleInstanceSet{}
+			require.NoError(t, c.Get(ctx, req.NamespacedName, got))
+			require.Len(t, got.Status.Conditions, 2)
+			degraded := got.Status.Conditions[0]
+			require.Equal(t, tt.wantStatus, degraded.Status)
+			require.EqualValues(t, generation, degraded.ObservedGeneration)
+			if tt.wantStatus == corev1.ConditionTrue {
+				require.Equal(t, exhausted, degraded)
+			} else {
+				require.Equal(t, constants.DegradedReasonObservationIncomplete, degraded.Reason)
+			}
+			wantStatus := *set.Status.DeepCopy()
+			wantStatus.Conditions[0] = degraded
+			require.Equal(t, wantStatus, got.Status)
+
+			resourceVersion := got.ResourceVersion
+			_, err = r.Reconcile(ctx, req)
+			require.ErrorIs(t, err, listErr)
+			require.NoError(t, c.Get(ctx, req.NamespacedName, got))
+			require.Equal(t, resourceVersion, got.ResourceVersion, "the same observation failure must not rewrite status")
 		})
 	}
 }

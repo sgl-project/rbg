@@ -18,6 +18,7 @@ package statefulmode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -126,7 +128,7 @@ func newCachedRollbackReconciler(t *testing.T) *cachedRollbackReconciler {
 		core: &defaultStatefulInstanceSetControl{
 			instanceControl: NewStatefulInstanceControlFromManager(h.objects, recorder),
 			inplaceControl:  &fakeInplaceControl{},
-			statusUpdater:   NewRealStatefulInstanceSetStatusUpdater(h.api, setLister),
+			statusUpdater:   NewRealStatefulInstanceSetStatusUpdater(h.api, setLister, nil),
 			recorder:        recorder,
 		},
 	}
@@ -166,6 +168,46 @@ func (h *cachedRollbackReconciler) advanceSetCache(t *testing.T) *workloadsv1alp
 	require.NoError(t, h.api.Get(context.Background(), client.ObjectKeyFromObject(h.set), stored))
 	require.NoError(t, h.setCache.Update(stored))
 	return stored
+}
+
+type failingRoleInstanceLister struct {
+	instancelisters.RoleInstanceNamespaceLister
+	err error
+}
+
+func (l failingRoleInstanceLister) RoleInstances(string) instancelisters.RoleInstanceNamespaceLister {
+	return l
+}
+
+func (l failingRoleInstanceLister) List(labels.Selector) ([]*workloadsv1alpha2.RoleInstance, error) {
+	return nil, l.err
+}
+
+func TestReconcileListFailureReportsDegraded(t *testing.T) {
+	ctx := context.Background()
+	h := newCachedRollbackReconciler(t)
+	set := h.advanceSetCache(t)
+	set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: v1.ConditionFalse,
+		Reason: constants.DegradedReasonAsExpected, ObservedGeneration: set.Generation,
+	}}
+	require.NoError(t, h.api.Status().Update(ctx, set))
+	h.advanceSetCache(t)
+
+	previousClient := sigsruntimeClient
+	sigsruntimeClient = h.api
+	t.Cleanup(func() { sigsruntimeClient = previousClient })
+	listErr := errors.New("RoleInstance list failed")
+	h.reconciler.roleInstanceLister = failingRoleInstanceLister{err: listErr}
+
+	_, err := h.reconciler.Reconcile(ctx, h.request)
+	require.ErrorIs(t, err, listErr)
+	require.Zero(t, h.control.syncCalls)
+	got := h.advanceSetCache(t)
+	require.Len(t, got.Status.Conditions, 1)
+	require.Equal(t, v1.ConditionUnknown, got.Status.Conditions[0].Status)
+	require.Equal(t, constants.DegradedReasonObservationIncomplete, got.Status.Conditions[0].Reason)
+	require.Equal(t, set.Generation, got.Status.Conditions[0].ObservedGeneration)
 }
 
 func TestReconcileWaitsForPersistedReplacementStateInSetCache(t *testing.T) {

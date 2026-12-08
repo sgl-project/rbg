@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode"
 	"sigs.k8s.io/rbgs/pkg/utils"
@@ -129,15 +130,8 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 	// KEP-502: the invalid committed-ordinals blocker is reported through the
 	// Progressing condition with a configuration-family reason; the legacy
 	// FailedScale marker is dropped on the first write after upgrade.
-	if validationErr != nil {
-		for _, condition := range set.Status.Conditions {
-			if condition.Type == v1alpha2.RoleInstanceSetProgressing && condition.Status == corev1.ConditionTrue &&
-				condition.Reason == constants.ProgressingReasonInvalidSpec &&
-				condition.Message == validationErr.Error() &&
-				condition.ObservedGeneration == set.Generation {
-				return validationErr
-			}
-		}
+	if validationErr != nil && committedMembershipBlockerReported(set, validationErr) {
+		return validationErr
 	}
 	updated := set.DeepCopy()
 	conditions := updated.Status.Conditions[:0]
@@ -182,6 +176,7 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 			blocker.LastTransitionTime = priorProgressing.LastTransitionTime
 		}
 		updated.Status.Conditions = append(updated.Status.Conditions, blocker)
+		roleinstanceset.SetDegradedObservationIncomplete(set, &updated.Status, "cannot confirm recovery state with invalid committed membership")
 	}
 	if len(updated.Status.Conditions) != len(set.Status.Conditions) || validationErr != nil {
 		if err := r.client.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -189,6 +184,23 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 		}
 	}
 	return validationErr
+}
+
+func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause error) bool {
+	var progressing, degraded bool
+	for _, condition := range set.Status.Conditions {
+		if condition.ObservedGeneration != set.Generation {
+			continue
+		}
+		switch condition.Type {
+		case v1alpha2.RoleInstanceSetProgressing:
+			progressing = condition.Status == corev1.ConditionTrue && condition.Reason == constants.ProgressingReasonInvalidSpec && condition.Message == cause.Error()
+		case v1alpha2.RoleInstanceSetDegraded:
+			degraded = (condition.Status == corev1.ConditionUnknown && condition.Reason == constants.DegradedReasonObservationIncomplete) ||
+				(condition.Status == corev1.ConditionTrue && condition.Reason == constants.ProgressingReasonGroupRestartBudgetExceeded)
+		}
+	}
+	return progressing && degraded && set.Status.ObservedGeneration == set.Generation
 }
 
 // cleanupStaleInstances lists all RoleInstances owned by the set and deletes those
@@ -205,7 +217,7 @@ func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, s
 		client.InNamespace(set.Namespace),
 		client.MatchingLabelsSelector{Selector: selector},
 	); err != nil {
-		return false, err
+		return false, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
 	}
 
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])

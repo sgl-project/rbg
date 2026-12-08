@@ -88,7 +88,7 @@ test: manifests generate fmt vet ## Run tests.
 test-envtest: manifests generate setup-envtest ## Run envtest integration tests.
 	@echo "Running envtest tests..."
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
-		go test -v ./test/envtest/testcase/... ./pkg/utils/client ./cmd/cli/cmd/migrate -timeout 30m
+		go test -v ./test/envtest/testcase/... ./internal/controller/workloads ./pkg/utils/client ./cmd/cli/cmd/migrate -timeout 30m
 
 .PHONY: test-coverage-html
 test-coverage-html: test

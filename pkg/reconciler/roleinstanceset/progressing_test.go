@@ -18,12 +18,15 @@ package roleinstanceset
 
 import (
 	stderrors "errors"
+	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	intstr "k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 
 	workloadconstants "sigs.k8s.io/rbgs/api/workloads/constants"
@@ -62,12 +65,13 @@ func bareInstances(replicas int32) []*workloadsv1alpha2.RoleInstance {
 
 func TestComputeSetProgressingCondition(t *testing.T) {
 	cases := []struct {
-		name       string
-		set        *workloadsv1alpha2.RoleInstanceSet
-		newStatus  *workloadsv1alpha2.RoleInstanceSetStatus
-		instances  []*workloadsv1alpha2.RoleInstance
-		wantReason string
-		wantStatus corev1.ConditionStatus
+		name        string
+		set         *workloadsv1alpha2.RoleInstanceSet
+		newStatus   *workloadsv1alpha2.RoleInstanceSetStatus
+		instances   []*workloadsv1alpha2.RoleInstance
+		wantReason  string
+		wantStatus  corev1.ConditionStatus
+		wantMessage string
 	}{
 		{
 			name: "initial establishment reports creating even though revisions exist",
@@ -651,6 +655,107 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 			wantReason: workloadconstants.ProgressingReasonCreating,
 			wantStatus: corev1.ConditionTrue,
 		},
+		{
+			name: "exhausted instance is not reported as recovering",
+			set: func() *workloadsv1alpha2.RoleInstanceSet {
+				set := newTestSet(1)
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type: workloadsv1alpha2.RoleInstanceSetEstablished, Status: corev1.ConditionTrue,
+				}}
+				return set
+			}(),
+			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{Replicas: 1, ReadyReplicas: 0, CurrentRevision: "rev", UpdateRevision: "rev"},
+			instances: []*workloadsv1alpha2.RoleInstance{{
+				ObjectMeta: metav1.ObjectMeta{Name: "ri-0"},
+				Status:     workloadsv1alpha2.RoleInstanceStatus{Phase: workloadsv1alpha2.RoleInstancePhaseRecovering, RestartBudgetExhausted: true},
+			}},
+			wantReason: workloadconstants.ProgressingReasonInstancesNotReady,
+			wantStatus: corev1.ConditionTrue,
+			wantMessage: "automatic group recovery exhausted for RoleInstances ri-0; " +
+				"annotate them with rbg.workloads.x-k8s.io/recover=true to recover",
+		},
+		{
+			name: "exhausted instance does not mask a concurrent update",
+			// The exhausted budget is reported by the Degraded condition. The
+			// workflow that runs next to it must stay visible: activity
+			// outranks child readiness in KEP-502.
+			set: func() *workloadsv1alpha2.RoleInstanceSet {
+				set := newTestSet(2)
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type: workloadsv1alpha2.RoleInstanceSetEstablished, Status: corev1.ConditionTrue,
+				}}
+				return set
+			}(),
+			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
+				Replicas: 2, ReadyReplicas: 1, CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 2,
+			},
+			instances: []*workloadsv1alpha2.RoleInstance{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "ri-0"},
+					Status:     workloadsv1alpha2.RoleInstanceStatus{Phase: workloadsv1alpha2.RoleInstancePhaseRecovering, RestartBudgetExhausted: true},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "ri-1"},
+					Status:     workloadsv1alpha2.RoleInstanceStatus{Phase: workloadsv1alpha2.RoleInstancePhaseUpdating},
+				},
+			},
+			wantReason: workloadconstants.ProgressingReasonRoleInstanceUpdated,
+			wantStatus: corev1.ConditionTrue,
+		},
+		{
+			name: "exhausted instance does not mask a concurrent recovery",
+			set: func() *workloadsv1alpha2.RoleInstanceSet {
+				set := newTestSet(2)
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type: workloadsv1alpha2.RoleInstanceSetEstablished, Status: corev1.ConditionTrue,
+				}}
+				return set
+			}(),
+			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
+				Replicas: 2, ReadyReplicas: 1, CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 2,
+			},
+			instances: []*workloadsv1alpha2.RoleInstance{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "ri-0"},
+					Status:     workloadsv1alpha2.RoleInstanceStatus{Phase: workloadsv1alpha2.RoleInstancePhaseRecovering, RestartBudgetExhausted: true},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "ri-1"},
+					Status:     workloadsv1alpha2.RoleInstanceStatus{Phase: workloadsv1alpha2.RoleInstancePhaseRecovering},
+				},
+			},
+			wantReason: workloadconstants.ProgressingReasonRecovering,
+			wantStatus: corev1.ConditionTrue,
+		},
+		{
+			name: "exhausted instance does not mask a scale-up",
+			set: func() *workloadsv1alpha2.RoleInstanceSet {
+				set := newTestSet(3)
+				set.Status.Replicas, set.Status.ReadyReplicas, set.Status.UpdatedReplicas = 2, 2, 2
+				set.Status.ExpectedUpdatedReplicas = 2
+				set.Status.CurrentRevision, set.Status.UpdateRevision = "rev", "rev"
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type: workloadsv1alpha2.RoleInstanceSetEstablished, Status: corev1.ConditionTrue,
+				}}
+				return set
+			}(),
+			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
+				Replicas: 3, ReadyReplicas: 1, CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 3,
+			},
+			instances: []*workloadsv1alpha2.RoleInstance{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "ri-0"},
+					Status:     workloadsv1alpha2.RoleInstanceStatus{Phase: workloadsv1alpha2.RoleInstancePhaseRecovering, RestartBudgetExhausted: true},
+				},
+				{ObjectMeta: metav1.ObjectMeta{Name: "ri-1"}},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "ri-2"},
+					Status:     workloadsv1alpha2.RoleInstanceStatus{Phase: workloadsv1alpha2.RoleInstancePhaseCreating},
+				},
+			},
+			wantReason: workloadconstants.ProgressingReasonScalingUp,
+			wantStatus: corev1.ConditionTrue,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -658,10 +763,105 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 			if got.Reason != tc.wantReason || got.Status != tc.wantStatus {
 				t.Fatalf("got status=%s reason=%s, want status=%s reason=%s", got.Status, got.Reason, tc.wantStatus, tc.wantReason)
 			}
+			if tc.wantMessage != "" && got.Message != tc.wantMessage {
+				t.Fatalf("got message %q, want %q", got.Message, tc.wantMessage)
+			}
 			if got.ObservedGeneration != 4 {
 				t.Fatalf("observedGeneration = %d", got.ObservedGeneration)
 			}
 		})
+	}
+}
+
+func TestApplySetDegradedCondition(t *testing.T) {
+	set := newTestSet(2)
+	instances := []*workloadsv1alpha2.RoleInstance{{
+		ObjectMeta: metav1.ObjectMeta{Name: "ri-1"},
+		Status:     workloadsv1alpha2.RoleInstanceStatus{RestartBudgetExhausted: true},
+	}, {ObjectMeta: metav1.ObjectMeta{Name: "ri-0"}}}
+	status := &workloadsv1alpha2.RoleInstanceSetStatus{}
+	ApplySetDegradedCondition(set, status, instances)
+	condition := status.Conditions[0]
+	if condition.Type != workloadsv1alpha2.RoleInstanceSetDegraded || condition.Status != corev1.ConditionTrue || condition.Reason != workloadconstants.ProgressingReasonGroupRestartBudgetExceeded {
+		t.Fatalf("condition = %+v", condition)
+	}
+	if !strings.Contains(condition.Message, "ri-1") {
+		t.Fatalf("message = %q", condition.Message)
+	}
+}
+
+func TestDegradedTransitionAcrossMembershipValidation(t *testing.T) {
+	set := newTestSet(1)
+	previous := metav1.NewTime(time.Unix(100, 0))
+	set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionUnknown, LastTransitionTime: previous,
+	}}
+	next := set.Status.DeepCopy()
+	SetDegradedCondition(set, next, corev1.ConditionUnknown, workloadconstants.DegradedReasonObservationIncomplete, "cannot confirm membership")
+	if len(next.Conditions) != 1 || !next.Conditions[0].LastTransitionTime.Equal(&previous) || next.Conditions[0].ObservedGeneration != set.Generation {
+		t.Fatalf("still unknown after a generation change: %+v", next.Conditions)
+	}
+	set.Status = *next.DeepCopy()
+	ApplySetDegradedCondition(set, next, nil)
+	if len(next.Conditions) != 1 || next.Conditions[0].Status != corev1.ConditionFalse || !previous.Before(&next.Conditions[0].LastTransitionTime) {
+		t.Fatalf("expected a new transition after membership is confirmed: %+v", next.Conditions)
+	}
+}
+
+func TestExhaustedInstanceDuringScaleDown(t *testing.T) {
+	for _, phase := range []workloadsv1alpha2.RoleInstancePhase{
+		workloadsv1alpha2.RoleInstancePhaseCreating, workloadsv1alpha2.RoleInstancePhaseRecovering, workloadsv1alpha2.RoleInstancePhaseUpdating,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			set := newTestSet(1)
+			set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{Type: workloadsv1alpha2.RoleInstanceSetEstablished, Status: corev1.ConditionTrue}}
+			instances := bareInstances(2)
+			instances[0].Name = "ri-0"
+			instances[0].Status.Phase = phase
+			instances[0].Status.RestartBudgetExhausted = true
+			instances[1].Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+			status := &workloadsv1alpha2.RoleInstanceSetStatus{
+				Replicas: 2, ReadyReplicas: 1, UpdatedReplicas: 2, UpdatedReadyReplicas: 1, ExpectedUpdatedReplicas: 1,
+				CurrentRevision: "same", UpdateRevision: "same",
+			}
+			condition := ComputeSetProgressingCondition(set, status, instances, nil, nil)
+			if condition.Reason != workloadconstants.ProgressingReasonScalingDown {
+				t.Fatalf("Progressing = %+v", condition)
+			}
+			ApplySetDegradedCondition(set, status, instances)
+			if got := findSetCondition(status.Conditions, workloadsv1alpha2.RoleInstanceSetDegraded); got.Status != corev1.ConditionTrue {
+				t.Fatalf("Degraded before deletion = %+v", got)
+			}
+			now := metav1.Now()
+			instances[0].DeletionTimestamp = &now
+			ApplySetDegradedCondition(set, status, instances)
+			if got := findSetCondition(status.Conditions, workloadsv1alpha2.RoleInstanceSetDegraded); got.Status != corev1.ConditionFalse {
+				t.Fatalf("Degraded during deletion = %+v", got)
+			}
+		})
+	}
+}
+
+func TestEmitSetDegradedEventOnTransition(t *testing.T) {
+	set := newTestSet(1)
+	instances := []*workloadsv1alpha2.RoleInstance{{ObjectMeta: metav1.ObjectMeta{Name: "ri-0"}, Status: workloadsv1alpha2.RoleInstanceStatus{RestartBudgetExhausted: true}}}
+	status := &workloadsv1alpha2.RoleInstanceSetStatus{}
+	ApplySetDegradedCondition(set, status, instances)
+	recorder := record.NewFakeRecorder(2)
+	EmitSetDegradedEvent(recorder, set, nil, status)
+	select {
+	case event := <-recorder.Events:
+		if !strings.Contains(event, "Warning GroupRestartBudgetExceeded") {
+			t.Fatalf("unexpected event %q", event)
+		}
+	default:
+		t.Fatal("expected transition event")
+	}
+	EmitSetDegradedEvent(recorder, set, status.Conditions, status)
+	select {
+	case event := <-recorder.Events:
+		t.Fatalf("unexpected repeated event %q", event)
+	default:
 	}
 }
 
@@ -899,5 +1099,48 @@ func TestClassifySetOperationError(t *testing.T) {
 	}
 	if got := ClassifySetOperationError(apierrors.NewServerTimeout(corev1.Resource("roleinstances"), "POST", 1)); got != workloadconstants.ProgressingReasonUnclassifiedBlocker {
 		t.Fatalf("got %s", got)
+	}
+}
+
+func TestInconsistentConditionsDetectsObservedGenerationChange(t *testing.T) {
+	oldConds := []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type:               workloadsv1alpha2.RoleInstanceSetDegraded,
+		Status:             corev1.ConditionFalse,
+		Reason:             workloadconstants.DegradedReasonAsExpected,
+		Message:            "all RoleInstances have automatic group recovery available",
+		ObservedGeneration: 1,
+	}}
+	sameConds := append([]workloadsv1alpha2.RoleInstanceSetCondition(nil), oldConds...)
+	if InconsistentConditions(oldConds, sameConds) {
+		t.Fatal("identical conditions must not be reported as inconsistent")
+	}
+	newConds := append([]workloadsv1alpha2.RoleInstanceSetCondition(nil), oldConds...)
+	newConds[0].ObservedGeneration = 2
+	if !InconsistentConditions(oldConds, newConds) {
+		t.Fatal("observedGeneration change alone must be detected as inconsistent")
+	}
+}
+
+func TestSetProgressingIgnoresNilAndDeletingInstances(t *testing.T) {
+	now := metav1.Now()
+	deletingWithBlocker := instanceWithProgressing(workloadsv1alpha2.ReasonPodCreateQuotaExceeded, workloadsv1alpha2.RoleInstancePhaseCreating)
+	deletingWithBlocker.DeletionTimestamp = &now
+	deletingRecovering := instanceWithProgressing(workloadsv1alpha2.ReasonInstanceRecovering, workloadsv1alpha2.RoleInstancePhaseRecovering)
+	deletingRecovering.DeletionTimestamp = &now
+	deletingUpdating := instanceWithProgressing(workloadsv1alpha2.ReasonInstanceUpdating, workloadsv1alpha2.RoleInstancePhaseUpdating)
+	deletingUpdating.DeletionTimestamp = &now
+
+	instances := []*workloadsv1alpha2.RoleInstance{nil, deletingWithBlocker, deletingRecovering, deletingUpdating}
+	if reason, _ := currentSetBlocker(nil, nil, instances); reason != "" {
+		t.Fatalf("expected nil/deleting instances to contribute no blocker, got %s", reason)
+	}
+	if anyInstanceStarting(instances) {
+		t.Fatal("expected nil/deleting instances not to count as starting")
+	}
+	if anyInstanceRecovering(instances) {
+		t.Fatal("expected nil/deleting instances not to count as recovering")
+	}
+	if anyInstanceUpdating(instances) {
+		t.Fatal("expected nil/deleting instances not to count as updating")
 	}
 }
