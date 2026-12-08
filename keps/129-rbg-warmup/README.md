@@ -332,7 +332,7 @@ Each warmup Pod contains:
 
 2. **Customized action containers:** User-defined containers for custom warmup logic (model download, CUDA compilation, etc.), along with their associated volumes.
 
-3. **Pod-level pull secrets:**
+3. **Pod-level settings:**
    - `restartPolicy: Never` — failed Pods are preserved for failure counting and log inspection.
    - `tolerations` from `spec.tolerations` — allows scheduling on tainted nodes (e.g., GPU nodes with `nvidia.com/gpu` taint).
    - `imagePullSecrets` — deduplicated union of `imagePreload.pullSecrets` and `customizedAction.imagePullSecrets` on the node.
