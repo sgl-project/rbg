@@ -51,6 +51,8 @@ const (
 	recoveryAnnotationValue       = "true"
 	restartPolicyTriggeredReason  = "RestartPolicyTriggered"
 	restartPolicyTriggeredMessage = "Instance is being recreated due to restart policy"
+	restartCompletedReason        = "RestartCompleted"
+	groupRecoveryRestartMessage   = "Group restart budget recovered; waiting for the recreated group to become Ready"
 )
 
 var errRestartBudgetGenerationChanged = errors.New("RoleInstance generation changed while evaluating restart budget")
@@ -434,6 +436,15 @@ func (c *realControl) resetRestartBudget(ctx context.Context, instance, fresh *w
 			(wasExhausted && cond.Type == workloadsv1alpha2.RoleInstanceRestarting) ||
 			(cond.Type == workloadsv1alpha2.RoleInstanceProgressing && cond.Reason == GroupRestartBudgetExceeded)
 	})
+	if wasExhausted {
+		// The exhausted group is gone and a new one is about to be created. Record
+		// that as a completed wave, which stays until the new group is Ready, so
+		// its members are not taken for lost while they are still being created.
+		fresh.Status.Conditions = append(fresh.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{
+			Type: workloadsv1alpha2.RoleInstanceRestarting, Status: v1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: restartCompletedReason, Message: groupRecoveryRestartMessage,
+		})
+	}
 	// The old group has drained, but a new group has not been created yet.
 	// Keep Ready=False without advertising an exhaustion that we just cleared.
 	for i := range fresh.Status.Conditions {

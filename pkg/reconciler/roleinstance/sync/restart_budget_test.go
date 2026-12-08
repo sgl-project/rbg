@@ -734,6 +734,21 @@ func TestRestartBudgetExhaustionRetainsCompleteGroupAndRecovery(t *testing.T) {
 	for _, p := range pods {
 		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(p), &v1.Pod{})))
 	}
+	// The recreated group has not been Ready yet. Recovery records a completed
+	// wave, so members that are still being created (or that a lagging cache
+	// has not seen yet) are not taken for lost even though the instance was
+	// Ready at this generation before it was exhausted.
+	restarting := slices.IndexFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return cond.Type == workloadsv1alpha2.RoleInstanceRestarting
+	})
+	require.GreaterOrEqual(t, restarting, 0, "recovery must leave a completed Restarting condition")
+	require.Equal(t, v1.ConditionFalse, live.Status.Conditions[restarting].Status)
+	require.Equal(t, restartCompletedReason, live.Status.Conditions[restarting].Reason)
+	latched := live.DeepCopy()
+	latched.Status.LastReadyGeneration = latched.Generation
+	replacement := pods[0].DeepCopy()
+	replacement.Status.Phase = v1.PodRunning
+	require.False(t, shouldRecreateInstance(latched, []*v1.Pod{replacement}, nil))
 	blocked, err = c.reconcileRestartBudget(ctx, live, budgetTemplateRevision(t, live))
 	require.NoError(t, err)
 	require.False(t, blocked)
