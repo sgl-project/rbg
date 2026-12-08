@@ -111,8 +111,8 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 			return fmt.Errorf("port not found for allocation %s (key: %s)", alloc.Name, key)
 		}
 
-		port, err := strconv.ParseUint(portValue, 10, 16)
-		if err != nil || port == 0 {
+		port, err := parsePortValue(portValue)
+		if err != nil {
 			return fmt.Errorf("invalid port value for allocation %s (key: %s): %q", alloc.Name, key, portValue)
 		}
 
@@ -154,12 +154,32 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 			if portValue, exists = portAnnotations[roleKey]; !exists {
 				return fmt.Errorf("referenced port not found: %s (keys: %s, %s)", ref.From, key, roleKey)
 			}
+			key = roleKey
+		}
+
+		// Validate like allocations so a corrupted or hand-edited annotation
+		// never reaches the container environment.
+		if _, err := parsePortValue(portValue); err != nil {
+			return fmt.Errorf("invalid port value for reference %s (key: %s): %q", ref.From, key, portValue)
 		}
 
 		injectEnvVar(pod, ref.Env, portValue)
 	}
 
 	return nil
+}
+
+// parsePortValue parses an annotated port value and rejects zero and values
+// outside the 16-bit port range.
+func parsePortValue(portValue string) (uint64, error) {
+	port, err := strconv.ParseUint(portValue, 10, 16)
+	if err != nil {
+		return 0, err
+	}
+	if port == 0 {
+		return 0, fmt.Errorf("port must be non-zero")
+	}
+	return port, nil
 }
 
 // injectContainerPort declares the allocated port on the first regular container.

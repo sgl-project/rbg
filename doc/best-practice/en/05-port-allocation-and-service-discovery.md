@@ -490,6 +490,8 @@ The first Pod name depends on the role pattern:
 | `leaderWorkerPattern` | `<instanceName>-0` for `leader`, `<instanceName>-1` for `worker` |
 | `standalonePattern` | `<instanceName>` |
 
+A `standalonePattern` role has a single component named after the role, so the `{componentName}` segment of `from` (and the RoleScoped fallback key `<componentName>.<portName>`) must be the role name.
+
 
 ### Port Allocation Storage and Propagation
 

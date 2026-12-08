@@ -287,7 +287,7 @@ It is not supported to reference ports from different roles currently.
 1. Resolve the target Pod name from the current RoleInstance, not from the Pod name: `GetReferencePodName` returns `FormatComponentPodName(<roleinstance-name>, <component-name>, 0, <role template type>)`
    - CustomComponents pattern: `<roleinstance-name>-<component-name>-0`; for reference `prefill.leader.leader-port` in RoleInstance `rbg-prefill-0`, the target Pod is `rbg-prefill-0-leader-0`
    - LeaderWorkerSet pattern: `<roleinstance-name>-0` for the leader and `<roleinstance-name>-1` for `worker`, whose index is shifted by one
-   - Other patterns: the RoleInstance name itself
+   - Other patterns: the RoleInstance name itself. A standalonePattern role has a single component named after the role, so `<component-name>` in the reference (and in the RoleScoped fallback key) must be the role name
 2. The target Pod name only keys PodScoped ports, which resolve to the first Pod (id=0) of the target component. A RoleScoped port belongs to the whole component, so a reference to it resolves to the component-wide value through the fallback below
 
 **Port Lookup**:

@@ -375,3 +375,37 @@ func TestInjectPortsIntoPodResolvesReferenceToRoleScopedPort(t *testing.T) {
 		})
 	}
 }
+
+func TestInjectPortsIntoPodRejectsInvalidReferencedPortValues(t *testing.T) {
+	leaderPod := GetReferencePodName(injectionTestInstance("unused", "1"), "leader")
+	for _, scope := range []struct {
+		name string
+		key  string
+	}{
+		{name: "pod scoped", key: FormatPodScopedPortKey(leaderPod, "leader-grpc")},
+		{name: "role scoped", key: FormatRoleScopedPortKey("leader", "leader-grpc")},
+	} {
+		for _, value := range []string{"", "0", "-1", "65536", "invalid"} {
+			t.Run(scope.name+"/"+value, func(t *testing.T) {
+				instance := injectionTestInstance("unused", "1")
+				instance.Annotations = map[string]string{scope.key: value}
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-instance-worker-0"},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "worker", Image: "worker:latest"}},
+					},
+				}
+				config := &PortAllocatorConfig{
+					References: []PortReference{{Env: "LEADER_GRPC_PORT", From: "prefill.leader.leader-grpc"}},
+				}
+
+				err := InjectPortsIntoPod(pod, instance, config, "worker")
+
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "invalid port value for reference")
+				assert.Contains(t, err.Error(), scope.key)
+				assert.Empty(t, pod.Spec.Containers[0].Env)
+			})
+		}
+	}
+}

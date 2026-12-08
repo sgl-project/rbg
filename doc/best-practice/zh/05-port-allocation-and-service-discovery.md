@@ -486,6 +486,8 @@ customComponentsPattern:
 | `leaderWorkerPattern` | `leader` 为 `<instanceName>-0`，`worker` 为 `<instanceName>-1` |
 | `standalonePattern` | `<instanceName>` |
 
+`standalonePattern` 角色只有一个以角色名命名的组件，因此 `from` 的 `{componentName}` 段（以及 RoleScoped 回退键 `<componentName>.<portName>`）必须使用角色名。
+
 
 ### 端口分配的存储与传播
 
