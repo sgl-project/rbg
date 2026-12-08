@@ -1013,6 +1013,71 @@ func TestClusterEngineRuntimeProfileLabelBackfillDeduplicatesConcurrentSuccess(t
 		"a successful shared backfill must not emit a failure warning")
 }
 
+// A write that skipped the defaulter strips the label from a referencing
+// RoleBasedGroup after an in-flight backfill has listed. The reconcile that
+// the drift enqueues can join that backfill through the singleflight and get
+// its result, so the result must ask for a fresh scan rather than end the
+// retry chain with the object unlabeled and the gate unconverged.
+func TestClusterEngineRuntimeProfileLabelBackfillRescansAfterDriftDuringScan(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	drifted := controllerRBG("grp-drift", "ns-a", "ik")
+	drifted.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue}
+
+	listed, release := make(chan struct{}), make(chan struct{})
+	var hold sync.Once
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(controllerRBG("grp-old", "ns-a", "ik"), drifted).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				err := c.List(ctx, list, opts...)
+				if _, ok := list.(*workloadsv1alpha2.RoleBasedGroupList); ok {
+					hold.Do(func() { close(listed); <-release })
+				}
+				return err
+			},
+		}).Build()
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(false)
+	t.Cleanup(func() { workloadsv1alpha2.SetEngineRuntimeLabelConverged(false) })
+	r := &ClusterEngineRuntimeProfileReconciler{Client: c, Recorder: record.NewFakeRecorder(32)}
+
+	type outcome struct {
+		result ctrl.Result
+		err    error
+	}
+	inFlight := make(chan outcome, 1)
+	go func() {
+		result, err := r.backfillHasEngineRuntimesLabels(ctx)
+		inFlight <- outcome{result, err}
+	}()
+	<-listed
+
+	key := types.NamespacedName{Namespace: "ns-a", Name: "grp-drift"}
+	live := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, c.Get(ctx, key, live))
+	delete(live.Labels, constants.HasEngineRuntimesLabelKey)
+	require.NoError(t, c.Update(ctx, live))
+	// As the RoleBasedGroup watch handler does for this update.
+	markEngineRuntimeLabelDrift(live.Labels, &live.Spec)
+	close(release)
+
+	got := <-inFlight
+	require.NoError(t, got.err)
+	assert.Equal(t, engineRuntimeLabelDriftRescanAfter, got.result.RequeueAfter,
+		"a scan invalidated by drift must requeue every caller that shares its result")
+	assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged())
+
+	// The requeued reconcile runs a fresh scan, which repairs the object.
+	result, err := r.backfillHasEngineRuntimesLabels(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+	repaired := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, c.Get(ctx, key, repaired))
+	assert.Equal(t, constants.HasEngineRuntimesLabelValue, repaired.Labels[constants.HasEngineRuntimesLabelKey])
+	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged())
+}
+
 func TestClusterEngineRuntimeProfileLabelBackfillSkipsLegacyStrategyObjects(t *testing.T) {
 	ctx := context.Background()
 	legacy := controllerRBG("grp-legacy", "ns-a", "ik")
