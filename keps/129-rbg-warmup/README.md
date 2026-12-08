@@ -20,7 +20,6 @@
     - [Controller Logic](#controller-logic)
         - [WarmUp Job State Machine](#warmup-job-state-machine)
         - [Pod Construction](#pod-construction)
-        - [Pod-level settings](#pod-level-settings)
         - [Multi-Role Merge Algorithm](#multi-role-merge-algorithm)
         - [Pod Naming and State Recovery](#pod-naming-and-state-recovery)
     - [Resource Consumption](#resource-consumption)
@@ -152,16 +151,13 @@ At least one of `imagePreload` or `customizedAction` must be specified (enforced
 
 **CustomizedAction:**
 
-| Field                          | Type                     | Description                                      |
-|--------------------------------|--------------------------|--------------------------------------------------|
-| `containers`                   | `[]Container` (min: 1)   | Containers to run for custom warmup logic. Each container's `image` is validated by the controller (not by the CRD); see [Customized container image validation](#customized-container-image-validation). |
-| `volumes`                      | `[]Volume`               | Volumes to mount into the customized containers. |
-| `imagePullSecrets`             | `[]LocalObjectReference` | Pod-level pull secrets, unioned by name with `imagePreload.pullSecrets` for the same node. |
-| `serviceAccountName`           | `string`                 | ServiceAccount for the whole merged warmup Pod. |
-| `securityContext`              | `*PodSecurityContext`    | Pod-level security context for the whole merged warmup Pod. |
-| `automountServiceAccountToken` | `*bool`                  | Whether the whole merged warmup Pod mounts a ServiceAccount token. |
+| Field              | Type                     | Description                                      |
+|--------------------|--------------------------|--------------------------------------------------|
+| `containers`       | `[]Container` (min: 1)   | Containers to run for custom warmup logic. Each container's `image` is validated by the controller (not by the CRD); see [Customized container image validation](#customized-container-image-validation). |
+| `volumes`          | `[]Volume`               | Volumes to mount into the customized containers. |
+| `imagePullSecrets` | `[]LocalObjectReference` | Pull secrets for customized action images, unioned by name with `imagePreload.pullSecrets` for the same node. |
 
-These four fields configure the Pod that executes the action, not an additional container. Because one Pod is created per node, actions merged onto the same node must agree on explicitly configured values; see [Multi-Role Merge Algorithm](#multi-role-merge-algorithm).
+`imagePullSecrets` is the only Pod-level field. Container settings such as `securityContext`, `env` and `resources` are configured on each entry of `containers`.
 
 #### Customized container image validation
 
@@ -196,7 +192,7 @@ The same reasoning applies to the other pod templates in this project: the RoleB
 | `Complete`       | True   | `WarmupCompleted`              | All nodes reached a terminal state and failures are within tolerance.                                                                                                   |
 | `Complete`       | True   | `NoNodesMatched`               | No nodes matched the target configuration and no warmup Pod was ever created. `targetNodes` selectors that match nothing, or a `targetRoleBasedGroup` whose selected roles expect zero Pods before the Warmup starts, complete this way. A `targetRoleBasedGroup` whose selected roles have not created their Pods yet, or have unscheduled Pods, does **not**: the Warmup waits and sets `TargetReady=False` instead. |
 | `Failed`         | True   | `GlobalTimeoutExceeded`        | `globalTimeoutSeconds` exceeded; active Pods were deleted.                                                                                                              |
-| `Failed`         | True   | `InvalidWarmupSpec`            | A warmup action is invalid, such as an empty image or an empty customized action, or actions merged onto one node configure incompatible Pod-level settings; active Pods are deleted and no new Pods are created. |
+| `Failed`         | True   | `InvalidWarmupSpec`            | A warmup action is invalid, such as an empty image or an empty customized action; active Pods are deleted and no new Pods are created.                                  |
 | `Failed`         | True   | `InvalidTarget`                | The referenced RoleBasedGroup is still absent once `globalTimeoutSeconds` has elapsed (measured from Warmup creation). |
 | `TargetReady`    | False  | `RoleBasedGroupNotFound`       | The referenced RoleBasedGroup does not exist yet, and the Warmup has not created any Pods. The Warmup stays `Running` with no Pods and retries until the target appears. |
 | `TargetReady`    | Unknown | `RoleBasedGroupNotFound`      | The referenced RoleBasedGroup disappeared after warmup Pods existed. Target readiness no longer gates the started job; `Complete` or `Failed` is authoritative for its terminal outcome. A job whose Pods are still running stays `Running` until those Pods reach a terminal state, and `globalTimeoutSeconds` remains armed. |
@@ -246,10 +242,6 @@ spec:
           mountPath: /cache
       imagePullSecrets:
       - name: compiler-registry-secret
-      serviceAccountName: model-loader
-      automountServiceAccountToken: false
-      securityContext:
-        fsGroup: 1000
       volumes:
       - name: kernel-cache
         hostPath:
@@ -344,19 +336,14 @@ Each warmup Pod contains:
    - `restartPolicy: Never` — failed Pods are preserved for failure counting and log inspection.
    - `tolerations` from `spec.tolerations` — allows scheduling on tainted nodes (e.g., GPU nodes with `nvidia.com/gpu` taint).
    - `imagePullSecrets` — deduplicated union of `imagePreload.pullSecrets` and `customizedAction.imagePullSecrets` on the node.
-   - `serviceAccountName`, `automountServiceAccountToken` and `securityContext` — from the customized actions on the node. When none is configured, the Pod keeps the previous behavior: it runs under the namespace's `default` ServiceAccount and leaves these PodSpec fields unset.
 
-The customized action fields apply to the entire merged Pod, including image preload containers and containers contributed by other roles. Container-level settings in `containers[]` still take precedence over the Pod-level `securityContext` according to normal Kubernetes semantics. Explicit `imagePullSecrets` do not automatically merge with the ServiceAccount's `imagePullSecrets`: as with any Pod, the ServiceAccount list is copied only when the Pod's own list is empty.
+The pull secrets apply to the entire merged Pod, including preload containers and containers contributed by other roles. The controller does not expose a Pod-level `serviceAccountName` or `securityContext`, and leaves those PodSpec fields unset: the Pod runs under the namespace's `default` ServiceAccount, and container settings come from each `containers[]` entry. Explicit `imagePullSecrets` do not automatically merge with the ServiceAccount's `imagePullSecrets`: as with any Pod, the ServiceAccount list is copied only when the Pod's own list is empty.
+
+The field is optional with no schema default, so a Warmup that does not set it renders exactly as before. An older controller ignores it, so downgrading after it is in use silently drops the setting; upgrade every controller before relying on it.
 
 All warmup containers (both image preload and customized actions) run as regular containers, not init containers. This allows concurrent image pulling — with multiple large AI inference images (20-30GB each), serial pulling via init containers would significantly increase total warmup time. Actual concurrency is subject to the container runtime's configuration (e.g., containerd's `max_concurrent_downloads`, which defaults to 3), but concurrent pulls up to that limit are strictly better than the fully serial behavior of init containers.
 
 There is no explicit "image preload complete" signal within the Pod. This is by design: image preloading populates the node's image cache for subsequent inference Pods, not for containers within the warmup Pod itself. Each container pulls its own image independently; if a customizedAction container references a preloaded image, it benefits from the node cache if the pull has already completed.
-
-#### Pod-level settings
-
-Before creating any Pod in a reconcile, the controller checks every target node's merged actions. A conflict on any node fails the whole Warmup with `InvalidWarmupSpec`, including when the conflicting node is outside the current `parallelism` budget, and follows the existing invalid-spec path: active warmup Pods are deleted and no new Pods are created. Actions on different nodes may configure different ServiceAccounts, tokens and security contexts. Existing Pods are never re-rendered by a later spec change.
-
-The new fields are optional and use `omitempty`, and none has a schema default, so a Warmup that does not use them renders exactly as before. An older controller ignores these fields, so downgrading after they are in use silently drops the settings; upgrade every controller before relying on them.
 
 #### Multi-Role Merge Algorithm
 
@@ -365,14 +352,9 @@ In `targetRoleBasedGroup` mode, when multiple roles map to the same node, their 
 | Component                    | Dedup Key                           | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 |------------------------------|-------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Image preload containers     | Image reference string              | One container per unique image. Same image referenced by multiple roles produces one container.                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Pull secrets                 | Secret name                         | All secrets referenced by any role are attached at the Pod level (`imagePullSecrets`), deduplicated by name. Kubelet builds a merged credential set from all referenced secrets and chooses matching credentials by registry when pulling.                                                                                                                                                                                                                                                              |
+| Pull secrets                 | Secret name                         | All secrets referenced by `imagePreload.pullSecrets` or `customizedAction.imagePullSecrets` on the node are attached at the Pod level (`imagePullSecrets`), deduplicated by name. Kubelet builds a merged credential set from all referenced secrets and chooses matching credentials by registry when pulling.                                                                                                                                                                                              |
 | Customized action containers | Content hash (FNV32, name excluded) | Containers are deduplicated by hashing their spec with the `name` field cleared, so two containers with identical specs but different user-provided names are treated as one. User-provided names are overwritten with `custom-<index>`. Two containers with different specs always produce two containers.                                                                                                                                                                                             |
 | Volumes                      | Volume name (first-wins)            | Deduplicated by name. If two roles define the same volume name with different specs, the first definition is used. The controller emits a `VolumeConflict` warning event and sets a `VolumeConflict` status condition so that the mismatch is visible via both `kubectl describe` and `kubectl get`. Containers from the losing role will see the winning role's volume spec, which may not match their `volumeMounts` expectations. Users should use distinct volume names across roles to avoid this. |
-| `serviceAccountName`         | Value                               | Empty values mean "no preference". Every configured name must match; a mismatch fails the Warmup with `InvalidWarmupSpec` before any new Pod is created. |
-| `automountServiceAccountToken` | Value                             | Unset means "no preference". Explicit `true` and `false` must match; they are never defaulted or first-wins. |
-| Pod `securityContext`        | Whole value (semantic equality)     | Unset means "no preference". Configured security contexts — including an explicitly empty `{}` — must be semantically equal as a whole. The controller does not merge them field by field, because combining parts of different contexts can change their meaning. |
-
-Pod-level settings are not first-wins. Because they apply to the whole Pod, a mismatch cannot be resolved without silently changing the environment of another role's containers, so the Warmup fails instead.
 
 #### Pod Naming and State Recovery
 
@@ -455,7 +437,7 @@ The warmup controller requires the following RBAC permissions (auto-generated fr
 | `nodes`                            | get, list, watch                                |
 | `events`                           | create, patch                                   |
 
-Warmup Pods run under the `default` service account in the target namespace unless `customizedAction.serviceAccountName` is set. The referenced ServiceAccount and all pull secrets must exist in the Warmup's namespace. The controller does not read their contents or add RBAC for them.
+Warmup Pods run under the `default` service account in the target namespace. The API does not expose `serviceAccountName`. Referenced pull secrets must exist in the Warmup's namespace; the controller does not read their contents.
 
 ### Coordination with RBG Upgrades
 

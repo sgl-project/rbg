@@ -94,25 +94,9 @@ type CustomizedAction struct {
 	// ImagePullSecrets are references to secrets used for pulling customized action
 	// images. They are merged with imagePreload pull secrets for the same node and
 	// apply to the whole merged warmup Pod. The secrets must be in the Warmup namespace.
+	// Use the container-level securityContext in Containers for container settings.
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
-
-	// ServiceAccountName is the name of the ServiceAccount used by the whole merged
-	// warmup Pod. Actions merged onto the same node must agree on a non-empty value.
-	// +optional
-	ServiceAccountName string `json:"serviceAccountName,omitempty"`
-
-	// SecurityContext is the pod-level security context of the whole merged warmup
-	// Pod. Actions merged onto the same node must specify semantically equal values.
-	// Container-level security contexts in Containers still take precedence over it.
-	// +optional
-	SecurityContext *corev1.PodSecurityContext `json:"securityContext,omitempty"`
-
-	// AutomountServiceAccountToken controls whether the whole merged warmup Pod mounts
-	// a ServiceAccount token. Actions merged onto the same node must agree on an
-	// explicitly configured value.
-	// +optional
-	AutomountServiceAccountToken *bool `json:"automountServiceAccountToken,omitempty"`
 
 	// TimeoutSeconds limits execution of the merged warmup Pod, including image
 	// pulls and co-located image preload containers. When multiple actions target

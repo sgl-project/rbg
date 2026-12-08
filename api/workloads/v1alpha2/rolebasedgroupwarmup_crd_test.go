@@ -168,10 +168,7 @@ func TestGeneratedWarmupCRDCustomizedActionPodSettings(t *testing.T) {
 	}
 
 	expectedTypes := map[string]string{
-		"imagePullSecrets":             "array",
-		"serviceAccountName":           "string",
-		"securityContext":              "object",
-		"automountServiceAccountToken": "boolean",
+		"imagePullSecrets": "array",
 	}
 	for _, version := range crd.Spec.Versions {
 		spec := schemaProperty(t, version.Schema.OpenAPIV3Schema.Properties, "spec")

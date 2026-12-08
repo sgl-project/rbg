@@ -26,7 +26,6 @@ import (
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -79,23 +78,11 @@ func minimumCustomizedActionTimeout(actions []workloadsv1alpha2.WarmupActions) *
 	return minimum
 }
 
-// warmupPodSettings are the pod-level settings contributed by customized actions
-// and applied to the single warmup Pod created for a node.
-type warmupPodSettings struct {
-	imagePullSecrets             []corev1.LocalObjectReference
-	serviceAccountName           string
-	securityContext              *corev1.PodSecurityContext
-	automountServiceAccountToken *bool
-}
-
-// mergeWarmupPodSettings combines the pod-level settings of the actions merged
-// onto one node. Pull secrets are unioned by name, preload secrets first, to
-// preserve the order rendered before customized action secrets existed. Other
-// settings apply to the whole Pod, so explicitly configured values must agree;
-// an absent value is not a preference. Security contexts are compared as whole
-// values, since merging them field by field could change their meaning.
-func mergeWarmupPodSettings(actions []workloadsv1alpha2.WarmupActions) (warmupPodSettings, error) {
-	var settings warmupPodSettings
+// mergedWarmupPullSecrets returns the Pod-level pull secrets for the actions
+// merged onto one node. Preload secrets keep their previous order; customized
+// action secrets are appended and deduplicated by name.
+func mergedWarmupPullSecrets(actions []workloadsv1alpha2.WarmupActions) []corev1.LocalObjectReference {
+	var secrets []corev1.LocalObjectReference
 	secretNames := make(map[string]bool)
 	for i := range actions {
 		if actions[i].ImagePreload == nil {
@@ -106,69 +93,22 @@ func mergeWarmupPodSettings(actions []workloadsv1alpha2.WarmupActions) (warmupPo
 				continue
 			}
 			secretNames[secret.Name] = true
-			settings.imagePullSecrets = append(settings.imagePullSecrets, secret)
+			secrets = append(secrets, secret)
 		}
 	}
-
-	var serviceAccountSet, tokenSet, securityContextSet bool
 	for i := range actions {
 		if actions[i].CustomizedAction == nil {
 			continue
 		}
-		action := actions[i].CustomizedAction
-
-		for _, secret := range action.ImagePullSecrets {
+		for _, secret := range actions[i].CustomizedAction.ImagePullSecrets {
 			if secretNames[secret.Name] {
 				continue
 			}
 			secretNames[secret.Name] = true
-			settings.imagePullSecrets = append(settings.imagePullSecrets, secret)
-		}
-		if action.ServiceAccountName != "" {
-			if serviceAccountSet && settings.serviceAccountName != action.ServiceAccountName {
-				return warmupPodSettings{}, fmt.Errorf(
-					"customizedAction.serviceAccountName conflicts across actions merged into the same Pod")
-			}
-			settings.serviceAccountName = action.ServiceAccountName
-			serviceAccountSet = true
-		}
-		if action.AutomountServiceAccountToken != nil {
-			if tokenSet && *settings.automountServiceAccountToken != *action.AutomountServiceAccountToken {
-				return warmupPodSettings{}, fmt.Errorf(
-					"customizedAction.automountServiceAccountToken conflicts across actions merged into the same Pod")
-			}
-			token := *action.AutomountServiceAccountToken
-			settings.automountServiceAccountToken = &token
-			tokenSet = true
-		}
-		if action.SecurityContext != nil {
-			if securityContextSet &&
-				!apiequality.Semantic.DeepEqual(settings.securityContext, action.SecurityContext) {
-				return warmupPodSettings{}, fmt.Errorf(
-					"customizedAction.securityContext conflicts across actions merged into the same Pod")
-			}
-			settings.securityContext = action.SecurityContext.DeepCopy()
-			securityContextSet = true
+			secrets = append(secrets, secret)
 		}
 	}
-	return settings, nil
-}
-
-// validateMergedWarmupPodSettings reports, for every target node, whether the
-// actions merged onto it can share one Pod. Nodes are visited in name order so
-// the reported conflict does not depend on map iteration order.
-func validateMergedWarmupPodSettings(desiredNodes map[string][]workloadsv1alpha2.WarmupActions) error {
-	nodeNames := make([]string, 0, len(desiredNodes))
-	for nodeName := range desiredNodes {
-		nodeNames = append(nodeNames, nodeName)
-	}
-	sort.Strings(nodeNames)
-	for _, nodeName := range nodeNames {
-		if _, err := mergeWarmupPodSettings(desiredNodes[nodeName]); err != nil {
-			return fmt.Errorf("node %q: %w", nodeName, err)
-		}
-	}
-	return nil
+	return secrets
 }
 
 func customizedActionMappingsFromPod(pod *corev1.Pod) ([]customizedActionContainerMapping, error) {
