@@ -134,14 +134,6 @@ func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 		role, err := f.Clientset.RbacV1().ClusterRoles().Get(ctx(), controllerClusterRoleName, metav1.GetOptions{})
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 
-		granted := map[string]bool{}
-		for _, rule := range role.Rules {
-			for _, g := range rule.APIGroups {
-				for _, r := range rule.Resources {
-					granted[g+"/"+r] = true
-				}
-			}
-		}
 		verbs := map[string]map[string]bool{}
 		for _, rule := range role.Rules {
 			for _, g := range rule.APIGroups {

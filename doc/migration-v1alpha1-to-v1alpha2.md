@@ -261,7 +261,23 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
    done
    ```
 
-   v0.10.0 no longer re-applies the policy from the annotation on every reconcile. A missing or deleted policy silently disables coordination such as rolling `maxSkew`; recreate it from the annotation's stored rules before upgrading.
+   v0.10.0 no longer re-applies the policy from the annotation on every reconcile. A missing or deleted policy silently disables coordination such as rolling `maxSkew`.
+
+   To restore a missing policy, refresh it while v0.9.0 is still running: the v0.9 controller re-applies the policy from the annotation on every reconcile, so an annotation change enqueues a reconcile that re-creates it, and the final `get` confirms the prerequisite now passes:
+
+   ```bash
+   kubectl -n NAMESPACE annotate rolebasedgroup NAME upgrade-recovery/refresh="$(date +%s)" --overwrite
+   kubectl -n NAMESPACE wait --for=condition=ready rolebasedgroup NAME --timeout=5m
+   kubectl -n NAMESPACE get coordinatedpolicy NAME
+   ```
+
+   RoleBasedGroupSet templates carry the same annotation on `spec.groupTemplate.annotations`, and the set controller copies it onto every child created after the upgrade — children that have no materializer. Check the sets too:
+
+   ```bash
+   kubectl get rolebasedgroupsets -A -o json | jq -r '.items[] | select(.spec.groupTemplate.annotations["conversion.workloads.x-k8s.io/v1alpha1-coordination"] // "" | . != "") | "\(.metadata.namespace)/\(.metadata.name)"'
+   ```
+
+   A non-empty result must be fixed before upgrading: migrate the template's coordination intent into CoordinatedPolicies for its children, then remove the annotation from the template.
 4. Confirm from your rewrite records that every object of the kinds whose CRDs listed `v1alpha1` was rewritten; the API cannot report an object's encoding, so completeness comes from the records, not from a later read. Then update and verify all four `status.storedVersions` values as described above.
 5. Verify that a normal v1alpha2 update is not rejected by the deprecation gate.
 6. Move manifests, clients, and automation to `v1alpha2`.

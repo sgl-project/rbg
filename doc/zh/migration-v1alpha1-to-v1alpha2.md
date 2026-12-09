@@ -257,7 +257,23 @@ kubectl get customresourcedefinition \
    done
    ```
 
-   v0.10.0 不再在每次 reconcile 时根据该注解重新应用 CoordinatedPolicy。缺失或被删除的 policy 会静默关闭 rolling `maxSkew` 等 coordination；升级前请根据注解中保存的规则重建。
+   v0.10.0 不再在每次 reconcile 时根据该注解重新应用 CoordinatedPolicy。缺失或被删除的 policy 会静默关闭 rolling `maxSkew` 等 coordination。
+
+   如果 policy 缺失，请在 v0.9.0 还在运行时恢复：v0.9 控制器会在每次 reconcile 时根据注解重新应用 policy，因此修改注解会触发一次 reconcile 并重建它，最后的 `get` 用于确认前置条件已满足：
+
+   ```bash
+   kubectl -n NAMESPACE annotate rolebasedgroup NAME upgrade-recovery/refresh="$(date +%s)" --overwrite
+   kubectl -n NAMESPACE wait --for=condition=ready rolebasedgroup NAME --timeout=5m
+   kubectl -n NAMESPACE get coordinatedpolicy NAME
+   ```
+
+   RoleBasedGroupSet 模板会在 `spec.groupTemplate.annotations` 上携带同一注解，且 set 控制器会把它复制到升级后新建的每个子对象上——这些子对象没有物化器。请同时检查 set：
+
+   ```bash
+   kubectl get rolebasedgroupsets -A -o json | jq -r '.items[] | select(.spec.groupTemplate.annotations["conversion.workloads.x-k8s.io/v1alpha1-coordination"] // "" | . != "") | "\(.metadata.namespace)/\(.metadata.name)"'
+   ```
+
+   输出非空时必须在升级前处理：把模板中的 coordination 意图迁移为子对象对应的 CoordinatedPolicy，然后删除模板上的注解。
 4. 根据重写记录确认：凡是所属 CRD 曾列出 `v1alpha1` 的 kind，其每个对象都已完成重写；API 无法报告对象编码，完整性只能来自记录本身。然后按上述说明更新并验证全部四个 `status.storedVersions` 值。
 5. 确认普通 v1alpha2 更新不会被弃用 gate 拒绝。
 6. 将清单、客户端和自动化迁移到 `v1alpha2`。

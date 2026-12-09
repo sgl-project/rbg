@@ -74,7 +74,7 @@ func validateRBGStaticSpec(rbg *RoleBasedGroup) []error {
 // v1alpha2 pattern, but the conversion-less CRDs of envtest deliver the raw
 // v1alpha1 shape, whose template/workload fields the typed decode drops and a
 // role that does carry its template looks pattern-less. The pattern-less role
-// check guards writes submitted through v2alpha2 -- the path where
+// check guards writes submitted through v1alpha2 -- the path where
 // v1alpha1-dialect fields are neither pruned nor converted -- so it runs only
 // for those. A context without an admission request (direct validator use in
 // unit tests) counts as v1alpha2 so the check still runs.
