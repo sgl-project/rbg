@@ -273,6 +273,9 @@ func parsePercentage(percentStr string) (float64, error) {
 		return 0, fmt.Errorf("failed to parse percentage number: %w", err)
 	}
 
+	if math.IsNaN(num) || math.IsInf(num, 0) {
+		return 0, fmt.Errorf("percentage must be a finite number, got %q", percentStr)
+	}
 	if num < 0 || num > 100 {
 		return 0, fmt.Errorf("percentage must be between 0 and 100, got %f", num)
 	}

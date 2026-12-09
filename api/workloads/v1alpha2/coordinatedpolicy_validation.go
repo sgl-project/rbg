@@ -18,6 +18,7 @@ package v1alpha2
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -146,6 +147,9 @@ func validateScalingPercentage(maxSkew *intstr.IntOrString) error {
 	number, err := strconv.ParseFloat(strings.TrimSuffix(value, "%"), 64)
 	if err != nil {
 		return fmt.Errorf("must be a percentage such as \"10%%\", got %q: %v", maxSkew.StrVal, err)
+	}
+	if math.IsNaN(number) || math.IsInf(number, 0) {
+		return fmt.Errorf("must be a finite number, got %q", maxSkew.StrVal)
 	}
 	if number < 0 || number > 100 {
 		return fmt.Errorf("must be between \"0%%\" and \"100%%\", got %q", maxSkew.StrVal)

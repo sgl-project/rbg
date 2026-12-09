@@ -197,6 +197,11 @@ func TestValidateCoordinatedPolicyScaling(t *testing.T) {
 			errContains: `between "0%" and "100%"`,
 		},
 		{
+			name:        "nan percentage is rejected",
+			policy:      scalingPolicy(skewString("NaN%")),
+			errContains: "must be a finite number",
+		},
+		{
 			name:        "negative percentage is rejected",
 			policy:      scalingPolicy(skewString("-10%")),
 			errContains: `between "0%" and "100%"`,
