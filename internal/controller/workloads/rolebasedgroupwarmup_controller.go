@@ -773,7 +773,7 @@ func (r *RoleBasedGroupWarmupReconciler) createPodsForNodes(
 				Status:             metav1.ConditionTrue,
 				ObservedGeneration: warmup.Generation,
 				Reason:             "ConflictingVolumeDefinitions",
-				Message:            fmt.Sprintf("Volume definitions conflict across roles on node %s; first definition wins, which may cause unexpected behavior for containers expecting a different volume spec", nodeName),
+				Message:            fmt.Sprintf("Volume definitions conflict across roles on node %s; the definition from the role that sorts first by name wins, which may cause unexpected behavior for containers expecting a different volume spec", nodeName),
 			})
 		}
 		if err := controllerutil.SetControllerReference(warmup, pod, r.Scheme); err != nil {
@@ -1072,8 +1072,18 @@ func (r *RoleBasedGroupWarmupReconciler) getDesiredNodesToWarmup(ctx context.Con
 			roleToNodes[roleName] = append(roleToNodes[roleName], pod.Spec.NodeName)
 		}
 
-		// For each role, apply the corresponding warmup actions to its nodes
-		for roleName, nodes := range roleToNodes {
+		// For each role, apply the corresponding warmup actions to its nodes.
+		// Visit roles in name order: buildWarmupPod merges a node's actions
+		// first-wins (for example a volume name that two roles define
+		// differently), so ranging over the map would let the winner change
+		// between reconciles, retries and controller restarts.
+		roleNames := make([]string, 0, len(roleToNodes))
+		for roleName := range roleToNodes {
+			roleNames = append(roleNames, roleName)
+		}
+		sort.Strings(roleNames)
+		for _, roleName := range roleNames {
+			nodes := roleToNodes[roleName]
 			// Get warmup actions for this role
 			actions, exists := rbgTarget.Roles[roleName]
 			if !exists {
@@ -1182,7 +1192,7 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 				if !apiequality.Semantic.DeepEqual(existing.VolumeSource, vol.VolumeSource) {
 					hasVolumeConflict = true
 					r.Recorder.Eventf(warmup, corev1.EventTypeWarning, "VolumeConflict",
-						"Volume %q has conflicting definitions across roles on node %s, using first definition",
+						"Volume %q has conflicting definitions across roles on node %s, using the definition from the role that sorts first by name",
 						vol.Name, nodeName)
 				}
 				continue
