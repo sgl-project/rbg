@@ -9029,7 +9029,8 @@ spec:
                               - type: string
                               description: |-
                                 MaxSkew is the maximum allowed skew between the scaling progress of different roles.
-                                Can be an absolute number (e.g., 5) or a percentage (e.g., "10%").
+                                Must be a percentage such as "10%", between "0%" and "100%". An absolute value is
+                                rejected at admission.
                               x-kubernetes-int-or-string: true
                             progression:
                               default: OrderScheduled

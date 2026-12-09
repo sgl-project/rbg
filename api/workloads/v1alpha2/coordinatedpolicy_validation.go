@@ -19,8 +19,11 @@ package v1alpha2
 import (
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // ValidateCoordinatedPolicyGang validates every scheduling.gang strategy in the policy.
@@ -93,4 +96,60 @@ func sortedKeys(m map[string]int32) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// ValidateCoordinatedPolicyScaling validates every scaling strategy in the policy.
+//
+// Scaling maxSkew is a skew between the scaling progress of the roles in a rule,
+// and the scaler resolves it as a percentage:
+// coordinationscaling.NewCoordinationScalerFromPolicy accepts a decimal number
+// followed by "%" between 0% and 100% and rejects everything else. The field is an
+// IntOrString, so an absolute value such as 5 passes schema validation and then
+// fails every reconcile with "failed to create coordination scaler", which leaves
+// the roles uncoordinated with no admission-time signal. Rejecting it here turns
+// that into one clear error at the point the policy is written.
+//
+// The percentage check is repeated here rather than imported because
+// pkg/coordination/coordinationscaling imports this package, so importing it back
+// would be a cycle.
+func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
+	var allErrs []error
+
+	for i := range policy.Spec.Policies {
+		rule := &policy.Spec.Policies[i]
+		if rule.Strategy.Scaling == nil || rule.Strategy.Scaling.MaxSkew == nil {
+			continue
+		}
+
+		path := fmt.Sprintf("spec.policies[%d].strategy.scaling.maxSkew", i)
+		if err := validateScalingPercentage(rule.Strategy.Scaling.MaxSkew); err != nil {
+			allErrs = append(allErrs, fmt.Errorf("%s: %w", path, err))
+		}
+	}
+
+	return utilerrors.NewAggregate(allErrs)
+}
+
+// validateScalingPercentage applies the same format the scaling scaler requires at
+// reconcile time: a decimal number followed by "%", between 0% and 100%.
+func validateScalingPercentage(maxSkew *intstr.IntOrString) error {
+	if maxSkew.Type != intstr.String {
+		return fmt.Errorf("must be a percentage such as \"10%%\", got %s: an absolute skew is not supported for scaling progress",
+			maxSkew.String())
+	}
+
+	value := strings.TrimSpace(maxSkew.StrVal)
+	if !strings.HasSuffix(value, "%") {
+		return fmt.Errorf("must be a percentage such as \"10%%\", got %q", maxSkew.StrVal)
+	}
+
+	number, err := strconv.ParseFloat(strings.TrimSuffix(value, "%"), 64)
+	if err != nil {
+		return fmt.Errorf("must be a percentage such as \"10%%\", got %q: %v", maxSkew.StrVal, err)
+	}
+	if number < 0 || number > 100 {
+		return fmt.Errorf("must be between \"0%%\" and \"100%%\", got %q", maxSkew.StrVal)
+	}
+
+	return nil
 }

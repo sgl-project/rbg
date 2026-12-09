@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func gangPolicy(roles []string, minReplicas map[string]int32) *CoordinatedPolicy {
@@ -127,4 +128,101 @@ func TestCoordinatedPolicyValidator(t *testing.T) {
 		_, err := v.ValidateCreate(context.Background(), namedGangPolicy(map[string]int32{"decode": 1}))
 		assert.ErrorContains(t, err, "require --scheduler-name=volcano")
 	})
+}
+
+func skewString(s string) *intstr.IntOrString {
+	v := intstr.FromString(s)
+	return &v
+}
+
+func skewInt(i int32) *intstr.IntOrString {
+	v := intstr.FromInt32(i)
+	return &v
+}
+
+func scalingPolicy(maxSkew *intstr.IntOrString) *CoordinatedPolicy {
+	return &CoordinatedPolicy{
+		Spec: CoordinatedPolicySpec{
+			Policies: []CoordinatedPolicyRule{
+				{
+					Roles: []string{"prefill", "decode"},
+					Strategy: CoordinatedPolicyStrategy{
+						Scaling: &ScalingCoordinationStrategy{MaxSkew: maxSkew},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestValidateCoordinatedPolicyScaling(t *testing.T) {
+	tests := []struct {
+		name        string
+		policy      *CoordinatedPolicy
+		errContains string
+	}{
+		{
+			name:   "no scaling strategy",
+			policy: &CoordinatedPolicy{Spec: CoordinatedPolicySpec{Policies: []CoordinatedPolicyRule{{Roles: []string{"prefill"}}}}},
+		},
+		{
+			name:   "nil maxSkew keeps the default",
+			policy: scalingPolicy(nil),
+		},
+		{
+			name:   "percentage maxSkew",
+			policy: scalingPolicy(skewString("10%")),
+		},
+		{
+			name:   "zero percent is allowed and still scales",
+			policy: scalingPolicy(skewString("0%")),
+		},
+		{
+			name:   "hundred percent is allowed",
+			policy: scalingPolicy(skewString("100%")),
+		},
+		{
+			name:        "absolute maxSkew is rejected",
+			policy:      scalingPolicy(skewInt(5)),
+			errContains: "must be a percentage",
+		},
+		{
+			name:        "string without a percent sign is rejected",
+			policy:      scalingPolicy(skewString("5")),
+			errContains: "must be a percentage",
+		},
+		{
+			name:        "percentage above one hundred is rejected",
+			policy:      scalingPolicy(skewString("150%")),
+			errContains: `between "0%" and "100%"`,
+		},
+		{
+			name:        "negative percentage is rejected",
+			policy:      scalingPolicy(skewString("-10%")),
+			errContains: `between "0%" and "100%"`,
+		},
+		{
+			name:        "unparseable percentage is rejected",
+			policy:      scalingPolicy(skewString("abc%")),
+			errContains: "must be a percentage",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateCoordinatedPolicyScaling(tt.policy)
+			if tt.errContains == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.errContains)
+			assert.ErrorContains(t, err, "spec.policies[0].strategy.scaling.maxSkew")
+		})
+	}
+}
+
+func TestCoordinatedPolicyValidatorRejectsAbsoluteScalingMaxSkew(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+	_, err := v.ValidateCreate(context.Background(), scalingPolicy(skewInt(5)))
+	assert.ErrorContains(t, err, "must be a percentage")
 }

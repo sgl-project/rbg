@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
@@ -60,5 +61,8 @@ func (v *CoordinatedPolicyValidator) validate(obj runtime.Object) error {
 	}
 	klog.V(4).InfoS("validating CoordinatedPolicy", "name", policy.Name, "namespace", policy.Namespace)
 
-	return ValidateCoordinatedPolicyGang(policy, v.PerRoleGangMinimumsSupported)
+	return utilerrors.NewAggregate([]error{
+		ValidateCoordinatedPolicyGang(policy, v.PerRoleGangMinimumsSupported),
+		ValidateCoordinatedPolicyScaling(policy),
+	})
 }
