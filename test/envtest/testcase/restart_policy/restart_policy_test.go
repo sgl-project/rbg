@@ -1632,8 +1632,9 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 				g.Expect(ri.Generation).To(Equal(generation))
 				g.Expect(ri.Status.LastReadyGeneration).To(Equal(generation))
 				g.Expect(ri.Status.RestartCount).To(Equal(int32(1)))
-				g.Expect(ri.Status.Conditions).NotTo(ContainElement(
-					HaveField("Type", workloadsv1alpha2.RoleInstanceRestarting)))
+				g.Expect(ri.Status.Conditions).NotTo(ContainElement(And(
+					HaveField("Type", workloadsv1alpha2.RoleInstanceRestarting),
+					HaveField("Status", corev1.ConditionTrue))))
 			}, 3*time.Second, interval).Should(Succeed(), "the slot must stay empty while the backoff is pending")
 
 			// Expire both backoff and the recent-restart bypass. Normalize the

@@ -622,7 +622,15 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 				// A completed wave (regular or budget recovery) is recorded from a
 				// live read before the new group exists. A Ready computed from Pods
 				// that predate it is the drained group seen through a lagging cache,
-				// not the recreated group.
+				// not the recreated group. CreationTimestamp and LastTransitionTime
+				// are second-granular, so a drained Pod created in the same second as
+				// the completion compares equal and counts as post-completion here.
+				// That needs the Pod's creation, the wave start (LastRestartTime) and
+				// its completion to share one second. The strict comparison is kept
+				// on purpose: treating equal as pre-completion would let a replacement
+				// group created in the completion's second pin the completed
+				// condition, and any Restarting condition holds off missing-member
+				// detection. Same boundary as hasPreRestartPods.
 				replaceConditionFrom(&computed.Conditions, liveBudget.Conditions, workloadsv1alpha2.RoleInstanceRestarting, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
 					return cond.Status == v1.ConditionTrue || !ready ||
 						(synccontrol.IsCompletedRestartCondition(cond) && observed.oldestPodCreation != nil &&
