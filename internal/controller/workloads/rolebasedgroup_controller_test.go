@@ -960,6 +960,22 @@ func TestRoleBasedGroupReconciler_PreCheckFailureStillCleansUp(t *testing.T) {
 	err = fakeClient.Get(ctx, types.NamespacedName{Name: "test-rbg-removed", Namespace: "default"}, got)
 	assert.True(t, apierrors.IsNotFound(err),
 		"a RoleInstanceSet left by a removed role must be cleaned up even when preCheck fails, got: %v", err)
+
+	// The frozen object must also surface why it is frozen: an InvalidSpec
+	// Progressing blocker and an advancing observedGeneration, not a silent,
+	// healthy-looking status. This is the only status path that runs for a
+	// mixed-backend RBG in v0.10, so the legacy mixed-backend skip does not
+	// apply here.
+	fetched := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: "test-rbg", Namespace: "default"}, fetched))
+	condition := apimeta.FindStatusCondition(fetched.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if assert.NotNil(t, condition, "frozen RBG must carry a Progressing blocker") {
+		assert.Equal(t, metav1.ConditionTrue, condition.Status)
+		assert.Equal(t, constants.ProgressingReasonInvalidSpec, condition.Reason)
+		assert.Contains(t, condition.Message, "unsupported workload type")
+	}
+	assert.Equal(t, rbg.Generation, fetched.Status.ObservedGeneration,
+		"a preCheck failure must not skip the observedGeneration write")
 }
 
 func TestRoleBasedGroupReconciler_ReconcileScalingAdapter(t *testing.T) {
