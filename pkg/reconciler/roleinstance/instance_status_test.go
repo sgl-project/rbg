@@ -1646,22 +1646,24 @@ func TestInconsistentConditionDetectsObservedGenerationChange(t *testing.T) {
 	require.True(t, inconsistentCondition(oldConds, newConds))
 }
 
-// Budget recovery records a completed Restarting condition from a live read
-// before the new group exists. A status write computed from an informer
-// snapshot that still shows the drained group as Ready must not drop it, or the
-// missing-member trigger would take the empty slots for lost and start another
-// counted wave instead of recreating the group.
-func TestBudgetRecoveryGuardSurvivesStaleReadySnapshot(t *testing.T) {
-	testCompletedWaveSurvivesStaleReadySnapshot(t, "Group restart budget recovered; waiting for the recreated group to become Ready")
-}
-
-// A regular budgeted wave is completed from a live Pod list too
-// (resumeBudgetRestartWave -> completeRestartingCondition), so the same stale
-// Ready snapshot must not drop its completed condition either, or the
-// missing-member trigger would start a second counted wave once the cache
-// catches up.
+// Budget recovery and a regular budgeted wave (resumeBudgetRestartWave ->
+// completeRestartingCondition) both record a completed Restarting condition from
+// a live read before the new group exists. A status write computed from an
+// informer snapshot that still shows the drained group as Ready must not drop
+// it, or the missing-member trigger would take the empty slots for lost and
+// start another counted wave instead of recreating the group.
+// IsCompletedRestartCondition matches Type/Status/Reason only, so both
+// completion sources take the same updateStatus/replaceConditionFrom path; the
+// cases only pin that neither message changes that.
 func TestCompletedWaveGuardSurvivesStaleReadySnapshot(t *testing.T) {
-	testCompletedWaveSurvivesStaleReadySnapshot(t, "Restart policy recreation completed; new failures re-arm after backoff")
+	for name, message := range map[string]string{
+		"budget recovery":    "Group restart budget recovered; waiting for the recreated group to become Ready",
+		"regular completion": "Restart policy recreation completed; new failures re-arm after backoff",
+	} {
+		t.Run(name, func(t *testing.T) {
+			testCompletedWaveSurvivesStaleReadySnapshot(t, message)
+		})
+	}
 }
 
 type completedWaveFixture struct {

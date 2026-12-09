@@ -4355,7 +4355,15 @@ func TestScaleRecreatesInstanceForUnobservedMemberLoss(t *testing.T) {
 	persistRestartStatus(t, c, instance)
 
 	// A lagging Pod cache that has seen only one replacement must not start
-	// another wave: the instance has not been Ready since the rebuild.
+	// another wave: the instance has not been Ready since the rebuild. Expire
+	// the default backoff first (RestartCount and LastReadyGeneration are kept),
+	// so only the completed-wave guard in missingDesiredMember stands between
+	// this snapshot and a second wave.
+	require.Equal(t, int32(1), instance.Status.RestartCount)
+	require.Equal(t, instance.Generation, instance.Status.LastReadyGeneration)
+	expired := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	instance.Status.LastRestartTime = &expired
+	persistRestartStatus(t, c, instance)
 	seen := &corev1.Pod{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), seen))
 	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{seen}, nil)
