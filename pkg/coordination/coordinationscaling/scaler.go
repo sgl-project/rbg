@@ -150,6 +150,7 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 
 	// Calculate target replicas for each role
 	result := make(map[string]int32)
+	progressed := false
 	for _, rp := range roleProgresses {
 		// If already at desired replicas, keep it
 		if rp.currentReplicas >= rp.desiredReplicas {
@@ -177,6 +178,23 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 		}
 
 		result[rp.roleName] = targetReplicas
+		if targetReplicas > rp.currentReplicas {
+			progressed = true
+		}
+	}
+
+	// Guard liveness. A maxSkew of 0 allows no skew at all, so every role sits
+	// at or beyond maxAllowedProgress and the loop above holds all of them at
+	// their current replicas: the coordination would never make progress again.
+	// When nothing advanced in this cycle, advance the roles at the minimum
+	// progress by one replica so they scale in lockstep instead of stalling.
+	if !progressed {
+		for _, rp := range roleProgresses {
+			if rp.currentReplicas >= rp.desiredReplicas || rp.progress > minProgress {
+				continue
+			}
+			result[rp.roleName] = rp.currentReplicas + 1
+		}
 	}
 
 	return result, nil

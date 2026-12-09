@@ -495,6 +495,48 @@ func TestCalculateTargetReplicas(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "zero maxSkew keeps scaling in lockstep instead of stalling",
+			maxSkew: "0%",
+			roleStates: map[string]RoleScalingState{
+				"prefill": {
+					RoleName:        "prefill",
+					DesiredReplicas: 10,
+					CurrentReplicas: 0,
+				},
+				"decode": {
+					RoleName:        "decode",
+					DesiredReplicas: 5,
+					CurrentReplicas: 0,
+				},
+			},
+			wantTargets: map[string]int32{
+				"prefill": 1,
+				"decode":  1,
+			},
+			wantErr: false,
+		},
+		{
+			name:    "zero maxSkew does not advance a role that is already ahead",
+			maxSkew: "0%",
+			roleStates: map[string]RoleScalingState{
+				"prefill": {
+					RoleName:        "prefill",
+					DesiredReplicas: 10,
+					CurrentReplicas: 4,
+				},
+				"decode": {
+					RoleName:        "decode",
+					DesiredReplicas: 5,
+					CurrentReplicas: 0,
+				},
+			},
+			wantTargets: map[string]int32{
+				"prefill": 4,
+				"decode":  1,
+			},
+			wantErr: false,
+		},
+		{
 			name:       "error - empty role states",
 			maxSkew:    "5%",
 			roleStates: map[string]RoleScalingState{},
