@@ -52,6 +52,14 @@ member is known to have existed in the current group:
   desired members are compared, and since creation and transition times have one-second
   granularity, a Pod created in the same second as the completion counts as created after it.
 
+Missing-member detection is therefore only armed once the recreated group is Ready. If a
+replacement Pod disappears after a wave completes but before the replacement group is Ready
+(for example it is force-deleted or removed by PodGC), the ordinary scale path refills only
+that slot, the same as during initial creation. The replacement group has not been Ready yet,
+so the controller has no proof that its members formed a group; ranks that already started
+and cannot accept the refilled member are not rebuilt by this trigger until the group reaches
+Ready.
+
 This is a level signal, so it also holds across controller restarts, and with
 `activateAfter: Created` it still waits for the readiness latch. The backoff applies as for
 any other trigger: the slot stays empty while the backoff is pending, and the whole instance
@@ -561,7 +569,9 @@ Missing-member detection ([#562](https://github.com/sgl-project/rbg/issues/562),
 and is re-checked against the live Pod list before a rebuild is accepted. Budgeted restarts reuse
 the wave guard and deletion retry helpers from [#573](https://github.com/sgl-project/rbg/pull/573):
 the guard ends when the original Pod UIDs disappear, without waiting for Ready.
-No additional Pod ledger is introduced.
+No additional Pod ledger is introduced, so a replacement Pod lost between a completed wave
+and the replacement group becoming Ready is refilled in its slot rather than rebuilt (see
+[Triggers](#triggers)).
 A NotReady timeout remains out of scope ([#380](https://github.com/sgl-project/rbg/issues/380)).
 
 ## Excluding Components from Restart Policy Trigger
