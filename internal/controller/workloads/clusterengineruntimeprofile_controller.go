@@ -58,6 +58,9 @@ const (
 
 	engineRuntimeLabelBackfillRetryLimit = 3
 	engineRuntimeLabelBackfillRetryAfter = 30 * time.Second
+	// engineRuntimeLabelDriftRescanAfter delays the rescan after a scan that
+	// drift invalidated while it ran.
+	engineRuntimeLabelDriftRescanAfter = time.Second
 )
 
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=clusterengineruntimeprofiles,verbs=get;list;watch
@@ -281,7 +284,14 @@ func (r *ClusterEngineRuntimeProfileReconciler) runEngineRuntimeLabelBackfill(ct
 	// A clean scan—possibly after successful label patches—with no errors,
 	// skipped objects, scheduled retries, or concurrent drift: the scoped
 	// admission lookup can take over from the unscoped fallback.
-	workloadsv1alpha2.CompleteEngineRuntimeLabelScan(epoch)
+	if !workloadsv1alpha2.CompleteEngineRuntimeLabelScan(epoch) {
+		// Drift arrived after this scan listed. The reconcile that the drift
+		// enqueued may have joined this scan through the singleflight, so its
+		// own trigger was never looked at; requeue every caller for a fresh
+		// scan instead of leaving the gate unconverged until an unrelated
+		// event reconciles a profile.
+		return ctrl.Result{RequeueAfter: engineRuntimeLabelDriftRescanAfter}, nil
+	}
 	return ctrl.Result{}, nil
 }
 

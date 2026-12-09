@@ -38,12 +38,13 @@ func TestEngineRuntimeLabelConvergenceDriftEpoch(t *testing.T) {
 
 	epoch := BeginEngineRuntimeLabelScan()
 	MarkEngineRuntimeLabelDrift()
-	CompleteEngineRuntimeLabelScan(epoch)
+	assert.False(t, CompleteEngineRuntimeLabelScan(epoch),
+		"a scan invalidated by drift must tell its caller to scan again")
 	assert.False(t, EngineRuntimeLabelConverged(),
 		"a drift event during a scan must invalidate that scan")
 
 	epoch = BeginEngineRuntimeLabelScan()
-	CompleteEngineRuntimeLabelScan(epoch)
+	assert.True(t, CompleteEngineRuntimeLabelScan(epoch))
 	assert.True(t, EngineRuntimeLabelConverged(),
 		"a scan with no intervening drift may converge")
 }
@@ -56,7 +57,8 @@ func TestEngineRuntimeLabelConvergenceIgnoresStaleOverlappingScan(t *testing.T) 
 	MarkEngineRuntimeLabelDrift()
 	currentEpoch := BeginEngineRuntimeLabelScan()
 	CompleteEngineRuntimeLabelScan(currentEpoch)
-	CompleteEngineRuntimeLabelScan(staleEpoch)
+	assert.True(t, CompleteEngineRuntimeLabelScan(staleEpoch),
+		"a stale scan reports the newer scan's converged result, so its caller does not rescan")
 
 	assert.True(t, EngineRuntimeLabelConverged(),
 		"a newer clean scan must not be demoted by an older overlapping scan")
