@@ -512,7 +512,7 @@ func drainingWaveMembers(instance, fresh *workloadsv1alpha2.RoleInstance, pods [
 			return nil
 		}
 		for _, pod := range pods {
-			if oldPods.Has(restartWavePodKey(pod)) && isDesiredMember(instance, pod) {
+			if oldPods.Has(restartWavePodKey(pod)) && IsDesiredMember(instance, pod) {
 				members = append(members, pod)
 			}
 		}
@@ -527,7 +527,7 @@ func drainingWaveMembers(instance, fresh *workloadsv1alpha2.RoleInstance, pods [
 		return nil
 	}
 	for _, pod := range pods {
-		if !isDesiredMember(waveInstance, pod) {
+		if !IsDesiredMember(waveInstance, pod) {
 			continue
 		}
 		if pod.CreationTimestamp.Before(lastRestart) ||
@@ -1063,7 +1063,7 @@ func hasDrainingPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []
 		if pod.DeletionTimestamp == nil || pod.CreationTimestamp.After(instance.Status.LastRestartTime.Time) {
 			continue
 		}
-		if isDesiredMember(instance, pod) {
+		if IsDesiredMember(instance, pod) {
 			return true
 		}
 	}
@@ -1101,7 +1101,7 @@ func rememberRestartWave(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Po
 func wavePodsRemaining(instance *workloadsv1alpha2.RoleInstance, oldPods sets.Set[string], pods []*v1.Pod) bool {
 	for _, pod := range pods {
 		if oldPods.Has(restartWavePodKey(pod)) {
-			if isDesiredMember(instance, pod) {
+			if IsDesiredMember(instance, pod) {
 				return true
 			}
 		}
@@ -1168,7 +1168,7 @@ func pendingDeletionsFromPersistedWave(instance *workloadsv1alpha2.RoleInstance,
 		if !pod.CreationTimestamp.Before(instance.Status.LastRestartTime) {
 			continue
 		}
-		if !isDesiredMember(instance, pod) {
+		if !IsDesiredMember(instance, pod) {
 			continue
 		}
 		pending = append(pending, pod)
@@ -1204,7 +1204,7 @@ func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod)
 		// Mirror wavePodsRemaining: only desired members keep the persisted wave
 		// open, so the marker-less fallback stays consistent with the marker path
 		// (pendingDeletionsFromPersistedWave only re-deletes desired members).
-		if isDesiredMember(instance, pod) {
+		if IsDesiredMember(instance, pod) {
 			return true
 		}
 	}
@@ -1222,7 +1222,7 @@ func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.
 			continue
 		}
 		if p.DeletionTimestamp != nil {
-			if !isDesiredMember(instance, p) {
+			if !IsDesiredMember(instance, p) {
 				continue
 			}
 			return "MemberTerminating", p.Name
@@ -1292,7 +1292,7 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		// ordinals are not desired members. A member that is already gone is
 		// handled by missingDesiredMember below.
 		if p.DeletionTimestamp != nil {
-			if !isDesiredMember(instance, p) {
+			if !IsDesiredMember(instance, p) {
 				continue
 			}
 			return true
@@ -1398,10 +1398,10 @@ func restartTriggersArmed(instance *workloadsv1alpha2.RoleInstance) bool {
 		hasRecentRestart(instance)
 }
 
-// isDesiredMember reports whether the Pod still occupies a slot the instance wants:
+// IsDesiredMember reports whether the Pod still occupies a slot the instance wants:
 // its component is declared and its ordinal is below the component size. A Pod
 // removed by scale-in has no such slot and is not member loss.
-func isDesiredMember(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) bool {
+func IsDesiredMember(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) bool {
 	id := instanceutil.GetPodComponentID(pod)
 	for _, component := range instance.Spec.Components {
 		if component.Name != instanceutil.GetPodComponentName(pod) || component.Size == nil {

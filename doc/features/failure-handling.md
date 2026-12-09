@@ -48,7 +48,9 @@ member is known to have existed in the current group:
   replacements that are still being created never count as lost. Recovering an exhausted
   restart budget records the same completed condition for the group it recreates. A status
   write from a lagging cache that still lists the drained group as Ready keeps that
-  completed condition, so it is only dropped once a group created after it is Ready.
+  completed condition, so it is only dropped once a group created after it is Ready. Only
+  desired members are compared, and since creation and transition times have one-second
+  granularity, a Pod created in the same second as the completion counts as created after it.
 
 This is a level signal, so it also holds across controller restarts, and with
 `activateAfter: Created` it still waits for the readiness latch. The backoff applies as for

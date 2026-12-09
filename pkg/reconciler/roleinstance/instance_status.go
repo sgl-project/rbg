@@ -64,6 +64,12 @@ type realStatusUpdater struct {
 func (r *realStatusUpdater) UpdateInstanceStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) error {
 	observed := r.calculateStatus(instance, newStatus, newStatus.Conditions, pods)
 	for _, pod := range pods {
+		// Only desired members attribute the Ready snapshot to a group, as in the
+		// wave drain checks: a scale-in surplus Pod that predates the completion
+		// must not keep the completed wave alive once the recreated group is Ready.
+		if !synccontrol.IsDesiredMember(instance, pod) {
+			continue
+		}
 		if observed.oldestPodCreation == nil || pod.CreationTimestamp.Before(observed.oldestPodCreation) {
 			observed.oldestPodCreation = pod.CreationTimestamp.DeepCopy()
 		}
@@ -138,7 +144,8 @@ type instanceConditionInputs struct {
 	podsReady             *workloadsv1alpha2.RoleInstanceCondition
 	operationConditions   []workloadsv1alpha2.RoleInstanceCondition
 	insufficientResources string
-	// oldestPodCreation is the earliest creation time among the observed Pods. A
+	// oldestPodCreation is the earliest creation time among the observed desired
+	// members (see synccontrol.IsDesiredMember). A
 	// Ready snapshot that contains a Pod created before a restart wave was
 	// recorded as completed still describes the drained group.
 	oldestPodCreation *metav1.Time
