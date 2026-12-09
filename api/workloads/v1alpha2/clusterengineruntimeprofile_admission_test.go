@@ -18,12 +18,16 @@ package v1alpha2
 
 import (
 	"context"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -179,6 +183,77 @@ func TestClusterEngineRuntimeProfileValidator(t *testing.T) {
 		edited.Spec.UpdateStrategy = "RollingUpdate"
 		_, err := v.ValidateUpdate(ctx, old, edited)
 		require.NoError(t, err, "the freeze lifts with the last reference")
+	})
+}
+
+// TestClusterEngineRuntimeProfileValidatorLogsScopedLookupMiss pins the log
+// line that shows when the zero-result confirmation finds a reference the
+// label-scoped lookup missed (#643 item 6). Only that case logs: a scoped
+// hit, the unconverged unscoped path and an unreferenced profile stay quiet.
+func TestClusterEngineRuntimeProfileValidatorLogsScopedLookupMiss(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var lines []string
+	klog.SetLogger(funcr.New(func(prefix, args string) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, args)
+	}, funcr.Options{}))
+	t.Cleanup(klog.ClearLogger)
+	missLines := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []string
+		for _, line := range lines {
+			if strings.Contains(line, "label-scoped lookup missed") {
+				out = append(out, line)
+			}
+		}
+		lines = nil
+		return out
+	}
+
+	unlabeled := rbgReferencing("grp-old", "ns-old", "ik")
+	delete(unlabeled.Labels, constants.HasEngineRuntimesLabelKey)
+
+	SetEngineRuntimeLabelConverged(true)
+	t.Cleanup(func() { SetEngineRuntimeLabelConverged(false) })
+
+	t.Run("the confirmation finding a reference logs it", func(t *testing.T) {
+		v := admissionHarness(t, unlabeled, rbgReferencing("grp-other", "ns-a", "other"))
+		_, err := v.ValidateDelete(ctx, profileFor("ik"))
+		require.Error(t, err)
+		got := missLines()
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0], `"profile"="ik"`)
+		assert.Contains(t, got[0], `"operation"="delete"`)
+		assert.Contains(t, got[0], `"references"="RoleBasedGroup ns-old/grp-old"`)
+	})
+
+	t.Run("a scoped hit does not log", func(t *testing.T) {
+		v := admissionHarness(t, rbgReferencing("grp", "ns-a", "ik"))
+		old := profileFor("ik")
+		edited := profileFor("ik")
+		edited.Spec.UpdateStrategy = "RollingUpdate"
+		_, err := v.ValidateUpdate(ctx, old, edited)
+		require.Error(t, err)
+		assert.Empty(t, missLines())
+	})
+
+	t.Run("an unreferenced profile does not log", func(t *testing.T) {
+		v := admissionHarness(t)
+		_, err := v.ValidateDelete(ctx, profileFor("ik"))
+		require.NoError(t, err)
+		assert.Empty(t, missLines())
+	})
+
+	t.Run("the unconverged unscoped lookup does not log", func(t *testing.T) {
+		SetEngineRuntimeLabelConverged(false)
+		defer SetEngineRuntimeLabelConverged(true)
+		v := admissionHarness(t, unlabeled)
+		_, err := v.ValidateDelete(ctx, profileFor("ik"))
+		require.Error(t, err)
+		assert.Empty(t, missLines(), "before convergence the unscoped lookup is the primary path, not a miss")
 	})
 }
 
