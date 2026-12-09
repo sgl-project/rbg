@@ -281,7 +281,6 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 			skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
 			for {
 				nextRollingTarget := calculateNextRollingTarget(&ts.maxSkew, ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas)
-				t.Logf("%s calculated next rolling target: %v", ts.name, nextRollingTarget)
 				for role, newUpdated := range nextRollingTarget {
 					ts.updatedReplicas[role] = newUpdated
 				}
@@ -289,7 +288,11 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 				maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(ts.maxSkew), 10000)
 				fast, slow := getFastestAndSlowestRole(ts.roles, ts.desiredReplicas, ts.updatedReplicas)
 				if !CheckSkewSatisfied(ts.updatedReplicas[fast], ts.updatedReplicas[slow], ts.desiredReplicas[fast], ts.desiredReplicas[slow], int(maxSkew), skewAllowedBias) {
-					t.Fatal("Skew is out of MaxSkew")
+					t.Fatalf("skew is out of MaxSkew: updated=%v desired=%v fast=%s(%d/%d) slow=%s(%d/%d) maxSkew=%d bias=%d",
+						ts.updatedReplicas, ts.desiredReplicas,
+						fast, ts.updatedReplicas[fast], ts.desiredReplicas[fast],
+						slow, ts.updatedReplicas[slow], ts.desiredReplicas[slow],
+						int(maxSkew), skewAllowedBias)
 				}
 				if CheckRollingSatisfied(ts.updatedReplicas, ts.desiredReplicas) {
 					break
@@ -317,7 +320,6 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 				skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
 				for {
 					nextRollingTarget := calculateNextRollingTarget(&ts.maxSkew, ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas)
-					t.Logf("%s calculated next rolling target: %v", ts.name, nextRollingTarget)
 					for role, newUpdated := range nextRollingTarget {
 						ts.updatedReplicas[role] = newUpdated
 					}
@@ -325,7 +327,11 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 					maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(ts.maxSkew), 10000)
 					fast, slow := getFastestAndSlowestRole(ts.roles, ts.desiredReplicas, ts.updatedReplicas)
 					if !CheckSkewSatisfied(ts.updatedReplicas[fast], ts.updatedReplicas[slow], ts.desiredReplicas[fast], ts.desiredReplicas[slow], int(maxSkew), skewAllowedBias) {
-						t.Fatal("Skew is out of MaxSkew")
+						t.Fatalf("skew is out of MaxSkew: updated=%v desired=%v fast=%s(%d/%d) slow=%s(%d/%d) maxSkew=%d bias=%d",
+							ts.updatedReplicas, ts.desiredReplicas,
+							fast, ts.updatedReplicas[fast], ts.desiredReplicas[fast],
+							slow, ts.updatedReplicas[slow], ts.desiredReplicas[slow],
+							int(maxSkew), skewAllowedBias)
 					}
 					if CheckRollingSatisfied(ts.updatedReplicas, ts.desiredReplicas) {
 						break
@@ -356,7 +362,6 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 						skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
 						for {
 							nextRollingTarget := calculateNextRollingTarget(&ts.maxSkew, ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas)
-							t.Logf("%s calculated next rolling target: %v", ts.name, nextRollingTarget)
 							for role, newUpdated := range nextRollingTarget {
 								ts.updatedReplicas[role] = newUpdated
 							}
@@ -364,7 +369,11 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 							maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(ts.maxSkew), 10000)
 							fast, slow := getFastestAndSlowestRole(ts.roles, ts.desiredReplicas, ts.updatedReplicas)
 							if !CheckSkewSatisfied(ts.updatedReplicas[fast], ts.updatedReplicas[slow], ts.desiredReplicas[fast], ts.desiredReplicas[slow], int(maxSkew), skewAllowedBias) {
-								t.Fatal("Skew is out of MaxSkew")
+								t.Fatalf("skew is out of MaxSkew: updated=%v desired=%v fast=%s(%d/%d) slow=%s(%d/%d) maxSkew=%d bias=%d",
+									ts.updatedReplicas, ts.desiredReplicas,
+									fast, ts.updatedReplicas[fast], ts.desiredReplicas[fast],
+									slow, ts.updatedReplicas[slow], ts.desiredReplicas[slow],
+									int(maxSkew), skewAllowedBias)
 							}
 							if CheckRollingSatisfied(ts.updatedReplicas, ts.desiredReplicas) {
 								break
