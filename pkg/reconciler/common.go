@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -126,44 +127,48 @@ func ConstructWorkloadRoleStatus(
 	return ConstructRoleStatue(rbg, role, replicas, readyReplicas, updatedReplicas)
 }
 
-func CleanupOrphanedObjs(ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, gvk schema.GroupVersionKind) error {
+// CleanupOrphanedRoleInstanceSets deletes the RoleInstanceSets the RBG owns whose
+// name no longer maps to any role in the spec — the resources left behind when a
+// role is removed or renamed. It lists through the typed scheme, so the read is
+// served from the RoleInstanceSet informer cache instead of hitting the apiserver
+// on every reconcile. v0.10 reconciles only RoleInstanceSets, so there is exactly
+// one kind to sweep and no generic unstructured dispatch.
+func CleanupOrphanedRoleInstanceSets(
+	ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup,
+) error {
 	logger := log.FromContext(ctx)
 
-	objList := &unstructured.UnstructuredList{}
-	objList.SetGroupVersionKind(gvk)
-	// list obj managed by rbg
+	expected := sets.New[string]()
+	for i := range rbg.Spec.Roles {
+		expected.Insert(rbg.GetWorkloadName(&rbg.Spec.Roles[i]))
+	}
+
+	objList := &workloadsv1alpha2.RoleInstanceSetList{}
 	if err := c.List(
 		ctx, objList, client.InNamespace(rbg.Namespace),
-		client.MatchingLabels(
-			map[string]string{
-				constants.GroupNameLabelKey: rbg.Name,
-			},
-		),
+		client.MatchingLabels{constants.GroupNameLabelKey: rbg.Name},
 	); err != nil {
 		return err
 	}
 
-	for _, obj := range objList.Items {
-		if !v1.IsControlledBy(&obj, rbg) {
+	for i := range objList.Items {
+		obj := &objList.Items[i]
+		// The label pre-filter selects candidates; the controller reference is
+		// the authoritative ownership check.
+		if !v1.IsControlledBy(obj, rbg) {
 			continue
 		}
-		found := false
-		for _, role := range rbg.Spec.Roles {
-			if role.GetWorkloadSpec().Kind == obj.GetObjectKind().GroupVersionKind().Kind && rbg.GetWorkloadName(&role) == obj.GetName() {
-				found = true
-				break
-			}
+		if expected.Has(obj.GetName()) {
+			continue
 		}
-		if !found {
-			if err := c.Delete(ctx, &obj); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
-			}
-			// The deletion of headless services depends on its own reference
-			logger.Info("delete obj",
-				"gvk", obj.GetObjectKind().GroupVersionKind().String(),
-				"namespace", obj.GetNamespace(),
-				"obj", obj.GetName())
+		if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
 		}
+		// The deletion of headless services depends on its own reference
+		logger.Info("delete obj",
+			"gvk", "workloads.x-k8s.io/v1alpha2, Kind=RoleInstanceSet",
+			"namespace", obj.GetNamespace(),
+			"obj", obj.GetName())
 	}
 
 	return nil
