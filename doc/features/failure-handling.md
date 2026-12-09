@@ -65,7 +65,7 @@ NotReady alone is not a trigger; a NotReady timeout is deferred to
 [#380](https://github.com/sgl-project/rbg/issues/380). Init-container and native-sidecar
 restarts do not count. A Pod with its `InPlaceUpdateReady` condition False is exempt from
 container-restart detection for that Pod, not just from restarts proven expected by
-baselines. Otherwise, recorded in-place-update baselines allow expected restarts. Failed
+baselines. Otherwise, recorded restart baselines (in-place update or first-Ready) allow expected restarts. Failed
 phase and desired-member deletion are checked **before** this exemption and remain triggers.
 
 ### Arming: `activateAfter`
@@ -79,7 +79,12 @@ The stability fact is persisted as `status.lastReadyGeneration`. Gating on the l
 `RoleInstanceReady` condition instead would be unsound: status is written after scaling, so
 a fault flips the condition to False before the restart signal becomes visible, and the
 policy would then never fire again. The `Ready` gate also retains the existing current-Ready
-and recent-restart bypasses, subject to the generation and revision guards.
+and recent-restart bypasses, subject to the generation and revision guards. When an unarmed
+generation first becomes Ready under `activateAfter: Ready`, containers that already restarted
+before Ready are recorded in `status.restartContainerBaselines` (and mirrored to the legacy
+`status.inPlaceUpdateContainerBaselines` for rollback compatibility) with their current
+`RestartCount` and `ImageID` so historical startup restarts do not trigger a delayed
+recreation once armed; only subsequent post-Ready crashes trigger whole-instance recreation.
 
 **A replacement that also fails before Ready is recovered again, with either activation
 mode.** The `Restarting` guard is scoped to one recreation wave: it blocks only while the

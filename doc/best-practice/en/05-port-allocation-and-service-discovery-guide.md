@@ -323,7 +323,7 @@ EOF
 
 - The `leader` component uses `PodScoped`: each leader instance receives a different `LEADER_GRPC_PORT` (this example has only 1 instance)
 - The `worker` component uses `RoleScoped`: all worker instances share the same `WORKER_GRPC_PORT`
-- `worker` references the `leader`'s `PodScoped` port via `references` (always references the first instance of the target component, i.e., `leader-0`)
+- `worker` references the `leader`'s `PodScoped` port via `references` (a PodScoped target resolves to the first instance of the target component, i.e., `leader-0`; a RoleScoped target resolves to the component-wide value)
 
 ### Verification (Port Allocation)
 
@@ -349,7 +349,7 @@ kubectl exec -n default port-allocation-demo-prefill-0-worker-1 -- env | grep -E
 
 **Expected output:**
 - Both workers have the same `WORKER_GRPC_PORT` (RoleScoped shares a single value)
-- Both workers have the same `LEADER_GRPC_PORT`, matching the port allocated to `leader-0` itself (references the first instance of the target component)
+- Both workers have the same `LEADER_GRPC_PORT`, matching the port allocated to `leader-0` itself (a PodScoped reference resolves to the first instance of the target component)
 
 ### Cleanup (Port Allocation)
 

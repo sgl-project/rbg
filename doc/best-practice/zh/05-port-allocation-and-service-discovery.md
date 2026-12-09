@@ -476,6 +476,18 @@ customComponentsPattern:
 | `env` | string | 是 | 注入到容器的环境变量名 |
 | `from` | string | 是 | 引用格式：`{roleName}.{componentName}.{portName}` |
 
+引用在当前 RoleInstance 内解析；`{roleName}` 段不参与查找，因此不支持跨角色引用。Controller 先查找目标组件第一个 Pod 的 PodScoped 端口（查找键为 `<firstPodName>.<portName>`），不存在时回退到该组件的 RoleScoped 端口，因此引用 RoleScoped 端口时得到的是整个组件共享的值。
+
+第一个 Pod 的名称取决于角色模式：
+
+| 角色模式 | 目标组件的第一个 Pod |
+| --- | --- |
+| `customComponentsPattern` | `<instanceName>-<componentName>-0` |
+| `leaderWorkerPattern` | `leader` 为 `<instanceName>-0`，`worker` 为 `<instanceName>-1` |
+| `standalonePattern` | `<instanceName>` |
+
+`standalonePattern` 角色只有一个以角色名命名的组件，因此 `from` 的 `{componentName}` 段（以及 RoleScoped 回退键 `<componentName>.<portName>`）必须使用角色名。
+
 
 ### 端口分配的存储与传播
 

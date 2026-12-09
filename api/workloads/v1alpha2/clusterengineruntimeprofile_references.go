@@ -92,21 +92,25 @@ func BeginEngineRuntimeLabelScan() uint64 {
 }
 
 // CompleteEngineRuntimeLabelScan marks the label scan converged only when
-// no drift event arrived while it was running.
-func CompleteEngineRuntimeLabelScan(epoch uint64) {
+// no drift event arrived while it was running, and reports whether the gate
+// is converged afterwards. A false result means the scan read state that a
+// drift event has since invalidated, so the caller must scan again to
+// repair it.
+func CompleteEngineRuntimeLabelScan(epoch uint64) bool {
 	engineRuntimeLabelConvergence.mu.Lock()
 	defer engineRuntimeLabelConvergence.mu.Unlock()
 	if epoch < engineRuntimeLabelConvergence.completedEpoch {
 		// A newer scan has already completed; a stale overlapping scan must
 		// not demote its result.
-		return
+		return engineRuntimeLabelConvergence.converged
 	}
 	engineRuntimeLabelConvergence.completedEpoch = epoch
 	if engineRuntimeLabelConvergence.driftEpoch != epoch {
 		engineRuntimeLabelConvergence.converged = false
-		return
+		return false
 	}
 	engineRuntimeLabelConvergence.converged = true
+	return true
 }
 
 // MarkEngineRuntimeLabelDrift records detected engine-runtime label drift and

@@ -284,15 +284,18 @@ When a Pod references a port from another Pod (e.g., `prefill.leader.leader-port
 It is not supported to reference ports from different roles currently.
 
 **Reference Resolution Logic**:
-1. Extract the prefix from the current Pod name (everything before the last two hyphens)
-   - `rbg-prefill-0-worker-2` → prefix: `rbg-prefill-0`
-2. Construct the target Pod name: `<prefix>-<component-name>-0`
-   - For reference `prefill.leader.leader-port`: target Pod is `rbg-prefill-0-leader-0`
-   - Always reference the first Pod (id=0) of the target component
+1. Resolve the target Pod name from the current RoleInstance, not from the Pod name: `GetReferencePodName` returns `FormatComponentPodName(<roleinstance-name>, <component-name>, 0, <role template type>)`
+   - CustomComponents pattern: `<roleinstance-name>-<component-name>-0`; for reference `prefill.leader.leader-port` in RoleInstance `rbg-prefill-0`, the target Pod is `rbg-prefill-0-leader-0`
+   - LeaderWorkerSet pattern: `<roleinstance-name>-0` for the leader and `<roleinstance-name>-1` for `worker`, whose index is shifted by one
+   - Other patterns: the RoleInstance name itself. A standalonePattern role has a single component named after the role, so `<component-name>` in the reference (and in the RoleScoped fallback key) must be the role name
+2. The target Pod name only keys PodScoped ports, which resolve to the first Pod (id=0) of the target component. A RoleScoped port belongs to the whole component, so a reference to it resolves to the component-wide value through the fallback below
 
 **Port Lookup**:
-- Look up the key `<target-pod-name>.<port-name>` in the RoleInstance annotation
+- Look up the PodScoped key `<target-pod-name>.<port-name>` in the RoleInstance annotation first
+- If it is absent, fall back to the RoleScoped key `<component-name>.<port-name>`; a reference to a RoleScoped port therefore resolves to the value shared by the whole component, not to a first-Pod value
+- The PodScoped key takes precedence when both exist, matching how component discovery resolves `portRefs`
 - The port should already be allocated during RoleInstance creation
+- References resolve within the current RoleInstance: the role segment of `from` is not used for the lookup
 
 #### Port Release
 

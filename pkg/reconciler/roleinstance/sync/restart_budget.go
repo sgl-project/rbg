@@ -383,14 +383,14 @@ func (c *realControl) reconcileRestartBudgetAtLimit(ctx context.Context, instanc
 	// suspected faults still require the authoritative member list below. A
 	// snapshot lagging a new fault only delays exhaustion to that Pod's watch
 	// event; acceptBudgetRestart revalidates live state, so it cannot overspend.
-	if len(podSnapshots) > 0 && !shouldRecreateInstance(fresh, podSnapshots[0], fresh.Status.InPlaceUpdateContainerBaselines) {
+	if len(podSnapshots) > 0 && !shouldRecreateInstance(fresh, podSnapshots[0], fresh.Status.GetRestartContainerBaselines()) {
 		return false, nil
 	}
 	pods, err := c.listBudgetPods(ctx, fresh)
 	if err != nil {
 		return true, err
 	}
-	if !shouldRecreateInstance(fresh, pods, fresh.Status.InPlaceUpdateContainerBaselines) {
+	if !shouldRecreateInstance(fresh, pods, fresh.Status.GetRestartContainerBaselines()) {
 		return false, nil
 	}
 	if err := c.exhaustRestartBudget(ctx, fresh, selectedRevision, pods...); err != nil {
@@ -468,6 +468,7 @@ func (c *realControl) resetRestartBudget(ctx context.Context, instance, fresh *w
 	if wasExhausted {
 		fresh.Status.RestartCount = 0
 		fresh.Status.LastRestartTime = nil
+		fresh.Status.SetRestartContainerBaselines(nil)
 	}
 	if err := c.patchBudgetStatus(ctx, fresh, base); err != nil {
 		return err
@@ -504,7 +505,7 @@ func (c *realControl) exhaustRestartBudget(ctx context.Context, fresh *workloads
 	if err := c.patchBudgetStatus(ctx, fresh, base); err != nil {
 		return err
 	}
-	reason, podName := recreateTriggerReason(fresh, pods, fresh.Status.InPlaceUpdateContainerBaselines)
+	reason, podName := recreateTriggerReason(fresh, pods, fresh.Status.GetRestartContainerBaselines())
 	c.recorder.Eventf(fresh, v1.EventTypeWarning, GroupRestartBudgetExceeded,
 		"Automatic group recovery exhausted (reason=%s, pod=%s, count=%d, limit=%d); annotate the RoleInstance with %s=true to recover",
 		reason, podName, fresh.Status.GroupRestartCount, ptr.Deref(fresh.Spec.GetRestartPolicyConfig().MaxGroupRestarts, 0), constants.RoleInstanceRecoverAnnotationKey)
@@ -554,10 +555,10 @@ func (c *realControl) acceptBudgetRestart(ctx context.Context, instance *workloa
 	if err != nil {
 		return nil, false, err
 	}
-	if !shouldRecreateInstance(fresh, pods, fresh.Status.InPlaceUpdateContainerBaselines) {
+	if !shouldRecreateInstance(fresh, pods, fresh.Status.GetRestartContainerBaselines()) {
 		return nil, false, nil
 	}
-	reason, podName := recreateTriggerReason(fresh, pods, fresh.Status.InPlaceUpdateContainerBaselines)
+	reason, podName := recreateTriggerReason(fresh, pods, fresh.Status.GetRestartContainerBaselines())
 	base := fresh.DeepCopy()
 	if !prepareGroupRestartBudget(fresh, selectedRevision) {
 		if err := c.exhaustRestartBudget(ctx, fresh, selectedRevision, pods...); err != nil {
@@ -569,6 +570,7 @@ func (c *realControl) acceptBudgetRestart(ctx context.Context, instance *workloa
 	// No in-memory cache mutation until the optimistic status transaction succeeds.
 	updateRestartTracking(fresh)
 	setBudgetRestarting(fresh)
+	fresh.Status.SetRestartContainerBaselines(nil)
 	if err := c.patchBudgetStatus(ctx, fresh, base); err != nil {
 		return nil, false, err
 	}

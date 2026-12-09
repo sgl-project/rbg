@@ -136,17 +136,17 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 
 	newStatus := workloadsv1alpha2.RoleInstanceStatus{
-		ObservedGeneration:              instance.Generation,
-		CurrentRevision:                 currentRevision.Name,
-		UpdateRevision:                  updateRevision.Name,
-		CollisionCount:                  new(int32),
-		LabelSelector:                   selector.String(),
-		InPlaceUpdateContainerBaselines: deepCopyBaselines(instance.Status.InPlaceUpdateContainerBaselines),
-		RestartCount:                    instance.Status.RestartCount,
-		LastRestartTime:                 instance.Status.LastRestartTime,
-		LastReadyGeneration:             instance.Status.LastReadyGeneration,
-		LastPhaseCompleteGeneration:     lastConfirmedPhaseGeneration(instance),
+		ObservedGeneration:          instance.Generation,
+		CurrentRevision:             currentRevision.Name,
+		UpdateRevision:              updateRevision.Name,
+		CollisionCount:              new(int32),
+		LabelSelector:               selector.String(),
+		RestartCount:                instance.Status.RestartCount,
+		LastRestartTime:             instance.Status.LastRestartTime,
+		LastReadyGeneration:         instance.Status.LastReadyGeneration,
+		LastPhaseCompleteGeneration: lastConfirmedPhaseGeneration(instance),
 	}
+	newStatus.SetRestartContainerBaselines(instance.Status.GetRestartContainerBaselines())
 	*newStatus.CollisionCount = collisionCount
 
 	res := r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
@@ -252,9 +252,13 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	// completed wave persists even when pod creation has already finished; it does
 	// not wait for the instance to become Ready. setInstanceConditions carries it
 	// only when absent here, and drops it once the instance is Ready.
+	restartingWaveActive := false
 	for _, cond := range updateInstance.Status.Conditions {
 		if cond.Type == workloadsv1alpha2.RoleInstanceRestarting {
 			newStatus.Conditions = append(newStatus.Conditions, cond)
+			if cond.Status == v1.ConditionTrue {
+				restartingWaveActive = true
+			}
 			break
 		}
 	}
@@ -269,6 +273,12 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 		}
 		if updateInstance.Status.LastRestartTime != nil {
 			newStatus.LastRestartTime = updateInstance.Status.LastRestartTime
+		}
+		if restartingWaveActive {
+			// A restart-policy wave is deleting all member Pods. Clear container
+			// baselines so stale pre-restart counts cannot mask crashes on
+			// same-name replacement Pods.
+			newStatus.SetRestartContainerBaselines(nil)
 		}
 		return syncResult{err: podsScaleErr, requeue: scaleRequeue}
 	}
