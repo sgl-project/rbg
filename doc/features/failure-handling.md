@@ -614,7 +614,7 @@ When this annotation has the exact value `"Ignore"` on a component's pod templat
 
 ## Use Cases
 
-- **`RecreateRoleInstanceOnPodRestart`**: tightly coupled workloads needing whole-instance recovery from unexpected ordinary-container restarts, Failed Pods, or a desired member observed Terminating; armed after Ready by default.
+- **`RecreateRoleInstanceOnPodRestart`**: tightly coupled workloads needing whole-instance recovery from unexpected ordinary-container restarts, Failed Pods, or a lost desired member (observed Terminating, or missing after the instance was Ready since its current group was created); armed after Ready by default.
 - **`activateAfter: Created`**: instances that also need a recovery attempt before first Ready, such as a role whose startup can fail and then hang in a rendezvous. Repeated pre-Ready failures trigger repeated whole-instance recreations, bounded by the exponential backoff ([#563](https://github.com/sgl-project/rbg/issues/563)).
 - **None**: Monitoring/logging sidecars that don't affect the main workload. Failed pods are replaced individually.
 - **restart-trigger-policy: "Ignore"** (annotation): Auxiliary components within a multi-component instance whose pod failures should not trigger the role's restart policy for the entire instance.
