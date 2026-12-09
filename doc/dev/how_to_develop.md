@@ -156,7 +156,7 @@ In the following steps, we assume you have properly configured `KUBECONFIG` envi
     Check CRD with:
 
     ```shell
-    $ kubectl get crd | grep -e rolebasedgroup -e roleinstance -e clusterengineruntimeprofile -e coordinatedpolicy -e instance
+    $ kubectl get crd | grep -e rolebasedgroup -e roleinstance -e clusterengineruntimeprofile -e coordinatedpolicy
     clusterengineruntimeprofiles.workloads.x-k8s.io                  2025-09-01T09:22:57Z
     coordinatedpolicies.workloads.x-k8s.io                           2025-09-01T09:22:57Z
     instances.workloads.x-k8s.io                                     2025-09-01T09:22:57Z
@@ -257,7 +257,7 @@ The RGB controller supports local operation or debugging. Before running the con
     Check CRD with:
 
     ```shell
-    $ kubectl get crd | grep -e rolebasedgroup -e roleinstance -e clusterengineruntimeprofile -e coordinatedpolicy -e instance
+    $ kubectl get crd | grep -e rolebasedgroup -e roleinstance -e clusterengineruntimeprofile -e coordinatedpolicy
     clusterengineruntimeprofiles.workloads.x-k8s.io                  2025-09-01T09:22:57Z
     coordinatedpolicies.workloads.x-k8s.io                           2025-09-01T09:22:57Z
     instances.workloads.x-k8s.io                                     2025-09-01T09:22:57Z

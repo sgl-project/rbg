@@ -221,8 +221,8 @@ runs:
 
         # Manifest installs only contain the CRDs rendered into the consolidated
         # installer. Helm installs run the CRD upgrader, which installs every CRD
-        # under config/crd/bases except the v1alpha1-only Instance/InstanceSet
-        # CRDs removed in v0.10.0.
+        # under config/crd/bases; the v1alpha1-only Instance/InstanceSet types were
+        # removed in v0.10.0, so their manifests no longer exist.
         if [ "${{ inputs.install_mode }}" = "manifest" ]; then
           expected_crds=$(awk '
             /^kind: CustomResourceDefinition$/ { in_crd = 1; next }
@@ -232,8 +232,7 @@ runs:
           expected_crds=$(awk '
             /^kind: CustomResourceDefinition$/ { in_crd = 1; next }
             in_crd && /^  name:/ { print $2; in_crd = 0 }
-          ' config/crd/bases/*.yaml | sort -u |
-            grep -v -x -E 'instances(ets)?\.workloads\.x-k8s\.io')
+          ' config/crd/bases/*.yaml | sort -u)
         fi
         if [ -z "$expected_crds" ]; then
           echo "::error::no expected CRDs found for readiness validation"

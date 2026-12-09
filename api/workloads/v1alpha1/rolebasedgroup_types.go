@@ -293,6 +293,33 @@ type RollingUpdate struct {
 	InPlaceUpdateStrategy *InPlaceUpdateStrategy `json:"inPlaceUpdateStrategy,omitempty"`
 }
 
+// InPlaceUpdateStrategy defines the strategies for in-place update.
+type InPlaceUpdateStrategy struct {
+	// GracePeriodSeconds is the timespan between set Pod status to not-ready and update images in Pod spec
+	// when in-place update a Pod.
+	GracePeriodSeconds int32 `json:"gracePeriodSeconds,omitempty"`
+}
+
+type InstanceComponent struct {
+	// Name is the type name of the component.
+	Name string `json:"name"`
+
+	// Size is the number of replicas for Pods that match the PodRule.
+	Size *int32 `json:"size,omitempty"`
+
+	// ServiceName is the name of the service that governs this Instance Component.
+	// This service must exist before the Instance, and is responsible for
+	// the network identity of the set. Pods get DNS/hostnames that follow the
+	// pattern: pod-specific-string.serviceName.default.svc.cluster.local
+	// where "pod-specific-string" is managed by the Instance controller.
+	ServiceName string `json:"serviceName,omitempty"`
+
+	// Template is the template for the component pods.
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Schemaless
+	Template corev1.PodTemplateSpec `json:"template"`
+}
+
 // RoleSpec defines the specification for a role in the group
 // +kubebuilder:validation:XValidation:rule="!has(self.templateRef) || !has(self.workload) || self.workload.kind != 'InstanceSet'",message="templateRef is not supported for InstanceSet workloads"
 // +kubebuilder:validation:XValidation:rule="!has(self.templateRef) || !has(self.workload) || self.workload.kind != 'LeaderWorkerSet'",message="templateRef is not supported for LeaderWorkerSet workloads"

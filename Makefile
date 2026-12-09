@@ -336,9 +336,6 @@ helm-deploy: manifests ## Deploy controller via Helm to the K8s cluster specifie
 install-crds: manifests ## Install CRDs into the K8s cluster.
 	@echo "Installing CRDs..."
 	@for crd in config/crd/bases/*.yaml; do \
-		case "$$(basename "$$crd")" in \
-			workloads.x-k8s.io_instances.yaml|workloads.x-k8s.io_instancesets.yaml) continue ;; \
-		esac; \
 		$(KUBECTL) apply --server-side -f "$$crd" || exit 1; \
 	done
 
