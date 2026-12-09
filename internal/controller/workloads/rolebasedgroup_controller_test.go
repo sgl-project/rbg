@@ -896,6 +896,72 @@ func TestRoleBasedGroupReconciler_RefusesDeprecatedWorkloadCleanup(t *testing.T)
 	assert.NotNil(t, got, "a legacy orphan is operator-owned after the v0.10.0 cutoff")
 }
 
+// TestRoleBasedGroupReconciler_PreCheckFailureStillCleansUp pins the object-isolation
+// contract of the v0.10.0 cutoff: a stored role that preCheck rejects freezes that
+// RBG's reconciliation, but a RoleInstanceSet left behind by a role already removed
+// from the spec must still be deleted. Otherwise one invalid role strands the
+// resources of every removed role until the object is repaired.
+func TestRoleBasedGroupReconciler_PreCheckFailureStillCleansUp(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(testScheme)
+	_ = workloadsv1alpha2.AddToScheme(testScheme)
+
+	const rbgUID = types.UID("rbg-test-uid")
+	ownerRef := metav1.OwnerReference{
+		APIVersion: workloadsv1alpha2.GroupVersion.String(),
+		Kind:       "RoleBasedGroup",
+		Name:       "test-rbg",
+		Controller: ptr.To(true),
+		UID:        rbgUID,
+	}
+
+	// Role "invalid" selects a deprecated workload type, so preCheck fails before
+	// role reconciliation. Role "removed" is gone from the spec; its leftover
+	// RoleInstanceSet is current-version garbage the controller owns.
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("invalid").WithWorkload("apps/v1", "StatefulSet").Obj(),
+		}).Obj()
+	rbg.UID = rbgUID
+
+	orphanedRIS := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-rbg-removed",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.GroupNameLabelKey: "test-rbg",
+				constants.RoleNameLabelKey:  "removed",
+			},
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbg, orphanedRIS).
+		Build()
+
+	r := &RoleBasedGroupReconciler{
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           record.NewFakeRecorder(20),
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+
+	logger := zap.New().WithValues("env", "unit-test")
+	ctx := ctrl.LoggerInto(context.TODO(), logger)
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-rbg", Namespace: "default"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported workload type")
+
+	got := &workloadsv1alpha2.RoleInstanceSet{}
+	err = fakeClient.Get(ctx, types.NamespacedName{Name: "test-rbg-removed", Namespace: "default"}, got)
+	assert.True(t, apierrors.IsNotFound(err),
+		"a RoleInstanceSet left by a removed role must be cleaned up even when preCheck fails, got: %v", err)
+}
+
 func TestRoleBasedGroupReconciler_ReconcileScalingAdapter(t *testing.T) {
 	testScheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(testScheme)

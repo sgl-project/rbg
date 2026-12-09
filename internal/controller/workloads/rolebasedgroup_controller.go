@@ -228,6 +228,13 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// blocker before returning.
 	if err := r.preCheck(ctx, rbg); err != nil {
 		statusErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlocker, constants.ProgressingReasonInvalidSpec, err.Error())
+		// Leave roles untouched — the spec is invalid — but still free the
+		// resources of roles already removed from the spec, mirroring
+		// handleIncompatibleGangConfig. A frozen invalid object must not strand
+		// RoleInstanceSets owned by deleted roles.
+		if cleanupErr := r.cleanup(ctx, rbg); cleanupErr != nil {
+			err = stderrors.Join(err, cleanupErr)
+		}
 		return ctrl.Result{}, stderrors.Join(err, statusErr)
 	}
 
