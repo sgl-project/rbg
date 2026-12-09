@@ -1735,6 +1735,24 @@ func (in *RoleInstanceStatus) DeepCopyInto(out *RoleInstanceStatus) {
 		*out = new(int32)
 		**out = **in
 	}
+	if in.RestartContainerBaselines != nil {
+		in, out := &in.RestartContainerBaselines, &out.RestartContainerBaselines
+		*out = make(map[string]map[string]ContainerUpdateBaseline, len(*in))
+		for key, val := range *in {
+			var outVal map[string]ContainerUpdateBaseline
+			if val == nil {
+				(*out)[key] = nil
+			} else {
+				inVal := (*in)[key]
+				in, out := &inVal, &outVal
+				*out = make(map[string]ContainerUpdateBaseline, len(*in))
+				for key, val := range *in {
+					(*out)[key] = val
+				}
+			}
+			(*out)[key] = outVal
+		}
+	}
 	if in.InPlaceUpdateContainerBaselines != nil {
 		in, out := &in.InPlaceUpdateContainerBaselines, &out.InPlaceUpdateContainerBaselines
 		*out = make(map[string]map[string]ContainerUpdateBaseline, len(*in))

@@ -33,6 +33,7 @@ type RoleInstanceStatusApplyConfiguration struct {
 	CurrentRevision                 *string                                                         `json:"currentRevision,omitempty"`
 	UpdateRevision                  *string                                                         `json:"updateRevision,omitempty"`
 	CollisionCount                  *int32                                                          `json:"collisionCount,omitempty"`
+	RestartContainerBaselines       map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline `json:"restartContainerBaselines,omitempty"`
 	InPlaceUpdateContainerBaselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline `json:"inPlaceUpdateContainerBaselines,omitempty"`
 	RestartCount                    *int32                                                          `json:"restartCount,omitempty"`
 	LastRestartTime                 *v1.Time                                                        `json:"lastRestartTime,omitempty"`
@@ -120,6 +121,20 @@ func (b *RoleInstanceStatusApplyConfiguration) WithUpdateRevision(value string) 
 // If called multiple times, the CollisionCount field is set to the value of the last call.
 func (b *RoleInstanceStatusApplyConfiguration) WithCollisionCount(value int32) *RoleInstanceStatusApplyConfiguration {
 	b.CollisionCount = &value
+	return b
+}
+
+// WithRestartContainerBaselines puts the entries into the RestartContainerBaselines field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, the entries provided by each call will be put on the RestartContainerBaselines field,
+// overwriting an existing map entries in RestartContainerBaselines field with the same key.
+func (b *RoleInstanceStatusApplyConfiguration) WithRestartContainerBaselines(entries map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) *RoleInstanceStatusApplyConfiguration {
+	if b.RestartContainerBaselines == nil && len(entries) > 0 {
+		b.RestartContainerBaselines = make(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline, len(entries))
+	}
+	for k, v := range entries {
+		b.RestartContainerBaselines[k] = v
+	}
 	return b
 }
 

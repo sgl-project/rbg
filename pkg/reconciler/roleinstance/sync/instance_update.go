@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/openkruise/kruise/pkg/util/requeueduration"
@@ -91,6 +92,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 				"failed to delete pod %s for update: %v", pod.Name, err)
 			return 0, err
 		}
+		clearPodRestartBaselines(newStatus, pod.Name)
 		return 0, nil
 	}
 	coreControl := instancecore.New(instance)
@@ -118,21 +120,36 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate", "failed to delete pod %s for update: %v", pod.Name, err)
 		return 0, err
 	}
+	clearPodRestartBaselines(newStatus, pod.Name)
 	return 0, nil
 }
 
+// A replacement Pod must not inherit the old Pod's image-change allowance,
+// even when both Pods have a zero restart count.
+func clearPodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, podName string) {
+	baselines := maps.Clone(status.GetRestartContainerBaselines())
+	delete(baselines, podName)
+	status.SetRestartContainerBaselines(baselines)
+}
+
 // recordInPlaceUpdateBaselines records the pre-update RestartCount and ImageID
-// for containers that were actually in-place updated (image changed) into
-// newStatus.InPlaceUpdateContainerBaselines. Only updated containers are recorded
-// so that crashes in non-updated containers are still correctly detected.
-// Baselines are merged into existing entries to preserve baselines from prior
-// in-place updates of different containers (sequential update support).
+// for containers that were actually in-place updated (image changed) and
+// dual-writes both RestartContainerBaselines and the legacy
+// InPlaceUpdateContainerBaselines. Only updated containers are recorded so that
+// crashes in non-updated containers are still correctly detected. Baselines are
+// merged into existing entries to preserve baselines from prior updates of
+// different containers (sequential update support).
 func recordInPlaceUpdateBaselines(pod *v1.Pod, newStatus *workloadsv1alpha2.RoleInstanceStatus, updatedContainers []string) {
 	if len(updatedContainers) == 0 {
 		return
 	}
-	if newStatus.InPlaceUpdateContainerBaselines == nil {
-		newStatus.InPlaceUpdateContainerBaselines = make(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline)
+	baselines := make(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline)
+	for podName, containers := range newStatus.GetRestartContainerBaselines() {
+		cCopy := make(map[string]workloadsv1alpha2.ContainerUpdateBaseline, len(containers))
+		for cName, b := range containers {
+			cCopy[cName] = b
+		}
+		baselines[podName] = cCopy
 	}
 	updatedSet := make(map[string]bool, len(updatedContainers))
 	for _, name := range updatedContainers {
@@ -140,7 +157,7 @@ func recordInPlaceUpdateBaselines(pod *v1.Pod, newStatus *workloadsv1alpha2.Role
 	}
 	// Merge into existing baselines instead of overwriting — preserves
 	// baselines from prior in-place updates of different containers.
-	existing := newStatus.InPlaceUpdateContainerBaselines[pod.Name]
+	existing := baselines[pod.Name]
 	if existing == nil {
 		existing = make(map[string]workloadsv1alpha2.ContainerUpdateBaseline, len(updatedContainers))
 	}
@@ -152,5 +169,8 @@ func recordInPlaceUpdateBaselines(pod *v1.Pod, newStatus *workloadsv1alpha2.Role
 			}
 		}
 	}
-	newStatus.InPlaceUpdateContainerBaselines[pod.Name] = existing
+	if len(existing) > 0 {
+		baselines[pod.Name] = existing
+	}
+	newStatus.SetRestartContainerBaselines(baselines)
 }
