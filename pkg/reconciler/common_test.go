@@ -26,9 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
@@ -106,7 +104,7 @@ func TestConstructRoleStatue(t *testing.T) {
 	}
 }
 
-func TestCleanupOrphanedObjs(t *testing.T) {
+func TestCleanupOrphanedRoleInstanceSets(t *testing.T) {
 	rbg := &workloadsv1alpha2.RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-rbg",
@@ -115,93 +113,82 @@ func TestCleanupOrphanedObjs(t *testing.T) {
 		},
 		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
 			Roles: []workloadsv1alpha2.RoleSpec{
-				{
-					Name: "valid-role",
-					Annotations: map[string]string{
-						constants.RoleWorkloadTypeAnnotationKey: "workloads.x-k8s.io/v1alpha1/InstanceSet",
-					},
-				},
+				// No workload annotation: the v0.10 default is RoleInstanceSet.
+				{Name: "valid-role"},
 			},
 		},
 	}
+	ownerRef := metav1.OwnerReference{
+		APIVersion: workloadsv1alpha2.GroupVersion.String(),
+		Kind:       "RoleBasedGroup",
+		Name:       "test-rbg",
+		UID:        "rbg-uid",
+		Controller: ptr.To(true),
+	}
+	groupLabels := map[string]string{constants.GroupNameLabelKey: "test-rbg"}
 
-	// Create valid object (should not be deleted)
-	validObj := &unstructured.Unstructured{}
-	validObj.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "workloads.x-k8s.io",
-		Version: "v1alpha1",
-		Kind:    "InstanceSet",
-	})
-	validObj.SetName("test-rbg-valid-role")
-	validObj.SetNamespace("default")
-	validObj.SetOwnerReferences([]metav1.OwnerReference{
-		{
-			APIVersion: "workloads.x-k8s.io/v1alpha1",
-			Kind:       "RoleBasedGroup",
-			Name:       "test-rbg",
-			UID:        "rbg-uid",
-			Controller: ptr.To(true),
+	validObj := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "test-rbg-valid-role",
+			Namespace:       "default",
+			Labels:          groupLabels,
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
 		},
-	})
-	validObj.SetLabels(map[string]string{
-		constants.GroupNameLabelKey: "test-rbg",
-	})
-
-	orphanedObj := &unstructured.Unstructured{}
-	orphanedObj.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "workloads.x-k8s.io",
-		Version: "v1alpha1",
-		Kind:    "InstanceSet",
-	})
-	orphanedObj.SetName("test-rbg-orphaned-role")
-	orphanedObj.SetNamespace("default")
-	orphanedObj.SetOwnerReferences([]metav1.OwnerReference{
-		{
-			APIVersion: "workloads.x-k8s.io/v1alpha1",
-			Kind:       "RoleBasedGroup",
-			Name:       "test-rbg",
-			UID:        "rbg-uid",
-			Controller: ptr.To(true),
+	}
+	orphanedObj := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "test-rbg-orphaned-role",
+			Namespace:       "default",
+			Labels:          groupLabels,
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
 		},
-	})
-	orphanedObj.SetLabels(map[string]string{
-		constants.GroupNameLabelKey: "test-rbg",
-	})
+	}
+	// Carries the group label but is controlled by a different RBG: the label is
+	// only a list pre-filter, the controller reference is the ownership check.
+	foreignObj := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-rbg-foreign",
+			Namespace: "default",
+			Labels:    groupLabels,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.GroupVersion.String(),
+				Kind:       "RoleBasedGroup",
+				Name:       "test-rbg",
+				UID:        "other-rbg-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+	}
 
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)
 
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(validObj, orphanedObj).
+		WithObjects(validObj, orphanedObj, foreignObj).
 		Build()
 
-	gvk := schema.GroupVersionKind{
-		Group:   "workloads.x-k8s.io",
-		Version: "v1alpha1",
-		Kind:    "InstanceSet",
-	}
-
-	// Execute cleanup
-	err := CleanupOrphanedObjs(context.Background(), fakeClient, rbg, gvk)
+	err := CleanupOrphanedRoleInstanceSets(context.Background(), fakeClient, rbg)
 	assert.NoError(t, err)
 
-	// Verify valid object still exists
-	existingValidObj := &unstructured.Unstructured{}
-	existingValidObj.SetGroupVersionKind(gvk)
+	// The role's own workload survives.
 	err = fakeClient.Get(context.Background(),
 		client.ObjectKey{Name: "test-rbg-valid-role", Namespace: "default"},
-		existingValidObj)
+		&workloadsv1alpha2.RoleInstanceSet{})
 	assert.NoError(t, err)
 
-	// Verify orphaned object was deleted
-	deletedObj := &unstructured.Unstructured{}
-	deletedObj.SetGroupVersionKind(gvk)
+	// A workload left by a role removed from the spec is deleted.
 	err = fakeClient.Get(context.Background(),
 		client.ObjectKey{Name: "test-rbg-orphaned-role", Namespace: "default"},
-		deletedObj)
+		&workloadsv1alpha2.RoleInstanceSet{})
 	assert.Error(t, err)
 	assert.True(t, apierrors.IsNotFound(err))
+
+	// A foreign-owned workload that merely carries the label is untouched.
+	err = fakeClient.Get(context.Background(),
+		client.ObjectKey{Name: "test-rbg-foreign", Namespace: "default"},
+		&workloadsv1alpha2.RoleInstanceSet{})
+	assert.NoError(t, err)
 }
 
 const (
