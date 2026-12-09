@@ -23,8 +23,10 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -86,8 +88,18 @@ func ConstructWorkloadRoleStatus(
 func CleanupOrphanedObjs(ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, gvk schema.GroupVersionKind) error {
 	logger := log.FromContext(ctx)
 
-	objList := &unstructured.UnstructuredList{}
-	objList.SetGroupVersionKind(gvk)
+	// Prefer a typed list so List is served from the informer cache: controller-runtime does not
+	// cache unstructured objects by default, so an unstructured List hits the apiserver and scans
+	// the whole namespace on every reconcile.
+	var objList client.ObjectList
+	if obj, err := c.Scheme().New(gvk.GroupVersion().WithKind(gvk.Kind + "List")); err == nil {
+		objList, _ = obj.(client.ObjectList)
+	}
+	if objList == nil {
+		uList := &unstructured.UnstructuredList{}
+		uList.SetGroupVersionKind(gvk)
+		objList = uList
+	}
 	// list obj managed by rbg
 	if err := c.List(
 		ctx, objList, client.InNamespace(rbg.Namespace),
@@ -100,30 +112,29 @@ func CleanupOrphanedObjs(ctx context.Context, c client.Client, rbg *workloadsv1a
 		return err
 	}
 
-	for _, obj := range objList.Items {
-		if !v1.IsControlledBy(&obj, rbg) {
-			continue
+	return meta.EachListItem(objList, func(item runtime.Object) error {
+		obj, ok := item.(client.Object)
+		if !ok {
+			return fmt.Errorf("unexpected list item type %T", item)
 		}
-		found := false
+		if !v1.IsControlledBy(obj, rbg) {
+			return nil
+		}
 		for _, role := range rbg.Spec.Roles {
-			if role.GetWorkloadSpec().Kind == obj.GetObjectKind().GroupVersionKind().Kind && rbg.GetWorkloadName(&role) == obj.GetName() {
-				found = true
-				break
+			if role.GetWorkloadSpec().Kind == gvk.Kind && rbg.GetWorkloadName(&role) == obj.GetName() {
+				return nil
 			}
 		}
-		if !found {
-			if err := c.Delete(ctx, &obj); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
-			}
-			// The deletion of headless services depends on its own reference
-			logger.Info("delete obj",
-				"gvk", obj.GetObjectKind().GroupVersionKind().String(),
-				"namespace", obj.GetNamespace(),
-				"obj", obj.GetName())
+		if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
 		}
-	}
-
-	return nil
+		// The deletion of headless services depends on its own reference
+		logger.Info("delete obj",
+			"gvk", gvk.String(),
+			"namespace", obj.GetNamespace(),
+			"obj", obj.GetName())
+		return nil
+	})
 }
 
 // ErrWorkloadNotClaimable reports that a role's workload exists under its name but the

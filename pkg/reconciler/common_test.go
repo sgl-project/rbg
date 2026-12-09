@@ -205,6 +205,75 @@ func TestCleanupOrphanedObjs(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err))
 }
 
+func TestCleanupOrphanedObjsUsesTypedListForKnownKind(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-rbg",
+			Namespace: "default",
+			UID:       "rbg-uid",
+		},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name: "valid-role",
+					Annotations: map[string]string{
+						constants.RoleWorkloadTypeAnnotationKey: "apps/v1/StatefulSet",
+					},
+				},
+			},
+		},
+	}
+
+	newSts := func(name string, controlled bool) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels:    map[string]string{constants.GroupNameLabelKey: "test-rbg"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "workloads.x-k8s.io/v1alpha2",
+					Kind:       "RoleBasedGroup",
+					Name:       "test-rbg",
+					UID:        "rbg-uid",
+					Controller: ptr.To(controlled),
+				}},
+			},
+		}
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+
+	var listed []client.ObjectList
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			newSts("test-rbg-valid-role", true),
+			newSts("test-rbg-orphaned-role", true),
+			newSts("test-rbg-not-controlled", false),
+		).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				listed = append(listed, list)
+				return c.List(ctx, list, opts...)
+			},
+		}).
+		Build()
+
+	gvk := appsv1.SchemeGroupVersion.WithKind("StatefulSet")
+	require.NoError(t, CleanupOrphanedObjs(context.Background(), fakeClient, rbg, gvk))
+
+	require.Len(t, listed, 1)
+	assert.IsType(t, &appsv1.StatefulSetList{}, listed[0])
+
+	ctx := context.Background()
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Name: "test-rbg-valid-role", Namespace: "default"}, &appsv1.StatefulSet{}))
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Name: "test-rbg-not-controlled", Namespace: "default"}, &appsv1.StatefulSet{}))
+	err := fakeClient.Get(ctx, client.ObjectKey{Name: "test-rbg-orphaned-role", Namespace: "default"}, &appsv1.StatefulSet{})
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
 const (
 	claimTestPreviousUID = types.UID("previous-rbg-uid")
 	claimTestCurrentUID  = types.UID("current-rbg-uid")
