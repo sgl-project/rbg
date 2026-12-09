@@ -195,8 +195,8 @@ func TestLegacyDeprecatedWorkloadValueIsIgnored(t *testing.T) {
 }
 
 func TestCRDUpgradeRoleOmitsRemovedV1Alpha1OnlyCRDs(t *testing.T) {
-	// The upgrade hook skips the v1alpha1-only CRD files still emitted by
-	// controller-gen, so its ClusterRole must not name them.
+	// The v1alpha1-only Instance/InstanceSet types are gone, so no install path
+	// can create their CRDs; the hook ClusterRole must not name them.
 	role := clusterRole(t, renderChart(t), crdUpgradeClusterRoleName)
 	for _, crd := range []string{
 		"instances.workloads.x-k8s.io",
@@ -274,6 +274,14 @@ func TestControllerRoleHasNoDeprecatedWorkloadWriteAccess(t *testing.T) {
 
 func TestRemovedV1Alpha1OnlyCRDsAreNotInstalled(t *testing.T) {
 	root := filepath.Clean(filepath.Join(chartDir(t), "../../.."))
+	for _, file := range []string{
+		"workloads.x-k8s.io_instances.yaml",
+		"workloads.x-k8s.io_instancesets.yaml",
+	} {
+		if _, err := os.Stat(filepath.Join(root, "config", "crd", "bases", file)); !os.IsNotExist(err) {
+			t.Errorf("removed v1alpha1-only CRD manifest still exists: %s (stat err=%v)", file, err)
+		}
+	}
 	data, err := os.ReadFile(filepath.Join(root, "deploy", "kubectl", "manifests.yaml"))
 	if err != nil {
 		t.Fatalf("read deploy/kubectl/manifests.yaml: %v", err)
