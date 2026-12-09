@@ -423,12 +423,14 @@ func (c *realControl) migrateGroupRestartRevision(ctx context.Context, instance,
 	return nil
 }
 
-// IsGroupRecoveryRestartCondition reports whether cond is the completed
-// Restarting condition that budget recovery records before the new group is
-// created. It must survive until a group created after it becomes Ready.
-func IsGroupRecoveryRestartCondition(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+// IsCompletedRestartCondition reports whether cond is a completed Restarting
+// condition (False/RestartCompleted). Both a regular budgeted wave and budget
+// recovery record it from a live read, ahead of the Pod informer, and it must
+// survive until a group created after it becomes Ready. The match is on Type,
+// Status and Reason only, so rewording either message does not change it.
+func IsCompletedRestartCondition(cond workloadsv1alpha2.RoleInstanceCondition) bool {
 	return cond.Type == workloadsv1alpha2.RoleInstanceRestarting && cond.Status == v1.ConditionFalse &&
-		cond.Reason == restartCompletedReason && cond.Message == groupRecoveryRestartMessage
+		cond.Reason == restartCompletedReason
 }
 
 // resetRestartBudget commits a new topology budget after any exhausted group

@@ -1652,6 +1652,20 @@ func TestInconsistentConditionDetectsObservedGenerationChange(t *testing.T) {
 // missing-member trigger would take the empty slots for lost and start another
 // counted wave instead of recreating the group.
 func TestBudgetRecoveryGuardSurvivesStaleReadySnapshot(t *testing.T) {
+	testCompletedWaveSurvivesStaleReadySnapshot(t, "Group restart budget recovered; waiting for the recreated group to become Ready")
+}
+
+// A regular budgeted wave is completed from a live Pod list too
+// (resumeBudgetRestartWave -> completeRestartingCondition), so the same stale
+// Ready snapshot must not drop its completed condition either, or the
+// missing-member trigger would start a second counted wave once the cache
+// catches up.
+func TestCompletedWaveGuardSurvivesStaleReadySnapshot(t *testing.T) {
+	testCompletedWaveSurvivesStaleReadySnapshot(t, "Restart policy recreation completed; new failures re-arm after backoff")
+}
+
+func testCompletedWaveSurvivesStaleReadySnapshot(t *testing.T, message string) {
+	t.Helper()
 	ctx := context.Background()
 	instance := newReadinessTestInstance()
 	instance.Spec.ReadinessGates = nil
@@ -1669,7 +1683,7 @@ func TestBudgetRecoveryGuardSurvivesStaleReadySnapshot(t *testing.T) {
 	recovered := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
 	instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{
 		Type: workloadsv1alpha2.RoleInstanceRestarting, Status: v1.ConditionFalse, LastTransitionTime: recovered,
-		Reason: "RestartCompleted", Message: "Group restart budget recovered; waiting for the recreated group to become Ready",
+		Reason: "RestartCompleted", Message: message,
 	}}
 	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
 	updater := newStatusUpdater(c, c)
@@ -1702,7 +1716,7 @@ func TestBudgetRecoveryGuardSurvivesStaleReadySnapshot(t *testing.T) {
 	stale := instance.DeepCopy()
 	computed := stale.Status.DeepCopy()
 	require.NoError(t, updater.UpdateInstanceStatus(ctx, stale, computed, drained))
-	require.True(t, guard(), "a Ready snapshot of the drained group must not clear the recovery guard")
+	require.True(t, guard(), "a Ready snapshot of the drained group must not clear the completed wave")
 
 	// Once the recreated group is Ready, the guard is dropped as usual.
 	recreated := readyPods(recovered.Add(time.Second))

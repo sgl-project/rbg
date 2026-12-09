@@ -39,13 +39,16 @@ recover the instance, so a desired member slot (component ordinal below its size
 `restart-trigger-policy: Ignore`) with no Pod at all is member loss too, but only when every
 member is known to have existed in the current group:
 
-- `readyPolicy` is `AllPodReady`, under which Ready requires a Pod in every slot;
+- `readyPolicy` is `AllPodReady` or unset (an unset or unknown policy is treated as
+  `AllPodReady`), under which Ready requires a Pod in every slot; only `None` skips this check;
 - `status.lastReadyGeneration` equals `metadata.generation`, so Pods missing during creation,
   scale-up and spec changes are still created normally;
 - the instance has no `Restarting` condition. A recreation wave sets it before deleting the
   group and keeps it (False, `RestartCompleted`) until the replacement group is Ready, so
   replacements that are still being created never count as lost. Recovering an exhausted
-  restart budget records the same completed condition for the group it recreates.
+  restart budget records the same completed condition for the group it recreates. A status
+  write from a lagging cache that still lists the drained group as Ready keeps that
+  completed condition, so it is only dropped once a group created after it is Ready.
 
 This is a level signal, so it also holds across controller restarts, and with
 `activateAfter: Created` it still waits for the readiness latch. The backoff applies as for

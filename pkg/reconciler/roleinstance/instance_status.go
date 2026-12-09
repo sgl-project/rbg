@@ -139,8 +139,8 @@ type instanceConditionInputs struct {
 	operationConditions   []workloadsv1alpha2.RoleInstanceCondition
 	insufficientResources string
 	// oldestPodCreation is the earliest creation time among the observed Pods. A
-	// Ready snapshot that contains a Pod created before budget recovery was
-	// recorded still describes the drained group.
+	// Ready snapshot that contains a Pod created before a restart wave was
+	// recorded as completed still describes the drained group.
 	oldestPodCreation *metav1.Time
 }
 
@@ -619,12 +619,13 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 				ready := slices.ContainsFunc(computed.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
 					return cond.Type == workloadsv1alpha2.RoleInstanceReady && cond.Status == v1.ConditionTrue
 				})
-				// Recovery records a completed wave before the new group exists. A
-				// Ready computed from Pods that predate it is the drained group seen
-				// through a lagging cache, not the recreated group.
+				// A completed wave (regular or budget recovery) is recorded from a
+				// live read before the new group exists. A Ready computed from Pods
+				// that predate it is the drained group seen through a lagging cache,
+				// not the recreated group.
 				replaceConditionFrom(&computed.Conditions, liveBudget.Conditions, workloadsv1alpha2.RoleInstanceRestarting, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
 					return cond.Status == v1.ConditionTrue || !ready ||
-						(synccontrol.IsGroupRecoveryRestartCondition(cond) && observed.oldestPodCreation != nil &&
+						(synccontrol.IsCompletedRestartCondition(cond) && observed.oldestPodCreation != nil &&
 							observed.oldestPodCreation.Before(&cond.LastTransitionTime))
 				})
 			}

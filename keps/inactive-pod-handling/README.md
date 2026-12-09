@@ -85,7 +85,8 @@ to False before the restart signal becomes visible, and the policy would never f
 
 A desired member that disappears without ever being observed as Terminating counts as lost
 once the instance is known to have had every member in its current group: `readyPolicy:
-AllPodReady`, `status.lastReadyGeneration` equal to the generation, and no `Restarting`
+AllPodReady` (an unset or unknown policy resolves to `AllPodReady`; only `None` is excluded),
+`status.lastReadyGeneration` equal to the generation, and no `Restarting`
 condition, which a recreation wave keeps until the replacement group is Ready
 ([#562](https://github.com/sgl-project/rbg/issues/562),
 [#566](https://github.com/sgl-project/rbg/issues/566)). NotReady alone is not a trigger and a
