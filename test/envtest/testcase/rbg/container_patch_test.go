@@ -255,7 +255,7 @@ var _ = Describe("RoleBasedGroup container patch injection", func() {
 		Expect(ok).To(BeFalse(), "leader: the patches must not fire outside the named component")
 	})
 
-	It("unaimed patch: fragments inject, patch does not fire, warning event", func() {
+	PIt("historical deprecated-workload unaimed patch: fragments inject, patch does not fire, warning event", func() {
 		profile := makeProfile("ik-unaimed", []workloadsv1alpha2.ContainerPatch{
 			addOp("/env/-", corev1.EnvVar{Name: "IK_SITE", Value: "/opt/ik/site"}),
 		})
@@ -292,7 +292,7 @@ var _ = Describe("RoleBasedGroup container patch injection", func() {
 		}, timeout, interval).Should(Succeed())
 	})
 
-	It("legacy single-template render: a scenario-1 reference on a Deployment-annotated leaderWorkerPattern role injects into the role template", func() {
+	PIt("historical deprecated-workload legacy single-template render", func() {
 		// KEP-531 compatibility: the legacy Deployment/StatefulSet render
 		// produces one template — the role template — whatever the role's
 		// pattern, and main's pod reconciler ran the sidecar injector into

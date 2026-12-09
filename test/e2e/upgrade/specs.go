@@ -308,21 +308,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
 				gomega.Expect(logs).To(gomega.ContainSubstring("candidates=0 patched=0 failed=0 dry-run=false check=true"))
-				for _, workload := range []struct {
-					fixture string
-					kind    string
-					paths   []string
-				}{
-					{fxDeploy, "Deployment", []string{"spec.template"}},
-					{fxSts, "StatefulSet", []string{"spec.template"}},
-					{fxLws, "LeaderWorkerSet", []string{"spec.leaderWorkerTemplate.leaderTemplate", "spec.leaderWorkerTemplate.workerTemplate"}},
-				} {
-					rbg := findFixture(rbgs, workload.fixture)
-					name := rbg.GetWorkloadName(&rbg.Spec.Roles[0])
-					for _, path := range workload.paths {
-						gomega.Expect(logs).To(gomega.ContainSubstring(fmt.Sprintf("unmarked template %s %s/%s (%s)", workload.kind, rbg.Namespace, name, path)))
-					}
-				}
+				gomega.Expect(logs).NotTo(gomega.ContainSubstring("unmarked template"))
 				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: Pod label migration"))
 				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: legacy workload template report"))
 			} else {
@@ -352,8 +338,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 					"the upgrade or because the partition never held", midRollPartition,
 			)
 
-			// The conversion round-trip gate needs an object that already exists and
-			// is reachable through both API versions; the v1alpha1 fixture is it.
+			// The readiness gate needs an object that already exists and is readable through
+			// the only served version (v1alpha2); the pre-upgrade v1alpha1 fixture is it.
 			waitForUpgradeReady(f, fxV1alpha1)
 		},
 	)
@@ -796,144 +782,6 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	)
 
 	ginkgo.It(
-		"[phase 4] does not disturb a v1alpha1 object updated through the v1alpha1 API", func() {
-			// Reading the stored v1alpha2 object exercises conversion one way; this
-			// spec exercises the write direction, which is where the changed conversion
-			// code can actually rewrite what is stored. A user's first post-upgrade
-			// `kubectl edit` on a v1alpha1 RBG takes exactly this path: v1alpha2 stored
-			// -> v1alpha1 read -> v1alpha1 write -> v1alpha2 stored. The edit itself is
-			// metadata-only, so any spec difference that comes back is the webhook's.
-			mutated = append(mutated, fxV1alpha1)
-
-			key := client.ObjectKey{Namespace: f.Namespace, Name: fxV1alpha1}
-			storedBefore := &workloadsv1alpha2.RoleBasedGroup{}
-			gomega.Expect(f.Client.Get(f.Ctx, key, storedBefore)).To(gomega.Succeed())
-
-			// The baseline is taken here rather than reused from `before`: the interval
-			// since the pre-upgrade snapshot has already been attributed by phase 3, and
-			// comparing across it again would report anything it found as something this
-			// round-trip did.
-			baseline := only(captureAll(gomega.Default, f), fxV1alpha1)
-			gomega.Expect(baseline[fxV1alpha1].Roles[v1alpha1LwsRole]).ToNot(
-				gomega.BeEmpty(), "role %s of %s has no pods to watch", v1alpha1LwsRole, fxV1alpha1,
-			)
-
-			ginkgo.By("annotating " + fxV1alpha1 + " through the v1alpha1 API")
-			gomega.Expect(
-				retry.RetryOnConflict(
-					retry.DefaultRetry, func() error {
-						live := &workloadsv1alpha1.RoleBasedGroup{}
-						if err := f.Client.Get(f.Ctx, key, live); err != nil {
-							return err
-						}
-						if live.Annotations == nil {
-							live.Annotations = map[string]string{}
-						}
-						live.Annotations["upgrade-e2e/roundtrip"] = "1"
-						return f.Client.Update(f.Ctx, live)
-					},
-				),
-			).To(gomega.Succeed())
-
-			fs := &findings{}
-
-			ginkgo.By("checking the round-trip did not rewrite the stored spec")
-			storedAfter := &workloadsv1alpha2.RoleBasedGroup{}
-			gomega.Expect(f.Client.Get(f.Ctx, key, storedAfter)).To(gomega.Succeed())
-			// Collected rather than asserted: what a rewrite does to the running pods is
-			// the question this spec exists to answer, and failing here would skip the
-			// checks below that answer it.
-			if diff := storedSpecDiff(storedBefore.Spec, storedAfter.Spec); diff != "" {
-				fs.add(
-					"the v1alpha1 write path rewrote the stored v1alpha2 spec, which changes what the "+
-						"controller hashes",
-					[]string{diff},
-				)
-			}
-
-			// A rewrite would take a moment to reach the pods, so the pod checks are
-			// given the settle window rather than being read straight back.
-			ginkgo.By(fmt.Sprintf("letting the controller settle for %s", settleDuration))
-			time.Sleep(settleDuration)
-
-			settled := only(captureAll(gomega.Default, f), fxV1alpha1)
-			checkNoPodChurn(fs, baseline, settled)
-			checkNoRestarts(fs, baseline, settled)
-			checkPodMetadataStable(fs, baseline, settled)
-			fs.report()
-			f.ExpectRbgEqual(legacy)
-		},
-	)
-
-	ginkgo.It(
-		"[phase 4] does not disturb a v1alpha1 RoleBasedGroupSet updated through the v1alpha1 API", func() {
-			// RoleBasedGroupSet.ConvertTo runs the same convertSpecV1alpha1ToV2 the
-			// RoleBasedGroup conversion runs, one level down. A rewrite therefore lands in
-			// the set's groupTemplate, and from there in every child RoleBasedGroup the set
-			// stamps out -- so it reaches more pods than the RoleBasedGroup case does, and
-			// it was the half of that shared path nothing covered.
-			children := childRBGNames(f, fxV1alpha1Set)
-			gomega.Expect(children).ToNot(
-				gomega.BeEmpty(), "the set has no child RoleBasedGroup, so there is nothing to observe",
-			)
-			mutated = append(mutated, fxV1alpha1Set)
-			mutated = append(mutated, children...)
-
-			key := client.ObjectKey{Namespace: f.Namespace, Name: fxV1alpha1Set}
-			storedBefore := &workloadsv1alpha2.RoleBasedGroupSet{}
-			gomega.Expect(f.Client.Get(f.Ctx, key, storedBefore)).To(gomega.Succeed())
-
-			// Taken here rather than reused from `before`, for the same reason as the
-			// RoleBasedGroup spec above: phase 3 already accounted for the upgrade, and
-			// this spec is only allowed to speak about the write it performs.
-			baseline := only(captureAll(gomega.Default, f), children...)
-
-			ginkgo.By("annotating " + fxV1alpha1Set + " through the v1alpha1 API")
-			gomega.Expect(
-				retry.RetryOnConflict(
-					retry.DefaultRetry, func() error {
-						live := &workloadsv1alpha1.RoleBasedGroupSet{}
-						if err := f.Client.Get(f.Ctx, key, live); err != nil {
-							return err
-						}
-						if live.Annotations == nil {
-							live.Annotations = map[string]string{}
-						}
-						live.Annotations["upgrade-e2e/roundtrip"] = "1"
-						return f.Client.Update(f.Ctx, live)
-					},
-				),
-			).To(gomega.Succeed())
-
-			fs := &findings{}
-
-			ginkgo.By("checking the round-trip did not rewrite the stored spec")
-			storedAfter := &workloadsv1alpha2.RoleBasedGroupSet{}
-			gomega.Expect(f.Client.Get(f.Ctx, key, storedAfter)).To(gomega.Succeed())
-			// Collected rather than asserted, for the same reason as the RoleBasedGroup
-			// spec above: what a rewrite does to the running pods is the question, and
-			// failing here would skip the checks that answer it.
-			if diff := storedSpecDiff(storedBefore.Spec, storedAfter.Spec); diff != "" {
-				fs.add(
-					"the v1alpha1 write path rewrote the stored v1alpha2 RoleBasedGroupSet spec, which the "+
-						"set copies into every child RoleBasedGroup",
-					[]string{diff},
-				)
-			}
-
-			ginkgo.By(fmt.Sprintf("letting the controller settle for %s", settleDuration))
-			time.Sleep(settleDuration)
-
-			settled := only(captureAll(gomega.Default, f), children...)
-			checkNoPodChurn(fs, baseline, settled)
-			checkNoRestarts(fs, baseline, settled)
-			checkPodMetadataStable(fs, baseline, settled)
-			fs.report()
-			f.ExpectRbgSetEqual(legacySet)
-		},
-	)
-
-	ginkgo.It(
 		"[phase 4] heals legacy update strategy types on the next write through the mutating webhook", func() {
 			// The stored values phase 3 confirmed cannot be written again: the new
 			// CRD enums reject both. What keeps upgraded clusters working is the
@@ -1246,21 +1094,6 @@ func scaleRole(
 			rbg.Spec.Roles[i].Replicas = ptr.To(replicas)
 		}
 	}
-}
-
-// only returns a copy of snaps holding just the named entries. A missing name fails
-// rather than being skipped, which would leave a comparison against an empty map that
-// compares equal to anything.
-func only(snaps map[string]RBGSnapshot, names ...string) map[string]RBGSnapshot {
-	out := make(map[string]RBGSnapshot, len(names))
-	for _, name := range names {
-		snap, found := snaps[name]
-		if !found {
-			ginkgo.Fail(fmt.Sprintf("RoleBasedGroup %q is not in the snapshot", name))
-		}
-		out[name] = snap
-	}
-	return out
 }
 
 // exclude returns a copy of snaps without the named entries.

@@ -18,21 +18,15 @@ package v1alpha2
 
 import (
 	"context"
-	"encoding/json"
 	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -45,210 +39,17 @@ func patternlessRole(name string) RoleSpec {
 	return RoleSpec{Name: name, Replicas: ptr.To(int32(1))}
 }
 
-// patternedRole returns a role that carries a standalonePattern.
-func patternedRole(name string) RoleSpec {
-	return RoleSpec{
-		Name:     name,
-		Replicas: ptr.To(int32(1)),
-		Pattern: Pattern{
-			StandalonePattern: &StandalonePattern{
-				TemplateSource: TemplateSource{
-					Template: &corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "nginx"}}},
-					},
-				},
-			},
-		},
-	}
-}
-
-// TestRoleBasedGroupValidator_ValidateCreate_SetChildInheritsPatternlessRoles
-// pins the availability half of the pattern-less check. A set re-creates a
-// deleted child from its stored template, and a Recreate rollout deletes the
-// child before re-creating it, so a mixed stored template -- one pattern-less
-// role beside healthy ones -- must keep its replacement child admitted: the
-// healthy roles reconcile independently of the role no reconciler can render,
-// and rejecting the replacement would delete them with it. A user-facing
-// create, or a template the verified parent does not account for, stays
-// rejected.
-func TestRoleBasedGroupValidator_ValidateCreate_SetChildInheritsPatternlessRoles(t *testing.T) {
-	forBothDeprecatedModes(t, func(t *testing.T, enableDeprecated bool) {
-		ctx := context.Background()
-		scheme := runtime.NewScheme()
-		require.NoError(t, AddToScheme(scheme))
-
-		mixedRoles := func() []RoleSpec {
-			return []RoleSpec{patternlessRole("broken"), patternedRole("healthy")}
-		}
-		parent := func(roles ...RoleSpec) *RoleBasedGroupSet {
-			set := rbgSetWithRoles(roles...)
-			set.Name = "set"
-			set.UID = "parent-uid"
-			return set
-		}
-		controllerRef := func(p *RoleBasedGroupSet) *metav1.OwnerReference {
-			return &metav1.OwnerReference{
-				APIVersion: GroupVersion.String(), Kind: "RoleBasedGroupSet",
-				Name: p.Name, UID: p.UID, Controller: ptr.To(true),
-			}
-		}
-		child := func(owner *metav1.OwnerReference, roles ...RoleSpec) *RoleBasedGroup {
-			child := rbgWithRoles(roles...)
-			child.Name = "set-0"
-			if owner != nil {
-				child.OwnerReferences = []metav1.OwnerReference{*owner}
-			}
-			return child
-		}
-		newValidator := func(objects ...client.Object) *RoleBasedGroupValidator {
-			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
-			return &RoleBasedGroupValidator{Client: c, APIReader: c, EnableDeprecatedWorkloadTypes: enableDeprecated}
-		}
-
-		t.Run("a replacement child of a mixed template is admitted", func(t *testing.T) {
-			p := parent(mixedRoles()...)
-			v := newValidator(p)
-			_, err := v.ValidateCreate(ctx, child(controllerRef(p), mixedRoles()...))
-			require.NoError(t, err, "the healthy roles must not go down with the pattern-less one")
-		})
-
-		t.Run("a create without an owner reference is rejected", func(t *testing.T) {
-			v := newValidator(parent(mixedRoles()...))
-			_, err := v.ValidateCreate(ctx, child(nil, mixedRoles()...))
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), `spec.roles[0] (role "broken"): no deployment pattern is set`)
-		})
-
-		t.Run("a forged owner UID grants nothing", func(t *testing.T) {
-			p := parent(mixedRoles()...)
-			ref := controllerRef(p)
-			ref.UID = "forged-uid"
-			v := newValidator(p)
-			_, err := v.ValidateCreate(ctx, child(ref, mixedRoles()...))
-			require.Error(t, err)
-		})
-
-		t.Run("a template role that gained a pattern grants nothing", func(t *testing.T) {
-			// The template was repaired for the same role name: the child's
-			// pattern-less role is a new use again, not an inherited one.
-			p := parent(patternedRole("broken"), patternedRole("healthy"))
-			v := newValidator(p)
-			_, err := v.ValidateCreate(ctx, child(controllerRef(p), mixedRoles()...))
-			require.Error(t, err)
-		})
-
-		t.Run("an unrelated pattern-less role is not exempted by name overlap", func(t *testing.T) {
-			// Only the healthy role is accounted for; the pattern-less claim
-			// has no matching template role.
-			p := parent(patternedRole("healthy"))
-			v := newValidator(p)
-			_, err := v.ValidateCreate(ctx, child(controllerRef(p), mixedRoles()...))
-			require.Error(t, err)
-		})
-	})
-}
-
-// During a partitioned rollout a set re-creates a missing child below the
-// partition from the held ControllerRevision its groupset-revision label names,
-// and that revision can still carry the pattern-less role the live template has
-// since been repaired out of. The exemption has to accept it, with the same
-// owner verification as the parent; only revisions the parent's status names
-// are templates the set builds from, so retained history grants nothing.
-func TestRoleBasedGroupValidator_SetChildFromHeldRevisionPatternless(t *testing.T) {
-	forBothDeprecatedModes(t, func(t *testing.T, enableDeprecated bool) {
-		ctx := context.Background()
-		scheme := runtime.NewScheme()
-		require.NoError(t, AddToScheme(scheme))
-		require.NoError(t, appsv1.AddToScheme(scheme))
-
-		const heldName = "rbgs-held"
-		// The live template has been repaired; the held revision has not.
-		parent := rbgSetWithRoles(patternedRole("worker"))
-		parent.UID = "parent-uid"
-		revision := func(name string, ownerUID types.UID, roles ...RoleSpec) *appsv1.ControllerRevision {
-			data, err := json.Marshal(&RoleBasedGroupTemplateSpec{Spec: RoleBasedGroupSpec{Roles: roles}})
-			require.NoError(t, err)
-			return &appsv1.ControllerRevision{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: name, Namespace: parent.Namespace,
-					OwnerReferences: []metav1.OwnerReference{{
-						APIVersion: GroupVersion.String(), Kind: "RoleBasedGroupSet",
-						Name: parent.Name, UID: ownerUID, Controller: ptr.To(true),
-					}},
-				},
-				Data:     runtime.RawExtension{Raw: data},
-				Revision: 1,
-			}
-		}
-		held := revision(heldName, parent.UID, patternlessRole("worker"))
-		retained := revision("rbgs-retained", parent.UID, patternlessRole("worker"))
-		foreign := revision("rbgs-foreign", "other-set-uid", patternlessRole("worker"))
-
-		statusNaming := func(name string) *RoleBasedGroupSet {
-			p := parent.DeepCopy()
-			p.Status.CurrentRevision = name
-			p.Status.UpdateRevision = "rbgs-live"
-			return p
-		}
-		newValidatorFor := func(p *RoleBasedGroupSet, objects ...client.Object) *RoleBasedGroupValidator {
-			c := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(append([]client.Object{p, held, retained, foreign}, objects...)...).
-				Build()
-			return &RoleBasedGroupValidator{Client: c, APIReader: c, EnableDeprecatedWorkloadTypes: enableDeprecated}
-		}
-		child := func(revision string) *RoleBasedGroup {
-			c := rbgWithRoles(patternlessRole("worker"))
-			c.Name = parent.Name + "-0"
-			c.OwnerReferences = []metav1.OwnerReference{{
-				APIVersion: GroupVersion.String(), Kind: "RoleBasedGroupSet",
-				Name: parent.Name, UID: parent.UID, Controller: ptr.To(true),
-			}}
-			if revision != "" {
-				c.Labels = map[string]string{constants.GroupSetRevisionLabelKey: revision}
-			}
-			return c
-		}
-
-		t.Run("a child re-created from the held revision is admitted", func(t *testing.T) {
-			v := newValidatorFor(statusNaming(heldName))
-			_, err := v.ValidateCreate(ctx, child(heldName))
-			require.NoError(t, err)
-		})
-
-		t.Run("the held revision named as the update revision is admitted too", func(t *testing.T) {
-			p := parent.DeepCopy()
-			p.Status.CurrentRevision = "rbgs-older"
-			p.Status.UpdateRevision = heldName
-			v := newValidatorFor(p)
-			_, err := v.ValidateCreate(ctx, child(heldName))
-			require.NoError(t, err)
-		})
-
-		t.Run("a retained revision the status does not name grants nothing", func(t *testing.T) {
-			v := newValidatorFor(statusNaming(heldName))
-			_, err := v.ValidateCreate(ctx, child("rbgs-retained"))
-			require.Error(t, err)
-		})
-
-		t.Run("a revision of another set grants nothing", func(t *testing.T) {
-			v := newValidatorFor(statusNaming(heldName))
-			_, err := v.ValidateCreate(ctx, child("rbgs-foreign"))
-			require.Error(t, err)
-		})
-
-		t.Run("a child without a revision label is checked against the live template only", func(t *testing.T) {
-			v := newValidatorFor(statusNaming(heldName))
-			_, err := v.ValidateCreate(ctx, child(""))
-			require.Error(t, err)
-		})
-	})
+func forBothDeprecatedModes(t *testing.T, run func(t *testing.T, enableDeprecated bool)) {
+	t.Helper()
+	// The compatibility flag is gone in v0.10.0; keep the two-mode shape so the
+	// ratchet assertions stay explicit about which mode they cover.
+	run(t, false)
 }
 
 func TestRoleBasedGroupValidator_RejectsNewPatternlessRoles(t *testing.T) {
 	ctx := context.Background()
 	forBothDeprecatedModes(t, func(t *testing.T, enableDeprecated bool) {
-		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: enableDeprecated}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 
 		t.Run("create rejects a role without a pattern", func(t *testing.T) {
 			_, err := v.ValidateCreate(ctx, rbgWithRoles(patternlessRole("worker")))
@@ -313,7 +114,7 @@ func TestRoleBasedGroupValidator_AcceptsEveryPattern(t *testing.T) {
 		},
 	}
 	forBothDeprecatedModes(t, func(t *testing.T, enableDeprecated bool) {
-		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: enableDeprecated}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateCreate(ctx, rbgWithRoles(roles...))
 		require.NoError(t, err)
 	})
@@ -322,7 +123,7 @@ func TestRoleBasedGroupValidator_AcceptsEveryPattern(t *testing.T) {
 func TestRoleBasedGroupSetValidator_RejectsNewPatternlessRoles(t *testing.T) {
 	ctx := context.Background()
 	forBothDeprecatedModes(t, func(t *testing.T, enableDeprecated bool) {
-		v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: enableDeprecated}
+		v := &RoleBasedGroupSetValidator{}
 
 		t.Run("create rejects a template role without a pattern", func(t *testing.T) {
 			_, err := v.ValidateCreate(ctx, rbgSetWithRoles(patternlessRole("worker")))
@@ -403,7 +204,7 @@ func TestPatternlessRoleCheckGatesOnRequestVersion(t *testing.T) {
 	v1alpha1Request := request("v1alpha1")
 
 	t.Run("a v1alpha1 request is not checked", func(t *testing.T) {
-		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateCreate(v1alpha1Request, rbgWithRoles(patternlessRole("worker")))
 		require.NoError(t, err, "the pattern may be expressed in v1alpha1-dialect fields")
 		_, err = v.ValidateUpdate(
@@ -415,7 +216,7 @@ func TestPatternlessRoleCheckGatesOnRequestVersion(t *testing.T) {
 	})
 
 	t.Run("a v1alpha2 request is checked", func(t *testing.T) {
-		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateCreate(request(GroupVersion.Version), rbgWithRoles(patternlessRole("worker")))
 		require.Error(t, err)
 		// A request without RequestResource (no Equivalent match, or an older
@@ -432,7 +233,7 @@ func TestPatternlessRoleCheckGatesOnRequestVersion(t *testing.T) {
 		requested.Version = "v1alpha1"
 		req := admissionv1.AdmissionRequest{Resource: setResource, RequestResource: &requested}
 		ctx := admission.NewContextWithRequest(context.Background(), admission.Request{AdmissionRequest: req})
-		v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupSetValidator{}
 		_, err := v.ValidateCreate(ctx, rbgSetWithRoles(patternlessRole("worker")))
 		require.NoError(t, err)
 	})

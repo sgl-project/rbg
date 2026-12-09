@@ -196,7 +196,7 @@ func TestValidateGroupSetRolloutStrategy(t *testing.T) {
 // TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs checks the complete budget
 // matrix, including mixed zero forms and positive percentages that round down to zero.
 func TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs(t *testing.T) {
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	build := func(strategy *GroupSetRolloutStrategy) *RoleBasedGroupSet {
 		return &RoleBasedGroupSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs", Namespace: "default"},
@@ -313,7 +313,7 @@ func TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs(t *testing.T) {
 }
 
 func TestRoleBasedGroupSetValidator_RolloutStrategyTransitions(t *testing.T) {
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	for _, surge := range []intstr.IntOrString{intstr.FromInt32(1), intstr.FromString("1%")} {
 		for _, targetType := range []GroupUpdateStrategyType{InPlaceUpdateStrategyType, ""} {
 			t.Run("recreate to type="+string(targetType)+"/surge="+surge.String(), func(t *testing.T) {
@@ -358,7 +358,7 @@ func TestRoleBasedGroupSetValidator_RolloutStrategyTransitions(t *testing.T) {
 // the partition, so admission does not bound the partition by replicas at all; the controller
 // resolves min(partition, replicas), as StatefulSet does.
 func TestRoleBasedGroupSetValidator_PartitionAboveReplicasIsAdmitted(t *testing.T) {
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	build := func(replicas, partition int32) *RoleBasedGroupSet {
 		return &RoleBasedGroupSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs", Namespace: "default"},
@@ -442,7 +442,7 @@ func TestRoleBasedGroupSetDefaulter_RolloutStrategy(t *testing.T) {
 // enabling an adapter is never allowed, but a set that already carries one stays updatable, so
 // upgrading the operator cannot lock pre-existing objects out of unrelated changes.
 func TestRoleBasedGroupSetValidator_ScalingAdapterTransitions(t *testing.T) {
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	build := func(roles ...RoleSpec) *RoleBasedGroupSet {
 		return &RoleBasedGroupSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs", Namespace: "default"},

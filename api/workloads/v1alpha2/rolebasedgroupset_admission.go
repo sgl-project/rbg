@@ -34,11 +34,6 @@ import (
 //
 // +kubebuilder:object:generate=false
 type RoleBasedGroupSetValidator struct {
-	// EnableDeprecatedWorkloadTypes reports whether existing deprecated workload
-	// types (Deployment, StatefulSet, LeaderWorkerSet) remain supported during
-	// migration. New uses are rejected in both modes; when false, existing uses are
-	// rejected as well.
-	EnableDeprecatedWorkloadTypes bool
 }
 
 var _ admission.CustomValidator = &RoleBasedGroupSetValidator{}
@@ -76,17 +71,11 @@ func (v *RoleBasedGroupSetValidator) ValidateCreate(ctx context.Context, obj run
 			allErrs = append(allErrs, err)
 		}
 	}
-	if err := validateNoNewUnsupportedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, nil); err != nil {
+	if err := validateNoUnsupportedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)
 	}
-	if v.EnableDeprecatedWorkloadTypes {
-		if err := validateNoNewDeprecatedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, nil); err != nil {
-			allErrs = append(allErrs, err)
-		}
-	} else {
-		if err := validateNoDeprecatedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
-			allErrs = append(allErrs, err)
-		}
+	if err := validateNoDeprecatedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
+		allErrs = append(allErrs, err)
 	}
 	if err := validateRBGSetDiscoveryConfigVersion(rbgs); err != nil {
 		allErrs = append(allErrs, err)
@@ -125,36 +114,19 @@ func (v *RoleBasedGroupSetValidator) ValidateUpdate(ctx context.Context, oldObj,
 	if err := validateNoNewEngineRuntimeViolations(rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)
 	}
-	if submittedThroughV1alpha2(ctx) {
-		if err := validateNoNewPatternlessRoles("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles); err != nil {
-			allErrs = append(allErrs, err)
-		}
-	}
-	if err := validateNoNewUnsupportedWorkloadTypes(
-		"spec.groupTemplate.spec.roles",
-		rbgs.Spec.GroupTemplate.Spec.Roles,
-		oldRBGS.Spec.GroupTemplate.Spec.Roles,
-	); err != nil {
-		allErrs = append(allErrs, err)
-	}
-	if v.EnableDeprecatedWorkloadTypes {
-		if err := validateNoNewDeprecatedWorkloadTypes(
-			"spec.groupTemplate.spec.roles",
-			rbgs.Spec.GroupTemplate.Spec.Roles,
-			oldRBGS.Spec.GroupTemplate.Spec.Roles,
-		); err != nil {
-			allErrs = append(allErrs, err)
-		}
-	} else {
-		if err := validateNoDeprecatedWorkloadTypes(
-			"spec.groupTemplate.spec.roles",
-			rbgs.Spec.GroupTemplate.Spec.Roles,
-		); err != nil {
-			allErrs = append(allErrs, err)
-		}
-	}
 	var warnings admission.Warnings
 	if rbgs.DeletionTimestamp == nil {
+		if submittedThroughV1alpha2(ctx) {
+			if err := validateNoNewPatternlessRoles("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles); err != nil {
+				allErrs = append(allErrs, err)
+			}
+		}
+		if err := validateNoUnsupportedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
+			allErrs = append(allErrs, err)
+		}
+		if err := validateNoDeprecatedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
+			allErrs = append(allErrs, err)
+		}
 		if err := ratchetRBGSetDiscoveryConfigVersion(oldRBGS, rbgs); err != nil {
 			allErrs = append(allErrs, err)
 		}

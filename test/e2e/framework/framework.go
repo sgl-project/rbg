@@ -201,20 +201,6 @@ func (f *Framework) AfterEach() {
 
 	gomega.Expect(
 		f.Client.DeleteAllOf(
-			f.Ctx, &workloadsv1alpha1.RoleBasedGroup{},
-			client.InNamespace(f.Namespace),
-		),
-	).Should(gomega.Succeed())
-
-	gomega.Expect(
-		f.Client.DeleteAllOf(
-			f.Ctx, &workloadsv1alpha1.RoleBasedGroupSet{},
-			client.InNamespace(f.Namespace),
-		),
-	).Should(gomega.Succeed())
-
-	gomega.Expect(
-		f.Client.DeleteAllOf(
 			f.Ctx, &workloadsv1alpha2.RoleBasedGroupWarmup{},
 			client.InNamespace(f.Namespace),
 		),

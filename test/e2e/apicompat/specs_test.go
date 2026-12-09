@@ -27,13 +27,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/e2e/framework"
-	wrappersv1 "sigs.k8s.io/rbgs/test/wrappers/v1alpha1"
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
@@ -50,9 +50,9 @@ type workloadType struct {
 	kind       string
 }
 
-// deprecatedWorkloads are the workload types the toggle turns off. InstanceSet is
-// included even though it has no reconciler: admitting a new use would only move
-// the failure to controller preflight, where it blocks the whole RoleBasedGroup.
+// deprecatedWorkloads are the workload types v0.10.0 removes. InstanceSet is
+// included even though it has no reconciler: every non-RoleInstanceSet role is
+// rejected by admission before the controller ever sees it.
 var deprecatedWorkloads = []workloadType{
 	{"apps/v1", "Deployment"},
 	{"apps/v1", "StatefulSet"},
@@ -60,8 +60,7 @@ var deprecatedWorkloads = []workloadType{
 	{"workloads.x-k8s.io/v1alpha1", "InstanceSet"},
 }
 
-// deprecatedResourceAttr is an RBAC (apiGroup, resource) pair that must not be granted
-// to the controller when the toggle is off.
+// deprecatedResourceAttr is an RBAC (apiGroup, resource) pair checked by the cutoff.
 type deprecatedResourceAttr struct {
 	group    string
 	resource string
@@ -75,20 +74,24 @@ var deprecatedResourceAttrs = []deprecatedResourceAttr{
 	{"workloads.x-k8s.io", "instancesets"},
 }
 
-// RunDeprecatedDisabledTestCases asserts the behaviour of a release installed with
-// controller.deprecatedWorkloadTypes.enabled=false: the manager renders the disabled
-// flag and stays healthy, the RBAC for deprecated types is gone (both as written and
-// as enforced by SubjectAccessReview), the validating webhook rejects every create and
-// update that carries a deprecated workload type across v1alpha2 RBG/RBGSet and the
-// v1alpha1 default-StatefulSet path, and the default RoleInstanceSet path still works.
+// RunDeprecatedDisabledTestCases asserts the behaviour of a v0.10.0 release: the
+// manager no longer carries the removed compatibility flag and stays healthy,
+// legacy write/watch RBAC is gone, the controller keeps only read access for its
+// legacy scan, the validating webhook rejects every create and update that carries a
+// deprecated workload type across v1alpha2 RBG/RBGSet, the v1alpha1 endpoint is
+// absent from discovery, and the default RoleInstanceSet path still works.
 func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 	ns := controllerNamespace()
 
-	ginkgo.It("keeps the manager healthy with the disabled flag and no RBAC-forbidden crashes", func() {
+	ginkgo.It("keeps the manager healthy without the removed flag and no RBAC-forbidden crashes", func() {
 		deploy, err := f.Clientset.AppsV1().Deployments(ns).Get(ctx(), managerDeploymentName, metav1.GetOptions{})
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-		gomega.Expect(managerHasDisabledFlag(deploy)).Should(gomega.BeTrue(),
-			"manager must run with %q", disabledFlag)
+		for _, c := range deploy.Spec.Template.Spec.Containers {
+			for _, arg := range c.Args {
+				gomega.Expect(arg).ShouldNot(gomega.HavePrefix(removedFlag),
+					"manager must not run with the removed %q flag", removedFlag)
+			}
+		}
 
 		available := false
 		for _, c := range deploy.Status.Conditions {
@@ -106,7 +109,7 @@ func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 			pod := &pods.Items[i]
 			for _, cs := range pod.Status.ContainerStatuses {
 				// A non-zero restart count here is the signature of the failure this
-				// toggle must avoid: RBAC removed but a watch left in place, which
+				// cutoff must avoid: RBAC removed but a watch left in place, which
 				// crashloops the controller on an RBAC-forbidden list/watch.
 				gomega.Expect(cs.RestartCount).Should(gomega.BeNumerically("==", 0),
 					"controller container %q in pod %s restarted; check logs for RBAC-forbidden watches", cs.Name, pod.Name)
@@ -127,7 +130,7 @@ func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 		}
 	})
 
-	ginkgo.It("omits RBAC for the deprecated workload types from the controller ClusterRole", func() {
+	ginkgo.It("keeps only read RBAC needed to scan deprecated workload types", func() {
 		role, err := f.Clientset.RbacV1().ClusterRoles().Get(ctx(), controllerClusterRoleName, metav1.GetOptions{})
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 
@@ -139,11 +142,34 @@ func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 				}
 			}
 		}
+		verbs := map[string]map[string]bool{}
+		for _, rule := range role.Rules {
+			for _, g := range rule.APIGroups {
+				for _, r := range rule.Resources {
+					if verbs[g+"/"+r] == nil {
+						verbs[g+"/"+r] = map[string]bool{}
+					}
+					for _, verb := range rule.Verbs {
+						verbs[g+"/"+r][verb] = true
+					}
+				}
+			}
+		}
 		for _, a := range deprecatedResourceAttrs {
-			gomega.Expect(granted[a.group+"/"+a.resource]).Should(gomega.BeFalse(),
-				"ClusterRole must not grant %s/%s when the toggle is off", a.group, a.resource)
-			gomega.Expect(granted[a.group+"/"+a.resource+"/status"]).Should(gomega.BeFalse(),
-				"ClusterRole must not grant %s/%s/status when the toggle is off", a.group, a.resource)
+			key := a.group + "/" + a.resource
+			if a.group == "workloads.x-k8s.io" {
+				gomega.Expect(verbs[key]).Should(gomega.BeEmpty(),
+					"ClusterRole must not grant %s", key)
+				continue
+			}
+			gomega.Expect(verbs[key]["get"]).Should(gomega.BeTrue(),
+				"ClusterRole must retain get on %s for the startup cutoff scan", key)
+			gomega.Expect(verbs[key]["list"]).Should(gomega.BeTrue(),
+				"ClusterRole must retain list on %s for the startup cutoff scan", key)
+			for _, verb := range []string{"create", "update", "patch", "delete", "watch"} {
+				gomega.Expect(verbs[key][verb]).Should(gomega.BeFalse(),
+					"ClusterRole must not retain %s on %s", verb, key)
+			}
 		}
 	})
 
@@ -242,18 +268,15 @@ func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 			"update introducing a StatefulSet workload should be rejected, got: %v", err)
 	})
 
-	ginkgo.It("rejects a v1alpha1 RoleBasedGroup that relies on the default StatefulSet workload", func() {
-		// v1alpha1 defaults spec.roles[].workload to apps/v1 StatefulSet, and the
-		// conversion webhook records that in the role-workload-type annotation the
-		// validator reads. So a v1alpha1 object carrying that default is refused here.
-		rbg := wrappersv1.BuildBasicRoleBasedGroup("dep-v1alpha1-default", f.Namespace).
-			WithRoles([]workloadsv1alpha1.RoleSpec{
-				wrappersv1.BuildBasicRole("test-role").
-					WithWorkload(workloadsv1alpha1.StatefulSetWorkloadType).Obj(),
-			}).Obj()
+	ginkgo.It("does not serve the v1alpha1 RoleBasedGroup endpoint", func() {
+		rbg := &unstructured.Unstructured{}
+		rbg.SetGroupVersionKind(workloadsv1alpha1.GroupVersion.WithKind("RoleBasedGroup"))
+		rbg.SetName("dep-v1alpha1-unserved")
+		rbg.SetNamespace(f.Namespace)
 		err := f.Client.Create(ctx(), rbg)
-		gomega.Expect(containsRejection(err)).Should(gomega.BeTrue(),
-			"v1alpha1 RBG defaulting to StatefulSet should be rejected, got: %v", err)
+		gomega.Expect(err).Should(gomega.HaveOccurred())
+		gomega.Expect(err.Error()).Should(gomega.ContainSubstring("no matches for kind"),
+			"v1alpha1 should be absent from discovery, got: %v", err)
 	})
 
 	ginkgo.It("still admits a RoleBasedGroup that uses the default RoleInstanceSet workload", func() {

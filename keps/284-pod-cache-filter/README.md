@@ -120,7 +120,7 @@ flowchart LR
    RBG object never becomes a stub. Delete events carry whichever form was stored.
 4. **Stubs never reach a production read path that expects a Pod.** Every cached Pod List in the
    operator is scoped by an RBG label selector or by the ownerReference-UID index:
-   `sts_reconciler.go` (StatefulSet selector), `getOwnedPods` (owner index),
+   `getOwnedPods` (owner index),
    `rolebasedgroupwarmup_controller.go` (group-name; warmup name and UID), and
    `rolebasedgroup_controller.go` (group-name and role-name). Each of them requires an admission
    label or an ownerReference to an RBG object, and a stub has neither, or it would have been
