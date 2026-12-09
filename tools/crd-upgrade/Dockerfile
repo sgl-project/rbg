@@ -12,7 +12,7 @@ COPY ./tools/crd-upgrade/ensure-crds-up-to-date.sh /rbgs/ensure-crds-up-to-date.
 # RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories && \
 #     apk add --update --no-cache bash curl && \
 #     chmod +x /rbgs/ensure-crds-up-to-date.sh
-RUN apk add --update --no-cache bash curl && \
+RUN apk add --update --no-cache bash curl jq && \
     chmod +x /rbgs/ensure-crds-up-to-date.sh
 
 # Install kubectl (use Aliyun mirror for CN network environment)

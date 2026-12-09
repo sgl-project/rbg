@@ -809,11 +809,11 @@ func TestRoleBasedGroupReconciler_Reconcile(t *testing.T) {
 	}
 }
 
-// TestRoleBasedGroupReconciler_CleanupRunsWhenOwnedWorkloadTerminating pins the "cleanup must keep
-// running" invariant: when one role's workload is terminating but still owned by the rbg, the
-// reconcile must not abort before the cleanup step, so a role removed from the spec still gets its
-// leftover workload deleted.
-func TestRoleBasedGroupReconciler_CleanupRunsWhenOwnedWorkloadTerminating(t *testing.T) {
+// TestRoleBasedGroupReconciler_RefusesDeprecatedWorkloadCleanup pins the v0.10.0
+// cutoff: a role still selecting a deprecated workload fails closed, and an
+// orphaned legacy workload is left for the operator instead of being silently
+// deleted or replaced.
+func TestRoleBasedGroupReconciler_RefusesDeprecatedWorkloadCleanup(t *testing.T) {
 	testScheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(testScheme)
 	_ = workloadsv1alpha2.AddToScheme(testScheme)
@@ -827,8 +827,9 @@ func TestRoleBasedGroupReconciler_CleanupRunsWhenOwnedWorkloadTerminating(t *tes
 		UID:        rbgUID,
 	}
 
-	// Role "keep" stays in the spec; its workload is terminating but still owned by the rbg.
-	// Role "removed" is gone from the spec; its leftover workload must be cleaned up.
+	// Role "keep" stays in the spec; its workload is terminating but still owned by the RBG.
+	// Role "removed" is gone from the spec; v0.10.0 no longer cleans up its leftover
+	// workload, so the operator must delete it after migration.
 	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
 		WithRoles([]workloadsv1alpha2.RoleSpec{
 			wrappersv2.BuildStandaloneRole("keep").WithWorkload("apps/v1", "StatefulSet").Obj(),
@@ -875,23 +876,24 @@ func TestRoleBasedGroupReconciler_CleanupRunsWhenOwnedWorkloadTerminating(t *tes
 		Build()
 
 	r := &RoleBasedGroupReconciler{
-		client:                        fakeClient,
-		apiReader:                     fakeClient,
-		scheme:                        testScheme,
-		recorder:                      record.NewFakeRecorder(20),
-		workloadReconciler:            make(map[string]reconciler.WorkloadReconciler),
-		enableDeprecatedWorkloadTypes: true,
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           record.NewFakeRecorder(20),
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
 	}
 
 	logger := zap.New().WithValues("env", "unit-test")
 	ctx := ctrl.LoggerInto(context.TODO(), logger)
 
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-rbg", Namespace: "default"}})
-	require.NoError(t, err, "reconcile must not abort before cleanup: a terminating workload the RBG owns must stay claimable")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported workload type")
 
 	got := &appsv1.StatefulSet{}
 	err = fakeClient.Get(ctx, types.NamespacedName{Name: "test-rbg-removed", Namespace: "default"}, got)
-	assert.True(t, apierrors.IsNotFound(err), "orphaned workload must be deleted by cleanup, got err=%v", err)
+	require.NoError(t, err)
+	assert.NotNil(t, got, "a legacy orphan is operator-owned after the v0.10.0 cutoff")
 }
 
 func TestRoleBasedGroupReconciler_ReconcileScalingAdapter(t *testing.T) {

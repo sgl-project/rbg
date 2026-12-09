@@ -12,6 +12,17 @@ Installing RBG to a Kubernetes Cluster
 
 ### Install by kubectl
 
+This one-file path is for a fresh cluster. For an existing v0.9 cluster,
+complete the migration guide first; the controller only reconciles the
+v0.10 API surface.
+
+If you manage CRDs manually or disabled the CRD Upgrader, also delete the
+v1alpha1-only CRDs once they contain no objects:
+
+```bash
+kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
+```
+
 ```bash
 kubectl apply --server-side -f ./deploy/kubectl/manifests.yaml
 ```
@@ -59,7 +70,12 @@ If you prefer to manage CRDs manually:
 1. Install CRDs:
 
 ```bash
-kubectl apply --server-side -f config/crd/bases/
+for crd in config/crd/bases/*.yaml; do
+  case "$(basename "$crd")" in
+    workloads.x-k8s.io_instances.yaml|workloads.x-k8s.io_instancesets.yaml) continue ;;
+  esac
+  kubectl apply --server-side -f "$crd"
+done
 ```
 
 1. Install Controller via Helm with CRD Upgrader disabled:

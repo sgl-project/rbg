@@ -35,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/e2e/framework"
 )
@@ -221,7 +220,7 @@ func waitForUpgradeReady(f *framework.Framework, conversionProbeName string) {
 	waitMutatingWebhookCABundle(f)
 
 	ginkgo.By("verifying conversion actually round-trips")
-	waitConversionActuallyWorks(f, conversionProbeName)
+	waitV1Alpha2Readable(f, conversionProbeName)
 }
 
 // waitCRDsUpgraded uses the from-release profile's marker for the new bundle:
@@ -303,19 +302,15 @@ func waitMutatingWebhookCABundle(f *framework.Framework) {
 	}, gateTimeout, gateInterval).Should(gomega.Succeed())
 }
 
-// waitConversionActuallyWorks reads one object through both served versions. Reading
-// through v1alpha1 goes via the conversion webhook, so this exercises the whole
-// path: correct CA, reachable service, working handler.
-func waitConversionActuallyWorks(f *framework.Framework, name string) {
+// waitV1Alpha2Readable reads one stored object through the only served version.
+// v0.10.0 no longer exposes v1alpha1, so upgrade readiness cannot use a v1alpha1
+// read as a conversion probe.
+func waitV1Alpha2Readable(f *framework.Framework, name string) {
 	key := client.ObjectKey{Namespace: f.Namespace, Name: name}
 	gomega.Eventually(func(g gomega.Gomega) {
 		v2 := &workloadsv1alpha2.RoleBasedGroup{}
 		g.Expect(f.Client.Get(f.Ctx, key, v2)).To(gomega.Succeed(), "reading %s as v1alpha2 failed", name)
-
-		v1 := &workloadsv1alpha1.RoleBasedGroup{}
-		g.Expect(f.Client.Get(f.Ctx, key, v1)).To(gomega.Succeed(),
-			"reading %s as v1alpha1 failed, so the conversion webhook is not usable", name)
-		g.Expect(v1.Spec.Roles).ToNot(gomega.BeEmpty(), "conversion returned %s with no roles", name)
+		g.Expect(v2.Spec.Roles).ToNot(gomega.BeEmpty(), "%s has no roles after the upgrade", name)
 	}, gateTimeout, gateInterval).Should(gomega.Succeed())
 }
 
@@ -364,7 +359,7 @@ func restartController(f *framework.Framework, conversionProbeName string) {
 	waitValidatingWebhookCABundle(f)
 	waitMutatingWebhookCABundle(f)
 	waitCRDConversionCABundle(f)
-	waitConversionActuallyWorks(f, conversionProbeName)
+	waitV1Alpha2Readable(f, conversionProbeName)
 }
 
 // managerPodNames returns the sorted names of the live controller pods, selected through

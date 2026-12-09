@@ -29,10 +29,6 @@ inputs:
     description: Whether to enable the port allocator feature
     required: false
     default: "false"
-  deprecated_workload_types_disabled:
-    description: Whether to disable deprecated workload types
-    required: false
-    default: "false"
   go_version:
     description: Go version used by the composite action
     required: false
@@ -202,10 +198,6 @@ runs:
           values+=(--set "controller.features.portAllocator.enabled=true")
         fi
 
-        if [ "${{ inputs.deprecated_workload_types_disabled }}" = "true" ]; then
-          values+=(--set "controller.deprecatedWorkloadTypes.enabled=false")
-        fi
-
         if [ "${{ inputs.scheduler }}" = "volcano" ]; then
           values+=(--set "controller.features.gangScheduling.schedulerName=volcano")
         elif [ "${{ inputs.scheduler }}" = "scheduler-plugins" ]; then
@@ -228,8 +220,9 @@ runs:
         kubectl wait --for=condition=available --timeout=300s deployment/rbgs-controller-manager -n rbgs-system
 
         # Manifest installs only contain the CRDs rendered into the consolidated
-        # installer. Helm installs run the CRD upgrader, whose image is built from
-        # every CRD under config/crd/bases.
+        # installer. Helm installs run the CRD upgrader, which installs every CRD
+        # under config/crd/bases except the v1alpha1-only Instance/InstanceSet
+        # CRDs removed in v0.10.0.
         if [ "${{ inputs.install_mode }}" = "manifest" ]; then
           expected_crds=$(awk '
             /^kind: CustomResourceDefinition$/ { in_crd = 1; next }
@@ -239,7 +232,8 @@ runs:
           expected_crds=$(awk '
             /^kind: CustomResourceDefinition$/ { in_crd = 1; next }
             in_crd && /^  name:/ { print $2; in_crd = 0 }
-          ' config/crd/bases/*.yaml | sort -u)
+          ' config/crd/bases/*.yaml | sort -u |
+            grep -v -x -E 'instances(ets)?\.workloads\.x-k8s\.io')
         fi
         if [ -z "$expected_crds" ]; then
           echo "::error::no expected CRDs found for readiness validation"

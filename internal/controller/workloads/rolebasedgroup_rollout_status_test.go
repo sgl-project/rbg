@@ -602,7 +602,7 @@ func TestPostApplicationRolloutCompletion(t *testing.T) {
 }
 
 func TestRoleHashUpgradeConvergesWithoutChangingWorkloadTemplates(t *testing.T) {
-	for _, kind := range []string{"RoleInstanceSet", "Deployment", "StatefulSet", "LeaderWorkerSet"} {
+	for _, kind := range []string{"RoleInstanceSet"} {
 		for _, annotation := range []string{constants.GroupExclusiveTopologyKey, constants.GangSchedulingAnnotationKey} {
 			t.Run(kind+"/"+annotation, func(t *testing.T) {
 				ctx := context.Background()
@@ -763,8 +763,9 @@ func seedUpgradeWorkloadStatus(t *testing.T, workload client.Object, objects []c
 
 func TestConstructRoleStatusesWaitsForEveryRole(t *testing.T) {
 	ctx := context.Background()
-	rbg, objects := rolloutTestFixture(t, "Deployment")
-	first := objects[0].(*appsv1.Deployment)
+	rbg, objects := rolloutTestFixture(t, "RoleInstanceSet")
+	first := objects[0].(*workloadsv1alpha2.RoleInstanceSet)
+	instance := objects[1].(*workloadsv1alpha2.RoleInstance)
 	first.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, "role")] = "old"
 	secondRole := *rbg.Spec.Roles[0].DeepCopy()
 	secondRole.Name = "other"
@@ -773,8 +774,17 @@ func TestConstructRoleStatusesWaitsForEveryRole(t *testing.T) {
 	second.Name = rbg.GetWorkloadName(&secondRole)
 	second.UID = "other-workload"
 	second.Labels = map[string]string{fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, secondRole.Name): "other-target"}
+	secondInstance := instance.DeepCopy()
+	secondInstance.Name = "other-instance"
+	secondInstance.UID = "other-instance-uid"
+	secondInstance.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(second, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+	}
+	secondInstance.Labels[constants.RoleInstanceOwnerLabelKey] = string(second.UID)
 	scheme := rolloutTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rbg, first, second).WithStatusSubresource(rbg).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(rbg, first, second, instance, secondInstance).
+		WithStatusSubresource(rbg).Build()
 	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme, recorder: record.NewFakeRecorder(10),
 		workloadReconciler: make(map[string]reconciler.WorkloadReconciler)}
 	expected := map[string]string{"role": "target", "other": "other-target"}
@@ -784,10 +794,14 @@ func TestConstructRoleStatusesWaitsForEveryRole(t *testing.T) {
 	assert.True(t, apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress)))
 
 	// The last role being complete must not hide the first role still updating.
-	current := &appsv1.Deployment{}
+	current := &workloadsv1alpha2.RoleInstanceSet{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(first), current))
 	current.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, "role")] = "target"
 	require.NoError(t, c.Update(ctx, current))
+	currentInstance := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), currentInstance))
+	currentInstance.Labels[appsv1.ControllerRevisionHashLabelKey] = current.Status.UpdateRevision
+	require.NoError(t, c.Update(ctx, currentInstance))
 	_, err = r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
 	require.NoError(t, err)
 	assert.True(t, apimeta.IsStatusConditionFalse(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress)))

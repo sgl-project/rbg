@@ -215,7 +215,7 @@ func SetupRBGController(mgr manager.Manager, bindings *instancesync.NodeBindingS
 	if err != nil {
 		return err
 	}
-	return rbgReconciler.SetupWithManager(mgr, controller.Options{}, false)
+	return rbgReconciler.SetupWithManager(mgr, controller.Options{})
 }
 
 // SetupRBGScalingAdapterController sets up the RoleBasedGroupScalingAdapter controller

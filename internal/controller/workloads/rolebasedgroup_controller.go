@@ -58,7 +58,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/ordinals"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -133,12 +132,6 @@ type RoleBasedGroupReconciler struct {
 	// the RoleInstance reconciler. Injected at wire-up time so both consumers
 	// operate on the same instance.
 	NodeBindings *instancesync.NodeBindingStore
-	// enableDeprecatedWorkloadTypes reports whether the deprecated workload types are
-	// still enabled. When false, Deployment/StatefulSet/LeaderWorkerSet are skipped
-	// in cleanup paths (deleteOrphanRoles) to avoid forbidden errors when RBAC is
-	// removed. The v1alpha1 InstanceSet is part of the same gate at admission, but
-	// it has no reconciler and no cleanup path in any mode.
-	enableDeprecatedWorkloadTypes bool
 	// revisionEqualityCache caches semantic revision equality results to avoid
 	// expensive ApplyRevision + getRBGPatch reconstruction on every reconcile.
 	revisionEqualityCache *lru.Cache
@@ -165,8 +158,7 @@ func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.Sched
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=rolebasedgroups,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=rolebasedgroups/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=rolebasedgroups/finalizers,verbs=update
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=coordinatedpolicies,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=coordinatedpolicies/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=coordinatedpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=clusterengineruntimeprofiles,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=clusterengineruntimeprofiles/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=rolebasedgroupscalingadapters,verbs=get;list;watch;create;update;patch;delete
@@ -178,14 +170,13 @@ func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.Sched
 // +kubebuilder:rbac:groups="",resources=services,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=apps,resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=apps,resources=statefulsets/finalizers;deployments/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets/status;deployments/status,verbs=get;patch;update
+// Read-only access supports rollout-status reads of deprecated workload
+// backings; the controller no longer creates, updates, or deletes them.
+// +kubebuilder:rbac:groups=apps,resources=statefulsets;deployments,verbs=get;list
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=scheduling.x-k8s.io,resources=podgroups,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=scheduling.volcano.sh,resources=podgroups,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets/status,verbs=get;patch;update
+// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 // +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
@@ -278,13 +269,7 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return reconcileStatusError(ctx, err)
 	}
 
-	// Step 4: Ensure CoordinatedPolicy for objects that originated from v1alpha1.
-	// When v1alpha1 support is removed, delete this step and coordinatedpolicy_migration_controller.go.
-	if err := EnsureV1alpha1CoordinatedPolicy(ctx, r.client, rbg); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Step 5: Calculate coordination strategies for scaling and rolling update
+	// Step 4: Calculate coordination strategies for scaling and rolling update
 	// Coordination configuration is now fetched from CoordinatedPolicy CR with the same name/namespace.
 	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
 	if err != nil {
@@ -1247,7 +1232,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 		roleStatuses = append(roleStatuses, roleStatus)
 
 		// Capacity status can deliberately retain old counts. Never use those counts
-		// to release rollout budget before Step 7 has applied the target workload.
+		// to release rollout budget before Step 5 has applied the target workload.
 		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
 		if err != nil {
 			return nil, r.reportRoleObservationError(ctx, rbg, entryBlocker, err)
@@ -1271,23 +1256,6 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 
 func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
 	errs := make([]error, 0)
-
-	if r.enableDeprecatedWorkloadTypes {
-		deployRecon := reconciler.NewDeploymentReconciler(r.scheme, r.client)
-		if err := deployRecon.CleanupOrphanedWorkloads(ctx, rbg); err != nil {
-			errs = append(errs, err)
-		}
-
-		stsRecon := reconciler.NewStatefulSetReconciler(r.scheme, r.client)
-		if err := stsRecon.CleanupOrphanedWorkloads(ctx, rbg); err != nil {
-			errs = append(errs, err)
-		}
-
-		lwsRecon := reconciler.NewLeaderWorkerSetReconciler(r.scheme, r.client)
-		if err := lwsRecon.CleanupOrphanedWorkloads(ctx, rbg); err != nil {
-			errs = append(errs, err)
-		}
-	}
 
 	roleInstanceSetRecon := reconciler.NewRoleInstanceSetReconciler(r.scheme, r.client)
 	if err := roleInstanceSetRecon.CleanupOrphanedWorkloads(ctx, rbg); err != nil {
@@ -1757,8 +1725,7 @@ func (r *RoleBasedGroupReconciler) CleanupOrphanedScalingAdapters(
 }
 
 // SetupWithManager sets up the controller with the Manager.
-func (r *RoleBasedGroupReconciler) SetupWithManager(mgr ctrl.Manager, options controller.Options, enableDeprecatedWorkloadTypes bool) error {
-	r.enableDeprecatedWorkloadTypes = enableDeprecatedWorkloadTypes
+func (r *RoleBasedGroupReconciler) SetupWithManager(mgr ctrl.Manager, options controller.Options) error {
 	runtimeController = ctrl.NewControllerManagedBy(mgr).
 		WithOptions(options).
 		For(&workloadsv1alpha2.RoleBasedGroup{}, builder.WithPredicates(RBGPredicate())).
@@ -1795,16 +1762,6 @@ func (r *RoleBasedGroupReconciler) SetupWithManager(mgr ctrl.Manager, options co
 		), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("workloads-rolebasedgroup")
 
-	if enableDeprecatedWorkloadTypes {
-		runtimeController.Owns(&appsv1.StatefulSet{}, builder.WithPredicates(WorkloadPredicate()))
-		runtimeController.Owns(&appsv1.Deployment{}, builder.WithPredicates(WorkloadPredicate()))
-
-		err := utils.CheckCrdExists(r.apiReader, utils.LwsCrdName)
-		if err == nil {
-			watchedWorkload.LoadOrStore(utils.LwsCrdName, struct{}{})
-			runtimeController.Owns(&lwsv1.LeaderWorkerSet{}, builder.WithPredicates(WorkloadPredicate()))
-		}
-	}
 	err := utils.CheckCrdExists(r.apiReader, scheduler.KubePodGroupCrdName)
 	if err == nil {
 		watchedWorkload.LoadOrStore(scheduler.KubePodGroupCrdName, struct{}{})
@@ -2452,11 +2409,7 @@ func hasValidOwnerRef(obj client.Object, targetGVK schema.GroupVersionKind) bool
 // own, and needs none: the only caller is getOrCreateWorkloadReconciler, which runs per
 // role, and with the flag off the validating webhook admits no object whose roles use a
 // deprecated workload type. So no role can reach this function with kind
-// LeaderWorkerSet, and SetupWithManager's gated Owns() stays the only place that could
-// start such a watch.
-//
-// TODO: remove the LeaderWorkerSet branch entirely once v1alpha1 is removed, along with
-// the rest of the deprecated workload type handling.
+// RoleInstanceSet; deprecated workload types were removed in v0.10.0.
 func dynamicWatchCustomCRD(ctx context.Context, kind string) {
 	// Skip in unit tests when runtimeController is not initialized
 	if runtimeController == nil {
@@ -2464,13 +2417,6 @@ func dynamicWatchCustomCRD(ctx context.Context, kind string) {
 	}
 	logger := log.FromContext(ctx)
 	switch kind {
-	case utils.GetLwsGVK().Kind:
-		_, lwsExist := watchedWorkload.Load(utils.LwsCrdName)
-		if !lwsExist {
-			watchedWorkload.LoadOrStore(utils.LwsCrdName, struct{}{})
-			runtimeController.Owns(&lwsv1.LeaderWorkerSet{}, builder.WithPredicates(WorkloadPredicate()))
-			logger.Info("rbgs controller watch LeaderWorkerSet CRD")
-		}
 	case utils.GetRoleInstanceSetGVK().Kind:
 		_, roleInstanceSetExist := watchedWorkload.Load(utils.RoleInstanceSetCrdName)
 		if !roleInstanceSetExist {

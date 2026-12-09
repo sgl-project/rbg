@@ -177,12 +177,11 @@ func TestValidateNoDeprecatedWorkloadTypes(t *testing.T) {
 			if tt.expectError {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.errContains)
-				// The v1alpha1 schema defaults the workload field, so the error must
-				// explain why a user who never set one still lands here, and name the
-				// two ways out.
-				assert.Contains(t, err.Error(), "the v1alpha1 schema defaults spec.roles[].workload")
-				assert.Contains(t, err.Error(), "workload.kind=RoleInstanceSet")
-				assert.Contains(t, err.Error(), "controller.deprecatedWorkloadTypes.enabled=true")
+				// v0.10.0 no longer serves v1alpha1, so the only reachable trigger
+				// is the stored annotation: the remedy must name it directly.
+				assert.Contains(t, err.Error(), "remove the role-workload-type annotation")
+				assert.Contains(t, err.Error(), "workloads.x-k8s.io/v1alpha2/RoleInstanceSet")
+				assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 			} else {
 				assert.NoError(t, err)
 			}
@@ -269,7 +268,7 @@ func TestRoleBasedGroupValidator_ValidateCreateRoleDependencies(t *testing.T) {
 			},
 		},
 	}
-	v := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true}
+	v := &RoleBasedGroupValidator{}
 
 	_, err := v.ValidateCreate(context.Background(), rbg)
 	require.Error(t, err)
@@ -289,10 +288,7 @@ func TestRoleBasedGroupValidator_ValidateUpdateRoleDependencies(t *testing.T) {
 	newRBG := oldRBG.DeepCopy()
 	newRBG.Spec.Roles[0].Dependencies = []string{"worker"}
 	newRBG.Spec.Roles[1].Dependencies = []string{"head"}
-	v := &RoleBasedGroupValidator{
-		Client:                        fake.NewClientBuilder().Build(),
-		EnableDeprecatedWorkloadTypes: true,
-	}
+	v := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 
 	_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
 	require.Error(t, err)
@@ -313,7 +309,7 @@ func TestRoleBasedGroupSetValidator_ValidateCreateRoleDependencies(t *testing.T)
 			},
 		},
 	}
-	v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	v := &RoleBasedGroupSetValidator{}
 
 	_, err := v.ValidateCreate(context.Background(), rbgs)
 	require.Error(t, err)
@@ -339,7 +335,7 @@ func TestRoleBasedGroupSetValidator_ValidateUpdateRoleDependencies(t *testing.T)
 	newRBGS := oldRBGS.DeepCopy()
 	newRBGS.Spec.GroupTemplate.Spec.Roles[0].Dependencies = []string{"worker"}
 	newRBGS.Spec.GroupTemplate.Spec.Roles[1].Dependencies = []string{"head"}
-	v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	v := &RoleBasedGroupSetValidator{}
 
 	_, err := v.ValidateUpdate(context.Background(), oldRBGS, newRBGS)
 	require.Error(t, err)
@@ -355,14 +351,12 @@ func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(
 		return r
 	}
 	tests := []struct {
-		name                          string
-		enableDeprecatedWorkloadTypes bool
-		rbg                           *RoleBasedGroup
-		expectError                   bool
+		name        string
+		rbg         *RoleBasedGroup
+		expectError bool
 	}{
 		{
-			name:                          "deprecated workload types disabled, RoleInstanceSet - no error",
-			enableDeprecatedWorkloadTypes: false,
+			name: "RoleInstanceSet - no error",
 			rbg: &RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 				Spec: RoleBasedGroupSpec{
@@ -374,8 +368,7 @@ func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(
 			expectError: false,
 		},
 		{
-			name:                          "deprecated workload types disabled, StatefulSet - error",
-			enableDeprecatedWorkloadTypes: false,
+			name: "StatefulSet - error",
 			rbg: &RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 				Spec: RoleBasedGroupSpec{
@@ -387,8 +380,7 @@ func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(
 			expectError: true,
 		},
 		{
-			name:                          "deprecated workload types enabled, StatefulSet - error",
-			enableDeprecatedWorkloadTypes: true,
+			name: "StatefulSet is rejected regardless of the former flag - error",
 			rbg: &RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 				Spec: RoleBasedGroupSpec{
@@ -403,10 +395,7 @@ func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := &RoleBasedGroupValidator{
-				Client:                        newFakeValidatorClient(t),
-				EnableDeprecatedWorkloadTypes: tt.enableDeprecatedWorkloadTypes,
-			}
+			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 			_, err := v.ValidateCreate(context.Background(), tt.rbg)
 			if tt.expectError {
 				assert.Error(t, err)
@@ -427,7 +416,7 @@ func TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabled(
 		},
 	}
 
-	t.Run("deprecated workload types disabled, update to deprecated workload - error", func(t *testing.T) {
+	t.Run("update to a deprecated workload is rejected", func(t *testing.T) {
 		newRBG := &RoleBasedGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 			Spec: RoleBasedGroupSpec{
@@ -440,53 +429,26 @@ func TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabled(
 				},
 			},
 		}
-		v := &RoleBasedGroupValidator{
-			Client:                        newFakeValidatorClient(t),
-			EnableDeprecatedWorkloadTypes: false,
-		}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
 		assert.Error(t, err)
 	})
 
-	t.Run("deprecated workload types disabled, update to RoleInstanceSet - no error", func(t *testing.T) {
+	t.Run("update to RoleInstanceSet is accepted", func(t *testing.T) {
 		newRBG := &RoleBasedGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 			Spec: RoleBasedGroupSpec{
 				Roles: []RoleSpec{
-					{Name: "worker", Replicas: ptr.To(int32(1))},
+					patternedRole("worker"),
 				},
 			},
 		}
-		v := &RoleBasedGroupValidator{
-			Client:                        newFakeValidatorClient(t),
-			EnableDeprecatedWorkloadTypes: false,
-		}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
 		assert.NoError(t, err)
 	})
 
-	t.Run("deprecated workload types enabled, update to deprecated workload - error", func(t *testing.T) {
-		newRBG := &RoleBasedGroup{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
-			Spec: RoleBasedGroupSpec{
-				Roles: []RoleSpec{
-					{
-						Name:        "worker",
-						Replicas:    ptr.To(int32(1)),
-						Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.DeploymentWorkloadType},
-					},
-				},
-			},
-		}
-		v := &RoleBasedGroupValidator{
-			Client:                        newFakeValidatorClient(t),
-			EnableDeprecatedWorkloadTypes: true,
-		}
-		_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
-		assert.Error(t, err)
-	})
-
-	t.Run("deprecated workload types enabled, existing role remains accepted", func(t *testing.T) {
+	t.Run("a persisted deprecated role is rejected even when the flag is true", func(t *testing.T) {
 		oldDeprecated := &RoleBasedGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 			Spec: RoleBasedGroupSpec{
@@ -501,23 +463,15 @@ func TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabled(
 		}
 		newDeprecated := oldDeprecated.DeepCopy()
 		newDeprecated.Spec.Roles[0].Replicas = ptr.To(int32(3))
-		v := &RoleBasedGroupValidator{
-			Client:                        newFakeValidatorClient(t),
-			EnableDeprecatedWorkloadTypes: true,
-		}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateUpdate(context.Background(), oldDeprecated, newDeprecated)
-		assert.NoError(t, err)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 }
 
 // TestRoleBasedGroupValidator_ValidateUpdate_InstanceSetWorkloadType pins the
-// compatibility-mode behaviour for the v1alpha1 InstanceSet selector. The gate
-// historically matched only Deployment, StatefulSet and LeaderWorkerSet, so
-// restoring an InstanceSet selector into a migrated role was admitted and only
-// failed later, when the unsupported workload type stopped the whole RBG during
-// preflight reconciliation. The type-exact exemption still applies: a role that
-// already used InstanceSet before the upgrade keeps being writable while the
-// compatibility flag is enabled.
+// v0.10.0 hard cutoff for the v1alpha1 InstanceSet selector.
 func TestRoleBasedGroupValidator_ValidateUpdate_InstanceSetWorkloadType(t *testing.T) {
 	instanceSetRole := func(replicas int32) RoleSpec {
 		return RoleSpec{
@@ -537,43 +491,35 @@ func TestRoleBasedGroupValidator_ValidateUpdate_InstanceSetWorkloadType(t *testi
 		Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{instanceSetRole(1)}},
 	}
 
-	t.Run("compatibility mode rejects restoring InstanceSet into a migrated role", func(t *testing.T) {
+	t.Run("restoring InstanceSet into a migrated role is rejected", func(t *testing.T) {
 		newRBG := oldRIS.DeepCopy()
 		newRBG.Spec.Roles[0].Annotations = map[string]string{
 			constants.RoleWorkloadTypeAnnotationKey: constants.InstanceSetWorkloadType,
 		}
-		v := &RoleBasedGroupValidator{
-			Client:                        newFakeValidatorClient(t),
-			EnableDeprecatedWorkloadTypes: true,
-		}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateUpdate(context.Background(), oldRIS, newRBG)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "workloads.x-k8s.io/v1alpha1/InstanceSet")
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
-	t.Run("compatibility mode keeps an existing InstanceSet role writable", func(t *testing.T) {
+	t.Run("an existing InstanceSet role is rejected", func(t *testing.T) {
 		newRBG := oldInstanceSet.DeepCopy()
 		newRBG.Spec.Roles[0].Replicas = ptr.To(int32(3))
-		v := &RoleBasedGroupValidator{
-			Client:                        newFakeValidatorClient(t),
-			EnableDeprecatedWorkloadTypes: true,
-		}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateUpdate(context.Background(), oldInstanceSet, newRBG)
-		assert.NoError(t, err)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
-	t.Run("final cutoff rejects an InstanceSet role on every update", func(t *testing.T) {
+	t.Run("the cutoff does not depend on the compatibility flag", func(t *testing.T) {
 		newRBG := oldInstanceSet.DeepCopy()
 		newRBG.Spec.Roles[0].Replicas = ptr.To(int32(3))
-		v := &RoleBasedGroupValidator{
-			Client:                        newFakeValidatorClient(t),
-			EnableDeprecatedWorkloadTypes: false,
-		}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		_, err := v.ValidateUpdate(context.Background(), oldInstanceSet, newRBG)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "workloads.x-k8s.io/v1alpha1/InstanceSet")
-		assert.Contains(t, err.Error(), "controller.deprecatedWorkloadTypes.enabled=true")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 }
 
@@ -596,16 +542,13 @@ func TestRoleBasedGroupValidator_ValidateUpdate_RejectsDeprecatedRole(t *testing
 		ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 		Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{statefulSetRole(1)}},
 	}
-	v := &RoleBasedGroupValidator{
-		Client:                        newFakeValidatorClient(t),
-		EnableDeprecatedWorkloadTypes: false,
-	}
+	v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 
 	t.Run("idempotent role rewrite - error", func(t *testing.T) {
 		newRBG := oldRBG.DeepCopy()
 		_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "controller.deprecatedWorkloadTypes.enabled=true")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
 	t.Run("scale path - error", func(t *testing.T) {
@@ -617,7 +560,7 @@ func TestRoleBasedGroupValidator_ValidateUpdate_RejectsDeprecatedRole(t *testing
 
 	t.Run("removing the deprecated role - no error", func(t *testing.T) {
 		newRBG := oldRBG.DeepCopy()
-		newRBG.Spec.Roles = []RoleSpec{{Name: "worker", Replicas: ptr.To(int32(1))}}
+		newRBG.Spec.Roles = []RoleSpec{patternedRole("worker")}
 		_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
 		assert.NoError(t, err)
 	})
@@ -632,14 +575,12 @@ func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabl
 		return r
 	}
 	tests := []struct {
-		name                          string
-		enableDeprecatedWorkloadTypes bool
-		rbgs                          *RoleBasedGroupSet
-		expectError                   bool
+		name        string
+		rbgs        *RoleBasedGroupSet
+		expectError bool
 	}{
 		{
-			name:                          "deprecated workload types disabled, RoleInstanceSet - no error",
-			enableDeprecatedWorkloadTypes: false,
+			name: "RoleInstanceSet - no error",
 			rbgs: &RoleBasedGroupSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs"},
 				Spec: RoleBasedGroupSetSpec{
@@ -656,8 +597,7 @@ func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabl
 			expectError: false,
 		},
 		{
-			name:                          "deprecated workload types disabled, Deployment - error",
-			enableDeprecatedWorkloadTypes: false,
+			name: "Deployment - error",
 			rbgs: &RoleBasedGroupSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs"},
 				Spec: RoleBasedGroupSetSpec{
@@ -674,8 +614,7 @@ func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabl
 			expectError: true,
 		},
 		{
-			name:                          "deprecated workload types enabled, Deployment - error",
-			enableDeprecatedWorkloadTypes: true,
+			name: "Deployment is rejected regardless of the former flag - error",
 			rbgs: &RoleBasedGroupSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs"},
 				Spec: RoleBasedGroupSetSpec{
@@ -695,9 +634,7 @@ func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabl
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := &RoleBasedGroupSetValidator{
-				EnableDeprecatedWorkloadTypes: tt.enableDeprecatedWorkloadTypes,
-			}
+			v := &RoleBasedGroupSetValidator{}
 			_, err := v.ValidateCreate(context.Background(), tt.rbgs)
 			if tt.expectError {
 				assert.Error(t, err)
@@ -741,7 +678,7 @@ func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabl
 				},
 			},
 		}
-		v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: false}
+		v := &RoleBasedGroupSetValidator{}
 		_, err := v.ValidateUpdate(context.Background(), oldRBGS, newRBGS)
 		assert.Error(t, err)
 	})
@@ -764,12 +701,12 @@ func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabl
 				},
 			},
 		}
-		v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupSetValidator{}
 		_, err := v.ValidateUpdate(context.Background(), oldRBGS, newRBGS)
 		assert.Error(t, err)
 	})
 
-	t.Run("deprecated workload types enabled, existing template remains accepted", func(t *testing.T) {
+	t.Run("an existing deprecated template is rejected even when the flag is true", func(t *testing.T) {
 		oldDeprecated := &RoleBasedGroupSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs"},
 			Spec: RoleBasedGroupSetSpec{
@@ -789,9 +726,10 @@ func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabl
 		}
 		newDeprecated := oldDeprecated.DeepCopy()
 		newDeprecated.Spec.Replicas = ptr.To(int32(3))
-		v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupSetValidator{}
 		_, err := v.ValidateUpdate(context.Background(), oldDeprecated, newDeprecated)
-		assert.NoError(t, err)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
 	t.Run("deprecated workload types disabled, pre-existing deprecated template - error", func(t *testing.T) {
@@ -817,7 +755,7 @@ func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabl
 		newRBGS := deprecatedRBGS.DeepCopy()
 		newRBGS.Spec.Replicas = ptr.To(int32(3))
 
-		v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: false}
+		v := &RoleBasedGroupSetValidator{}
 		_, err := v.ValidateUpdate(context.Background(), deprecatedRBGS, newRBGS)
 		assert.Error(t, err)
 	})
@@ -873,63 +811,58 @@ func TestRoleBasedGroupValidator_ValidateCreate_LegacySetReplacement(t *testing.
 		return role
 	}())
 
-	t.Run("replacement child inherits the legacy template role", func(t *testing.T) {
+	t.Run("a replacement child cannot inherit a legacy template role", func(t *testing.T) {
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(parent).Build(),
-			EnableDeprecatedWorkloadTypes: true,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(parent).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), newChild(controllerRef(parent, "parent-uid"), statefulRole("worker")))
-		require.NoError(t, err)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
 	t.Run("create without an owner reference is still rejected", func(t *testing.T) {
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(parent).Build(),
-			EnableDeprecatedWorkloadTypes: true,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(parent).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), newChild(nil, statefulRole("worker")))
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
 	t.Run("a forged controller reference does not match the parent UID", func(t *testing.T) {
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(parent).Build(),
-			EnableDeprecatedWorkloadTypes: true,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(parent).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), newChild(controllerRef(parent, "forged-uid"), statefulRole("worker")))
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
 	t.Run("a missing parent grants no exemption", func(t *testing.T) {
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).Build(),
-			EnableDeprecatedWorkloadTypes: true,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), newChild(controllerRef(parent, "parent-uid"), statefulRole("worker")))
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
 	t.Run("a template role of a different deprecated type does not exempt the child", func(t *testing.T) {
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(deploymentParent).Build(),
-			EnableDeprecatedWorkloadTypes: true,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(deploymentParent).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), newChild(controllerRef(deploymentParent, "deployment-uid"), statefulRole("worker")))
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
 	t.Run("final cutoff mode rejects even a verified replacement child", func(t *testing.T) {
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(parent).Build(),
-			EnableDeprecatedWorkloadTypes: false,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(parent).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), newChild(controllerRef(parent, "parent-uid"), statefulRole("worker")))
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "deprecated and not enabled on this cluster")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 }
 
@@ -984,49 +917,37 @@ func TestRoleBasedGroupValidator_ValidateCreate_PrefersLiveParentOverCache(t *te
 	}
 
 	t.Run("a cached legacy parent cannot exempt a child after the live set migrated", func(t *testing.T) {
-		cached := newSet("parent-uid", statefulRole())
-		live := newSet("parent-uid", migratedRole())
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(cached).Build(),
-			APIReader:                     fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(live).Build(),
-			EnableDeprecatedWorkloadTypes: true,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(newSet("parent-uid", migratedRole())).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), childOf("parent-uid"))
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
 	t.Run("a cached parent UID cannot exempt a child after the live set was replaced", func(t *testing.T) {
-		cached := newSet("old-uid", statefulRole())
-		live := newSet("new-uid", statefulRole())
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(cached).Build(),
-			APIReader:                     fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(live).Build(),
-			EnableDeprecatedWorkloadTypes: true,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(newSet("new-uid", statefulRole())).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), childOf("old-uid"))
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
-	t.Run("the live parent still grants the replacement-child exemption", func(t *testing.T) {
-		live := newSet("parent-uid", statefulRole())
+	t.Run("the live parent cannot grant a replacement-child exemption", func(t *testing.T) {
 		v := &RoleBasedGroupValidator{
-			Client:                        fake.NewClientBuilder().WithScheme(validatorScheme(t)).Build(),
-			APIReader:                     fake.NewClientBuilder().WithScheme(validatorScheme(t)).WithObjects(live).Build(),
-			EnableDeprecatedWorkloadTypes: true,
+			Client: fake.NewClientBuilder().WithScheme(validatorScheme(t)).Build(),
 		}
 		_, err := v.ValidateCreate(context.Background(), childOf("parent-uid"))
-		require.NoError(t, err)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 }
 
-// TestRoleBasedGroupValidator_ValidateUpdate_TypeExactGrandfathering pins the
-// compatibility-mode semantics on the v1alpha2 path: an existing role keeps its
-// own deprecated workload type, but switching between deprecated types is a new
-// use -- the reconciler is chosen per type, so a switch provisions a new
-// deprecated workload while the old one is deleted.
-func TestRoleBasedGroupValidator_ValidateUpdate_TypeExactGrandfathering(t *testing.T) {
+// TestRoleBasedGroupValidator_ValidateUpdate_RejectsEveryDeprecatedType pins the
+// v0.10.0 cutoff: the former compatibility mode no longer grandfathered an
+// existing role or permitted a switch between deprecated types.
+func TestRoleBasedGroupValidator_ValidateUpdate_RejectsEveryDeprecatedType(t *testing.T) {
 	deprecatedRole := func(kind string) RoleSpec {
 		return RoleSpec{
 			Name:        "worker",
@@ -1038,31 +959,29 @@ func TestRoleBasedGroupValidator_ValidateUpdate_TypeExactGrandfathering(t *testi
 		ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
 		Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{deprecatedRole("StatefulSet")}},
 	}
-	v := &RoleBasedGroupValidator{
-		Client:                        newFakeValidatorClient(t),
-		EnableDeprecatedWorkloadTypes: true,
-	}
-	t.Run("same deprecated type stays grandfathered", func(t *testing.T) {
+	v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
+	t.Run("the same deprecated type is rejected", func(t *testing.T) {
 		newRBG := oldRBG.DeepCopy()
 		newRBG.Spec.Roles[0].Replicas = ptr.To(int32(3))
 		_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
-		require.NoError(t, err)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
-	t.Run("switching StatefulSet to Deployment is a new use", func(t *testing.T) {
+	t.Run("switching StatefulSet to Deployment is rejected", func(t *testing.T) {
 		newRBG := oldRBG.DeepCopy()
 		newRBG.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] = constants.DeploymentWorkloadType
 		_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
-	t.Run("switching StatefulSet to LeaderWorkerSet is a new use", func(t *testing.T) {
+	t.Run("switching StatefulSet to LeaderWorkerSet is rejected", func(t *testing.T) {
 		newRBG := oldRBG.DeepCopy()
 		newRBG.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] = constants.LeaderWorkerSetWorkloadType
 		_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "new uses are not accepted")
+		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 }
 
@@ -1530,10 +1449,7 @@ func TestRoleBasedGroupValidator_EngineRuntimes(t *testing.T) {
 		}
 	}
 
-	v := &RoleBasedGroupValidator{
-		Client:                        newFakeValidatorClient(t),
-		EnableDeprecatedWorkloadTypes: true,
-	}
+	v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 	_, err := v.ValidateCreate(context.Background(), newRBG())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `role "lg" reference "vllm-runtime"`)
@@ -1592,10 +1508,7 @@ func TestRoleBasedGroupValidator_EngineRuntimesUpdateExemption(t *testing.T) {
 			}}},
 		}
 	}
-	v := &RoleBasedGroupValidator{
-		Client:                        newFakeValidatorClient(t),
-		EnableDeprecatedWorkloadTypes: true,
-	}
+	v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 
 	t.Run("label-only update on wedged object passes", func(t *testing.T) {
 		oldObj := wedgedRBG()
@@ -1651,7 +1564,7 @@ func TestRoleBasedGroupSetValidator_EngineRuntimesUpdateExemption(t *testing.T) 
 			}},
 		}
 	}
-	v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	v := &RoleBasedGroupSetValidator{}
 
 	t.Run("label-only update on wedged object passes", func(t *testing.T) {
 		newObj := wedgedRBGS()

@@ -41,7 +41,6 @@ func TestExcludedOrdinalsAdmission(t *testing.T) {
 		{name: "reversed", value: "3-1", bad: true},
 		{name: "overflow", value: "2147483648", bad: true},
 		{name: "stateless", pattern: string(constants.StatelessPattern), value: "1", bad: true},
-		{name: "non RIS", backend: constants.StatefulSetWorkloadType, value: "1", bad: true},
 		{name: "RBGSet child", managed: true, value: "1", bad: true},
 		{name: "internal key", internal: true, bad: true},
 	} {
@@ -61,7 +60,7 @@ func TestExcludedOrdinalsAdmission(t *testing.T) {
 			if tc.managed {
 				rbg.OwnerReferences = []metav1.OwnerReference{{APIVersion: GroupVersion.String(), Kind: "RoleBasedGroupSet", Name: "set"}}
 			}
-			validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+			validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 			_, err := validator.ValidateCreate(context.Background(), rbg)
 			if tc.bad {
 				require.True(t, apierrors.IsInvalid(err), "%v", err)
@@ -102,7 +101,7 @@ func TestExcludedOrdinalsAdmissionDeletionFlow(t *testing.T) {
 	}
 	old := rbg.DeepCopy()
 	old.DeletionTimestamp = nil
-	validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 	_, err := validator.ValidateUpdate(context.Background(), old, rbg)
 	require.NoError(t, err, "%v", err)
 }
@@ -149,9 +148,11 @@ func TestExcludedOrdinalsAdmissionOwnerTransitions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			controller := true
 			owner := metav1.OwnerReference{APIVersion: GroupVersion.String(), Kind: "RoleBasedGroupSet", Name: "set", UID: "set-uid", Controller: &controller}
+			role := patternedRole("worker")
+			role.Annotations = map[string]string{}
 			oldRBG := &RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{Name: "group"},
-				Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{{Name: "worker", Annotations: map[string]string{}}}},
+				Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{role}},
 			}
 			if tc.oldManaged {
 				oldRBG.OwnerReferences = []metav1.OwnerReference{owner}
@@ -172,7 +173,7 @@ func TestExcludedOrdinalsAdmissionOwnerTransitions(t *testing.T) {
 			if tc.newExcluded {
 				newRBG.Spec.Roles[0].Annotations[constants.ExcludedOrdinalsAnnotationKey] = tc.value
 			}
-			validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+			validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 			_, err := validator.ValidateUpdate(context.Background(), oldRBG, newRBG)
 			if !tc.bad {
 				require.NoError(t, err)

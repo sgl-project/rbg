@@ -24,68 +24,33 @@ CRD upgrade Job into your Kubernetes cluster.
 
 ## Deprecated workload types
 
-The `Deployment`, `StatefulSet`, and `LeaderWorkerSet` workload types are deprecated in favour of
-`RoleInstanceSet`, which is the default in `v1alpha2`. Every `v1alpha1` request returns a
-deprecation warning; `v1alpha1` will be removed in `0.10.0`. New uses of these workload types are
-rejected in `0.9.0`.
+`v0.10.0` removes the `v1alpha1` API and the deprecated workload types. Only
+`workloads.x-k8s.io/v1alpha2` is served, and every role must use
+`workloads.x-k8s.io/v1alpha2/RoleInstanceSet`.
 
-| Key | Description | Default |
-| --- | ----------- | ------- |
-| `controller.deprecatedWorkloadTypes.enabled` | Compatibility mode for existing deprecated workloads. Recommended: `false` for new installations and for clusters where migration is complete — no deprecated roles remain, reconciliation has finished, and old RBG-owned workloads are gone; keep `true` only while migration and cleanup are still in progress. | `true` (see [choosing a value](#choosing-a-value)) |
+The CRD upgrade hook (a Helm `pre-install`/`pre-upgrade` Job, not a Kubernetes
+admission webhook) only installs and replaces CRDs. Completing the
+[migration guide](../../../doc/migration-v1alpha1-to-v1alpha2.md) before upgrading is
+the operator's responsibility; the controller reconciles only the v0.10 API surface.
 
-### Choosing a value
+The controller keeps only read-only RBAC for Deployment, StatefulSet, and
+LeaderWorkerSet so it can scan for leftovers. It no longer creates, updates,
+deletes, or watches those workloads, and it does not clean up legacy orphans.
+`--enable-deprecated-workload-types` is removed: the manager rejects unknown
+flags, so update command lines before upgrading.
 
-Decide by whether the cluster still has deprecated roles:
-
-- **New installation**: set `false`. This is the recommended starting point; only `RoleInstanceSet` is accepted.
-- **Upgraded cluster, migration complete**: set `false`. The inventory below is empty, reconciliation has finished, and no RBG-owned legacy workloads remain.
-- **Upgraded cluster with deprecated roles**: keep `true` until the migration is complete, then switch to `false`.
-
-Take the inventory to find remaining role specs. The command must exit successfully; only then does empty output mean no role still selects a deprecated or unsupported legacy workload type:
-
-```bash
-inventory="$(kubectl get rbg,rbgs -A -o json)" &&
-printf '%s' "$inventory" | jq -r '.items[] | . as $o
-  | (.spec.roles // .spec.groupTemplate.spec.roles // .spec.template.roles // [])[]
-  | (if .workload.kind then "\(.workload.apiVersion)/\(.workload.kind)"
-     else ((.annotations // {})["rbg.workloads.x-k8s.io/role-workload-type"] // "")
-     end) as $wt
-  | select($wt != "" and $wt != "workloads.x-k8s.io/v1alpha2/RoleInstanceSet")
-  | "\($o.kind) \($o.metadata.namespace)/\($o.metadata.name) role=\(.name) \($wt)"'
-```
-
-Lines ending in `Deployment`, `StatefulSet`, or `LeaderWorkerSet` can remain during compatibility mode while they are migrated. A `workloads.x-k8s.io/v1alpha1/InstanceSet` line is different: InstanceSet roles have not been reconciled since v0.7.0 in either mode, and they stop the whole RoleBasedGroup from reconciling. The admission gate treats InstanceSet as a deprecated workload type, so the rejected writes listed below apply to it as well, including restoring a saved InstanceSet selector into a role that has already been migrated. Migrate the role to `RoleInstanceSet` (when coming from v0.6.0 or earlier, right after the upgrade, since RoleInstanceSet first ships in v0.7.0), then delete the old InstanceSet yourself; orphan cleanup does not cover it. Any other printed value is an unknown selector: stop and review it with the object owner instead of treating it as a migration instruction. See the [migration guide](../../../doc/migration-v1alpha1-to-v1alpha2.md) for the full procedure.
-
-While the value is `true`, the controller retains RBAC, watches, and orphan cleanup so existing roles can be reconciled and manually migrated (migrate `RoleBasedGroupSet` templates before their children). New deprecated workload uses are rejected during this transition, except children a RoleBasedGroupSet creates from its existing legacy template.
-
-An empty inventory is necessary but not sufficient for the final cutoff. The inventory becomes empty as soon as the last role is edited, while the controller may still be reconciling and deleting the old workload. Before switching to `false`, wait for reconciliation to complete without errors and verify that the old RBG-owned Deployment, StatefulSet, and LeaderWorkerSet resources have been deleted (their Pods should be gone as well). Switching earlier disables legacy cleanup and can leave those resources running.
-
-When the value is `false`, every deprecated workload use is rejected and the chart also removes legacy workload RBAC, so the controller does not watch those resources.
-
-> **v1alpha1 defaults to a deprecated workload type.** The `v1alpha1` schema defaults
-> `spec.roles[].workload` to `apps/v1 StatefulSet`, so a new `v1alpha1` RoleBasedGroup or
-> RoleBasedGroupSet that never mentions `workload` is rejected **in both modes** — the defaulted
-> StatefulSet counts as a new use. To submit `v1alpha1`, set
-> `workload: {apiVersion: workloads.x-k8s.io/v1alpha2, kind: RoleInstanceSet}` on every role;
-> prefer submitting the object as `v1alpha2`, where `RoleInstanceSet` is already the default. This
-> is the first error a new user is likely to hit.
-
-Rejected writes include:
-
-- creating a RoleBasedGroup or RoleBasedGroupSet whose roles use a deprecated workload type;
-- changing a role that did not already use a deprecated workload type to one;
-- switching a role between deprecated workload types (for example StatefulSet to
-  Deployment or LeaderWorkerSet) — the compatibility exemption is type-exact, so
-  the switch provisions a new deprecated workload and counts as a new use; migrate
-  the role to `RoleInstanceSet` instead;
-- introducing a deprecated workload type through a new RoleBasedGroupSet template role;
-- while the value is false, updating or re-applying an object that still uses a deprecated workload type.
-
-Every `v1alpha1` request returns a CRD deprecation warning; `v1alpha1` will be removed in
-`0.10.0`.
+The former `controller.deprecatedWorkloadTypes` value is no longer declared by
+the chart. Helm ignores unknown values, so old values files continue to render.
 
 See the [manual v1alpha1-to-v1alpha2 migration guide](../../../doc/migration-v1alpha1-to-v1alpha2.md) for
 role inventory, per-role rollout, InstanceSet cleanup, and storage-version migration.
+
+If you install or upgrade without this hook, delete the empty v1alpha1-only CRDs
+yourself:
+
+```bash
+kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
+```
 
 ## Installing
 
@@ -102,9 +67,9 @@ Or use the Makefile shortcut:
 make helm-deploy
 ```
 
-If you prefer to manage CRDs manually, apply `config/crd/bases/` with kubectl and disable the
-CRD Upgrader Job with `--set crdUpgrade.enabled=false`. See [doc/install.md](../../../doc/install.md)
-for the full installation guide.
+If you prefer to manage CRDs manually, follow the filtered CRD install in
+[doc/install.md](../../../doc/install.md) and disable the CRD Upgrader Job with
+`--set crdUpgrade.enabled=false`.
 
 Verify the deployment:
 
@@ -153,8 +118,6 @@ kubectl -n rbgs-system get pods -l control-plane=rbgs-controller
 | `controller.features.portAllocator.strategy` | Port allocation strategy (`random`) | `random` |
 | `controller.features.portAllocator.startPort` | Starting port of the allocatable range | `30000` |
 | `controller.features.portAllocator.portRange` | Size of the allocatable port range | `5000` |
-| `controller.deprecatedWorkloadTypes.enabled` | Compatibility for existing deprecated workloads — `false` recommended for new installations and completed migrations — see [Deprecated workload types](#deprecated-workload-types) | `true` |
-
 ### CRD Upgrader
 
 | Key | Description | Default |
@@ -191,11 +154,9 @@ kubectl delete -f config/crd/bases/
 
 ## Upgrading
 
-`helm upgrade` is supported. Review [Deprecated workload types](#deprecated-workload-types) and take
-the inventory before upgrading: if it is empty and the old RBG-owned workloads are gone, set
-`controller.deprecatedWorkloadTypes.enabled=false` with the upgrade; otherwise keep `true`, migrate
-the listed roles using the [migration guide](../../../doc/migration-v1alpha1-to-v1alpha2.md), and switch
-to `false` only after reconciliation has completed and the legacy workloads have been deleted.
+`helm upgrade` is supported. Before upgrading to v0.10.0, complete the
+[v1alpha1 migration](../../../doc/migration-v1alpha1-to-v1alpha2.md). The CRD upgrade
+hook applies the CRD changes; migration completeness is the operator's responsibility.
 
 Controller rollouts drain admission traffic: each old manager Pod sleeps 5s in a preStop hook
 before SIGTERM (`terminationGracePeriodSeconds: 35`). An upgrade that picks this up rolls only the

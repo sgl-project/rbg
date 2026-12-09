@@ -35,14 +35,14 @@ func templateWithoutContainers(name string) RoleTemplate {
 func TestRatchetAllowsUpdatesToInvalidDiscoveryConfigVersions(t *testing.T) {
 	base := &RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "group"},
-		Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{{Name: "worker"}}},
+		Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{patternedRole("worker")}},
 	}
 	oldRBG := base.DeepCopy()
 	oldRBG.SetDiscoveryConfigVersion(constants.DiscoveryConfigVersion("v2"))
 
 	updated := oldRBG.DeepCopy()
 	updated.Labels = map[string]string{"team": "a"}
-	validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 	_, err := validator.ValidateUpdate(context.Background(), oldRBG, updated)
 	require.NoError(t, err, "a persisted invalid version must not block unrelated updates: %v", err)
 
@@ -72,7 +72,7 @@ func TestRatchetAllowsRBGSetUpdatesToInvalidDiscoveryConfigVersions(t *testing.T
 
 	updated := oldRBGS.DeepCopy()
 	updated.Labels = map[string]string{"team": "a"}
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	_, err := validator.ValidateUpdate(context.Background(), oldRBGS, updated)
 	require.NoError(t, err, "a persisted invalid set version must not block unrelated updates: %v", err)
 
@@ -101,7 +101,7 @@ func TestRatchetAllowsPartialTemplateRepairs(t *testing.T) {
 	newRBG := oldRBG.DeepCopy()
 	newRBG.Spec.RoleTemplates[0].Template.Spec.Containers = []corev1.Container{{Name: "app"}}
 
-	validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 	_, err := validator.ValidateUpdate(context.Background(), oldRBG, newRBG)
 	require.NoError(t, err, "remaining pre-existing violations must be ratcheted: %v", err)
 
@@ -131,7 +131,7 @@ func TestRatchetValidatesOldSnapshotWithItsOwnOwnership(t *testing.T) {
 	}
 
 	// Standalone with exclusions is valid on its own.
-	validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 	_, err := validator.ValidateCreate(context.Background(), standaloneWithExclusions())
 	require.NoError(t, err)
 

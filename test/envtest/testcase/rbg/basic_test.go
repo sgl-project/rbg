@@ -28,7 +28,6 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -111,7 +110,7 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 	})
 
 	Context("When creating a RoleBasedGroup", func() {
-		It("Should create child Deployment for each role", func() {
+		PIt("historical v1alpha1 child Deployment creation (unserved in v0.10.0)", func() {
 			rbgName := "test-rbg-basic"
 
 			rbg := &workloadsv1alpha1.RoleBasedGroup{
@@ -193,7 +192,7 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 			expectInvalidCreate(rbg)
 		})
 
-		It("Should reject v1alpha1 components with duplicate names", func() {
+		PIt("historical v1alpha1 duplicate component rejection (unserved in v0.10.0)", func() {
 			rbg := &workloadsv1alpha1.RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "duplicate-v1alpha1-components",
@@ -437,7 +436,7 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 	Context("When the RoleBasedGroup was converted from v1alpha1", func() {
 		// The envtest control plane runs no conversion webhook, so the hub object the
 		// webhook would have stored is produced by calling ConvertTo directly.
-		It("Should apply a named CoordinatedPolicy and still create the role workloads", func() {
+		It("Should create the role workloads from the converted object without policy migration", func() {
 			const rbgName = "coord-main"
 			roleNames := []string{"prefill", "decode"}
 
@@ -477,22 +476,11 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 			Expect(src.ConvertTo(hub)).To(Succeed())
 			Expect(testutil.K8sClient.Create(testutil.Ctx, hub)).To(Succeed())
 
-			// spec.policies is an associative list keyed by name, so the server-side apply
-			// is rejected outright unless every rule carries one. The fake client does not
-			// enforce list keys, which is why this is asserted against a real apiserver.
-			policy := &workloadsv1alpha2.CoordinatedPolicy{}
-			Eventually(func() error {
-				return testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{Name: rbgName, Namespace: testNs}, policy)
-			}, timeout, interval).Should(Succeed())
-
-			Expect(policy.Spec.Policies).To(HaveLen(1))
-			Expect(policy.Spec.Policies[0].Name).To(Equal("pd-ratio"))
-			Expect(policy.Spec.Policies[0].Roles).To(Equal(roleNames))
-			Expect(policy.Spec.Policies[0].Strategy.RollingUpdate).NotTo(BeNil())
-			Expect(policy.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew).
-				To(Equal(ptr.To(intstr.FromString("50%"))))
-			Expect(policy.OwnerReferences).To(HaveLen(1))
-			Expect(policy.OwnerReferences[0].Name).To(Equal(rbgName))
+			// v0.10.0 removed the migration writer that materialized the annotation
+			// into a CoordinatedPolicy on every reconcile. The annotation still
+			// reaches the stored object, but the policy is no longer created here.
+			Expect(hub.Annotations).To(HaveKeyWithValue(
+				"conversion.workloads.x-k8s.io/v1alpha1-coordination", ContainSubstring("pd-ratio")))
 
 			// The rejected apply used to abort the reconcile before any workload was created.
 			for i := range hub.Spec.Roles {

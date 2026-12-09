@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # CRDs that require a conversion webhook clientConfig.
 # After install/replace, spec.conversion is patched with the correct service
@@ -9,12 +9,37 @@ CONVERSION_CRDS=(
   "rolebasedgroupsets.workloads.x-k8s.io"
 )
 
+# v1alpha1-only CRDs are not served by v0.10.0. controller-gen still emits their
+# manifests from the retained v1alpha1 Go types (kept as the decode/recovery
+# path), so the upgrade image carries the files but must not install or replace
+# them. Existing CRDs are deleted by the operator as part of the migration
+# guide; skipping them here never recreates them on a fresh or upgraded install.
+REMOVED_ONLY_CRDS=(
+  "instances.workloads.x-k8s.io"
+  "instancesets.workloads.x-k8s.io"
+)
+
 # Namespace and service name for the conversion webhook.
 # Override via environment variables when invoking this script.
 WEBHOOK_NAMESPACE="${WEBHOOK_NAMESPACE:-rbgs-system}"
 WEBHOOK_SERVICE="${WEBHOOK_SERVICE:-rbgs-webhook-service}"
 
+is_removed_only_crd() {
+  local crd="$1"
+  for removed in "${REMOVED_ONLY_CRDS[@]}"; do
+    if [[ "$crd" == "$removed" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 while IFS= read -r -d '' crdfile; do
+  crdname=$(basename "$crdfile" .yaml)
+  if is_removed_only_crd "$crdname"; then
+    echo "Skipping removed v1alpha1-only CRD: $crdname"
+    continue
+  fi
   cat "$crdfile"
   crdshort=${crdfile#*_}
   if [[ $(kubectl get --ignore-not-found -f "$crdfile" | wc -l) -gt 0 ]]; then
