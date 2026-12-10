@@ -702,8 +702,8 @@ func engineRuntimeCreatedEnvName(p *ContainerPatch) (name string, ok bool) {
 // the only reachable trigger is a stored role-workload-type annotation carrying a
 // deprecated value.
 const deprecatedWorkloadTypeHint = "fix: remove the role-workload-type annotation, or set it to " +
-	"workloads.x-k8s.io/v1alpha2/RoleInstanceSet; deprecated workload types were removed in v0.10.0, " +
-	"so the flag cannot re-enable them (see doc/migration-v1alpha1-to-v1alpha2.md)"
+	"workloads.x-k8s.io/v1alpha2/RoleInstanceSet; deprecated workload types were removed in v0.10.0 " +
+	"(see doc/migration-v1alpha1-to-v1alpha2.md)"
 
 // isDeprecatedWorkloadType reports whether wt is one of the workload types
 // superseded by RoleInstanceSet.
@@ -715,13 +715,6 @@ func isDeprecatedWorkloadType(wt string) bool {
 	default:
 		return false
 	}
-}
-
-// IsDeprecatedWorkloadType reports whether wt is one of the workload types
-// superseded by RoleInstanceSet. It is exported so startup and reconcile guards
-// can reject persisted legacy roles without duplicating the selector list.
-func IsDeprecatedWorkloadType(wt string) bool {
-	return isDeprecatedWorkloadType(wt)
 }
 
 // reconcilableWorkloadTypes are the canonical selectors of the workload types the
@@ -1028,11 +1021,13 @@ const patternlessRoleHint = "fix: give the role exactly one of standalonePattern
 // fieldPath is the JSON path of the role slice being validated, since roles live
 // under different paths in a RoleBasedGroup and a RoleBasedGroupSet.
 //
-// An existing pattern-less role is exempt, the same way the deprecated and
-// unsupported workload-type checks are: objects written while admission was
-// unavailable must stay updatable and fixable. A role is rejected when this
-// write is what leaves it pattern-less -- a role that did not exist before, or a
-// role whose pattern the write removed.
+// An existing pattern-less role is exempt so an object stored without a pattern
+// while admission was unavailable stays updatable and fixable. Unlike the
+// workload-type checks, which are deliberately fail-closed on update because a
+// stored deprecated selector names a reconciler this release no longer has, the
+// patternless check only rejects the write that creates the violation. A role is
+// rejected when this write is what leaves it pattern-less -- a role that did not
+// exist before, or a role whose pattern the write removed.
 func validateNoNewPatternlessRoles(fieldPath string, roles, oldRoles []RoleSpec) error {
 	oldHadPattern := make(map[string]bool, len(oldRoles))
 	for i := range oldRoles {

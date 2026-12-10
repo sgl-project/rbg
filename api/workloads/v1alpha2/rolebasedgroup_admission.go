@@ -183,6 +183,12 @@ func (v *RoleBasedGroupValidator) ValidateUpdate(ctx context.Context, oldObj, ne
 				allErrs = append(allErrs, err)
 			}
 		}
+		// Unlike the patternless check above, the workload-type check is
+		// deliberately fail-closed with no old-vs-new exemption: a stored
+		// deprecated role names a reconciler the v0.10.0 controller no longer
+		// has, so any update -- including a label-only or finalizer-only one --
+		// must send the object to the documented migration path instead of
+		// leaving it waiting for a controller that will never reconcile it.
 		if err := validateNoUnsupportedWorkloadTypes("spec.roles", rbg.Spec.Roles); err != nil {
 			allErrs = append(allErrs, err)
 		}

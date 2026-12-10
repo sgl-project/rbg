@@ -29,6 +29,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -107,6 +108,9 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 		exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
 		exclusiveBefore exclusiveTopologySnapshot
+		// frozenSTSBefore is fxFrozen's StatefulSet as the from-release left
+		// it. The frozen fixture's own phase 3 spec compares against it.
+		frozenSTSBefore *appsv1.StatefulSet
 	)
 
 	ginkgo.BeforeAll(
@@ -252,6 +256,14 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 			ginkgo.By(fmt.Sprintf("captured %d RoleBasedGroups before the upgrade", len(before)))
 			printSnapshots(before)
+
+			// The deprecated-role fixture's workload is not part of RBGSnapshot,
+			// which watches pods and RBG-owned objects only.
+			frozenSTS, err := f.Clientset.AppsV1().StatefulSets(f.Namespace).Get(
+				f.Ctx, frozenWorkload, metav1.GetOptions{},
+			)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			frozenSTSBefore = frozenSTS
 		},
 	)
 
@@ -308,7 +320,14 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
 				gomega.Expect(logs).To(gomega.ContainSubstring("candidates=0 patched=0 failed=0 dry-run=false check=true"))
-				gomega.Expect(logs).NotTo(gomega.ContainSubstring("unmarked template"))
+				// The frozen deprecated fixture is the one legitimate unmarked
+				// template: v0.9 is the release that started marking rendered
+				// templates, so a StatefulSet written by the from-release cannot
+				// carry the marker and the hook is right to report it. Every
+				// other template must be marked.
+				gomega.Expect(logs).To(gomega.ContainSubstring(
+					"unmarked template StatefulSet " + f.Namespace + "/" + frozenWorkload + " (spec.template)",
+				))
 				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: Pod label migration"))
 				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: legacy workload template report"))
 			} else {
@@ -320,6 +339,12 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// nothing-else-changed comparison; its own phase 3 spec asserts the
 			// ConfigMap migration directly.
 			mutated = append(mutated, fxLegacyDiscovery)
+
+			// The cutoff is also an intended status change for the deprecated-role
+			// fixture: its Ready condition is replaced by the InvalidSpec blocker.
+			// Its own phase 3 spec asserts that change and everything it must not
+			// touch.
+			mutated = append(mutated, fxFrozen)
 
 			// Asserted rather than reported: the partition holds the fixture here for as
 			// long as it takes, so the upgrade cannot have missed the half-rolled state.
@@ -366,6 +391,73 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			expectMigratedPodLabels(after)
 		},
 	)
+
+	ginkgo.It("[phase 3] stops serving v1alpha1 after the upgrade", func() {
+		// The readiness gate only proves the stored objects round-trip through
+		// v1alpha2. It would stay green if the CRD upgrade left v1alpha1 served
+		// (for example through stale serving flags), and the only suites that
+		// notice are the fresh-install ones. This mirrors the apicompat
+		// preflight on the upgraded cluster itself.
+		groups, err := f.Clientset.Discovery().ServerGroups()
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		found := false
+		for _, group := range groups.Groups {
+			if group.Name != "workloads.x-k8s.io" {
+				continue
+			}
+			found = true
+			for _, version := range group.Versions {
+				gomega.Expect(version.Version).ToNot(gomega.Equal("v1alpha1"),
+					"the upgrade left workloads.x-k8s.io/v1alpha1 served")
+			}
+		}
+		gomega.Expect(found).To(gomega.BeTrue(), "discovery does not serve the workloads.x-k8s.io group")
+	})
+
+	ginkgo.It("[phase 3] freezes a deprecated-workload role without touching its workload or pods", func() {
+		// fxFrozen is the highest-risk population for this release: an RBG whose
+		// role still names a StatefulSet. The upgraded controller must refuse to
+		// reconcile it, loudly (the blocker and observedGeneration below), and
+		// without disturbing the legacy workload or its pod while doing so.
+		target := findFixture(rbgs, fxFrozen)
+
+		frozen := &workloadsv1alpha2.RoleBasedGroup{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxFrozen}, frozen)).To(gomega.Succeed())
+			condition := apimeta.FindStatusCondition(frozen.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+			g.Expect(condition).NotTo(gomega.BeNil(), "frozen RBG carries no Progressing condition")
+			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
+			g.Expect(condition.Reason).To(gomega.Equal(constants.ProgressingReasonInvalidSpec))
+			g.Expect(condition.Message).To(gomega.ContainSubstring("unsupported workload type"))
+			g.Expect(frozen.Status.ObservedGeneration).To(gomega.Equal(frozen.Generation),
+				"the freeze must advance observedGeneration, not skip the status write")
+		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
+
+		// The stored spec is exactly what the from-release reconciled: the role
+		// still names the StatefulSet, so nothing but status moved.
+		gomega.Expect(frozen.Spec.Roles).To(gomega.HaveLen(1))
+		gomega.Expect(frozen.Spec.Roles[0].GetWorkloadType()).To(gomega.Equal(constants.StatefulSetWorkloadType))
+
+		sts, err := f.Clientset.AppsV1().StatefulSets(f.Namespace).Get(f.Ctx, frozenWorkload, metav1.GetOptions{})
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		gomega.Expect(sts.UID).To(gomega.Equal(frozenSTSBefore.UID), "the StatefulSet was replaced")
+		gomega.Expect(sts.Generation).To(gomega.Equal(frozenSTSBefore.Generation), "the StatefulSet spec was rewritten")
+		gomega.Expect(sts.Status.ObservedGeneration).To(gomega.Equal(frozenSTSBefore.Status.ObservedGeneration))
+		gomega.Expect(sts.Status.ReadyReplicas).To(gomega.Equal(frozenSTSBefore.Status.ReadyReplicas))
+
+		// Identity, restart counts and metadata of the surviving pod, compared
+		// through the same detectors as every other fixture. The managed marker
+		// may appear when the opt-in pod-label migration hook ran.
+		afterPods := listPodFactsForRole(gomega.Default, f, target, frozenRole)
+		fs := &findings{}
+		checkNoPodChurn(fs, roleSnapshot(fxFrozen, frozenRole, before[fxFrozen].Roles[frozenRole]),
+			roleSnapshot(fxFrozen, frozenRole, afterPods))
+		frozenBefore := map[string]RBGSnapshot{fxFrozen: {Roles: before[fxFrozen].Roles}}
+		frozenAfter := map[string]RBGSnapshot{fxFrozen: {Roles: map[string]map[string]PodFacts{frozenRole: afterPods}}}
+		checkNoRestarts(fs, frozenBefore, frozenAfter)
+		checkPodMetadataStable(fs, frozenBefore, frozenAfter)
+		fs.report()
+	})
 
 	ginkgo.It("[phase 3] migrates the generated exclusive topology selector", func() {
 		want := exclusiveBefore.ris.Spec.DeepCopy()

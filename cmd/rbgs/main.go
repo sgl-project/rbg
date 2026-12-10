@@ -156,7 +156,6 @@ func main() {
 		// Pprof profiling
 		enablePprof bool
 		pprofAddr   string
-		// Deprecated workload types: when false, Deployment/StatefulSet/LeaderWorkerSet support is off
 	)
 	flag.StringVar(
 		&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+

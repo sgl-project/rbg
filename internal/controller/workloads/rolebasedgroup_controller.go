@@ -170,13 +170,9 @@ func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.Sched
 // +kubebuilder:rbac:groups="",resources=services,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions/status,verbs=get;update;patch
-// Read-only access supports rollout-status reads of deprecated workload
-// backings; the controller no longer creates, updates, or deletes them.
-// +kubebuilder:rbac:groups=apps,resources=statefulsets;deployments,verbs=get;list
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=scheduling.x-k8s.io,resources=podgroups,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=scheduling.volcano.sh,resources=podgroups,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 // +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
@@ -1174,9 +1170,6 @@ func (r *RoleBasedGroupReconciler) getOrCreateWorkloadReconciler(
 		return rec, nil
 	}
 
-	// first check whether watch lws cr
-	dynamicWatchCustomCRD(ctx, workloadSpec.Kind)
-
 	// Create new reconciler
 	rec, err := reconciler.NewWorkloadReconciler(workloadSpec, r.scheme, r.client)
 	if err != nil {
@@ -1239,7 +1232,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 		roleStatuses = append(roleStatuses, roleStatus)
 
 		// Capacity status can deliberately retain old counts. Never use those counts
-		// to release rollout budget before Step 5 has applied the target workload.
+		// to release rollout budget before Step 7 has applied the target workload.
 		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
 		if err != nil {
 			return nil, r.reportRoleObservationError(ctx, rbg, entryBlocker, err)
@@ -2407,29 +2400,4 @@ func hasValidOwnerRef(obj client.Object, targetGVK schema.GroupVersionKind) bool
 		return false
 	}
 	return utils.CheckOwnerReference(refs, targetGVK)
-}
-
-// dynamicWatchCustomCRD registers an Owns() watch for a workload CRD the first time a
-// role actually uses it, since those CRDs may be installed after the manager starts.
-//
-// The LeaderWorkerSet branch carries no --enable-deprecated-workload-types check of its
-// own, and needs none: the only caller is getOrCreateWorkloadReconciler, which runs per
-// role, and with the flag off the validating webhook admits no object whose roles use a
-// deprecated workload type. So no role can reach this function with kind
-// RoleInstanceSet; deprecated workload types were removed in v0.10.0.
-func dynamicWatchCustomCRD(ctx context.Context, kind string) {
-	// Skip in unit tests when runtimeController is not initialized
-	if runtimeController == nil {
-		return
-	}
-	logger := log.FromContext(ctx)
-	switch kind {
-	case utils.GetRoleInstanceSetGVK().Kind:
-		_, roleInstanceSetExist := watchedWorkload.Load(utils.RoleInstanceSetCrdName)
-		if !roleInstanceSetExist {
-			watchedWorkload.LoadOrStore(utils.RoleInstanceSetCrdName, struct{}{})
-			runtimeController.Owns(&workloadsv1alpha2.RoleInstanceSet{}, builder.WithPredicates(WorkloadPredicate()))
-			logger.Info("rbgs controller watch RoleInstanceSet CRD")
-		}
-	}
 }

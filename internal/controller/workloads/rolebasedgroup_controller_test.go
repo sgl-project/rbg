@@ -923,6 +923,10 @@ func TestRoleBasedGroupReconciler_PreCheckFailureStillCleansUp(t *testing.T) {
 			wrappersv2.BuildStandaloneRole("invalid").WithWorkload("apps/v1", "StatefulSet").Obj(),
 		}).Obj()
 	rbg.UID = rbgUID
+	// A stored object always carries a non-zero Generation, and the fake client
+	// does not assign one. Without it the observedGeneration assertions below
+	// compare 0 against 0 and pin nothing.
+	rbg.Generation = 7
 
 	orphanedRIS := &workloadsv1alpha2.RoleInstanceSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -973,6 +977,8 @@ func TestRoleBasedGroupReconciler_PreCheckFailureStillCleansUp(t *testing.T) {
 		assert.Equal(t, metav1.ConditionTrue, condition.Status)
 		assert.Equal(t, constants.ProgressingReasonInvalidSpec, condition.Reason)
 		assert.Contains(t, condition.Message, "unsupported workload type")
+		assert.Equal(t, rbg.Generation, condition.ObservedGeneration,
+			"the Progressing blocker must report the generation it failed on")
 	}
 	assert.Equal(t, rbg.Generation, fetched.Status.ObservedGeneration,
 		"a preCheck failure must not skip the observedGeneration write")

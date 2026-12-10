@@ -93,8 +93,10 @@ v0.10 API surface and does not inspect how the cluster arrived at it.
 `--enable-deprecated-workload-types` is removed: the manager rejects unknown
 flags, so update command lines before upgrading. The former
 `controller.deprecatedWorkloadTypes` Helm value is no longer declared; Helm
-ignores unknown values. The controller retains only read-only RBAC for legacy
-workload scanning; it no longer reconciles or cleans up those workloads.
+ignores unknown values. The controller no longer reads, reconciles, or cleans up
+Deployment, StatefulSet, or LeaderWorkerSet backings. The opt-in pod-label-migration
+hook, which shares the controller ServiceAccount, is the component that scans legacy
+workloads during migration.
 
 See the [manual v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) for role inventory, per-role rollout, RoleBasedGroupSet ordering, rollback, InstanceSet cleanup, and storage-version migration.
 

@@ -121,6 +121,10 @@ func (v *RoleBasedGroupSetValidator) ValidateUpdate(ctx context.Context, oldObj,
 				allErrs = append(allErrs, err)
 			}
 		}
+		// Fail-closed on purpose, without the patternless check's old-vs-new
+		// exemption: a template's stored deprecated role names a reconciler
+		// v0.10.0 no longer has, so updates must route the object through the
+		// documented migration rather than leave it unreconcilable.
 		if err := validateNoUnsupportedWorkloadTypes("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
 			allErrs = append(allErrs, err)
 		}

@@ -68,13 +68,7 @@ printf '%s' "$inventory" | jq -r '.items[] | . as $o
 | 第一个字符之后不含 `/` 的值，例如 `RoleInstanceSet` 或 `StatefulSet` | 不是 `apiVersion/kind` 形式的选择器。v0.10.0 在每次创建和更新时都会拒绝它，包括已经存储该值的 Role。 | 与对象负责人一起审查。删除该注解，或设置为 `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`。 |
 | 其他值 | 没有 reconciler 支持该值，因此会阻塞整个 RBG。v0.10.0 在每次创建和更新时都会拒绝它，包括已经存储该值的 Role。 | 停止并与对象负责人审查，不要猜测。 |
 
-Role 的通用合法性（包括 Pattern 数量）不属于版本迁移范围：没有 `standalonePattern`、`leaderWorkerPattern` 或 `customComponentsPattern` 的 Role 在 v0.9.0 上同样无法 reconcile。v0.10.0 中 admission 会在写入时拒绝该 Role，reconciler 的 preCheck 也会拒绝存量对象，且只影响该 RoleBasedGroup，不再阻塞整个 controller。如果 Role 同时携带多个 Pattern，旧版本按静默优先级（standalone、leader-worker、custom-components）reconcile；请保留控制器实际使用的 Pattern 并删除其余。
-
-如果升级时没有使用 Helm CRD Upgrader，请手动删除已清空的 v1alpha1-only CRD：
-
-```bash
-kubectl delete crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
-```
+Role 的通用合法性（包括 Pattern 数量）不属于版本迁移范围：没有 `standalonePattern`、`leaderWorkerPattern` 或 `customComponentsPattern` 的 Role 在 v0.9.0 上同样无法 reconcile。v0.10.0 中 admission 会拒绝新引入这种 Role 的写入（存量对象在该检查上保留 old-vs-new ratchet），存量对象仍会在后续失败：RoleInstanceSet 构造时会报 "no valid pattern found"；该失败只影响对应的 RoleBasedGroup，不再阻塞整个 controller。如果 Role 同时携带多个 Pattern，旧版本按静默优先级（standalone、leader-worker、custom-components）reconcile；请保留控制器实际使用的 Pattern 并删除其余。
 
 盘点结果是影响面报告，不是 rollout 决策。操作者决定先迁移哪个 Role，以及何时暂停。
 
@@ -248,7 +242,13 @@ kubectl get customresourcedefinition \
 
 1. 重新执行 Role 盘点。命令必须成功执行且输出为空。
 2. 确认 reconcile 已完成，没有 RBG-owned Deployment、StatefulSet 或 LeaderWorkerSet 残留，并确认所有旧 v1alpha1 `InstanceSet` 也已删除。
-3. 对仍带 `conversion.workloads.x-k8s.io/v1alpha1-coordination` 注解的存量 RBG，确认同名同命名空间的 `CoordinatedPolicy` 存在且包含转换后的 coordination 规则：
+3. 删除这两个 v1alpha1-only 的 CRD，此时它们已经不含任何对象。该步骤适用于所有升级路径，包括使用 Helm CRD Upgrader 的路径：upgrader 只创建或替换 CRD，从不删除，若跳过此步骤，这两个 CRD 会无限期地继续 serve v1alpha1。也必须等到这一步才能删除——更早删除是破坏性的：删除 CRD 会连带删除该 kind 的全部对象，包括逐 Role 迁移还需要检查和交接的旧 `InstanceSet`：
+
+   ```bash
+   kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
+   ```
+
+4. 对仍带 `conversion.workloads.x-k8s.io/v1alpha1-coordination` 注解的存量 RBG，确认同名同命名空间的 `CoordinatedPolicy` 存在且包含转换后的 coordination 规则：
 
    ```bash
    for rbg in $(kubectl get rolebasedgroups -A -o json | jq -r '.items[] | select(.metadata.annotations["conversion.workloads.x-k8s.io/v1alpha1-coordination"] // "" | . != "") | "\(.metadata.namespace)/\(.metadata.name)"'); do
@@ -259,11 +259,11 @@ kubectl get customresourcedefinition \
 
    v0.10.0 不再在每次 reconcile 时根据该注解重新应用 CoordinatedPolicy。缺失或被删除的 policy 会静默关闭 rolling `maxSkew` 等 coordination。
 
-   如果 policy 缺失，请在 v0.9.0 还在运行时恢复：v0.9 控制器会在每次 reconcile 时根据注解重新应用 policy，因此修改注解会触发一次 reconcile 并重建它，最后的 `get` 用于确认前置条件已满足：
+   如果 policy 缺失，请在 v0.9.0 还在运行时恢复：v0.9 控制器会在每次 reconcile 时根据注解重新应用 policy，因此修改注解会触发一次 reconcile 并重建它。不要用 `wait --for=condition=ready` 判断恢复是否完成——RBG 已经 Ready 时该命令立即返回，而仅改注解不会更新 generation，随后的 `get coordinatedpolicy` 可能在控制器重新应用 policy 之前执行，从而误判 policy 仍缺失。改为轮询等待 policy 本身出现，最后再 `get` 确认内容：
 
    ```bash
    kubectl -n NAMESPACE annotate rolebasedgroup NAME upgrade-recovery/refresh="$(date +%s)" --overwrite
-   kubectl -n NAMESPACE wait --for=condition=ready rolebasedgroup NAME --timeout=5m
+   timeout 300 sh -c 'until kubectl -n NAMESPACE get coordinatedpolicy NAME >/dev/null 2>&1; do sleep 2; done'
    kubectl -n NAMESPACE get coordinatedpolicy NAME
    ```
 
@@ -274,10 +274,10 @@ kubectl get customresourcedefinition \
    ```
 
    输出非空时必须在升级前处理：把模板中的 coordination 意图迁移为子对象对应的 CoordinatedPolicy，然后删除模板上的注解。
-4. 根据重写记录确认：凡是所属 CRD 曾列出 `v1alpha1` 的 kind，其每个对象都已完成重写；API 无法报告对象编码，完整性只能来自记录本身。然后按上述说明更新并验证全部四个 `status.storedVersions` 值。
-5. 确认普通 v1alpha2 更新不会被弃用 gate 拒绝。
-6. 将清单、客户端和自动化迁移到 `v1alpha2`。
-7. 只有在与业务负责人约定的恢复窗口结束后，才清理保存的迁移产物。
+5. 根据重写记录确认：凡是所属 CRD 曾列出 `v1alpha1` 的 kind，其每个对象都已完成重写；API 无法报告对象编码，完整性只能来自记录本身。然后按上述说明更新并验证全部四个 `status.storedVersions` 值。
+6. 确认普通 v1alpha2 更新不会被弃用 gate 拒绝。
+7. 将清单、客户端和自动化迁移到 `v1alpha2`。
+8. 只有在与业务负责人约定的恢复窗口结束后，才清理保存的迁移产物。
 
 此后才可升级到 `0.10.0`。v0.10.0 停止 serve v1alpha1 且只 reconcile RoleInstanceSet
 workload 类型；迁移是否完成由操作者负责，控制器不检查集群是如何到达当前状态的。
