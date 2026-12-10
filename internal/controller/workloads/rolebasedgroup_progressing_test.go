@@ -752,6 +752,16 @@ func TestReportBlockerWithIncompleteChildObservation(t *testing.T) {
 	got = apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, got.Reason)
 	require.Equal(t, "invalid spec", got.Message)
+
+	ready := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionFalse, ready.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, ready.Reason)
+	require.Equal(t, "reconciliation is blocked: invalid spec", ready.Message)
+	degraded := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+	require.NotNil(t, degraded)
+	require.Equal(t, metav1.ConditionTrue, degraded.Status)
+	require.Equal(t, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, degraded.Reason)
 }
 
 func TestOwnBlockerCompetesWithFreshChildBlockers(t *testing.T) {

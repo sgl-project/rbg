@@ -1639,7 +1639,6 @@ func TestRestartBudgetWorkloadCompatibilityRawConfig(t *testing.T) {
 				name        string
 				config      *RestartPolicyConfig
 				legacy      RestartPolicyType
-				workload    string
 				errContains string
 			}{
 				{name: "nil config"},
@@ -1651,7 +1650,6 @@ func TestRestartBudgetWorkloadCompatibilityRawConfig(t *testing.T) {
 				{name: "None policy", config: &RestartPolicyConfig{Type: RestartPolicyNone, MaxGroupRestarts: ptr.To[int32](2)}, errContains: "requires a whole-RoleInstance recreate policy"},
 				{name: "unknown policy", config: &RestartPolicyConfig{Type: "Unknown", MaxGroupRestarts: ptr.To[int32](2)}, errContains: "requires a whole-RoleInstance recreate policy"},
 				{name: "negative budget", config: &RestartPolicyConfig{Type: RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](-1)}, errContains: "must be non-negative"},
-				{name: "unsupported backend", workload: constants.LeaderWorkerSetWorkloadType, config: &RestartPolicyConfig{Type: RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](2)}, errContains: "only supported by native RoleInstanceSet workloads"},
 			}
 			for _, tt := range tests {
 				t.Run(tt.name, func(t *testing.T) {
@@ -1660,9 +1658,6 @@ func TestRestartBudgetWorkloadCompatibilityRawConfig(t *testing.T) {
 						role.LeaderWorkerPattern = &LeaderWorkerPattern{RestartPolicy: tt.legacy, RestartPolicyConfig: tt.config}
 					} else {
 						role.CustomComponentsPattern = &CustomComponentsPattern{RestartPolicy: tt.legacy, RestartPolicyConfig: tt.config}
-					}
-					if tt.workload != "" {
-						role.Annotations = map[string]string{constants.RoleWorkloadTypeAnnotationKey: tt.workload}
 					}
 					err := ValidateRestartPolicyWorkloadCompatibility("spec.roles", []RoleSpec{role})
 					if tt.errContains == "" {
@@ -1678,16 +1673,14 @@ func TestRestartBudgetWorkloadCompatibilityRawConfig(t *testing.T) {
 }
 
 func TestRestartBudgetWorkloadCompatibility(t *testing.T) {
-	for _, workload := range []string{constants.RoleInstanceSetWorkloadType, constants.LeaderWorkerSetWorkloadType, constants.DeploymentWorkloadType, constants.StatefulSetWorkloadType} {
-		for _, policy := range []RestartPolicyType{RestartPolicyNone, RecreateRoleInstanceOnPodRestart} {
-			for _, limit := range []int32{-1, 0, 2} {
-				role := RoleSpec{Name: "worker", Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: workload}, Pattern: Pattern{LeaderWorkerPattern: &LeaderWorkerPattern{RestartPolicyConfig: &RestartPolicyConfig{Type: policy, MaxGroupRestarts: ptr.To(limit)}}}}
-				err := ValidateRestartPolicyWorkloadCompatibility("spec.roles", []RoleSpec{role})
-				if workload == constants.RoleInstanceSetWorkloadType && policy == RecreateRoleInstanceOnPodRestart && limit >= 0 {
-					require.NoError(t, err)
-				} else {
-					require.Error(t, err)
-				}
+	for _, policy := range []RestartPolicyType{RestartPolicyNone, RecreateRoleInstanceOnPodRestart} {
+		for _, limit := range []int32{-1, 0, 2} {
+			role := RoleSpec{Name: "worker", Pattern: Pattern{LeaderWorkerPattern: &LeaderWorkerPattern{RestartPolicyConfig: &RestartPolicyConfig{Type: policy, MaxGroupRestarts: ptr.To(limit)}}}}
+			err := ValidateRestartPolicyWorkloadCompatibility("spec.roles", []RoleSpec{role})
+			if policy == RecreateRoleInstanceOnPodRestart && limit >= 0 {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
 			}
 		}
 	}
@@ -1697,57 +1690,21 @@ func TestValidateDiscoveryConfigVersion(t *testing.T) {
 	tests := []struct {
 		name        string
 		version     constants.DiscoveryConfigVersion
-		workload    string
 		errContains string
 	}{
-		{
-			name:     "missing version is historical v1alpha1",
-			version:  "",
-			workload: constants.RoleInstanceSetWorkloadType,
-		},
-		{
-			name:     "v1alpha1 is accepted",
-			version:  constants.DiscoveryConfigVersionV1Alpha1,
-			workload: constants.RoleInstanceSetWorkloadType,
-		},
-		{
-			name:     "v1 accepts RoleInstanceSet",
-			version:  constants.DiscoveryConfigVersionV1,
-			workload: constants.RoleInstanceSetWorkloadType,
-		},
-		{
-			name:     "v1 accepts a stateless deprecated workload",
-			version:  constants.DiscoveryConfigVersionV1,
-			workload: constants.DeploymentWorkloadType,
-		},
-		{
-			name:        "v1 rejects a deprecated stateful workload",
-			version:     constants.DiscoveryConfigVersionV1,
-			workload:    constants.StatefulSetWorkloadType,
-			errContains: "v1 is not supported for deprecated stateful workload type",
-		},
-		{
-			name:        "invalid version is rejected",
-			version:     "v2",
-			workload:    constants.RoleInstanceSetWorkloadType,
-			errContains: "unsupported value",
-		},
+		{name: "missing version is historical v1alpha1"},
+		{name: "v1alpha1 is accepted", version: constants.DiscoveryConfigVersionV1Alpha1},
+		{name: "v1 is accepted", version: constants.DiscoveryConfigVersionV1},
+		{name: "invalid version is rejected", version: "v2", errContains: "unsupported value"},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rbg := &RoleBasedGroup{
 				Spec: RoleBasedGroupSpec{
-					Roles: []RoleSpec{{
-						Name: "worker",
-						Annotations: map[string]string{
-							constants.RoleWorkloadTypeAnnotationKey: tt.workload,
-						},
-					}},
+					Roles: []RoleSpec{{Name: "worker"}},
 				},
 			}
 			rbg.SetDiscoveryConfigVersion(tt.version)
-
 			err := ValidateDiscoveryConfigVersion(rbg)
 			if tt.errContains == "" {
 				require.NoError(t, err)
@@ -1775,21 +1732,12 @@ func TestValidateRBGSetDiscoveryConfigVersion(t *testing.T) {
 		}
 		require.NoError(t, validateRBGSetDiscoveryConfigVersion(rbgs))
 	})
-
-	t.Run("v1 with a deprecated stateful template role is rejected", func(t *testing.T) {
+	t.Run("invalid version is rejected", func(t *testing.T) {
 		rbgs := &RoleBasedGroupSet{
 			Spec: RoleBasedGroupSetSpec{
 				GroupTemplate: RoleBasedGroupTemplateSpec{
 					Annotations: map[string]string{
-						constants.DiscoveryConfigVersionAnnotationKey: "v1",
-					},
-					Spec: RoleBasedGroupSpec{
-						Roles: []RoleSpec{{
-							Name: "worker",
-							Annotations: map[string]string{
-								constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType,
-							},
-						}},
+						constants.DiscoveryConfigVersionAnnotationKey: "v2",
 					},
 				},
 			},

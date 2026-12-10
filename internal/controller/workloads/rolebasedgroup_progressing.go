@@ -272,6 +272,9 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// which never carried a KEP-502 condition pair in v0.9. The guard on the
 	// normal-path condition computation (updateRBGWorkloadConditions and friends)
 	// still keeps the KEP-502 family to the all-RoleInstanceSet reconcile.
+	// Ready is written here too: this path does not recompute roleStatuses, so
+	// leaving a historical Ready=True would make a blocked or frozen object look
+	// healthy to consumers such as RoleBasedGroupSet child aggregation.
 	reason, message = retainRBGBlockerFamily(rbg, entryBlocker, reason, message)
 	condition := metav1.Condition{
 		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
@@ -295,6 +298,13 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 		condition.Reason, condition.Message = selected, detail
 	}
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, condition)
+	apimeta.SetStatusCondition(&rbg.Status.Conditions, metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+		Status:             metav1.ConditionFalse,
+		Reason:             condition.Reason,
+		Message:            fmt.Sprintf("reconciliation is blocked: %s", condition.Message),
+		ObservedGeneration: rbg.Generation,
+	})
 	rbg.Status.ObservedGeneration = rbg.Generation
 	return r.applyGroupStatus(ctx, rbg, warnOnDegraded)
 }

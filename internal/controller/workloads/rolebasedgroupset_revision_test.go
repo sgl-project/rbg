@@ -599,10 +599,10 @@ func TestNewRBGForSetRevisionDiscoveryConfigVersion(t *testing.T) {
 		{name: "explicit v1alpha1 opt-out is inherited", templateVersion: "v1alpha1", wantChildVersion: "v1alpha1"},
 		{name: "missing template keeps the historical default", wantChildVersion: "v1alpha1"},
 		{
-			name:             "v1 template is downgraded for a deprecated held revision",
+			name:             "v1 template is inherited by a deprecated held revision",
 			templateVersion:  "v1",
 			deprecated:       true,
-			wantChildVersion: "v1alpha1",
+			wantChildVersion: "v1",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

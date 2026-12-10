@@ -104,29 +104,9 @@ func validateRoleTemplateFields(
 			)
 		}
 
-		// Defense-in-depth: CRD validates this, but controller validates as well.
-		// Note: This check applies regardless of how the workload type was set (via
-		// annotation or default). The annotation is intended for conversion compatibility
-		// only, but if a user manually sets InstanceSet via annotation on a new v1alpha2
-		// RBG, this validation correctly blocks templateRef for that workload type.
-		workloadSpec := role.GetWorkloadSpec()
-		if workloadSpec.Kind == "InstanceSet" {
-			return fmt.Errorf(
-				"spec.roles[%d].templateRef: not supported for InstanceSet workloads",
-				index,
-			)
-		}
-
-		// LeaderWorkerSet workload does not support templateRef.
-		// Only RoleInstanceSet with LeaderWorkerPattern supports templateRef.
-		if workloadSpec.Kind == "LeaderWorkerSet" {
-			return fmt.Errorf(
-				"spec.roles[%d].templateRef: not supported for LeaderWorkerSet workloads (use RoleInstanceSet with LeaderWorkerPattern instead)",
-				index,
-			)
-		}
-
-		// Cross-resource check: referenced template must exist.
+		// Cross-resource check: referenced template must exist. Workload-kind
+		// compatibility is the cutoff's job: v0.10 admits only RoleInstanceSet,
+		// and a deprecated kind gets the migration-facing rejection there.
 		templateRef := role.GetTemplateRef()
 		if !validTemplateNames[templateRef.Name] {
 			return fmt.Errorf(

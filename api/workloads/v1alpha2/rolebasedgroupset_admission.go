@@ -211,7 +211,6 @@ func validateGroupSetRolloutStrategy(spec *RoleBasedGroupSetSpec) error {
 func validateRBGSetDiscoveryConfigVersion(rbgs *RoleBasedGroupSet) error {
 	version := constants.DiscoveryConfigVersion(rbgs.Spec.GroupTemplate.Annotations[constants.DiscoveryConfigVersionAnnotationKey])
 	return validateDiscoveryConfigVersion(
-		rbgs.Spec.GroupTemplate.Spec.Roles,
 		version,
 		"spec.groupTemplate.annotations["+constants.DiscoveryConfigVersionAnnotationKey+"]",
 	)

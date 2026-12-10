@@ -124,10 +124,6 @@ func (b *ConfigBuilder) Build(ctx context.Context) ([]byte, error) {
 // BuildCompact serializes the KEP-576 v1 content. The controller must pass an
 // RBG whose roles are already filtered to stateful RoleInstanceSet roles.
 func (b *ConfigBuilder) BuildCompact(ctx context.Context) ([]byte, error) {
-	if !b.SupportsCompactContent() {
-		return nil, fmt.Errorf("compact discovery content requires stateful RoleInstanceSet roles")
-	}
-
 	roles := make([]CompactRole, 0, len(b.rbg.Spec.Roles))
 	for i := range b.rbg.Spec.Roles {
 		role := &b.rbg.Spec.Roles[i]
@@ -146,13 +142,6 @@ func (b *ConfigBuilder) BuildCompact(ctx context.Context) ([]byte, error) {
 		Group:      b.rbg.Name,
 		Roles:      roles,
 	})
-}
-
-// SupportsCompactContent reports whether every stateful role can be represented
-// by the compact format. v0.10.0 reconciles only RoleInstanceSet, so every
-// stateful role is compact-representable, even when admission is bypassed.
-func (b *ConfigBuilder) SupportsCompactContent() bool {
-	return true
 }
 
 func (b *ConfigBuilder) buildCompactRole(ctx context.Context, role *workloadsv1alpha2.RoleSpec) (*CompactRole, error) {

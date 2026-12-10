@@ -523,8 +523,8 @@ func TestRoleSpec_GetWorkloadSpec(t *testing.T) {
 }
 
 // TestRoleSpec_GetSharedServiceSelection tests the GetSharedServiceSelection method, which
-// resolves the effective policy: LeaderOnly for an unset field on a RoleInstanceSet role, All
-// everywhere else, and the stored value whenever it is set.
+// resolves the effective policy: All without leaderWorkerPattern, LeaderOnly for an unset
+// field on a leader-worker role, and the stored value whenever it is set.
 func TestRoleSpec_GetSharedServiceSelection(t *testing.T) {
 	lwpRole := func(policy *SharedServiceSelectionPolicy, workloadType string) *RoleSpec {
 		role := &RoleSpec{
@@ -567,16 +567,7 @@ func TestRoleSpec_GetSharedServiceSelection(t *testing.T) {
 			role:     lwpRole(nil, constants.RoleInstanceSetWorkloadType),
 			expected: SharedServiceSelectionLeaderOnly,
 		},
-		{
-			name:     "unset policy on a StatefulSet role keeps All",
-			role:     lwpRole(nil, "apps/v1/StatefulSet"),
-			expected: SharedServiceSelectionAll,
-		},
-		{
-			name:     "unset policy on a LeaderWorkerSet role keeps All",
-			role:     lwpRole(nil, "leaderworkerset.x-k8s.io/v1/LeaderWorkerSet"),
-			expected: SharedServiceSelectionAll,
-		},
+
 		{
 			name:     "explicit All is honored",
 			role:     lwpRole(ptr.To(SharedServiceSelectionAll), ""),
@@ -586,11 +577,6 @@ func TestRoleSpec_GetSharedServiceSelection(t *testing.T) {
 			name:     "explicit LeaderOnly is honored",
 			role:     lwpRole(ptr.To(SharedServiceSelectionLeaderOnly), ""),
 			expected: SharedServiceSelectionLeaderOnly,
-		},
-		{
-			name:     "explicit LeaderOnly is ignored on an unsupported workload type",
-			role:     lwpRole(ptr.To(SharedServiceSelectionLeaderOnly), "apps/v1/StatefulSet"),
-			expected: SharedServiceSelectionAll,
 		},
 	}
 

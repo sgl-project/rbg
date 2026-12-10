@@ -312,19 +312,14 @@ func (r *RoleSpec) GetWorkerTemplatePatch() *runtime.RawExtension {
 // GetSharedServiceSelection returns the effective shared service selection policy of the role,
 // resolved in this order:
 //
-//   - a role without leaderWorkerPattern, or on any workload type other than RoleInstanceSet,
-//     resolves to All. The policy is only supported for RoleInstanceSet + leaderWorkerPattern, and
-//     the Pods of other workload types never carry the component-name label, so honouring a stored
-//     LeaderOnly would leave the shared Service matching no Pod at all. The CEL rule on RoleSpec
-//     already rejects that value at admission, but it cannot protect a cluster whose CRDs lag the
-//     controller.
+//   - a role without leaderWorkerPattern resolves to All.
 //   - otherwise the stored value, when set.
 //   - otherwise LeaderOnly.
+//
+// v0.10 reconciles only RoleInstanceSet; a role carrying another workload type is
+// rejected by admission (or by controller preflight when admission is bypassed).
 func (r *RoleSpec) GetSharedServiceSelection() SharedServiceSelectionPolicy {
 	if r == nil || r.LeaderWorkerPattern == nil {
-		return SharedServiceSelectionAll
-	}
-	if r.GetWorkloadType() != constants.RoleInstanceSetWorkloadType {
 		return SharedServiceSelectionAll
 	}
 	if r.LeaderWorkerPattern.SharedServiceSelection != nil {
@@ -549,21 +544,17 @@ func (instance *RoleInstance) GetRoleTemplateType() constants.RoleTemplateType {
 	return constants.ComponentsTemplateType
 }
 
-// IsStatefulRole checks if a role is stateful.
+// IsStatefulRole reports whether the role's RoleInstanceSet pattern is stateful.
+// A non-RoleInstanceSet selector fails closed as stateful: v0.10 cannot reconcile it,
+// and treating an unknown or deprecated kind as stateless would silently narrow
+// discovery and service membership for an object that is already blocked.
 func IsStatefulRole(role *RoleSpec) bool {
 	if role == nil {
 		return false
 	}
-	switch role.GetWorkloadType() {
-	case constants.DeploymentWorkloadType:
-		return false
-	case constants.StatefulSetWorkloadType, constants.LeaderWorkerSetWorkloadType, "":
-		return true
-	case constants.RoleInstanceSetWorkloadType:
-		pattern := constants.InstancePatternType(role.Annotations[constants.RoleInstancePatternKey])
-		return pattern != constants.StatelessPattern
-	default:
-		// Keep unknown kinds conservative and stateful by default.
+	if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType {
 		return true
 	}
+	pattern := constants.InstancePatternType(role.Annotations[constants.RoleInstancePatternKey])
+	return pattern != constants.StatelessPattern
 }

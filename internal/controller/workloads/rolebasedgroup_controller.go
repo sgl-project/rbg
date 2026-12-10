@@ -590,9 +590,6 @@ func (r *RoleBasedGroupReconciler) isRecoverableDiscoveryRollback(
 
 	statefulOnly := statefulOnlyDiscoveryRBG(rbg)
 	builder := discovery.NewConfigBuilder(r.client, statefulOnly, nil)
-	if !builder.SupportsCompactContent() {
-		return false
-	}
 	freshData, err := builder.BuildCompact(ctx)
 	if err != nil {
 		return false
@@ -784,20 +781,16 @@ func (r *RoleBasedGroupReconciler) reconcileDiscoveryConfigMap(
 	builder := discovery.NewConfigBuilder(r.client, statefulOnlyDiscoveryRBG(rbg), nil)
 
 	// Select the content version. Existing objects without the annotation keep
-	// v1alpha1. Objects that requested v1 but still carry a deprecated stateful
-	// backend also keep v1alpha1 when admission was bypassed. Any value other
-	// than v1alpha1 and v1 fails the reconcile instead of silently downgrading
-	// content, which also keeps an older controller from rewriting content
-	// written by a future version.
+	// v1alpha1. Any value other than v1alpha1 and v1 fails the reconcile instead
+	// of silently downgrading content, which also keeps an older controller from
+	// rewriting content written by a future version.
 	selectedVersion := constants.DiscoveryConfigVersionV1Alpha1
 	compact := false
 	switch version {
 	case "", constants.DiscoveryConfigVersionV1Alpha1:
 	case constants.DiscoveryConfigVersionV1:
-		if builder.SupportsCompactContent() {
-			selectedVersion = version
-			compact = true
-		}
+		selectedVersion = version
+		compact = true
 	}
 
 	var configData []byte

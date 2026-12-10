@@ -207,7 +207,7 @@ func (r *RoleBasedGroupSetReconciler) claimGroupSetOrphan(
 		return err
 	}
 	child.Annotations = withChildDiscoveryConfigVersion(
-		child.Annotations, child.Spec.Roles, set.Spec.GroupTemplate.Annotations)
+		child.Annotations, set.Spec.GroupTemplate.Annotations)
 	return nil
 }
 
@@ -389,7 +389,7 @@ func convergeTemplateOwnedAnnotations(
 		if !templatePresent && !childPresent {
 			continue
 		}
-		desired := desiredDiscoveryConfigVersion(set.Spec.GroupTemplate.Annotations, child.Spec.Roles)
+		desired := desiredDiscoveryConfigVersion(set.Spec.GroupTemplate.Annotations)
 		old, present := child.Annotations[key]
 		if present && old == desired {
 			continue
