@@ -107,7 +107,8 @@ func testDiscoveryConfigCompactContent(t *testing.T) {
 		Name:     "router",
 		Replicas: ptr.To(int32(1)),
 		Annotations: map[string]string{
-			constants.RoleWorkloadTypeAnnotationKey: "apps/v1/Deployment",
+			constants.RoleWorkloadTypeAnnotationKey: constants.RoleInstanceSetWorkloadType,
+			constants.RoleInstancePatternKey:        string(constants.StatelessPattern),
 		},
 	})
 	r, c := discoveryTestReconciler(t, rbg)

@@ -72,9 +72,6 @@ func ValidateRestartPolicyWorkloadCompatibility(fieldPath string, roles []RoleSp
 			if *cfg.MaxGroupRestarts < 0 || cfg.Type != RecreateRoleInstanceOnPodRestart {
 				allErrs = append(allErrs, fmt.Errorf("%s[%d] (role %q): maxGroupRestarts must be non-negative and requires a whole-RoleInstance recreate policy", fieldPath, i, role.Name))
 			}
-			if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType {
-				allErrs = append(allErrs, fmt.Errorf("%s[%d] (role %q): maxGroupRestarts is only supported by native RoleInstanceSet workloads", fieldPath, i, role.Name))
-			}
 		}
 	}
 	return utilerrors.NewAggregate(allErrs)
@@ -314,8 +311,7 @@ const maxEngineRuntimeValidationErrors = 20
 // compatibility-shape exemption), a component outside the pattern's
 // vocabulary (standalone's must-equal-the-role's-name as the special
 // case), duplicate env-name creation within one targetContainers entry's
-// extraPatches, and the new fields present on a role whose workload type
-// routes through a deprecated surface (Deployment/StatefulSet/LWS). The
+// extraPatches. The
 // RoleBasedGroup and RoleBasedGroupSet webhooks invoke it at create and
 // update, re-validating the whole object on each — so flipping a written
 // role's workload-type annotation to a deprecated surface is itself a
@@ -336,7 +332,6 @@ func ValidateEngineRuntimes(role *RoleSpec) error {
 	allErrs = append(allErrs, validateEngineRuntimeScopeOwnership(role)...)
 	allErrs = append(allErrs, validateEngineRuntimeComponentVocabulary(role)...)
 	allErrs = append(allErrs, validateEngineRuntimeEnvCreation(role)...)
-	allErrs = append(allErrs, validateEngineRuntimeNewFieldsOnDeprecatedSurface(role)...)
 	if len(allErrs) > maxEngineRuntimeValidationErrors {
 		excess := len(allErrs) - maxEngineRuntimeValidationErrors
 		allErrs = append(allErrs[:maxEngineRuntimeValidationErrors:maxEngineRuntimeValidationErrors],
@@ -628,29 +623,6 @@ func validateEngineRuntimeComponentVocabulary(role *RoleSpec) []error {
 	return allErrs
 }
 
-// validateEngineRuntimeNewFieldsOnDeprecatedSurface rejects the KEP-531
-// fields (component, targetContainers) on a role whose workload type
-// routes through a deprecated render surface: the new fields' semantics
-// are defined for the RoleBasedGroup → RoleInstanceSet render path only.
-// A reference carrying neither new field keeps the historical behavior on
-// that surface verbatim.
-func validateEngineRuntimeNewFieldsOnDeprecatedSurface(role *RoleSpec) []error {
-	if !isDeprecatedWorkloadType(role.GetWorkloadType()) {
-		return nil
-	}
-	var allErrs []error
-	for i := range role.EngineRuntimes {
-		er := &role.EngineRuntimes[i]
-		if er.Component == "" && len(er.TargetContainers) == 0 {
-			continue
-		}
-		allErrs = append(allErrs, fmt.Errorf(
-			"role %q reference %q (engineRuntimes[%d]): component and targetContainers are only defined for the RoleInstanceSet render path, but the role's workload type is %q",
-			role.Name, er.ProfileName, i, role.GetWorkloadType()))
-	}
-	return allErrs
-}
-
 // validateEngineRuntimeEnvCreation enforces the intra-list env rule
 // (KEP-531 Patch Grammar): two entries in one targetContainers entry's
 // extraPatches creating the same env name are an error — the earlier one
@@ -927,57 +899,22 @@ func isKnownInstancePattern(pattern constants.InstancePatternType) bool {
 }
 
 // validateDiscoveryConfigVersion checks the KEP-576 content-version
-// annotation. A missing value is the historical v1alpha1 content. The compact
-// v1 format supports the native RoleInstanceSet backend only; deprecated
-// stateful roles must stay on v1alpha1 until they are migrated.
-func validateDiscoveryConfigVersion(roles []RoleSpec, version constants.DiscoveryConfigVersion, fieldPath string) error {
+// annotation. A missing value is the historical v1alpha1 content. v0.10
+// admits only RoleInstanceSet roles, so v1 needs no workload-kind fallback:
+// a deprecated role is rejected by the workload-type cutoff instead.
+func validateDiscoveryConfigVersion(version constants.DiscoveryConfigVersion, fieldPath string) error {
 	switch version {
-	case "", constants.DiscoveryConfigVersionV1Alpha1:
-		return nil
-	case constants.DiscoveryConfigVersionV1:
-		for i := range roles {
-			role := &roles[i]
-			if role.GetWorkloadType() == constants.RoleInstanceSetWorkloadType {
-				continue
-			}
-			if IsStatefulRole(role) {
-				return fmt.Errorf(
-					"%s: v1 is not supported for deprecated stateful workload type %s; keep v1alpha1 or migrate role %s to RoleInstanceSet",
-					fieldPath, role.GetWorkloadType(), role.Name,
-				)
-			}
-		}
+	case "", constants.DiscoveryConfigVersionV1Alpha1, constants.DiscoveryConfigVersionV1:
 		return nil
 	default:
 		return fmt.Errorf("%s: unsupported value %q; supported values are v1alpha1 and v1", fieldPath, version)
 	}
 }
 
-// hasDeprecatedStatefulRole reports whether any role uses a stateful workload
-// backend other than the native RoleInstanceSet. Such roles keep the
-// v1alpha1 discovery content.
-func hasDeprecatedStatefulRole(roles []RoleSpec) bool {
-	for i := range roles {
-		role := &roles[i]
-		if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType && IsStatefulRole(role) {
-			return true
-		}
-	}
-	return false
-}
-
-// SupportsCompactDiscoveryContent reports whether the role set can serialize
-// the KEP-576 compact discovery content. Deprecated stateful backends must
-// keep the v1alpha1 enumeration.
-func SupportsCompactDiscoveryContent(roles []RoleSpec) bool {
-	return !hasDeprecatedStatefulRole(roles)
-}
-
 // ValidateDiscoveryConfigVersion validates the RBG discovery ConfigMap
 // content-version annotation.
 func ValidateDiscoveryConfigVersion(rbg *RoleBasedGroup) error {
 	return validateDiscoveryConfigVersion(
-		rbg.Spec.Roles,
 		rbg.GetDiscoveryConfigVersion(),
 		"metadata.annotations["+constants.DiscoveryConfigVersionAnnotationKey+"]",
 	)

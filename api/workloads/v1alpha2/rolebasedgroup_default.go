@@ -96,15 +96,11 @@ func (d *RoleBasedGroupDefaulter) Default(ctx context.Context, obj runtime.Objec
 	// KEP-576: default only CREATE, decided from the admission operation so a
 	// decoded UPDATE object can never be mistaken for a create. A PUT that
 	// rebuilds the object and omits the annotation carries the stored value
-	// forward instead of silently rolling a new RBG back to v1alpha1.
-	// Deprecated stateful backends cannot serialize the compact format, so
-	// their default stays v1alpha1.
+	// forward instead of silently rolling a new RBG back to v1alpha1. v0.10
+	// admits only RoleInstanceSet roles, so a new object can always serialize
+	// the compact format.
 	if isCreateAdmission(ctx) && rbg.GetDiscoveryConfigVersion() == "" {
-		version := constants.DiscoveryConfigVersionV1
-		if hasDeprecatedStatefulRole(rbg.Spec.Roles) {
-			version = constants.DiscoveryConfigVersionV1Alpha1
-		}
-		rbg.SetDiscoveryConfigVersion(version)
+		rbg.SetDiscoveryConfigVersion(constants.DiscoveryConfigVersionV1)
 	} else if rbg.GetDiscoveryConfigVersion() == "" {
 		if version := storedRoleBasedGroupDiscoveryConfigVersion(ctx); version != "" {
 			rbg.SetDiscoveryConfigVersion(version)

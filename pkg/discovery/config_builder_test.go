@@ -1188,7 +1188,8 @@ func TestBuildCompactSkipsStatelessRoles(t *testing.T) {
 					Name:     "stateless",
 					Replicas: ptr.To(int32(1)),
 					Annotations: map[string]string{
-						constants.RoleWorkloadTypeAnnotationKey: constants.DeploymentWorkloadType,
+						constants.RoleWorkloadTypeAnnotationKey: constants.RoleInstanceSetWorkloadType,
+						constants.RoleInstancePatternKey:        string(constants.StatelessPattern),
 					},
 				},
 			},

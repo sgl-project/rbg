@@ -204,7 +204,8 @@ func TestDefaultInjector_InjectConfig(t *testing.T) {
 				if rbg.Spec.Roles[0].Annotations == nil {
 					rbg.Spec.Roles[0].Annotations = make(map[string]string)
 				}
-				rbg.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] = "apps/v1/Deployment"
+				rbg.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] = constants.RoleInstanceSetWorkloadType
+				rbg.Spec.Roles[0].Annotations[constants.RoleInstancePatternKey] = string(constants.StatelessPattern)
 				return rbg
 			}(),
 			initialPodSpec: &corev1.PodTemplateSpec{
