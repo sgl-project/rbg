@@ -93,9 +93,7 @@ func TestPodLabelMigrationHook(t *testing.T) {
 	require.Equal(t, manager.Spec.Template.Spec.ServiceAccountName, job.Spec.Template.Spec.ServiceAccountName)
 	require.Contains(t, objs, "ServiceAccount/"+job.Spec.Template.Spec.ServiceAccountName)
 	hookObjects := map[string]bool{
-		"Job/rbgs-pod-label-migration-1":                          true,
-		"ClusterRole/rbgs-pod-label-migration-role":               true,
-		"ClusterRoleBinding/rbgs-pod-label-migration-rolebinding": true,
+		"Job/rbgs-pod-label-migration-1": true,
 	}
 	for key := range objs {
 		if strings.Contains(key, "pod-label-migration") {

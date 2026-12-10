@@ -320,16 +320,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
 				gomega.Expect(logs).To(gomega.ContainSubstring("candidates=0 patched=0 failed=0 dry-run=false check=true"))
-				// The frozen deprecated fixture is the one legitimate unmarked
-				// template: v0.9 is the release that started marking rendered
-				// templates, so a StatefulSet written by the from-release cannot
-				// carry the marker and the hook is right to report it. Every
-				// other template must be marked.
-				gomega.Expect(logs).To(gomega.ContainSubstring(
-					"unmarked template StatefulSet " + f.Namespace + "/" + frozenWorkload + " (spec.template)",
-				))
 				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: Pod label migration"))
-				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: legacy workload template report"))
 			} else {
 				gomega.Expect(listPodLabelMigrationJobs(f)).To(gomega.BeEmpty(), "the default upgrade must not run Pod label migration")
 			}

@@ -236,11 +236,10 @@ controller image that supports the flags.
 
 Set `podLabelMigration.enabled=true` to opt in to a pre-upgrade Job using
 `/kubectl-rbg` from the controller image. The Job uses `rbgs-controller-sa` from the
-installed release; the same value renders a dedicated read-only
-`rbgs-pod-label-migration-role` (get/list on Deployments, StatefulSets and
-LeaderWorkerSets) bound to that ServiceAccount. The controller's own ClusterRole
-carries no legacy-workload permissions in v0.10.0. If either migration command
-fails, the Job logs a warning and Helm continues. Helm waits for hooks
+installed release, whose existing permissions cover the Pod list and patch operations.
+The hook therefore renders only the Job and adds no extra RBAC. The controller's own
+ClusterRole carries no legacy-workload permissions in v0.10.0. If either migration
+command fails, the Job logs a warning and Helm continues. Helm waits for hooks
 even without `--wait-for-jobs`, so a hook that cannot start or exceeds its
 deadline can fail the upgrade.
 
@@ -253,9 +252,7 @@ When piping `helm template`
 to `kubectl apply`, pass `--no-hooks` to avoid creating the rendered hooks as ordinary resources.
 The migration preserves existing markers. The read-only check uses the same
 candidate selector as the migration and succeeds when no legacy-labeled Pods
-are missing the marker. It also reports unmarked templates of legacy RBG
-workloads and warns if that report is incomplete. The Pod scan determines the
-check's exit status.
+are missing the marker.
 
 To inspect the result, use `kubectl logs -n rbgs-system job/<release>-pod-label-migration-<revision>`.
 You can also run the migration manually:
