@@ -22,10 +22,9 @@ limitations under the License.
 // marker changes, so the copy is done here and wired into `make manifests`.
 //
 // v0.10.0 removed the controller.deprecatedWorkloadTypes value together with the
-// --enable-deprecated-workload-types flag, so every rule is emitted
-// unconditionally: the read-only rules for legacy workload types are part of the
-// v0.10 controller surface and must survive old values files that still set the
-// removed value (Helm ignores unknown values).
+// --enable-deprecated-workload-types flag and the controller no longer carries
+// deprecated-workload RBAC. Every emitted rule belongs to the current controller
+// surface; old values files that still set the removed value are ignored by Helm.
 package main
 
 import (

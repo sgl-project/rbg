@@ -68,16 +68,23 @@ type deprecatedResourceAttr struct {
 
 var deprecatedResourceAttrs = []deprecatedResourceAttr{
 	{"apps", "deployments"},
+	{"apps", "deployments/status"},
 	{"apps", "statefulsets"},
+	{"apps", "statefulsets/status"},
+	{"apps", "statefulsets/finalizers"},
 	{"leaderworkerset.x-k8s.io", "leaderworkersets"},
+	{"leaderworkerset.x-k8s.io", "leaderworkersets/status"},
 	{"workloads.x-k8s.io", "instances"},
+	{"workloads.x-k8s.io", "instances/status"},
 	{"workloads.x-k8s.io", "instancesets"},
+	{"workloads.x-k8s.io", "instancesets/status"},
+	{"workloads.x-k8s.io", "instancesets/finalizers"},
 }
 
 // RunDeprecatedDisabledTestCases asserts the behaviour of a v0.10.0 release: the
 // manager no longer carries the removed compatibility flag and stays healthy,
-// legacy write/watch RBAC is gone, the controller keeps only read access for its
-// legacy scan, the validating webhook rejects every create and update that carries a
+// the controller carries no deprecated-workload RBAC, the validating webhook
+// rejects every create and update that carries a
 // deprecated workload type across v1alpha2 RBG/RBGSet, the v1alpha1 endpoint is
 // absent from discovery, and the default RoleInstanceSet path still works.
 func RunDeprecatedDisabledTestCases(f *framework.Framework) {
