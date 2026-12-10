@@ -25,8 +25,9 @@ import (
 )
 
 // TestWebhookDefaulting runs against a webhook-enabled envtest environment: the
-// three mutating defaulters from cmd/rbgs/main.go are served and installed, and no
-// controllers run, so the stored object is exactly what admission let through.
+// three mutating defaulters from cmd/rbgs/main.go and the RBG/RBGS validators are
+// served and installed, and no controllers run unless a spec explicitly starts its
+// own scoped manager.
 func TestWebhookDefaulting(t *testing.T) {
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Admission Webhook Defaulting Suite")

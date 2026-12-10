@@ -577,14 +577,14 @@ func (r *RoleBasedGroupSetReconciler) needsUpdateStrategyTypeHeal(
 
 // needsTemplateLabelUpdate checks if the RBG labels need to be updated to
 // match GroupTemplate.Labels. System-managed labels are excluded from the
-// comparison; in particular, the engine-runtime label is derived from the
+// comparison; engine-runtime and scaling-adapter markers are derived from the
 // child's own spec rather than copied from the set template.
 func (r *RoleBasedGroupSetReconciler) needsTemplateLabelUpdate(
 	rbgset *workloadsv1alpha2.RoleBasedGroupSet, rbg *workloadsv1alpha2.RoleBasedGroup,
 ) bool {
 	templateLabels := rbgset.Spec.GroupTemplate.Labels
 	for k, v := range templateLabels {
-		if k == constants.HasEngineRuntimesLabelKey {
+		if k == constants.HasEngineRuntimesLabelKey || k == constants.HasScalingAdapterLabelKey {
 			continue
 		}
 		if rbg.Labels[k] != v {
@@ -593,11 +593,11 @@ func (r *RoleBasedGroupSetReconciler) needsTemplateLabelUpdate(
 	}
 	// Check if any template label was removed from the template but still exists on RBG
 	for k := range rbg.Labels {
-		// Skip system-managed labels. The has-engine-runtimes label is
-		// derived from the child's own spec (the group template's roles), so
-		// it is not template-owned and must not be treated as divergence.
+		// Skip system-managed labels. Engine-runtime and scaling-adapter markers
+		// are derived from the child's own spec, so they are not template-owned
+		// and must not be treated as divergence.
 		if k == constants.GroupSetNameLabelKey || k == constants.GroupSetIndexLabelKey ||
-			k == constants.HasEngineRuntimesLabelKey {
+			k == constants.HasEngineRuntimesLabelKey || k == constants.HasScalingAdapterLabelKey {
 			continue
 		}
 		if _, exists := templateLabels[k]; !exists {
@@ -716,6 +716,8 @@ func (r *RoleBasedGroupSetReconciler) syncRBGMetadata(
 	// it survives the whole-label replace instead of flapping against the
 	// admission defaulters and the profile controller's backfill.
 	workloadsv1alpha2.SetHasEngineRuntimesLabel(rbg)
+	// Derive the marker from the spec about to be written, as the RBG controller would.
+	workloadsv1alpha2.SetHasScalingAdapterLabel(rbg)
 
 	// Sync annotations: keys the controllers own are carried over from the child, template
 	// annotations are applied over them, and anything else is removed.
@@ -791,6 +793,7 @@ func newRBGForSet(rbgset *workloadsv1alpha2.RoleBasedGroupSet, index int) *workl
 	// Stamp the engine-runtime reference marker the same way the admission
 	// defaulters do, so a fresh child is selectable from its first write.
 	workloadsv1alpha2.SetHasEngineRuntimesLabel(rbg)
+	workloadsv1alpha2.SetHasScalingAdapterLabel(rbg)
 	return rbg
 }
 

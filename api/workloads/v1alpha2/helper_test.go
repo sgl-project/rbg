@@ -33,6 +33,23 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
 
+func TestSetHasScalingAdapterLabel(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	rbg := &RoleBasedGroup{}
+	SetHasScalingAdapterLabel(rbg)
+	assert.Nil(t, rbg.Labels)
+	rbg.Spec.Roles = []RoleSpec{{Name: "disabled"}, {Name: "enabled", ScalingAdapter: &ScalingAdapter{Enable: true}}}
+	before := rbg.Spec.DeepCopy()
+	SetHasScalingAdapterLabel(rbg)
+	assert.Equal(t, map[string]string{key: "true"}, rbg.Labels)
+	assert.Equal(t, *before, rbg.Spec)
+	assert.NotContains(t, rbg.GetCommonLabelsFromRole(&rbg.Spec.Roles[1]), key)
+	rbg.Labels["example.com/owner"] = "team"
+	rbg.Spec.Roles[1].ScalingAdapter.Enable = false
+	SetHasScalingAdapterLabel(rbg)
+	assert.Equal(t, map[string]string{"example.com/owner": "team"}, rbg.Labels)
+}
+
 // TestRoleSpec_GetResolvedTemplate tests the GetResolvedTemplate method
 // which resolves base templates for both templateRef and inline template modes.
 func TestRoleSpec_GetResolvedTemplate(t *testing.T) {

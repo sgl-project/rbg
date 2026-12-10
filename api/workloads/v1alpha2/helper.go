@@ -35,6 +35,19 @@ func GenerateScalingAdapterName(rbgName, roleName string) string {
 	return rbgName + "-" + roleName
 }
 
+func SetHasScalingAdapterLabel(rbg *RoleBasedGroup) {
+	for _, role := range rbg.Spec.Roles {
+		if role.ScalingAdapter != nil && role.ScalingAdapter.Enable {
+			if rbg.Labels == nil {
+				rbg.Labels = make(map[string]string)
+			}
+			rbg.Labels[constants.HasScalingAdapterLabelKey] = constants.HasScalingAdapterLabelValue
+			return
+		}
+	}
+	delete(rbg.Labels, constants.HasScalingAdapterLabelKey)
+}
+
 // GetCommonLabelsFromRole returns common labels for a role.
 func (rbg *RoleBasedGroup) GetCommonLabelsFromRole(role *RoleSpec) map[string]string {
 	// Be careful to change these labels.

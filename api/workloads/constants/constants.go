@@ -39,6 +39,16 @@ const HasEngineRuntimesLabelKey = RBGPrefix + "has-engine-runtimes"
 // at least one engine runtime profile.
 const HasEngineRuntimesLabelValue = "true"
 
+// HasScalingAdapterLabelKey marks a RoleBasedGroup whose roles enable at least
+// one scaling adapter, so that consumers can narrow their List/Watch requests.
+// The RoleBasedGroup controllers derive it from the spec; it is excluded from
+// revision hashes and is not propagated to workload or Pod templates.
+const HasScalingAdapterLabelKey = RBGPrefix + "has-scaling-adapter"
+
+// HasScalingAdapterLabelValue is the value carried by objects that enable a
+// scaling adapter.
+const HasScalingAdapterLabelValue = "true"
+
 // ========== Enum Types ==========
 
 // InstancePatternType defines supported organization patterns

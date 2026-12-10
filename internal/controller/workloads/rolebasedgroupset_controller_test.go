@@ -1716,6 +1716,132 @@ func TestRoleBasedGroupSetReconciler_Reconcile_StatusUpdate(t *testing.T) {
 	}
 }
 
+func TestRoleBasedGroupSetReconciler_ScalingAdapterLabelNotDivergence(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	r := &RoleBasedGroupSetReconciler{}
+	for _, tt := range []struct {
+		name     string
+		template map[string]string
+		child    map[string]string
+	}{
+		{name: "unlabeled disabled", template: nil, child: nil},
+		{name: "child backfill", child: map[string]string{key: "true"}},
+		{name: "spoofed template", template: map[string]string{key: "false"}, child: map[string]string{key: "true"}},
+		{name: "spoofed template without child marker", template: map[string]string{key: "true"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			set := &workloadsv1alpha2.RoleBasedGroupSet{Spec: workloadsv1alpha2.RoleBasedGroupSetSpec{
+				GroupTemplate: workloadsv1alpha2.RoleBasedGroupTemplateSpec{Labels: tt.template},
+			}}
+			child := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Labels: tt.child}}
+			beforeSet, beforeChild := set.DeepCopy(), child.DeepCopy()
+			assert.False(t, r.needsTemplateLabelUpdate(set, child), "marker is not template-owned")
+			assert.False(t, r.needsUpdate(set, child), "marker maintenance must not trigger a child spec update")
+			assert.Equal(t, beforeSet, set)
+			assert.Equal(t, beforeChild, child)
+
+			set.Spec.GroupTemplate.Labels = map[string]string{"user-label": "new"}
+			assert.True(t, r.needsTemplateLabelUpdate(set, child), "ordinary template labels must still converge")
+			set.Spec.GroupTemplate.Labels = nil
+			child.Labels = map[string]string{"user-label": "removed"}
+			assert.True(t, r.needsTemplateLabelUpdate(set, child), "ordinary removed labels must still converge")
+		})
+	}
+}
+
+func TestRoleBasedGroupSetReconciler_ScalingAdapterLabelMetadata(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	for _, tt := range []struct {
+		name    string
+		adapter *workloadsv1alpha2.ScalingAdapter
+		want    string
+	}{
+		{name: "nil adapter"},
+		{name: "disabled adapter", adapter: &workloadsv1alpha2.ScalingAdapter{Enable: false}},
+		{name: "enabled adapter", adapter: &workloadsv1alpha2.ScalingAdapter{Enable: true}, want: "true"},
+	} {
+		for _, spoof := range []string{"", "true", "false"} {
+			t.Run(tt.name+"/template-marker="+spoof, func(t *testing.T) {
+				set := &workloadsv1alpha2.RoleBasedGroupSet{
+					ObjectMeta: metav1.ObjectMeta{Name: "set", Namespace: "ns"},
+					Spec: workloadsv1alpha2.RoleBasedGroupSetSpec{GroupTemplate: workloadsv1alpha2.RoleBasedGroupTemplateSpec{
+						Labels:      map[string]string{"user-label": "kept"},
+						Annotations: map[string]string{"user-annotation": "kept"},
+						Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{
+							{Name: "first", EngineRuntimes: []workloadsv1alpha2.EngineRuntime{{ProfileName: "ik"}}},
+							{Name: "second", ScalingAdapter: tt.adapter},
+						}},
+					}},
+				}
+				if spoof != "" {
+					set.Spec.GroupTemplate.Labels[key] = spoof
+				}
+				beforeSet := set.DeepCopy()
+				child := newRBGForSet(set, 3)
+				assert.Equal(t, tt.want, child.Labels[key], "creation derives the marker from any enabled role")
+				if tt.want == "" {
+					assert.NotContains(t, child.Labels, key)
+				}
+				assert.Equal(t, beforeSet, set, "creation must not stamp the parent or its template")
+				assert.Equal(t, set.Spec.GroupTemplate.Spec, child.Spec, "marker must not enter the child spec")
+
+				// The live template has advanced, but metadata sync must use the child's actual spec.
+				set.Spec.GroupTemplate.Spec.Roles[1].ScalingAdapter = &workloadsv1alpha2.ScalingAdapter{Enable: tt.want == ""}
+				child.Labels[key] = "stale"
+				child.Annotations[constants.RolloutRequestAnnotationKey] = "7"
+				child.Finalizers = []string{"foreign.example/keep"}
+				child.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "foreign", UID: "foreign"}}
+				beforeChild := child.DeepCopy()
+				beforeSet = set.DeepCopy()
+				r := &RoleBasedGroupSetReconciler{}
+				r.syncRBGMetadata(set, child)
+				assert.Equal(t, tt.want, child.Labels[key], "sync derives the marker from the child, not the live parent")
+				if tt.want == "" {
+					assert.NotContains(t, child.Labels, key, "disabled children must lose stale or spoofed markers")
+				}
+				assert.Equal(t, "set", child.Labels[constants.GroupSetNameLabelKey])
+				assert.Equal(t, "3", child.Labels[constants.GroupSetIndexLabelKey])
+				assert.Equal(t, "true", child.Labels[constants.HasEngineRuntimesLabelKey])
+				assert.Equal(t, "kept", child.Labels["user-label"])
+				assert.Equal(t, beforeChild.Annotations, child.Annotations)
+				assert.Equal(t, beforeChild.Finalizers, child.Finalizers)
+				assert.Equal(t, beforeChild.OwnerReferences, child.OwnerReferences)
+				assert.Equal(t, beforeChild.Spec, child.Spec)
+				assert.Equal(t, beforeSet, set)
+				converged := child.DeepCopy()
+				r.syncRBGMetadata(set, child)
+				assert.Equal(t, converged, child, "metadata sync must converge")
+			})
+		}
+	}
+}
+
+func TestRoleBasedGroupSetReconciler_ScalingAdapterLabelSpecUpdate(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			set := revisionTestRollingSet(1, &groupSetRevision{template: revisionTestTemplate(nil)})
+			set.Spec.GroupTemplate.Spec.Roles[0].ScalingAdapter = &workloadsv1alpha2.ScalingAdapter{Enable: enabled}
+			set.Spec.GroupTemplate.Labels = map[string]string{key: "spoofed", "user-label": "kept"}
+			child := newRBGForSet(set, 0)
+			child.Spec.Roles[0].ScalingAdapter.Enable = !enabled
+			child.Labels[key] = "stale"
+			child.Annotations[constants.RolloutRequestAnnotationKey] = "7"
+			r, _ := revisionTestRollingReconciler(t, set, child)
+			require.NoError(t, r.updateExistingRBGs(context.Background(), set, []*workloadsv1alpha2.RoleBasedGroup{child}))
+			got := revisionTestGetChild(t, r, set, 0)
+			assert.Equal(t, set.Spec.GroupTemplate.Spec, got.Spec)
+			if enabled {
+				assert.Equal(t, "true", got.Labels[key], "stamp after replacing the child spec")
+			} else {
+				assert.NotContains(t, got.Labels, key, "remove after replacing the child spec")
+			}
+			assert.Equal(t, "kept", got.Labels["user-label"])
+			assert.Equal(t, child.Annotations, got.Annotations)
+		})
+	}
+}
+
 // TestRoleBasedGroupSetReconciler_EngineRuntimeLabelNotDivergence pins the
 // has-engine-runtimes label as system-managed: a child whose roles reference
 // an engine runtime profile carries the label (stamped by the admission

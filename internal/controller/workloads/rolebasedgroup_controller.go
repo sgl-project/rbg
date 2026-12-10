@@ -93,6 +93,19 @@ func reconcileStatusError(ctx context.Context, err error) (ctrl.Result, error) {
 	return ctrl.Result{}, err
 }
 
+// scalingAdapterLabelBackfillFailureLimit is how many times the scaling adapter
+// label patch may fail on one object before a warning event is emitted.
+const scalingAdapterLabelBackfillFailureLimit = 3
+
+// scalingAdapterLabelBackfillFailureState counts the failed label patches of one
+// RoleBasedGroup. A key is reconciled by one goroutine at a time, so it needs no
+// lock of its own.
+type scalingAdapterLabelBackfillFailureState struct {
+	uid      types.UID
+	attempts int
+	warned   bool
+}
+
 // errInvalidRoleSpec marks local role-spec validation failures (dependency
 // cycles, invalid excluded ordinals) discovered by the controller when the
 // admission webhook was bypassed. KEP-502 reports them through the
@@ -141,7 +154,11 @@ type RoleBasedGroupReconciler struct {
 	enableDeprecatedWorkloadTypes bool
 	// revisionEqualityCache caches semantic revision equality results to avoid
 	// expensive ApplyRevision + getRBGPatch reconstruction on every reconcile.
-	revisionEqualityCache *lru.Cache
+	revisionEqualityCache             *lru.Cache
+	warnedScalingAdapterLabelBackfill sync.Map
+	// scalingAdapterLabelBackfillFailures holds *scalingAdapterLabelBackfillFailureState
+	// per object while its label patch keeps failing.
+	scalingAdapterLabelBackfillFailures sync.Map
 }
 
 func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.SchedulerPluginType, schedulerProfileName string, bindings *instancesync.NodeBindingStore) (*RoleBasedGroupReconciler, error) {
@@ -190,13 +207,71 @@ func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.Sched
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 // +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
 
-func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *RoleBasedGroupReconciler) reconcileScalingAdapterLabel(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
+	key := client.ObjectKeyFromObject(rbg)
+	candidate := rbg.DeepCopy()
+	workloadsv1alpha2.SetHasScalingAdapterLabel(candidate)
+	if maps.Equal(rbg.Labels, candidate.Labels) {
+		r.forgetScalingAdapterLabelBackfill(key)
+		return nil
+	}
+	if metadataBackfillWouldChangeSpec(ctx, rbg) {
+		if previous, warned := r.warnedScalingAdapterLabelBackfill.Swap(key, rbg.UID); !warned || previous != rbg.UID {
+			if r.recorder != nil {
+				r.recorder.Event(rbg, corev1.EventTypeWarning, "ScalingAdapterLabelBackfillSkipped",
+					"scaling adapter label repair skipped because the mutating webhook would normalize the stored spec; explicitly migrate the spec before enabling label-filtered discovery")
+			}
+		}
+		r.scalingAdapterLabelBackfillFailures.Delete(key)
+		return nil
+	}
+	if err := r.client.Patch(ctx, candidate, client.MergeFromWithOptions(rbg, client.MergeFromWithOptimisticLock{})); err != nil {
+		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			r.warnScalingAdapterLabelBackfillFailure(rbg, err)
+		}
+		return fmt.Errorf("repair scaling adapter label: %w", err)
+	}
+	*rbg = *candidate
+	r.forgetScalingAdapterLabelBackfill(key)
+	return nil
+}
+
+func (r *RoleBasedGroupReconciler) forgetScalingAdapterLabelBackfill(key types.NamespacedName) {
+	r.warnedScalingAdapterLabelBackfill.Delete(key)
+	r.scalingAdapterLabelBackfillFailures.Delete(key)
+}
+
+// warnScalingAdapterLabelBackfillFailure emits one warning per object and
+// failure streak, once the patch has failed scalingAdapterLabelBackfillFailureLimit
+// times. Conflicts are not failures: the next reconcile retries them at once.
+func (r *RoleBasedGroupReconciler) warnScalingAdapterLabelBackfillFailure(
+	rbg *workloadsv1alpha2.RoleBasedGroup, err error,
+) {
+	key := client.ObjectKeyFromObject(rbg)
+	value, _ := r.scalingAdapterLabelBackfillFailures.LoadOrStore(key, &scalingAdapterLabelBackfillFailureState{})
+	state := value.(*scalingAdapterLabelBackfillFailureState)
+	if state.uid != rbg.UID {
+		*state = scalingAdapterLabelBackfillFailureState{uid: rbg.UID}
+	}
+	state.attempts++
+	if state.attempts < scalingAdapterLabelBackfillFailureLimit || state.warned {
+		return
+	}
+	state.warned = true
+	if r.recorder != nil {
+		r.recorder.Event(rbg, corev1.EventTypeWarning, "ScalingAdapterLabelBackfillFailed",
+			fmt.Sprintf("the scaling adapter label repair failed %d times: %v; the object stays unlabeled or stale and label-filtered discovery misses it while workload reconciliation continues; retries continue", state.attempts, err))
+	}
+}
+
+func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, reconcileErr error) {
 	logger := log.FromContext(ctx)
 
 	// Fetch the RoleBasedGroup instance
 	rbg := &workloadsv1alpha2.RoleBasedGroup{}
 	if err := r.client.Get(ctx, types.NamespacedName{Name: req.Name, Namespace: req.Namespace}, rbg); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.forgetScalingAdapterLabelBackfill(req.NamespacedName)
 			// Object not found, might be deleted after reconcile request.
 			logger.Info("RoleBasedGroup resource not found. Ignoring since object must be deleted",
 				"name", req.Name,
@@ -210,6 +285,7 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if !rbg.DeletionTimestamp.IsZero() {
+		r.forgetScalingAdapterLabelBackfill(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -221,6 +297,19 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		logger.Info("Finished reconciling", "duration", time.Since(start))
 	}()
 
+	// Patch before in-memory replica overrides, without gating workloads on discovery-label failures.
+	if err := r.reconcileScalingAdapterLabel(ctx, rbg); err != nil {
+		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		defer func() { reconcileErr = stderrors.Join(reconcileErr, err) }()
+	}
+
+	return r.reconcile(ctx, rbg)
+}
+
+func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
 	if err := r.applyRBGSAReplicasOverride(ctx, rbg); err != nil {
 		return ctrl.Result{}, err
 	}
