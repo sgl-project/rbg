@@ -92,6 +92,10 @@ func reconcileStatusError(ctx context.Context, err error) (ctrl.Result, error) {
 	return ctrl.Result{}, err
 }
 
+// readyReasonInvalidExcludedOrdinals is the Ready-specific reason published by
+// updateRBGStatus when bypassed excluded-ordinal input is invalid.
+const readyReasonInvalidExcludedOrdinals = "InvalidExcludedOrdinals"
+
 // errInvalidRoleSpec marks local role-spec validation failures (dependency
 // cycles, invalid excluded ordinals) discovered by the controller when the
 // admission webhook was bypassed. KEP-502 reports them through the
@@ -1309,7 +1313,7 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 	}
 	if err := workloadsv1alpha2.ValidateExcludedOrdinals(rbg); err != nil {
 		readyCondition.Status = metav1.ConditionFalse
-		readyCondition.Reason = "InvalidExcludedOrdinals"
+		readyCondition.Reason = readyReasonInvalidExcludedOrdinals
 		readyCondition.Message = err.Error()
 		previous := apimeta.FindStatusCondition(oldStatus.Conditions, readyCondition.Type)
 		if previous == nil || previous.Reason != readyCondition.Reason || previous.Message != readyCondition.Message || previous.ObservedGeneration != rbg.Generation {

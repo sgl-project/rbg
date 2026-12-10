@@ -298,13 +298,23 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 		condition.Reason, condition.Message = selected, detail
 	}
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, condition)
-	apimeta.SetStatusCondition(&rbg.Status.Conditions, metav1.Condition{
-		Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
-		Status:             metav1.ConditionFalse,
-		Reason:             condition.Reason,
-		Message:            fmt.Sprintf("reconciliation is blocked: %s", condition.Message),
-		ObservedGeneration: rbg.Generation,
-	})
+	// A current-generation non-True Ready condition is already the result of
+	// this reconcile's status computation and may carry the more specific reason
+	// (for example InvalidExcludedOrdinals). Replace only missing, stale, or
+	// still-healthy Ready conditions so a blocker never leaves the object ready.
+	if ready := apimeta.FindStatusCondition(
+		rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady),
+	); ready == nil || ready.Status == metav1.ConditionTrue ||
+		ready.ObservedGeneration < rbg.Generation ||
+		ready.Reason != readyReasonInvalidExcludedOrdinals {
+		apimeta.SetStatusCondition(&rbg.Status.Conditions, metav1.Condition{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+			Status:             metav1.ConditionFalse,
+			Reason:             condition.Reason,
+			Message:            fmt.Sprintf("reconciliation is blocked: %s", condition.Message),
+			ObservedGeneration: rbg.Generation,
+		})
+	}
 	rbg.Status.ObservedGeneration = rbg.Generation
 	return r.applyGroupStatus(ctx, rbg, warnOnDegraded)
 }
