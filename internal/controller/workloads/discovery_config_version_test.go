@@ -67,7 +67,6 @@ func discoveryTestReconciler(t *testing.T, objects ...runtime.Object) (*RoleBase
 func TestReconcileDiscoveryConfigMap(t *testing.T) {
 	t.Run("missing version annotation keeps v1alpha1 content", testDiscoveryConfigMissingVersion)
 	t.Run("v1 annotation writes compact content", testDiscoveryConfigCompactContent)
-	t.Run("v1 with a deprecated stateful role falls back to v1alpha1", testDiscoveryConfigDeprecatedFallback)
 	t.Run("rebuilds after ConfigMap deletion", testDiscoveryConfigRebuild)
 	t.Run("rejects an oversized v1alpha1 rollback", testDiscoveryConfigRejectsOversizedRollback)
 	t.Run("allows fitting large legacy content", testDiscoveryConfigAllowsFittingLargeLegacyContent)
@@ -133,27 +132,6 @@ func testDiscoveryConfigCompactContent(t *testing.T) {
 	}
 	if cfg.Roles[0].Members != 1 || cfg.Roles[0].ExcludedOrdinals != "" {
 		t.Fatalf("compact membership = %+v", cfg.Roles[0])
-	}
-}
-
-func testDiscoveryConfigDeprecatedFallback(t *testing.T) {
-	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").Obj()
-	rbg.Spec.Roles[0].Annotations = map[string]string{
-		constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType,
-	}
-	rbg.SetDiscoveryConfigVersion(constants.DiscoveryConfigVersionV1)
-	r, c := discoveryTestReconciler(t, rbg)
-
-	if err := r.reconcileDiscoveryConfigMap(context.Background(), rbg); err != nil {
-		t.Fatalf("reconcileDiscoveryConfigMap() error = %v", err)
-	}
-
-	cm := &corev1.ConfigMap{}
-	if err := c.Get(context.Background(), clientKey(rbg), cm); err != nil {
-		t.Fatalf("get configmap error: %v", err)
-	}
-	if strings.Contains(cm.Data["config.yaml"], "apiVersion") {
-		t.Fatalf("deprecated stateful roles must keep v1alpha1 content: %s", cm.Data["config.yaml"])
 	}
 }
 
@@ -299,7 +277,7 @@ func testDiscoveryConfigRejectsUnknownVersionStatelessOnly(t *testing.T) {
 			Name:     "router",
 			Replicas: ptr.To(int32(1)),
 			Annotations: map[string]string{
-				constants.RoleWorkloadTypeAnnotationKey: "apps/v1/Deployment",
+				constants.RoleInstancePatternKey: string(constants.StatelessPattern),
 			},
 		}}).Obj()
 	rbg.SetDiscoveryConfigVersion(constants.DiscoveryConfigVersion("v2"))
@@ -341,7 +319,7 @@ func testDiscoveryConfigSkipsStatelessOnly(t *testing.T) {
 			Name:     "router",
 			Replicas: ptr.To(int32(1)),
 			Annotations: map[string]string{
-				constants.RoleWorkloadTypeAnnotationKey: "apps/v1/Deployment",
+				constants.RoleInstancePatternKey: string(constants.StatelessPattern),
 			},
 		}}).Obj()
 	r, c := discoveryTestReconciler(t, rbg)
