@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -193,6 +194,40 @@ var _ = Describe("ScalingAdapter label backfill through admission", Serial, func
 			g.Expect(events.Items[0].InvolvedObject.UID).To(Equal(historical["legacy"].GetUID()))
 			g.Expect(events.Items[0].Count).To(Equal(int32(1)))
 		}, timeout, interval).Should(Succeed())
+
+		By("delivering a Deleted event with the previous object to a label-filtered watch once the label is removed")
+		watching, err := client.NewWithWatch(testutil.Cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		watcher, err := watching.Watch(testutil.Ctx, &workloadsv1alpha2.RoleBasedGroupList{}, client.InNamespace(namespace),
+			client.MatchingLabels{constants.HasScalingAdapterLabelKey: "true"})
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(watcher.Stop)
+		obj := &workloadsv1alpha2.RoleBasedGroup{}
+		Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKey{Namespace: namespace, Name: "compatible"}, obj)).To(Succeed())
+		obj.Spec.Roles[0].ScalingAdapter.Enable = false
+		Expect(testutil.K8sClient.Update(testutil.Ctx, obj)).To(Succeed())
+		Eventually(func(g Gomega) *workloadsv1alpha2.RoleBasedGroup {
+			select {
+			case event, open := <-watcher.ResultChan():
+				g.Expect(open).To(BeTrue())
+				changed, ok := event.Object.(*workloadsv1alpha2.RoleBasedGroup)
+				g.Expect(ok).To(BeTrue())
+				g.Expect(changed.Name).To(Equal("compatible"))
+				// The spec edit arrives first as Modified, while the label is still set.
+				if event.Type == watch.Modified && changed.Labels[constants.HasScalingAdapterLabelKey] == "true" {
+					return nil
+				}
+				g.Expect(event.Type).To(Equal(watch.Deleted))
+				return changed
+			default:
+				return nil
+			}
+		}, timeout, interval).Should(And(
+			HaveField("UID", Equal(historical["compatible"].GetUID())),
+			HaveField("Labels", HaveKeyWithValue(constants.HasScalingAdapterLabelKey, "true"))))
+		live := &workloadsv1alpha2.RoleBasedGroup{}
+		Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(obj), live)).To(Succeed())
+		Expect(live.Labels).NotTo(HaveKey(constants.HasScalingAdapterLabelKey))
 	})
 })
 

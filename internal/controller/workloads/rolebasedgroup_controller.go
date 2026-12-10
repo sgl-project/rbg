@@ -314,12 +314,18 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	result, reconcileErr = r.reconcile(ctx, rbg)
+	if labelErr == nil {
+		return result, reconcileErr
+	}
 	// Returning the label error would drop a workload requeue delay and put the object
 	// on the error backoff instead, so it is reported only when nothing else retries.
-	if labelErr != nil && (reconcileErr != nil || result.RequeueAfter == 0) {
+	if reconcileErr != nil || result.RequeueAfter == 0 {
 		reconcileErr = stderrors.Join(reconcileErr, labelErr)
+		return result, reconcileErr
 	}
-	return result, reconcileErr
+	logger.Error(labelErr, "Scaling adapter label patch failed; it is retried with the workload requeue",
+		"requeueAfter", result.RequeueAfter)
+	return result, nil
 }
 
 func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) (ctrl.Result, error) {
