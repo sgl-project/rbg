@@ -205,6 +205,48 @@ func TestReconcileScalingAdapterLabelPatchFailure(t *testing.T) {
 	}
 }
 
+// TestReconcileScalingAdapterLabelFailureKeepsWorkloadRequeue pins that a failed label
+// patch does not replace the requeue delay the workload asked for with the error backoff.
+func TestReconcileScalingAdapterLabelFailureKeepsWorkloadRequeue(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(testScheme))
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").Obj()
+	rbg.Annotations = map[string]string{constants.GangSchedulingAnnotationKey: "true"}
+	rbg.Spec.Roles[0].ScalingAdapter = &workloadsv1alpha2.ScalingAdapter{Enable: true}
+	patchErr := errors.New("metadata write denied")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbg).
+		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, target client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := target.(*workloadsv1alpha2.RoleBasedGroup); ok && patch.Type() == types.MergePatchType {
+					return patchErr
+				}
+				return c.Patch(ctx, target, patch, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupReconciler{
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           record.NewFakeRecorder(50),
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+		gangScheduler:      &stubGangScheduler{err: common.NewIncompatibleGangConfigError("minReplicas for role %q is unsatisfiable", "test-role")},
+	}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rbg)}
+
+	result, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	assert.Equal(t, incompatibleGangConfigRequeue, result.RequeueAfter)
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, got))
+	assert.NotContains(t, got.Labels, constants.HasScalingAdapterLabelKey)
+}
+
 func TestReconcileScalingAdapterLabelPatchFailureWarns(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

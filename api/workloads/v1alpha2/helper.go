@@ -35,15 +35,25 @@ func GenerateScalingAdapterName(rbgName, roleName string) string {
 	return rbgName + "-" + roleName
 }
 
-func SetHasScalingAdapterLabel(rbg *RoleBasedGroup) {
-	for _, role := range rbg.Spec.Roles {
+// HasEnabledScalingAdapter reports whether any role of the RoleBasedGroup enables
+// its scaling adapter, which is the spec state the has-scaling-adapter label mirrors.
+func (rbg *RoleBasedGroup) HasEnabledScalingAdapter() bool {
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
 		if role.ScalingAdapter != nil && role.ScalingAdapter.Enable {
-			if rbg.Labels == nil {
-				rbg.Labels = make(map[string]string)
-			}
-			rbg.Labels[constants.HasScalingAdapterLabelKey] = constants.HasScalingAdapterLabelValue
-			return
+			return true
 		}
+	}
+	return false
+}
+
+func SetHasScalingAdapterLabel(rbg *RoleBasedGroup) {
+	if rbg.HasEnabledScalingAdapter() {
+		if rbg.Labels == nil {
+			rbg.Labels = make(map[string]string)
+		}
+		rbg.Labels[constants.HasScalingAdapterLabelKey] = constants.HasScalingAdapterLabelValue
+		return
 	}
 	delete(rbg.Labels, constants.HasScalingAdapterLabelKey)
 }

@@ -210,17 +210,19 @@ func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.Sched
 
 func (r *RoleBasedGroupReconciler) reconcileScalingAdapterLabel(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
 	key := client.ObjectKeyFromObject(rbg)
-	candidate := rbg.DeepCopy()
-	workloadsv1alpha2.SetHasScalingAdapterLabel(candidate)
-	if maps.Equal(rbg.Labels, candidate.Labels) {
+	enabled := rbg.HasEnabledScalingAdapter()
+	value, present := rbg.Labels[constants.HasScalingAdapterLabelKey]
+	if present == enabled && (!enabled || value == constants.HasScalingAdapterLabelValue) {
 		r.forgetScalingAdapterLabelBackfill(key)
 		return nil
 	}
+	candidate := rbg.DeepCopy()
+	workloadsv1alpha2.SetHasScalingAdapterLabel(candidate)
 	if metadataBackfillWouldChangeSpec(ctx, rbg) {
 		if previous, warned := r.warnedScalingAdapterLabelBackfill.Swap(key, rbg.UID); !warned || previous != rbg.UID {
 			if r.recorder != nil {
 				r.recorder.Event(rbg, corev1.EventTypeWarning, "ScalingAdapterLabelBackfillSkipped",
-					"scaling adapter label repair skipped because the mutating webhook would normalize the stored spec; explicitly migrate the spec before enabling label-filtered discovery")
+					"scaling adapter label repair skipped because the mutating webhook would normalize the stored spec; the label stays missing or stale, so label-filtered discovery can miss or wrongly select this object; explicitly migrate the spec before enabling label-filtered discovery")
 			}
 		}
 		r.scalingAdapterLabelBackfillFailures.Delete(key)
@@ -299,22 +301,25 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		logger.Info("Finished reconciling", "duration", time.Since(start))
 	}()
 
-	// Patch before in-memory replica overrides. Other errors are reported at the
-	// end of the reconcile and do not gate workloads. A conflict means the object
-	// changed since it was read, so this reconcile is requeued instead of
-	// continuing with a stale spec.
-	if err := r.reconcileScalingAdapterLabel(ctx, rbg); err != nil {
-		switch {
-		case apierrors.IsConflict(err):
-			return ctrl.Result{Requeue: true}, nil //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
-		case apierrors.IsNotFound(err):
-			return ctrl.Result{}, client.IgnoreNotFound(err)
-		default:
-			defer func() { reconcileErr = stderrors.Join(reconcileErr, err) }()
-		}
+	// Patch before in-memory replica overrides. Other errors do not gate workloads.
+	// A conflict means the object changed since it was read, so this reconcile is
+	// requeued instead of continuing with a stale spec.
+	labelErr := r.reconcileScalingAdapterLabel(ctx, rbg)
+	switch {
+	case apierrors.IsConflict(labelErr):
+		logger.V(1).Info("Scaling adapter label patch conflicted with a newer resourceVersion, requeueing")
+		return ctrl.Result{Requeue: true}, nil //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+	case apierrors.IsNotFound(labelErr):
+		return ctrl.Result{}, client.IgnoreNotFound(labelErr)
 	}
 
-	return r.reconcile(ctx, rbg)
+	result, reconcileErr = r.reconcile(ctx, rbg)
+	// Returning the label error would drop a workload requeue delay and put the object
+	// on the error backoff instead, so it is reported only when nothing else retries.
+	if labelErr != nil && (reconcileErr != nil || result.RequeueAfter == 0) {
+		reconcileErr = stderrors.Join(reconcileErr, labelErr)
+	}
+	return result, reconcileErr
 }
 
 func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) (ctrl.Result, error) {
