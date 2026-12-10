@@ -92,8 +92,8 @@ helm upgrade --install rbgs https://github.com/sgl-project/rbg/releases/download
 
 `--enable-deprecated-workload-types` 已删除：控制器启动会拒绝未知参数，升级前
 请更新命令行。Chart 不再声明 `controller.deprecatedWorkloadTypes`；Helm 会忽略
-未知 values。控制器只保留旧 workload 的只读 RBAC 用于残留扫描，不再
-reconcile 或清理这些 workload。
+未知 values。控制器不再持有旧 workload 的 RBAC，也不再 reconcile 或清理这些
+workload；可选的 Pod label 迁移 hook 只扫描并标记 Pod，不需要额外授权。
 
 请阅读[手工 v1alpha1 到 v1alpha2 迁移指南](doc/zh/migration-v1alpha1-to-v1alpha2.md)，其中包含 role 盘点、逐 role rollout、RoleBasedGroupSet 顺序、回滚、InstanceSet 清理和存储版本迁移。
 

@@ -39,8 +39,6 @@ const (
 	crdUpgradeClusterRoleName = "rbgs-crds-upgrade"
 	managerDeploymentName     = "rbgs-controller-manager"
 	deprecatedFlag            = "--enable-deprecated-workload-types"
-
-	podLabelMigrationClusterRoleName = "rbgs-pod-label-migration-role"
 )
 
 var docSeparator = regexp.MustCompile(`(?m)^---\s*$`)
@@ -187,8 +185,7 @@ func TestDeprecatedWorkloadFlagIsNotRendered(t *testing.T) {
 
 func TestLegacyDeprecatedWorkloadValueIsIgnored(t *testing.T) {
 	// v0.10.0 removed controller.deprecatedWorkloadTypes. Helm ignores unknown
-	// values, so old values files must render byte-identical manifests; in
-	// particular the value must not strip the controller's read-only RBAC.
+	// values, so old values files must render byte-identical manifests.
 	defaultManifest := renderChart(t)
 	legacyManifest := renderChart(t, "--set", "controller.deprecatedWorkloadTypes.enabled=false")
 	if defaultManifest != legacyManifest {
@@ -229,15 +226,19 @@ func TestControllerRoleHasNoDeprecatedWorkloadWriteAccess(t *testing.T) {
 		}
 	}
 	// v0.10.0 stopped reading the deprecated backings from the controller. Even
-	// read-only access is gone: the only remaining scanner is the opt-in
-	// pod-label-migration hook, which carries its own ClusterRole below.
+	// read-only access is gone: the opt-in pod-label-migration hook scans Pods only
+	// and uses the controller ServiceAccount's existing Pod permissions.
 	for _, tc := range []struct {
 		apiGroup string
 		resource string
 	}{
 		{apiGroup: "apps", resource: "deployments"},
+		{apiGroup: "apps", resource: "deployments/status"},
 		{apiGroup: "apps", resource: "statefulsets"},
+		{apiGroup: "apps", resource: "statefulsets/status"},
+		{apiGroup: "apps", resource: "statefulsets/finalizers"},
 		{apiGroup: "leaderworkerset.x-k8s.io", resource: "leaderworkersets"},
+		{apiGroup: "leaderworkerset.x-k8s.io", resource: "leaderworkersets/status"},
 	} {
 		for _, verb := range []string{"get", "list", "create", "update", "patch", "delete", "watch"} {
 			if hasVerb(role, tc.apiGroup, tc.resource, verb) {
@@ -245,7 +246,9 @@ func TestControllerRoleHasNoDeprecatedWorkloadWriteAccess(t *testing.T) {
 			}
 		}
 	}
-	for _, resource := range []string{"instances", "instancesets"} {
+	for _, resource := range []string{
+		"instances", "instances/status", "instancesets", "instancesets/status", "instancesets/finalizers",
+	} {
 		for _, verb := range []string{"get", "list", "create", "update", "patch", "delete", "watch"} {
 			if hasVerb(role, "workloads.x-k8s.io", resource, verb) {
 				t.Errorf("controller role must not retain %s on workloads.x-k8s.io/%s", verb, resource)
@@ -269,35 +272,6 @@ func TestControllerRoleHasNoDeprecatedWorkloadWriteAccess(t *testing.T) {
 		hasVerb(role, "workloads.x-k8s.io", "coordinatedpolicies/status", "update") ||
 		hasVerb(role, "workloads.x-k8s.io", "coordinatedpolicies/status", "patch") {
 		t.Error("controller role must not retain any coordinatedpolicies/status access")
-	}
-}
-
-func TestPodLabelMigrationRoleIsOptIn(t *testing.T) {
-	// The default render must not grant legacy-workload reads to anyone: the
-	// controller no longer needs them, and a cluster that never opted into the
-	// migration hook should not receive the permissions either.
-	if _, ok := splitObjects(t, renderChart(t))["ClusterRole/"+podLabelMigrationClusterRoleName]; ok {
-		t.Fatalf("ClusterRole %q must not be rendered by default", podLabelMigrationClusterRoleName)
-	}
-
-	manifest := renderChart(t, "--set", "podLabelMigration.enabled=true")
-	role := clusterRole(t, manifest, podLabelMigrationClusterRoleName)
-	for _, tc := range []struct {
-		apiGroup string
-		resource string
-	}{
-		{apiGroup: "apps", resource: "deployments"},
-		{apiGroup: "apps", resource: "statefulsets"},
-		{apiGroup: "leaderworkerset.x-k8s.io", resource: "leaderworkersets"},
-	} {
-		if !hasVerb(role, tc.apiGroup, tc.resource, "get") || !hasVerb(role, tc.apiGroup, tc.resource, "list") {
-			t.Errorf("pod-label-migration role lacks get/list for %s/%s", tc.apiGroup, tc.resource)
-		}
-		for _, verb := range []string{"create", "update", "patch", "delete", "watch"} {
-			if hasVerb(role, tc.apiGroup, tc.resource, verb) {
-				t.Errorf("pod-label-migration role must not grant %s on %s/%s", verb, tc.apiGroup, tc.resource)
-			}
-		}
 	}
 }
 

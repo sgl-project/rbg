@@ -1109,3 +1109,54 @@ func TestRBGRoleStatusPredicate(t *testing.T) {
 		}))
 	})
 }
+
+func TestExtractLabelSelectorDefault(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	baseLabels := map[string]string{
+		constants.GroupNameLabelKey: "rbg",
+		constants.RoleNameLabelKey:  "worker",
+	}
+	tests := []struct {
+		name string
+		role workloadsv1alpha2.RoleSpec
+		want string
+	}{
+		{
+			name: "standalone role returns the RoleInstanceSet selector unchanged",
+			role: workloadsv1alpha2.RoleSpec{Name: "worker"},
+			want: "rbg.workloads.x-k8s.io/group-name=rbg,rbg.workloads.x-k8s.io/role-name=worker",
+		},
+		{
+			name: "leader-worker role scopes scaling to the leader component",
+			role: workloadsv1alpha2.RoleSpec{
+				Name: "worker",
+				Pattern: workloadsv1alpha2.Pattern{
+					LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{},
+				},
+			},
+			want: "rbg.workloads.x-k8s.io/component-index=0,rbg.workloads.x-k8s.io/group-name=rbg,rbg.workloads.x-k8s.io/role-name=worker",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rbg := &workloadsv1alpha2.RoleBasedGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "rbg", Namespace: "default"},
+				Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{tt.role}},
+			}
+			ris := &workloadsv1alpha2.RoleInstanceSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "rbg-worker", Namespace: "default"},
+				Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: baseLabels},
+				},
+			}
+			r := &RoleBasedGroupScalingAdapterReconciler{
+				client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(ris).Build(),
+			}
+			got, err := r.extractLabelSelectorDefault(rbg, &rbg.Spec.Roles[0])
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

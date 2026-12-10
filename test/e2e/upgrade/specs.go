@@ -28,6 +28,7 @@ import (
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -384,25 +385,36 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	)
 
 	ginkgo.It("[phase 3] stops serving v1alpha1 after the upgrade", func() {
-		// The readiness gate only proves the stored objects round-trip through
-		// v1alpha2. It would stay green if the CRD upgrade left v1alpha1 served
-		// (for example through stale serving flags), and the only suites that
-		// notice are the fresh-install ones. This mirrors the apicompat
-		// preflight on the upgraded cluster itself.
-		groups, err := f.Clientset.Discovery().ServerGroups()
-		gomega.Expect(err).ToNot(gomega.HaveOccurred())
-		found := false
-		for _, group := range groups.Groups {
-			if group.Name != "workloads.x-k8s.io" {
-				continue
+		// The four dual-version CRDs are the upgrade contract: their v1alpha1
+		// endpoints must stop serving while their storage flips to v1alpha2. The
+		// v1alpha1-only Instance and InstanceSet CRDs intentionally outlive this
+		// upgrade; they are inert and are removed manually per the installation
+		// docs, so group-wide discovery cannot be the assertion here.
+		for _, name := range []string{
+			"rolebasedgroups.workloads.x-k8s.io",
+			"rolebasedgroupsets.workloads.x-k8s.io",
+			"rolebasedgroupscalingadapters.workloads.x-k8s.io",
+			"clusterengineruntimeprofiles.workloads.x-k8s.io",
+		} {
+			crd := &apiextv1.CustomResourceDefinition{}
+			gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Name: name}, crd)).To(gomega.Succeed())
+			findVersion := func(version string) *apiextv1.CustomResourceDefinitionVersion {
+				for i := range crd.Spec.Versions {
+					if crd.Spec.Versions[i].Name == version {
+						return &crd.Spec.Versions[i]
+					}
+				}
+				return nil
 			}
-			found = true
-			for _, version := range group.Versions {
-				gomega.Expect(version.Version).ToNot(gomega.Equal("v1alpha1"),
-					"the upgrade left workloads.x-k8s.io/v1alpha1 served")
-			}
+			v1alpha1 := findVersion("v1alpha1")
+			gomega.Expect(v1alpha1).NotTo(gomega.BeNil(), "CRD %s lost its v1alpha1 version", name)
+			gomega.Expect(v1alpha1.Served).To(gomega.BeFalse(), "CRD %s still serves v1alpha1", name)
+			gomega.Expect(v1alpha1.Storage).To(gomega.BeFalse(), "CRD %s still stores v1alpha1", name)
+			v1alpha2 := findVersion("v1alpha2")
+			gomega.Expect(v1alpha2).NotTo(gomega.BeNil(), "CRD %s lost its v1alpha2 version", name)
+			gomega.Expect(v1alpha2.Served).To(gomega.BeTrue(), "CRD %s does not serve v1alpha2", name)
+			gomega.Expect(v1alpha2.Storage).To(gomega.BeTrue(), "CRD %s does not store v1alpha2", name)
 		}
-		gomega.Expect(found).To(gomega.BeTrue(), "discovery does not serve the workloads.x-k8s.io group")
 	})
 
 	ginkgo.It("[phase 3] freezes a deprecated-workload role without touching its workload or pods", func() {
@@ -420,6 +432,16 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(condition.Reason).To(gomega.Equal(constants.ProgressingReasonInvalidSpec))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("unsupported workload type"))
+			ready := apimeta.FindStatusCondition(frozen.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
+			g.Expect(ready).NotTo(gomega.BeNil(), "frozen RBG carries no Ready condition")
+			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
+			g.Expect(ready.Reason).To(gomega.Equal(constants.ProgressingReasonInvalidSpec))
+			g.Expect(ready.Message).To(gomega.ContainSubstring("reconciliation is blocked"))
+			degraded := apimeta.FindStatusCondition(frozen.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
+			g.Expect(degraded).NotTo(gomega.BeNil(), "frozen RBG carries no Degraded condition")
+			g.Expect(degraded.Status).To(gomega.Equal(metav1.ConditionUnknown),
+				"frozen RBG has no RoleInstanceSet observation to confirm recovery state")
+			g.Expect(degraded.Reason).To(gomega.Equal(constants.DegradedReasonObservationIncomplete))
 			g.Expect(frozen.Status.ObservedGeneration).To(gomega.Equal(frozen.Generation),
 				"the freeze must advance observedGeneration, not skip the status write")
 		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
