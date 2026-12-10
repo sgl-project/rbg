@@ -1646,6 +1646,150 @@ func TestInconsistentConditionDetectsObservedGenerationChange(t *testing.T) {
 	require.True(t, inconsistentCondition(oldConds, newConds))
 }
 
+// Budget recovery and a regular budgeted wave (resumeBudgetRestartWave ->
+// completeRestartingCondition) both record a completed Restarting condition from
+// a live read before the new group exists. A status write computed from an
+// informer snapshot that still shows the drained group as Ready must not drop
+// it, or the missing-member trigger would take the empty slots for lost and
+// start another counted wave instead of recreating the group.
+// IsCompletedRestartCondition matches Type/Status/Reason only, so both
+// completion sources take the same updateStatus/replaceConditionFrom path; the
+// cases only pin that neither message changes that.
+func TestCompletedWaveGuardSurvivesStaleReadySnapshot(t *testing.T) {
+	for name, message := range map[string]string{
+		"budget recovery":    "Group restart budget recovered; waiting for the recreated group to become Ready",
+		"regular completion": "Restart policy recreation completed; new failures re-arm after backoff",
+	} {
+		t.Run(name, func(t *testing.T) {
+			testCompletedWaveSurvivesStaleReadySnapshot(t, message)
+		})
+	}
+}
+
+type completedWaveFixture struct {
+	instance  *workloadsv1alpha2.RoleInstance
+	c         client.Client
+	updater   StatusUpdater
+	recovered metav1.Time
+	readyPods func(created time.Time) []*v1.Pod
+	guard     func() bool
+}
+
+func newCompletedWaveFixture(t *testing.T, message string) completedWaveFixture {
+	t.Helper()
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Spec.ReadinessGates = nil
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+		ActivateAfter:    workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+		MaxGroupRestarts: ptr.To[int32](1),
+	}
+	revision, err := revisioncontrol.NewRevisionControl().NewRevision(instance, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	instance.Status.ObservedGeneration = instance.Generation
+	instance.Status.LastReadyGeneration = instance.Generation
+	instance.Status.CurrentRevision, instance.Status.UpdateRevision = revision.Name, revision.Name
+	instance.Status.GroupRestartRevision = "recovered-revision"
+	recovered := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+	instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{
+		Type: workloadsv1alpha2.RoleInstanceRestarting, Status: v1.ConditionFalse, LastTransitionTime: recovered,
+		Reason: "RestartCompleted", Message: message,
+	}}
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
+	updater := newStatusUpdater(c, c)
+	readyPods := func(created time.Time) []*v1.Pod {
+		pods := []*v1.Pod{newReadinessTestPod(instance, "router"), newReadinessTestPod(instance, "sidecar")}
+		for i, pod := range pods {
+			pod.CreationTimestamp = metav1.NewTime(created)
+			pod.Labels = map[string]string{
+				constants.RoleInstanceNameLabelKey:  instance.Name,
+				constants.ComponentNameLabelKey:     instance.Spec.Components[i].Name,
+				constants.ComponentIDLabelKey:       "0",
+				apps.ControllerRevisionHashLabelKey: revision.Name,
+			}
+		}
+		return pods
+	}
+	guard := func() bool {
+		live := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
+		return slices.ContainsFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+			return cond.Type == workloadsv1alpha2.RoleInstanceRestarting && cond.Reason == "RestartCompleted"
+		})
+	}
+
+	return completedWaveFixture{instance: instance, c: c, updater: updater, recovered: recovered, readyPods: readyPods, guard: guard}
+}
+
+func testCompletedWaveSurvivesStaleReadySnapshot(t *testing.T, message string) {
+	t.Helper()
+	ctx := context.Background()
+	f := newCompletedWaveFixture(t, message)
+	instance, c, updater, recovered, readyPods, guard := f.instance, f.c, f.updater, f.recovered, f.readyPods, f.guard
+
+	// The informer still lists the drained group, Ready and created before recovery.
+	drained := readyPods(recovered.Add(-time.Hour))
+	for _, pod := range drained {
+		require.NoError(t, c.Create(ctx, pod))
+	}
+	stale := instance.DeepCopy()
+	computed := stale.Status.DeepCopy()
+	require.NoError(t, updater.UpdateInstanceStatus(ctx, stale, computed, drained))
+	require.True(t, guard(), "a Ready snapshot of the drained group must not clear the completed wave")
+
+	// Once the recreated group is Ready, the guard is dropped as usual.
+	recreated := readyPods(recovered.Add(time.Second))
+	for i, pod := range recreated {
+		require.NoError(t, c.Delete(ctx, drained[i]))
+		require.NoError(t, c.Create(ctx, pod))
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
+	computed = live.Status.DeepCopy()
+	require.NoError(t, updater.UpdateInstanceStatus(ctx, live, computed, recreated))
+	require.False(t, guard(), "the recreated group becoming Ready completes recovery")
+}
+
+// CreationTimestamp and LastTransitionTime are second-granular and the guard
+// compares them strictly, so a group created in the completion's second already
+// counts as the recreated group and drops the completed condition. Treating
+// equal as pre-completion would pin the condition for a same-second
+// replacement group.
+func TestCompletedWaveGuardSameSecondCountsAsRecreated(t *testing.T) {
+	ctx := context.Background()
+	f := newCompletedWaveFixture(t, "Restart policy recreation completed; new failures re-arm after backoff")
+	pods := f.readyPods(f.recovered.Time)
+	for _, pod := range pods {
+		require.NoError(t, f.c.Create(ctx, pod))
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, f.c.Get(ctx, client.ObjectKeyFromObject(f.instance), live))
+	require.NoError(t, f.updater.UpdateInstanceStatus(ctx, live, live.Status.DeepCopy(), pods))
+	require.False(t, f.guard(), "a group created in the completion's second is post-completion")
+}
+
+// Like the wave drain checks, the guard only attributes the Ready snapshot to
+// desired members: a scale-in surplus Pod that predates the completion must not
+// keep the completed condition once the recreated group is Ready.
+func TestCompletedWaveGuardIgnoresNonDesiredPods(t *testing.T) {
+	ctx := context.Background()
+	f := newCompletedWaveFixture(t, "Restart policy recreation completed; new failures re-arm after backoff")
+	pods := f.readyPods(f.recovered.Add(time.Second))
+	surplus := pods[0].DeepCopy()
+	surplus.Name = instanceutil.FormatComponentPodName(f.instance.Name, "router", 1, f.instance.GetRoleTemplateType())
+	surplus.Labels[constants.ComponentIDLabelKey] = "1"
+	surplus.CreationTimestamp = metav1.NewTime(f.recovered.Add(-time.Hour))
+	pods = append(pods, surplus)
+	for _, pod := range pods {
+		require.NoError(t, f.c.Create(ctx, pod))
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, f.c.Get(ctx, client.ObjectKeyFromObject(f.instance), live))
+	require.NoError(t, f.updater.UpdateInstanceStatus(ctx, live, live.Status.DeepCopy(), pods))
+	require.False(t, f.guard(), "an old scale-in surplus Pod must not pin the completed wave")
+}
+
 // TestPreReadyRestartBaselinePreventsDelayedRecreation verifies the full
 // activateAfter=Ready lifecycle when a container crashes before the instance
 // first becomes Ready, recovers to Ready, and later crashes again after Ready:

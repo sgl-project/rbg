@@ -734,6 +734,21 @@ func TestRestartBudgetExhaustionRetainsCompleteGroupAndRecovery(t *testing.T) {
 	for _, p := range pods {
 		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(p), &v1.Pod{})))
 	}
+	// The recreated group has not been Ready yet. Recovery records a completed
+	// wave, so members that are still being created (or that a lagging cache
+	// has not seen yet) are not taken for lost even though the instance was
+	// Ready at this generation before it was exhausted.
+	restarting := slices.IndexFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return cond.Type == workloadsv1alpha2.RoleInstanceRestarting
+	})
+	require.GreaterOrEqual(t, restarting, 0, "recovery must leave a completed Restarting condition")
+	require.Equal(t, v1.ConditionFalse, live.Status.Conditions[restarting].Status)
+	require.Equal(t, restartCompletedReason, live.Status.Conditions[restarting].Reason)
+	latched := live.DeepCopy()
+	latched.Status.LastReadyGeneration = latched.Generation
+	replacement := pods[0].DeepCopy()
+	replacement.Status.Phase = v1.PodRunning
+	require.False(t, shouldRecreateInstance(latched, []*v1.Pod{replacement}, nil))
 	blocked, err = c.reconcileRestartBudget(ctx, live, budgetTemplateRevision(t, live))
 	require.NoError(t, err)
 	require.False(t, blocked)
@@ -1743,4 +1758,53 @@ func TestRestartBudgetDrainSkipsRedundantPodReads(t *testing.T) {
 		require.Equal(t, 2, counter.lists, "drain list plus the authoritative remaining list")
 		require.True(t, liveBudgetInstance(t, c, instance).Status.RestartBudgetExhausted)
 	}
+}
+
+// missingMemberBudgetFixture returns a budgeted instance that was Ready at its
+// generation and lost member 0 without ever being observed Terminating.
+func missingMemberBudgetFixture(t *testing.T, limit *int32) (*realControl, *workloadsv1alpha2.RoleInstance, *v1.Pod, *v1.Pod) {
+	t.Helper()
+	ctx := context.Background()
+	c, instance, pods := budgetFixture(t, limit)
+	instance.Status.LastReadyGeneration = instance.Generation
+	require.NoError(t, c.Status().Update(ctx, instance))
+	require.NoError(t, c.Delete(ctx, pods[0], client.GracePeriodSeconds(0)))
+	return c, instance, pods[0], pods[1]
+}
+
+func TestBudgetMissingMemberBelowLimitStartsCountedGroupRestart(t *testing.T) {
+	ctx := context.Background()
+	c, instance, missing, survivor := missingMemberBudgetFixture(t, ptr.To[int32](1))
+	require.True(t, shouldRecreateInstance(instance, []*v1.Pod{survivor}, nil))
+	recorder := c.recorder.(*record.FakeRecorder)
+	toDelete, accepted, err := c.acceptBudgetRestart(ctx, instance, budgetTemplateRevision(t, instance))
+	require.NoError(t, err)
+	require.True(t, accepted, "a missing member below the limit is a budgeted group restart")
+	require.Len(t, toDelete, 1)
+	require.Equal(t, survivor.UID, toDelete[0].UID, "the surviving member is part of the rebuilt group")
+	live := liveBudgetInstance(t, c, instance)
+	require.EqualValues(t, 1, live.Status.GroupRestartCount)
+	require.False(t, live.Status.RestartBudgetExhausted)
+	select {
+	case event := <-recorder.Events:
+		require.Contains(t, event, "reason=MemberMissing, pod="+missing.Name)
+	default:
+		t.Fatal("accepted budget restart must name the missing member")
+	}
+}
+
+func TestBudgetMissingMemberAtLimitPersistsExhaustionBeforeRepair(t *testing.T) {
+	ctx := context.Background()
+	c, instance, _, survivor := missingMemberBudgetFixture(t, ptr.To[int32](0))
+	_, accepted, err := c.acceptBudgetRestart(ctx, instance, budgetTemplateRevision(t, instance))
+	require.NoError(t, err)
+	require.False(t, accepted)
+	live := liveBudgetInstance(t, c, instance)
+	require.True(t, live.Status.RestartBudgetExhausted, "exhaustion must be durable before any slot is repaired")
+	require.Zero(t, live.Status.GroupRestartCount)
+	pods := &v1.PodList{}
+	require.NoError(t, c.List(ctx, pods, client.InNamespace(instance.Namespace)))
+	require.Len(t, pods.Items, 1, "the missing slot must not be refilled at the limit")
+	require.Equal(t, survivor.UID, pods.Items[0].UID)
+	require.NotNil(t, pods.Items[0].DeletionTimestamp, "the exhausted group is torn down")
 }

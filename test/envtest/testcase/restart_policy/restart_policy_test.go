@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -1546,7 +1547,7 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 				"expired history must not arm a generation that has never been Ready")
 		})
 
-		It("should recover a rank-rejoin deadlock after individual member repair (#542)", func() {
+		It("should rebuild the whole instance when a member disappears during backoff (#542, #566)", func() {
 			rbgName := "test-rank-rejoin-latch"
 			roleName := defaultRoleName
 			const rankRejoined corev1.PodConditionType = "test.rbg.io/rank-rejoined"
@@ -1602,10 +1603,12 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 			targetKey := client.ObjectKeyFromObject(&pods.Items[0])
 			survivorKey := client.ObjectKeyFromObject(&pods.Items[1])
 
-			// A temporary backoff fixture makes individual repair deterministic even
-			// if the watch observes a fleeting Terminating state. Once the Pod is
-			// absent there is no explicit fault, so normal missing-slot repair runs.
-			// This covers the miss window deferred to #562, NOT missing-member detection.
+			// A pending backoff keeps the explicit fault from rebuilding the group at
+			// once. envtest has no kubelet, so the deleted Pod object is gone before
+			// the backoff expires and is usually never observed as Terminating. Its
+			// slot is then simply missing, which must still count as member loss
+			// (#562, #566): repairing only that member would leave the survivor
+			// unable to accept the new rank.
 			updateInstanceStatus(ri, func(ri *workloadsv1alpha2.RoleInstance) bool {
 				ri.Status.RestartCount = 1
 				now := metav1.Now()
@@ -1616,68 +1619,36 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 			targetUID := pods.Items[0].UID
 			Expect(testutil.K8sClient.Delete(testutil.Ctx, &pods.Items[0],
 				client.GracePeriodSeconds(0), client.Preconditions{UID: &targetUID})).To(Succeed())
-			var repairedUID types.UID
-			Eventually(func(g Gomega) {
-				target, survivor := &corev1.Pod{}, &corev1.Pod{}
-				g.Expect(testutil.K8sClient.Get(testutil.Ctx, targetKey, target)).To(Succeed())
-				g.Expect(target.UID).NotTo(BeEmpty())
-				g.Expect(target.UID).NotTo(Equal(targetUID))
-				g.Expect(target.DeletionTimestamp).To(BeNil())
+			Consistently(func(g Gomega) {
+				err := testutil.K8sClient.Get(testutil.Ctx, targetKey, &corev1.Pod{})
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the lost member must not be repaired on its own")
+				survivor := &corev1.Pod{}
 				g.Expect(testutil.K8sClient.Get(testutil.Ctx, survivorKey, survivor)).To(Succeed())
 				g.Expect(survivor.UID).To(Equal(original[survivorKey.Name]))
 				g.Expect(survivor.DeletionTimestamp).To(BeNil())
-				repairedUID = target.UID
-			}, timeout, interval).Should(Succeed(), "repair must be individual, not an earlier group restart")
-			setRankReady(targetKey, false)
-
-			Eventually(func(g Gomega) {
 				ri := &workloadsv1alpha2.RoleInstance{}
 				g.Expect(testutil.K8sClient.Get(testutil.Ctx, riKey, ri)).To(Succeed())
 				g.Expect(ri.UID).To(Equal(riUID))
 				g.Expect(ri.Generation).To(Equal(generation))
-				g.Expect(ri.Status.ObservedGeneration).To(Equal(generation))
 				g.Expect(ri.Status.LastReadyGeneration).To(Equal(generation))
-				g.Expect(ri.Status.CurrentRevision).To(Equal(ri.Status.UpdateRevision))
 				g.Expect(ri.Status.RestartCount).To(Equal(int32(1)))
-				g.Expect(ri.Status.Conditions).To(ContainElement(And(
-					HaveField("Type", workloadsv1alpha2.RoleInstanceReady),
-					HaveField("Status", corev1.ConditionFalse))))
 				g.Expect(ri.Status.Conditions).NotTo(ContainElement(And(
 					HaveField("Type", workloadsv1alpha2.RoleInstanceRestarting),
 					HaveField("Status", corev1.ConditionTrue))))
-			}, timeout, interval).Should(Succeed())
+			}, 3*time.Second, interval).Should(Succeed(), "the slot must stay empty while the backoff is pending")
 
 			// Expire both backoff and the recent-restart bypass. Normalize the
 			// synthetic counter to its stable-period reset value so the sole real
 			// group restart below must increment it from 0 to 1. Do not touch the
-			// spec, generation, readiness latch or Restarting guard (#563).
+			// spec, generation or readiness latch.
 			oldRestart := metav1.NewTime(time.Now().Add(-11 * time.Minute).Truncate(time.Second))
 			updateInstanceStatus(ri, func(ri *workloadsv1alpha2.RoleInstance) bool {
 				ri.Status.RestartCount = 0
 				ri.Status.LastRestartTime = &oldRestart
 				return false
 			})
-			// Let the history update settle before publishing the next fault, so a
-			// stale recent-restart bypass cannot be mistaken for latch recovery.
-			Consistently(func(g Gomega) {
-				ri := getRoleInstance(rbgName, roleName)
-				g.Expect(ri).NotTo(BeNil())
-				g.Expect(ri.Status.RestartCount).To(BeZero())
-				g.Expect(ri.Status.LastRestartTime).NotTo(BeNil())
-				g.Expect(ri.Status.LastRestartTime.Time).To(BeTemporally("==", oldRestart.Time))
-				g.Expect(getPodUIDs(listRolePods(rbgName, roleName))).To(Equal(map[string]types.UID{
-					targetKey.Name: repairedUID, survivorKey.Name: original[survivorKey.Name],
-				}))
-			}, 2*time.Second, interval).Should(Succeed())
-			updatePodStatus(&pods.Items[1], func(pod *corev1.Pod) bool {
-				pod.Status.ContainerStatuses[0].RestartCount = 1
-				return false
-			})
-			beforeRestart := map[string]types.UID{
-				targetKey.Name: repairedUID, survivorKey.Name: original[survivorKey.Name],
-			}
 			Eventually(func(g Gomega) {
-				for name, oldUID := range beforeRestart {
+				for name, oldUID := range original {
 					pod := &corev1.Pod{}
 					g.Expect(testutil.K8sClient.Get(testutil.Ctx,
 						types.NamespacedName{Name: name, Namespace: testNs}, pod)).To(Succeed())
@@ -1690,7 +1661,7 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 				g.Expect(ri.Status.RestartCount).To(Equal(int32(1)))
 				g.Expect(ri.Status.LastRestartTime).NotTo(BeNil())
 				g.Expect(ri.Status.LastRestartTime.After(oldRestart.Time)).To(BeTrue())
-			}, timeout, interval).Should(Succeed(), "the latched Ready generation must recover the whole deadlocked instance")
+			}, timeout, interval).Should(Succeed(), "the expired backoff must rebuild the whole instance")
 
 			rotated := getPodUIDs(listRolePods(rbgName, roleName))
 			Expect(rotated).To(HaveLen(2))
@@ -1705,7 +1676,7 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 				g.Expect(ri.Generation).To(Equal(generation))
 				g.Expect(ri.Status.LastReadyGeneration).To(Equal(generation))
 				g.Expect(ri.Status.RestartCount).To(Equal(int32(1)))
-			}, 3*time.Second, interval).Should(Succeed(), "the explicit survivor fault must cause exactly one group restart")
+			}, 3*time.Second, interval).Should(Succeed(), "the member loss must cause exactly one group restart")
 		})
 
 		It("rebuilds the whole instance when a desired member is deleted", func() {
@@ -1907,14 +1878,26 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 			})
 
 			// With the fix: slow path detects revision mismatch → returns 0
-			// → controller creates a replacement pod.
+			// → the controller acts on the failed pod and deletes it.
 			// Without the fix: slow path computes backoff (120s) → returns requeue
-			// → all scaling frozen, no replacement pod within 30s.
-			Eventually(func() int {
+			// → all scaling frozen, the failed pod is still there after 30s.
+			//
+			// The simulated mismatch lasts a single reconcile: the controller
+			// recomputes UpdateRevision from the live revision right away. Once the
+			// revisions agree again the instance is back at a Ready generation with
+			// an empty member slot, which is member loss (#566) and waits for the
+			// pending backoff like any other fault. So only the deletion is the
+			// signal here, not a replacement Pod in that slot.
+			Eventually(func() bool {
 				podList := listRolePods(rbgName, roleName)
-				return len(getActivePods(podList))
-			}, 30*time.Second, interval).Should(BeNumerically(">=", 1),
-				"replacement pod should be created when revision mismatch overrides backoff")
+				for i := range podList.Items {
+					if podList.Items[i].UID == secondUID && podList.Items[i].DeletionTimestamp == nil {
+						return false
+					}
+				}
+				return true
+			}, 30*time.Second, interval).Should(BeTrue(),
+				"the failed pod should be handled when revision mismatch overrides backoff")
 		})
 	})
 })

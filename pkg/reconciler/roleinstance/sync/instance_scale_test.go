@@ -4290,3 +4290,165 @@ func TestDrainingWaveMembersMatchesDrainGate(t *testing.T) {
 		})
 	}
 }
+
+// persistRestartStatus writes the status a reconcile computed back to the API, as the
+// status updater does, so the next Scale's fresh read sees it.
+func persistRestartStatus(t *testing.T, c client.Client, instance *workloadsv1alpha2.RoleInstance) {
+	t.Helper()
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(instance), live))
+	live.Status = *instance.Status.DeepCopy()
+	require.NoError(t, c.Status().Update(context.Background(), live))
+}
+
+// recreateEvents drains the recorder and returns its ReCreateInstance events.
+func recreateEvents(control *realControl) []string {
+	recorder := control.recorder.(*record.FakeRecorder)
+	var events []string
+	for {
+		select {
+		case event := <-recorder.Events:
+			if strings.Contains(event, "ReCreateInstance") {
+				events = append(events, event)
+			}
+		default:
+			return events
+		}
+	}
+}
+
+// TestScaleRecreatesInstanceForUnobservedMemberLoss covers #562: a member that is
+// gone without ever being observed as Terminating (force delete, PodGC, controller
+// downtime) rebuilds the whole instance instead of replacing only its slot, and the
+// replacements are not taken for lost while they are created.
+func TestScaleRecreatesInstanceForUnobservedMemberLoss(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Status.LastReadyGeneration = instance.Generation
+	c, control := restartScaleClient(t, instance, pods[:1], interceptor.Funcs{})
+	t.Cleanup(func() { control.ClearRestarting(instance) })
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil)
+	require.NoError(t, err)
+	require.True(t, scaled)
+	require.Zero(t, requeue)
+	require.Equal(t, int32(1), instance.Status.RestartCount)
+	require.True(t, isInstanceRestarting(instance))
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})),
+		"the surviving member must be deleted with the rest of the group")
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[1]), &corev1.Pod{})),
+		"the lost member must not be replaced on its own")
+	events := recreateEvents(control)
+	require.Len(t, events, 1)
+	require.Contains(t, events[0], "reason=MemberMissing, pod=restart-scale-worker-1")
+	persistRestartStatus(t, c, instance)
+
+	// The group is gone: the wave completes and the replacement group is created.
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	require.NoError(t, err)
+	require.True(t, scaled)
+	require.False(t, isInstanceRestarting(instance))
+	podList := &corev1.PodList{}
+	require.NoError(t, c.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	require.Len(t, podList.Items, 2)
+	persistRestartStatus(t, c, instance)
+
+	// A lagging Pod cache that has seen only one replacement must not start
+	// another wave: the instance has not been Ready since the rebuild. Expire
+	// the default backoff first (RestartCount and LastReadyGeneration are kept),
+	// so only the completed-wave guard in missingDesiredMember stands between
+	// this snapshot and a second wave.
+	require.Equal(t, int32(1), instance.Status.RestartCount)
+	require.Equal(t, instance.Generation, instance.Status.LastReadyGeneration)
+	expired := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	instance.Status.LastRestartTime = &expired
+	persistRestartStatus(t, c, instance)
+	seen := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), seen))
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{seen}, nil)
+	require.NoError(t, err)
+	require.False(t, scaled)
+	require.Equal(t, int32(1), instance.Status.RestartCount)
+	require.Empty(t, recreateEvents(control))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), seen))
+	require.Nil(t, seen.DeletionTimestamp)
+}
+
+// TestScaleKeepsLostMemberSlotEmptyDuringBackoff covers #566: a member that is
+// observed Terminating while the restart backoff is pending and is gone by the time
+// the backoff expires still rebuilds the whole instance, instead of ending in a
+// single-member replacement.
+func TestScaleKeepsLostMemberSlotEmptyDuringBackoff(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Spec.RestartPolicyConfig.BaseDelaySeconds = ptr.To[int32](300)
+	instance.Spec.RestartPolicyConfig.MaxDelaySeconds = ptr.To[int32](600)
+	instance.Status.LastReadyGeneration = instance.Generation
+	instance.Status.RestartCount = 1
+	lastRestart := metav1.NewTime(time.Now().Add(-time.Minute))
+	instance.Status.LastRestartTime = &lastRestart
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	// The member is observed Terminating inside the backoff window: deferred.
+	terminating := pods[1].DeepCopy()
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	terminating.Finalizers = []string{"test.rbg.io/hold"}
+	_, control := restartScaleClient(t, instance, []*corev1.Pod{pods[0], terminating}, interceptor.Funcs{})
+	t.Cleanup(func() { control.ClearRestarting(instance) })
+	scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], []*corev1.Pod{terminating})
+	require.NoError(t, err)
+	require.False(t, scaled)
+	require.Positive(t, requeue)
+
+	// The Pod object is gone before the backoff expires. Its slot stays empty.
+	c, control := restartScaleClient(t, instance, pods[:1], interceptor.Funcs{})
+	scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil)
+	require.NoError(t, err)
+	require.False(t, scaled)
+	require.Positive(t, requeue, "the backoff must still be honored")
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[1]), &corev1.Pod{})),
+		"the lost member must not be replaced on its own while the backoff is pending")
+	require.Equal(t, int32(1), instance.Status.RestartCount)
+
+	// The backoff expires: the whole instance is recreated.
+	expired := metav1.NewTime(time.Now().Add(-10 * time.Minute))
+	instance.Status.LastRestartTime = &expired
+	persistRestartStatus(t, c, instance)
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil)
+	require.NoError(t, err)
+	require.True(t, scaled)
+	require.Equal(t, int32(2), instance.Status.RestartCount)
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})))
+	events := recreateEvents(control)
+	require.Len(t, events, 1)
+	require.Contains(t, events[0], "reason=MemberMissing")
+}
+
+// TestScaleRebuildsInstanceWhoseWholeGroupIsGone covers a Ready instance whose
+// members all disappeared unobserved: the rebuild is a restart wave with nothing left
+// to delete, so its accounting is persisted and the replacements are created under
+// the completed wave instead of looking lost to a lagging cache.
+func TestScaleRebuildsInstanceWhoseWholeGroupIsGone(t *testing.T) {
+	ctx := context.Background()
+	instance, _ := restartScaleFixture()
+	instance.Status.LastReadyGeneration = instance.Generation
+	c, control := restartScaleClient(t, instance, nil, interceptor.Funcs{})
+	t.Cleanup(func() { control.ClearRestarting(instance) })
+	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+
+	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	require.NoError(t, err)
+	require.True(t, scaled, "a started wave is handled even with nothing to delete")
+	require.Equal(t, int32(1), instance.Status.RestartCount)
+	require.True(t, isInstanceRestarting(instance))
+	persistRestartStatus(t, c, instance)
+
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	require.NoError(t, err)
+	require.True(t, scaled)
+	require.False(t, isInstanceRestarting(instance))
+	podList := &corev1.PodList{}
+	require.NoError(t, c.List(ctx, podList, client.InNamespace(instance.Namespace)))
+	require.Len(t, podList.Items, 2)
+}

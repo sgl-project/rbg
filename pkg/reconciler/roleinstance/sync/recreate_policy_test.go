@@ -25,6 +25,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
 
 func newRecreateTestInstance(activateAfter workloadsv1alpha2.RestartPolicyActivateAfter) *workloadsv1alpha2.RoleInstance {
@@ -77,9 +78,11 @@ func TestTerminatingScaleInPodDoesNotTriggerRecreation(t *testing.T) {
 				extra.DeletionTimestamp = ptr.To(metav1.Now())
 				extra.Status.Phase = phase
 				extra.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", RestartCount: 1}}
-				require.False(t, shouldRecreateInstance(instance, []*corev1.Pod{extra}, nil),
+				healthy := newRecreateTestPod()
+				healthy.Status.Phase = corev1.PodRunning
+				require.False(t, shouldRecreateInstance(instance, []*corev1.Pod{extra, healthy}, nil),
 					"a non-desired terminating member must not fall through to Failed or restart triggers")
-				reason, name := recreateTriggerReason(instance, []*corev1.Pod{extra}, nil)
+				reason, name := recreateTriggerReason(instance, []*corev1.Pod{extra, healthy}, nil)
 				require.Equal(t, "Unknown", reason)
 				require.Empty(t, name)
 
@@ -273,6 +276,179 @@ func TestShouldRecreateInstanceTriggers(t *testing.T) {
 				pods = tt.mutate(instance, pods)
 			}
 			require.Equal(t, tt.want, shouldRecreateInstance(instance, pods, nil))
+		})
+	}
+}
+
+// TestMissingDesiredMember covers the level signal for a member that disappeared
+// without being observed as Terminating (#562): it only counts once every member is
+// known to have existed in the current group.
+func TestMissingDesiredMember(t *testing.T) {
+	member := func(id string) *corev1.Pod {
+		pod := newRecreateTestPod()
+		pod.Name = "test-worker-" + id
+		pod.Labels[constants.ComponentIDLabelKey] = id
+		pod.Status.Phase = corev1.PodRunning
+		return pod
+	}
+	for _, tt := range []struct {
+		name   string
+		mutate func(*workloadsv1alpha2.RoleInstance, []*corev1.Pod) []*corev1.Pod
+		want   bool
+	}{
+		{
+			name: "Ready at this generation and a member is gone",
+			want: true,
+		},
+		{
+			name: "every member present",
+			mutate: func(_ *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				return append(pods, member("1"))
+			},
+		},
+		{
+			name: "never Ready at this generation (creation, scale-up, spec change)",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				instance.Status.LastReadyGeneration = instance.Generation - 1
+				return pods
+			},
+		},
+		{
+			name: "recreation wave in progress",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				setRestartingCondition(instance)
+				return pods
+			},
+		},
+		{
+			name: "replacements of a completed wave are still being created",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				setRestartingCondition(instance)
+				completeRestartingCondition(instance)
+				return pods
+			},
+		},
+		{
+			name: "readyPolicy None does not prove every member existed",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				instance.Spec.ReadyPolicy = workloadsv1alpha2.RoleInstanceReadyPolicyTypeNone
+				return pods
+			},
+		},
+		{
+			name: "explicit readyPolicy AllPodReady",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				instance.Spec.ReadyPolicy = workloadsv1alpha2.RoleInstanceReadyOnAllPodReady
+				return pods
+			},
+			want: true,
+		},
+		{
+			name: "component with restart-trigger-policy Ignore",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				instance.Spec.Components[0].Template.Annotations = map[string]string{
+					constants.RestartTriggerPolicyAnnotationKey: constants.RestartTriggerPolicyIgnore,
+				}
+				return pods
+			},
+		},
+		{
+			name: "rolling update in progress",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				instance.Status.UpdateRevision = "r2"
+				return pods
+			},
+		},
+		{
+			name: "generation not yet observed",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				instance.Generation++
+				instance.Status.LastReadyGeneration = instance.Generation
+				return pods
+			},
+		},
+		{
+			name: "activateAfter Created keeps the missing check behind the readiness latch",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, pods []*corev1.Pod) []*corev1.Pod {
+				instance.Spec.RestartPolicyConfig.ActivateAfter = workloadsv1alpha2.RestartPolicyActivateAfterCreated
+				instance.Status.LastReadyGeneration = 0
+				return pods
+			},
+		},
+		{
+			name: "every member gone",
+			mutate: func(_ *workloadsv1alpha2.RoleInstance, _ []*corev1.Pod) []*corev1.Pod {
+				return nil
+			},
+			want: true,
+		},
+		{
+			name: "every member gone before the first Ready",
+			mutate: func(instance *workloadsv1alpha2.RoleInstance, _ []*corev1.Pod) []*corev1.Pod {
+				instance.Status.LastReadyGeneration = 0
+				return nil
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			instance := newRecreateTestInstance(workloadsv1alpha2.RestartPolicyActivateAfterReady)
+			instance.Name = "test"
+			instance.Spec.Components[0].Size = ptr.To[int32](2)
+			instance.Status.LastReadyGeneration = instance.Generation
+			pods := []*corev1.Pod{member("0")}
+			if tt.mutate != nil {
+				pods = tt.mutate(instance, pods)
+			}
+			require.Equal(t, tt.want, shouldRecreateInstance(instance, pods, nil))
+		})
+	}
+
+	t.Run("a Terminating member still fills its slot", func(t *testing.T) {
+		instance := newRecreateTestInstance(workloadsv1alpha2.RestartPolicyActivateAfterReady)
+		instance.Spec.Components[0].Size = ptr.To[int32](2)
+		instance.Status.LastReadyGeneration = instance.Generation
+		terminating := member("1")
+		terminating.DeletionTimestamp = ptr.To(metav1.Now())
+		pods := []*corev1.Pod{member("0"), terminating}
+		_, missing := missingDesiredMember(instance, pods)
+		require.False(t, missing)
+		reason, _ := recreateTriggerReason(instance, pods, nil)
+		require.Equal(t, "MemberTerminating", reason)
+	})
+
+	t.Run("the event names the missing member", func(t *testing.T) {
+		instance := newRecreateTestInstance(workloadsv1alpha2.RestartPolicyActivateAfterReady)
+		instance.Name = "test"
+		instance.Spec.Components[0].Size = ptr.To[int32](3)
+		instance.Status.LastReadyGeneration = instance.Generation
+		pods := []*corev1.Pod{member("0"), member("2")}
+		require.True(t, shouldRecreateInstance(instance, pods, nil))
+		reason, name := recreateTriggerReason(instance, pods, nil)
+		require.Equal(t, "MemberMissing", reason)
+		require.Equal(t, instanceutil.FormatComponentPodName("test", "worker", 1, instance.GetRoleTemplateType()), name)
+	})
+}
+
+// readyPolicy has no CRD enum. The readiness computation treats an unknown value
+// as AllPodReady, so the missing-member trigger must agree; only None skips it.
+func TestMissingDesiredMemberResolvesReadyPolicyLikeReadiness(t *testing.T) {
+	for policy, want := range map[workloadsv1alpha2.RoleInstanceReadyPolicyType]bool{
+		"": true,
+		workloadsv1alpha2.RoleInstanceReadyOnAllPodReady: true,
+		"AllPodsReady": true,
+		workloadsv1alpha2.RoleInstanceReadyPolicyTypeNone: false,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			instance := &workloadsv1alpha2.RoleInstance{
+				ObjectMeta: metav1.ObjectMeta{Name: "ri", Namespace: "default", Generation: 1},
+				Spec: workloadsv1alpha2.RoleInstanceSpec{
+					ReadyPolicy: policy,
+					Components:  []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: ptr.To[int32](1)}},
+				},
+				Status: workloadsv1alpha2.RoleInstanceStatus{LastReadyGeneration: 1},
+			}
+			_, missing := missingDesiredMember(instance, nil)
+			require.Equal(t, want, missing)
 		})
 	}
 }

@@ -51,6 +51,8 @@ const (
 	recoveryAnnotationValue       = "true"
 	restartPolicyTriggeredReason  = "RestartPolicyTriggered"
 	restartPolicyTriggeredMessage = "Instance is being recreated due to restart policy"
+	restartCompletedReason        = "RestartCompleted"
+	groupRecoveryRestartMessage   = "Group restart budget recovered; waiting for the recreated group to become Ready"
 )
 
 var errRestartBudgetGenerationChanged = errors.New("RoleInstance generation changed while evaluating restart budget")
@@ -421,6 +423,16 @@ func (c *realControl) migrateGroupRestartRevision(ctx context.Context, instance,
 	return nil
 }
 
+// IsCompletedRestartCondition reports whether cond is a completed Restarting
+// condition (False/RestartCompleted). Both a regular budgeted wave and budget
+// recovery record it from a live read, ahead of the Pod informer, and it must
+// survive until a group created after it becomes Ready. The match is on Type,
+// Status and Reason only, so rewording either message does not change it.
+func IsCompletedRestartCondition(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+	return cond.Type == workloadsv1alpha2.RoleInstanceRestarting && cond.Status == v1.ConditionFalse &&
+		cond.Reason == restartCompletedReason
+}
+
 // resetRestartBudget commits a new topology budget after any exhausted group
 // has drained. A non-exhausted revision change leaves the wave/backoff intact.
 func (c *realControl) resetRestartBudget(ctx context.Context, instance, fresh *workloadsv1alpha2.RoleInstance, recovering bool, selectedRevision string) error {
@@ -434,6 +446,15 @@ func (c *realControl) resetRestartBudget(ctx context.Context, instance, fresh *w
 			(wasExhausted && cond.Type == workloadsv1alpha2.RoleInstanceRestarting) ||
 			(cond.Type == workloadsv1alpha2.RoleInstanceProgressing && cond.Reason == GroupRestartBudgetExceeded)
 	})
+	if wasExhausted {
+		// The exhausted group is gone and a new one is about to be created. Record
+		// that as a completed wave, which stays until the new group is Ready, so
+		// its members are not taken for lost while they are still being created.
+		fresh.Status.Conditions = append(fresh.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{
+			Type: workloadsv1alpha2.RoleInstanceRestarting, Status: v1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: restartCompletedReason, Message: groupRecoveryRestartMessage,
+		})
+	}
 	// The old group has drained, but a new group has not been created yet.
 	// Keep Ready=False without advertising an exhaustion that we just cleared.
 	for i := range fresh.Status.Conditions {

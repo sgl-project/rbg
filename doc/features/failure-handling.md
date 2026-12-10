@@ -10,13 +10,14 @@ RBG supports `None` and `RecreateRoleInstanceOnPodRestart`. For the recreate pol
 | Policy | Description |
 |--------|-------------|
 | `None` | No automatic restart action; rely on default pod restart behavior. Failed pods are replaced through normal reconciliation. |
-| `RecreateRoleInstanceOnPodRestart` | Recreate the whole role instance when a member fails, restarts unexpectedly, or is lost while terminating. `activateAfter` decides whether that starts before or after the instance is first Ready. |
+| `RecreateRoleInstanceOnPodRestart` | Recreate the whole role instance when a member fails, restarts unexpectedly, or is lost (observed Terminating, or gone after the instance was Ready). `activateAfter` decides whether that starts before or after the instance is first Ready. |
 
 ### Triggers
 
 `RecreateRoleInstanceOnPodRestart` recreates the instance on any of:
 
 - a desired member Pod that is **Terminating**,
+- a desired member Pod that is **missing** after the instance has been Ready (see below),
 - a Pod in **Failed** phase,
 - a **container restart** outside the Pod's in-place-update exemption and recorded restart allowance.
 
@@ -27,10 +28,43 @@ by scale-in (ordinal outside the desired component size) is not a desired member
 A Terminating member is the earliest signal after an eviction: with an unreachable node the
 Pod stays Terminating until the node comes back, the Node object is deleted, an
 out-of-service taint is applied, or it is force-deleted, and no same-name replacement
-exists before that. A member that
-disappears without ever being observed as Terminating (force delete, PodGC, controller
-downtime) is not covered by this trigger; missing/unobserved termination handling is deferred
-to [#562](https://github.com/sgl-project/rbg/issues/562).
+exists before that.
+
+A member can also disappear without ever being observed as Terminating: it is
+force-deleted, PodGC removes it after its Node is deleted, it is deleted while the
+controller is down, or it finishes terminating while a restart backoff is pending
+([#562](https://github.com/sgl-project/rbg/issues/562),
+[#566](https://github.com/sgl-project/rbg/issues/566)). Replacing only its slot would not
+recover the instance, so a desired member slot (component ordinal below its size, not
+`restart-trigger-policy: Ignore`) with no Pod at all is member loss too, but only when every
+member is known to have existed in the current group:
+
+- `readyPolicy` is `AllPodReady` or unset (an unset or unknown policy is treated as
+  `AllPodReady`), under which Ready requires a Pod in every slot; only `None` skips this check;
+- `status.lastReadyGeneration` equals `metadata.generation`, so Pods missing during creation,
+  scale-up and spec changes are still created normally;
+- the instance has no `Restarting` condition. A recreation wave sets it before deleting the
+  group and keeps it (False, `RestartCompleted`) until the replacement group is Ready, so
+  replacements that are still being created never count as lost. Recovering an exhausted
+  restart budget records the same completed condition for the group it recreates. A status
+  write from a lagging cache that still lists the drained group as Ready keeps that
+  completed condition, so it is only dropped once a group created after it is Ready. Only
+  desired members are compared, and since creation and transition times have one-second
+  granularity, a Pod created in the same second as the completion counts as created after it.
+
+Missing-member detection is therefore only armed once the recreated group is Ready. If a
+replacement Pod disappears after a wave completes but before the replacement group is Ready
+(for example it is force-deleted or removed by PodGC), the ordinary scale path refills only
+that slot, the same as during initial creation. The replacement group has not been Ready yet,
+so the controller has no proof that its members formed a group; ranks that already started
+and cannot accept the refilled member are not rebuilt by this trigger until the group reaches
+Ready.
+
+This is a level signal, so it also holds across controller restarts, and with
+`activateAfter: Created` it still waits for the readiness latch. The backoff applies as for
+any other trigger: the slot stays empty while the backoff is pending, and the whole instance
+is recreated once it expires. If every member of a Ready instance is gone, the rebuild is a
+recreation wave with nothing left to delete, so it is counted and backed off like any other.
 
 The rollout guard (`currentRevision` not yet equal to `updateRevision`) blocks recreation,
 and a generation not yet observed by the controller also blocks it. With
@@ -132,9 +166,9 @@ The two fields are resolved at runtime — the controller and the conversion web
 
 - **From v0.7.0**: no action required. The `restartPolicy` wire format is unchanged.
 - **From v0.8.0-alpha.3 / v0.8.0-alpha.4**: the released images for these two pre-releases briefly defined `restartPolicy` as an *object* instead of a string. That shape is no longer decodable by v0.8.0+ controllers — leaving even one object in the old shape prevents the new controller from listing that resource type at all, not just the offending object. These two versions are unsupported and should not be used. If you deployed them, delete all affected objects (`RoleBasedGroup`, `RoleBasedGroupSet`, `RoleInstance`, `RoleInstanceSet`) and recreate them with v0.8.0+.
-- **Serialized-template compatibility**: `activateAfter` is omitted unless explicitly set; its `Ready` default is resolved at runtime, not by a CRD default. The status-only readiness latch is not hashed. This avoids an upgrade-only template change/default materialization and rollout, **not** runtime behavior changes: the default recreate policy intentionally gains the readiness latch and Terminating-member trigger.
+- **Serialized-template compatibility**: `activateAfter` is omitted unless explicitly set; its `Ready` default is resolved at runtime, not by a CRD default. The status-only readiness latch is not hashed. This avoids an upgrade-only template change/default materialization and rollout, **not** runtime behavior changes: the default recreate policy intentionally gains the readiness latch and the Terminating-member and missing-member triggers.
 - **Setting or changing `activateAfter`**: changes the serialized RoleInstance template and can roll the role. With `RecreatePod`, this can delete and recreate every RoleInstance and rebuild all its Pods, even when explicitly setting `Ready` where the field was previously omitted. With `InPlaceIfPossible`, a policy-only change updates RoleInstance specs in place without restarting Pods.
-- **Terminating member at upgrade**: a Ready instance that already has a Terminating desired member when the new controller starts (for example during a node drain) can be rebuilt on the first reconcile. Existing instances stuck NotReady without a readiness latch are not rescued automatically: manually delete the **RoleInstance**, not just one Pod, to recover. `status.lastReadyGeneration` only starts latching after Ready is observed.
+- **Terminating or missing member at upgrade**: a Ready instance that already has a Terminating desired member when the new controller starts (for example during a node drain) can be rebuilt on the first reconcile. The same holds for an instance latched Ready at its generation, without a `Restarting` condition, that is missing a desired member. Existing instances stuck NotReady without a readiness latch are not rescued automatically: manually delete the **RoleInstance**, not just one Pod, to recover. `status.lastReadyGeneration` only starts latching after Ready is observed.
 - **Older writers and controller rollback**: a v1alpha1 read-modify-write drops `activateAfter` (as it drops the backoff delays today). A rolled-back controller or another older writer may also drop it when writing the object/template. Merely rolling back the binary does not itself rewrite persisted objects, but losing the serialized field on a subsequent write changes the template and can roll the role again, rebuilding all Pods under `RecreatePod`.
 
 ```yaml
@@ -530,12 +564,14 @@ Upgrading again re-stamps the alpha.5 value in place without a further reset.
 
 ### Remaining recovery limitations
 
-The budget does not add missing-member detection or retain a transient deletion
-signal through backoff; those are tracked in [#562](https://github.com/sgl-project/rbg/issues/562)
-and [#566](https://github.com/sgl-project/rbg/issues/566). Budgeted restarts reuse
+Missing-member detection ([#562](https://github.com/sgl-project/rbg/issues/562),
+[#566](https://github.com/sgl-project/rbg/issues/566)) applies to budgeted restarts as well,
+and is re-checked against the live Pod list before a rebuild is accepted. Budgeted restarts reuse
 the wave guard and deletion retry helpers from [#573](https://github.com/sgl-project/rbg/pull/573):
 the guard ends when the original Pod UIDs disappear, without waiting for Ready.
-No additional Pod ledger is introduced.
+No additional Pod ledger is introduced, so a replacement Pod lost between a completed wave
+and the replacement group becoming Ready is refilled in its slot rather than rebuilt (see
+[Triggers](#triggers)).
 A NotReady timeout remains out of scope ([#380](https://github.com/sgl-project/rbg/issues/380)).
 
 ## Excluding Components from Restart Policy Trigger
@@ -588,7 +624,7 @@ When this annotation has the exact value `"Ignore"` on a component's pod templat
 
 ## Use Cases
 
-- **`RecreateRoleInstanceOnPodRestart`**: tightly coupled workloads needing whole-instance recovery from unexpected ordinary-container restarts, Failed Pods, or a desired member observed Terminating; armed after Ready by default.
+- **`RecreateRoleInstanceOnPodRestart`**: tightly coupled workloads needing whole-instance recovery from unexpected ordinary-container restarts, Failed Pods, or a lost desired member (observed Terminating, or missing after the instance was Ready since its current group was created); armed after Ready by default.
 - **`activateAfter: Created`**: instances that also need a recovery attempt before first Ready, such as a role whose startup can fail and then hang in a rendezvous. Repeated pre-Ready failures trigger repeated whole-instance recreations, bounded by the exponential backoff ([#563](https://github.com/sgl-project/rbg/issues/563)).
 - **None**: Monitoring/logging sidecars that don't affect the main workload. Failed pods are replaced individually.
 - **restart-trigger-policy: "Ignore"** (annotation): Auxiliary components within a multi-component instance whose pod failures should not trigger the role's restart policy for the entire instance.

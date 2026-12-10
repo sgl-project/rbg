@@ -122,6 +122,12 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// marker-less fallback key on the old values.
 		return scaled || diffRes.waveStarted, 0, scaleErr
 	}
+	if diffRes.waveStarted {
+		// Every member was already gone, so the wave has nothing to delete. It is
+		// still handled: the restart accounting must be persisted, and the next
+		// reconcile releases the drained wave before the group is created again.
+		return true, 0, nil
+	}
 	if diffRes.toScaleNum > 0 {
 		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name)
 		return scaled, 0, scaleErr
@@ -393,13 +399,15 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 			}
 			return &expectationDiff{toDeleteNum: len(livePods), toDeletePod: livePods, waveStarted: true}, nil
 		}
+		// Name the trigger before the wave marks the instance as restarting, which
+		// disarms the missing-member check.
+		reason, podName := recreateTriggerReason(instance, allPods, instance.Status.GetRestartContainerBaselines())
 		setRestartingCondition(instance)
 		rememberRestartWave(instance, allPods)
 		updateRestartTracking(instance)
-		reason, podName := recreateTriggerReason(instance, allPods, instance.Status.GetRestartContainerBaselines())
 		c.recorder.Event(instance, v1.EventTypeNormal, "ReCreateInstance",
-			fmt.Sprintf("RestartPolicy is RecreateInstanceOnPodRestart, recreate all pods of instance: %v (reason=%s, pod=%s, restartCount=%d)",
-				klog.KObj(instance), reason, podName, instance.Status.RestartCount))
+			fmt.Sprintf("RestartPolicy is %s, recreate all pods of instance: %v (reason=%s, pod=%s, restartCount=%d)",
+				instance.Spec.GetRestartPolicy(), klog.KObj(instance), reason, podName, instance.Status.RestartCount))
 		return &expectationDiff{toDeleteNum: len(allPods), toDeletePod: allPods, waveStarted: true}, nil
 	}
 	if pending := pendingWaveDeletions(instance, allPods); len(pending) > 0 {
@@ -504,7 +512,7 @@ func drainingWaveMembers(instance, fresh *workloadsv1alpha2.RoleInstance, pods [
 			return nil
 		}
 		for _, pod := range pods {
-			if oldPods.Has(restartWavePodKey(pod)) && isDesiredMember(instance, pod) {
+			if oldPods.Has(restartWavePodKey(pod)) && IsDesiredMember(instance, pod) {
 				members = append(members, pod)
 			}
 		}
@@ -519,7 +527,7 @@ func drainingWaveMembers(instance, fresh *workloadsv1alpha2.RoleInstance, pods [
 		return nil
 	}
 	for _, pod := range pods {
-		if !isDesiredMember(waveInstance, pod) {
+		if !IsDesiredMember(waveInstance, pod) {
 			continue
 		}
 		if pod.CreationTimestamp.Before(lastRestart) ||
@@ -1055,7 +1063,7 @@ func hasDrainingPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []
 		if pod.DeletionTimestamp == nil || pod.CreationTimestamp.After(instance.Status.LastRestartTime.Time) {
 			continue
 		}
-		if isDesiredMember(instance, pod) {
+		if IsDesiredMember(instance, pod) {
 			return true
 		}
 	}
@@ -1093,7 +1101,7 @@ func rememberRestartWave(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Po
 func wavePodsRemaining(instance *workloadsv1alpha2.RoleInstance, oldPods sets.Set[string], pods []*v1.Pod) bool {
 	for _, pod := range pods {
 		if oldPods.Has(restartWavePodKey(pod)) {
-			if isDesiredMember(instance, pod) {
+			if IsDesiredMember(instance, pod) {
 				return true
 			}
 		}
@@ -1160,7 +1168,7 @@ func pendingDeletionsFromPersistedWave(instance *workloadsv1alpha2.RoleInstance,
 		if !pod.CreationTimestamp.Before(instance.Status.LastRestartTime) {
 			continue
 		}
-		if !isDesiredMember(instance, pod) {
+		if !IsDesiredMember(instance, pod) {
 			continue
 		}
 		pending = append(pending, pod)
@@ -1196,7 +1204,7 @@ func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod)
 		// Mirror wavePodsRemaining: only desired members keep the persisted wave
 		// open, so the marker-less fallback stays consistent with the marker path
 		// (pendingDeletionsFromPersistedWave only re-deletes desired members).
-		if isDesiredMember(instance, pod) {
+		if IsDesiredMember(instance, pod) {
 			return true
 		}
 	}
@@ -1214,7 +1222,7 @@ func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.
 			continue
 		}
 		if p.DeletionTimestamp != nil {
-			if !isDesiredMember(instance, p) {
+			if !IsDesiredMember(instance, p) {
 				continue
 			}
 			return "MemberTerminating", p.Name
@@ -1229,6 +1237,9 @@ func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.
 			return "ContainerRestarted", p.Name
 		}
 	}
+	if podName, missing := missingDesiredMember(instance, pods); missing {
+		return "MemberMissing", podName
+	}
 	return "Unknown", ""
 }
 
@@ -1236,7 +1247,10 @@ func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.
 // This applies when restartPolicy = RecreateRoleInstanceOnPodRestart AND any trigger fires:
 //   - A desired member Pod is observed Terminating (member loss),
 //   - Any Pod is in Failed phase,
-//   - Any container has restarted (RestartCount > 0) beyond the recorded restart baselines (in-place update or first-Ready).
+//   - Any container has restarted (RestartCount > 0) beyond the recorded restart baselines (in-place update or first-Ready),
+//   - A desired member Pod is missing although the instance has been Ready since its
+//     current group was created (member loss that was never observed as Terminating,
+//     see missingDesiredMember).
 //
 // Triggers fire only while the instance is armed: stable at its current generation and not
 // in the middle of a rollout. restartPolicyConfig.activateAfter decides when arming starts.
@@ -1260,11 +1274,6 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		return false
 	}
 
-	// If no pods exist yet (initial creation), don't trigger recreate
-	if len(pods) == 0 {
-		return false
-	}
-
 	if !restartTriggersArmed(instance) {
 		return false
 	}
@@ -1280,10 +1289,10 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 			continue
 		}
 		// Failed/deletion cannot be explained by an in-place update. Scale-in
-		// ordinals are not desired members. Unobserved disappearance is deferred:
-		// https://github.com/sgl-project/rbg/issues/562.
+		// ordinals are not desired members. A member that is already gone is
+		// handled by missingDesiredMember below.
 		if p.DeletionTimestamp != nil {
-			if !isDesiredMember(instance, p) {
+			if !IsDesiredMember(instance, p) {
 				continue
 			}
 			return true
@@ -1300,7 +1309,68 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		}
 	}
 
-	return false
+	_, missing := missingDesiredMember(instance, pods)
+	return missing
+}
+
+// missingDesiredMember reports the first desired member slot (a component ordinal
+// below its size, without restart-trigger-policy: Ignore on the component
+// template) that has no Pod at all, and the name its Pod would have.
+//
+// Terminating is an edge signal: a member that is force-deleted, removed by PodGC,
+// deleted while the controller is down, or that finishes terminating while a
+// restart backoff is pending is never seen in that state, and replacing only its
+// slot cannot rejoin the process group the surviving ranks already formed
+// (https://github.com/sgl-project/rbg/issues/562,
+// https://github.com/sgl-project/rbg/issues/566). A missing slot is the level
+// signal for the same loss, but it only means loss when every member is known to
+// have existed in the current group:
+//
+//   - readyPolicy AllPodReady (or empty/unknown, which readiness treats the same),
+//     under which Ready requires a Pod in every slot;
+//   - status.lastReadyGeneration equals the generation, so the slots match the
+//     spec that was Ready (creation, scale-up and spec changes create Pods first);
+//   - no Restarting condition. A recreation wave sets it before deleting the group,
+//     and it stays (False, RestartCompleted) until the replacement group becomes
+//     Ready, so replacements that are still being created never look lost.
+//
+// The caller's generation and revision guards still apply. While a backoff is
+// pending the slot stays empty, and the instance is recreated once it expires.
+func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (string, bool) {
+	// Resolve the policy like the readiness computation does: only None skips the
+	// all-Pods check, and an empty or unknown value means AllPodReady.
+	if instance.Spec.ReadyPolicy == workloadsv1alpha2.RoleInstanceReadyPolicyTypeNone {
+		return "", false
+	}
+	if instance.Status.LastReadyGeneration != instance.Generation {
+		return "", false
+	}
+	for _, cond := range instance.Status.Conditions {
+		if cond.Type == workloadsv1alpha2.RoleInstanceRestarting {
+			return "", false
+		}
+	}
+	present := make(map[string]sets.Set[int32], len(instance.Spec.Components))
+	for _, p := range pods {
+		name := instanceutil.GetPodComponentName(p)
+		if present[name] == nil {
+			present[name] = sets.New[int32]()
+		}
+		present[name].Insert(instanceutil.GetPodComponentID(p))
+	}
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		if component.Size == nil ||
+			component.Template.Annotations[constants.RestartTriggerPolicyAnnotationKey] == constants.RestartTriggerPolicyIgnore {
+			continue
+		}
+		for id := int32(0); id < *component.Size; id++ {
+			if !present[component.Name].Has(id) {
+				return instanceutil.FormatComponentPodName(instance.Name, component.Name, id, instance.GetRoleTemplateType()), true
+			}
+		}
+	}
+	return "", false
 }
 
 // restartTriggersArmed reports whether the instance is stable enough at its current
@@ -1328,10 +1398,10 @@ func restartTriggersArmed(instance *workloadsv1alpha2.RoleInstance) bool {
 		hasRecentRestart(instance)
 }
 
-// isDesiredMember reports whether the Pod still occupies a slot the instance wants:
+// IsDesiredMember reports whether the Pod still occupies a slot the instance wants:
 // its component is declared and its ordinal is below the component size. A Pod
 // removed by scale-in has no such slot and is not member loss.
-func isDesiredMember(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) bool {
+func IsDesiredMember(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) bool {
 	id := instanceutil.GetPodComponentID(pod)
 	for _, component := range instance.Spec.Components {
 		if component.Name != instanceutil.GetPodComponentName(pod) || component.Size == nil {
@@ -1461,7 +1531,7 @@ func completeRestartingCondition(instance *workloadsv1alpha2.RoleInstance) {
 		if cond.Type == workloadsv1alpha2.RoleInstanceRestarting {
 			instance.Status.Conditions[i].Status = v1.ConditionFalse
 			instance.Status.Conditions[i].LastTransitionTime = metav1.Now()
-			instance.Status.Conditions[i].Reason = "RestartCompleted"
+			instance.Status.Conditions[i].Reason = restartCompletedReason
 			instance.Status.Conditions[i].Message = "Restart policy recreation completed; new failures re-arm after backoff"
 			return
 		}

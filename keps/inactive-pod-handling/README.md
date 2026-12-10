@@ -63,7 +63,8 @@ settings describe it:
 - `restartPolicyConfig.activateAfter` says *when* those triggers are armed.
 
 The triggers are unexpected container restarts, Failed Pods, and loss of a desired member
-Pod observed while Terminating. Member loss is part of the default policy: it is not a
+Pod, either observed while Terminating or missing from a group latched Ready at its current
+generation (see below). Member loss is part of the default policy: it is not a
 separate opt-in, because a lost member that is silently replaced on its own is the failure
 mode #542 reports, and LeaderWorkerSet already behaves this way under the same policy name.
 
@@ -83,16 +84,23 @@ at which the instance was last Ready. Gating on the live `RoleInstanceReady` con
 instead would be unsound: status is written after scaling, so a fault flips the condition
 to False before the restart signal becomes visible, and the policy would never fire again.
 
-A member that disappears without ever being observed as Terminating is deferred to
-[#562](https://github.com/sgl-project/rbg/issues/562); NotReady alone is not a trigger and a
+A desired member that disappears without ever being observed as Terminating counts as lost
+once the instance is known to have had every member in its current group: `readyPolicy:
+AllPodReady` (an unset or unknown policy resolves to `AllPodReady`; only `None` is excluded),
+`status.lastReadyGeneration` equal to the generation, and no `Restarting`
+condition, which a recreation wave keeps until the replacement group is Ready
+([#562](https://github.com/sgl-project/rbg/issues/562),
+[#566](https://github.com/sgl-project/rbg/issues/566)). NotReady alone is not a trigger and a
 NotReady timeout is deferred to [#380](https://github.com/sgl-project/rbg/issues/380).
 
 Compatibility notes:
 
-- The default policy intentionally gains the readiness latch and Terminating-member trigger;
-  existing workloads do **not** retain identical runtime behavior. `lastReadyGeneration`
-  starts at 0 and is populated on the next observed Ready. A Ready instance with an already
-  Terminating desired member at upgrade can be rebuilt on the first reconcile. An existing
+- The default policy intentionally gains the readiness latch and the Terminating-member and
+  missing-member triggers; existing workloads do **not** retain identical runtime behavior.
+  `lastReadyGeneration` starts at 0 and is populated on the next observed Ready. A Ready
+  instance with an already Terminating desired member at upgrade can be rebuilt on the first
+  reconcile, and so can an instance latched Ready at its generation, without a `Restarting`
+  condition, that is missing a desired member. An existing
   instance stuck NotReady without a latch still needs manual deletion of the **RoleInstance**,
   not just one Pod.
 - `activateAfter` has no CRD default and uses `omitempty`. Its getter resolves `Ready`, and
@@ -366,8 +374,8 @@ foreign owner safety, already-deleting Pods, recovery, stale preannotations, lim
 and policy edits, revision change, teardown, optimistic-lock failures and stale
 status preservation.
 
-Missing-member detection and transient deletion signal retention remain in
-issues #562/#566. Budgeted restarts reuse the existing wave guard and deletion
+Missing-member detection (#562/#566) also applies to budgeted restarts and is
+re-checked against the live Pod list. Budgeted restarts reuse the existing wave guard and deletion
 retry helpers from #573; the guard completes when the original Pod UIDs are gone,
 not when replacements become Ready. No additional Pod ledger is introduced.
 A NotReady timeout remains in issue #380 or a separate RFC.
