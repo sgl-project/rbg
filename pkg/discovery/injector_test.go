@@ -281,7 +281,7 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 							Name:     "worker",
 							Replicas: ptr.To(int32(3)),
 							Annotations: map[string]string{
-								constants.RoleWorkloadTypeAnnotationKey: "apps/v1/StatefulSet",
+								constants.RoleWorkloadTypeAnnotationKey: constants.RoleInstanceSetWorkloadType,
 							},
 						},
 					},
@@ -291,7 +291,7 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 				Name:     "worker",
 				Replicas: ptr.To(int32(3)),
 				Annotations: map[string]string{
-					constants.RoleWorkloadTypeAnnotationKey: "apps/v1/StatefulSet",
+					constants.RoleWorkloadTypeAnnotationKey: constants.RoleInstanceSetWorkloadType,
 				},
 			},
 			// Container without the expected environment variables
@@ -308,6 +308,22 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 			// Expected environment variables to be added (sorted by name)
 			expectedEnvVars: []corev1.EnvVar{
 				{
+					Name: "RBG_COMPONENT_INDEX",
+					ValueFrom: &corev1.EnvVarSource{
+						FieldRef: &corev1.ObjectFieldSelector{
+							FieldPath: "metadata.labels['" + constants.ComponentIDLabelKey + "']",
+						},
+					},
+				},
+				{
+					Name: "RBG_COMPONENT_NAME",
+					ValueFrom: &corev1.EnvVarSource{
+						FieldRef: &corev1.ObjectFieldSelector{
+							FieldPath: "metadata.labels['" + constants.ComponentNameLabelKey + "']",
+						},
+					},
+				},
+				{
 					Name:  "RBG_GROUP_NAME",
 					Value: "test-rbg",
 				},
@@ -315,7 +331,15 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 					Name: "RBG_ROLE_INDEX",
 					ValueFrom: &corev1.EnvVarSource{
 						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['apps.kubernetes.io/pod-index']",
+							FieldPath: "metadata.labels['" + constants.RoleInstanceIndexLabelKey + "']",
+						},
+					},
+				},
+				{
+					Name: "RBG_ROLE_INSTANCE_NAME",
+					ValueFrom: &corev1.EnvVarSource{
+						FieldRef: &corev1.ObjectFieldSelector{
+							FieldPath: "metadata.labels['" + constants.RoleInstanceNameLabelKey + "']",
 						},
 					},
 				},
@@ -339,7 +363,7 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 							Name:     "worker",
 							Replicas: ptr.To(int32(3)),
 							Annotations: map[string]string{
-								constants.RoleWorkloadTypeAnnotationKey: "apps/v1/StatefulSet",
+								constants.RoleWorkloadTypeAnnotationKey: constants.RoleInstanceSetWorkloadType,
 							},
 						},
 					},
@@ -349,7 +373,7 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 				Name:     "worker",
 				Replicas: ptr.To(int32(3)),
 				Annotations: map[string]string{
-					constants.RoleWorkloadTypeAnnotationKey: "apps/v1/StatefulSet",
+					constants.RoleWorkloadTypeAnnotationKey: constants.RoleInstanceSetWorkloadType,
 				},
 			},
 			// Container with existing environment variables
@@ -377,6 +401,22 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 			// Expected environment variables - existing ones preserved, RBG ones overwritten
 			expectedEnvVars: []corev1.EnvVar{
 				{
+					Name: "RBG_COMPONENT_INDEX",
+					ValueFrom: &corev1.EnvVarSource{
+						FieldRef: &corev1.ObjectFieldSelector{
+							FieldPath: "metadata.labels['" + constants.ComponentIDLabelKey + "']",
+						},
+					},
+				},
+				{
+					Name: "RBG_COMPONENT_NAME",
+					ValueFrom: &corev1.EnvVarSource{
+						FieldRef: &corev1.ObjectFieldSelector{
+							FieldPath: "metadata.labels['" + constants.ComponentNameLabelKey + "']",
+						},
+					},
+				},
+				{
 					Name:  "RBG_GROUP_NAME",
 					Value: "test-rbg",
 				},
@@ -384,7 +424,15 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 					Name: "RBG_ROLE_INDEX",
 					ValueFrom: &corev1.EnvVarSource{
 						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['apps.kubernetes.io/pod-index']",
+							FieldPath: "metadata.labels['" + constants.RoleInstanceIndexLabelKey + "']",
+						},
+					},
+				},
+				{
+					Name: "RBG_ROLE_INSTANCE_NAME",
+					ValueFrom: &corev1.EnvVarSource{
+						FieldRef: &corev1.ObjectFieldSelector{
+							FieldPath: "metadata.labels['" + constants.RoleInstanceNameLabelKey + "']",
 						},
 					},
 				},

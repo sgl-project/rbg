@@ -30,7 +30,6 @@ import (
 	goruntime "runtime"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
@@ -677,13 +676,6 @@ func startPprofServer(ctx context.Context, pprofAddr string) error {
 
 // cacheOptions restricts the cache to objects this controller owns, keyed by the
 // group-name label.
-//
-// The deprecated workload types are listed unconditionally, and deliberately so:
-// ByObject is per-type cache configuration, not an allowlist. It does not create an
-// informer — informers are built lazily on the first Get/List/Owns of a type — so an
-// entry here costs nothing when the type is never read, and gating it would only strip
-// the label bound from an informer that started anyway, leaving it to cache every
-// StatefulSet and Deployment in the cluster.
 func cacheOptions() cache.Options {
 	keyExistsRequirement, err := labels.NewRequirement(constants.GroupNameLabelKey, selection.Exists, nil)
 	if err != nil {
@@ -694,10 +686,8 @@ func cacheOptions() cache.Options {
 	return cache.Options{
 		Scheme: scheme,
 		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Service{}:     {Label: keyExistsSelector},
-			&corev1.ConfigMap{}:   {Label: keyExistsSelector},
-			&appsv1.StatefulSet{}: {Label: keyExistsSelector},
-			&appsv1.Deployment{}:  {Label: keyExistsSelector},
+			&corev1.Service{}:   {Label: keyExistsSelector},
+			&corev1.ConfigMap{}: {Label: keyExistsSelector},
 		},
 	}
 }

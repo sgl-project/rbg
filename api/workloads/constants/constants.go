@@ -16,10 +16,6 @@ limitations under the License.
 
 package constants
 
-import (
-	"strings"
-)
-
 // Unified prefix
 const (
 	ControllerName = "rbg-controller"
@@ -229,9 +225,3 @@ const (
 	// serialized content starts with apiVersion: v1.
 	DiscoveryConfigVersionV1 DiscoveryConfigVersion = "v1"
 )
-
-// IsStatefulRole checks if a role is stateful (uses InstanceSet/RoleInstanceSet or StatefulSet workload)
-func IsStatefulRole(workloadKind string) bool {
-	kind := strings.ToLower(workloadKind)
-	return kind == "instanceset" || kind == "roleinstanceset" || kind == "statefulset"
-}

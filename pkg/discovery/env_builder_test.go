@@ -35,94 +35,6 @@ func TestEnvBuilder_Build(t *testing.T) {
 		expected []corev1.EnvVar
 	}{
 		{
-			name: "StatefulSet role",
-			rbg: &workloadsv1alpha2.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-group",
-				},
-			},
-			role: &workloadsv1alpha2.RoleSpec{
-				Name: "stateful-role",
-				Annotations: map[string]string{
-					constants.RoleWorkloadTypeAnnotationKey: "apps/v1/StatefulSet",
-				},
-			},
-			expected: []corev1.EnvVar{
-				{
-					Name:  "RBG_GROUP_NAME",
-					Value: "test-group",
-				},
-				{
-					Name:  "RBG_ROLE_NAME",
-					Value: "stateful-role",
-				},
-				{
-					Name: "RBG_ROLE_INDEX",
-					ValueFrom: &corev1.EnvVarSource{
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['apps.kubernetes.io/pod-index']",
-						},
-					},
-				},
-			},
-		},
-		{
-			name: "LeaderWorkerSet role",
-			rbg: &workloadsv1alpha2.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-group",
-				},
-			},
-			role: &workloadsv1alpha2.RoleSpec{
-				Name: "lws-role",
-				Annotations: map[string]string{
-					constants.RoleWorkloadTypeAnnotationKey: "leaderworkerset.x-k8s.io/v1/LeaderWorkerSet",
-				},
-			},
-			expected: []corev1.EnvVar{
-				{
-					Name:  "RBG_GROUP_NAME",
-					Value: "test-group",
-				},
-				{
-					Name:  "RBG_ROLE_NAME",
-					Value: "lws-role",
-				},
-				{
-					Name: "RBG_ROLE_INDEX",
-					ValueFrom: &corev1.EnvVarSource{
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['apps.kubernetes.io/pod-index']",
-						},
-					},
-				},
-			},
-		},
-		{
-			name: "Deployment role",
-			rbg: &workloadsv1alpha2.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-group",
-				},
-			},
-			role: &workloadsv1alpha2.RoleSpec{
-				Name: "deployment-role",
-				Annotations: map[string]string{
-					constants.RoleWorkloadTypeAnnotationKey: "apps/v1/Deployment",
-				},
-			},
-			expected: []corev1.EnvVar{
-				{
-					Name:  "RBG_GROUP_NAME",
-					Value: "test-group",
-				},
-				{
-					Name:  "RBG_ROLE_NAME",
-					Value: "deployment-role",
-				},
-			},
-		},
-		{
 			name: "RoleInstanceSet role",
 			rbg: &workloadsv1alpha2.RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{
@@ -217,38 +129,6 @@ func TestEnvBuilder_buildLocalRoleVars(t *testing.T) {
 		role     *workloadsv1alpha2.RoleSpec
 		expected []corev1.EnvVar
 	}{
-		{
-			name: "StatefulSet role vars",
-			rbg: &workloadsv1alpha2.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-group",
-				},
-			},
-			role: &workloadsv1alpha2.RoleSpec{
-				Name: "stateful-role",
-				Annotations: map[string]string{
-					constants.RoleWorkloadTypeAnnotationKey: "apps/v1/StatefulSet",
-				},
-			},
-			expected: []corev1.EnvVar{
-				{
-					Name:  "RBG_GROUP_NAME",
-					Value: "test-group",
-				},
-				{
-					Name:  "RBG_ROLE_NAME",
-					Value: "stateful-role",
-				},
-				{
-					Name: "RBG_ROLE_INDEX",
-					ValueFrom: &corev1.EnvVarSource{
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['apps.kubernetes.io/pod-index']",
-						},
-					},
-				},
-			},
-		},
 		{
 			name: "RoleInstanceSet role vars",
 			rbg: &workloadsv1alpha2.RoleBasedGroup{
