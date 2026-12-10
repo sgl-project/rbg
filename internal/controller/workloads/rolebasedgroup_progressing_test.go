@@ -764,6 +764,39 @@ func TestReportBlockerWithIncompleteChildObservation(t *testing.T) {
 	require.Equal(t, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, degraded.Reason)
 }
 
+func TestReportBlockerPreservesCurrentFalseReadyReason(t *testing.T) {
+	ctx := context.Background()
+	group := newProgressingRBG()
+	group.Name, group.Namespace, group.UID = "invalid", "default", "group-uid"
+	group.Generation = 7
+	group.Status.ObservedGeneration = 7
+	apimeta.SetStatusCondition(&group.Status.Conditions, metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+		Status:             metav1.ConditionFalse,
+		Reason:             readyReasonInvalidExcludedOrdinals,
+		Message:            "reversed ordinal range",
+		ObservedGeneration: group.Generation,
+	})
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(group).
+		WithObjects(group).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(2)}
+
+	require.NoError(t, r.reportRBGProgressingBlocker(
+		ctx, group, nil, workloadconstants.ProgressingReasonInvalidSpec, "invalid role spec",
+	))
+	ready := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionFalse, ready.Status)
+	require.Equal(t, readyReasonInvalidExcludedOrdinals, ready.Reason)
+	require.Equal(t, "reversed ordinal range", ready.Message)
+}
+
 func TestOwnBlockerCompetesWithFreshChildBlockers(t *testing.T) {
 	// A fresh child blocker with a higher-priority family must not be replaced
 	// by this controller's own lower-priority operation failure.
