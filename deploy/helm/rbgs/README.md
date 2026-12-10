@@ -33,11 +33,11 @@ admission webhook) only installs and replaces CRDs. Completing the
 [migration guide](../../../doc/migration-v1alpha1-to-v1alpha2.md) before upgrading is
 the operator's responsibility; the controller reconciles only the v0.10 API surface.
 
-The controller keeps only read-only RBAC for Deployment, StatefulSet, and
-LeaderWorkerSet so it can scan for leftovers. It no longer creates, updates,
-deletes, or watches those workloads, and it does not clean up legacy orphans.
-`--enable-deprecated-workload-types` is removed: the manager rejects unknown
-flags, so update command lines before upgrading.
+The controller no longer reads, reconciles, or cleans up Deployment, StatefulSet,
+or LeaderWorkerSet backings. The opt-in pod-label-migration hook, which shares the
+controller ServiceAccount, is the component that scans legacy workloads during
+migration. `--enable-deprecated-workload-types` is removed: the manager rejects
+unknown flags, so update command lines before upgrading.
 
 The former `controller.deprecatedWorkloadTypes` value is no longer declared by
 the chart. Helm ignores unknown values, so old values files continue to render.
@@ -45,8 +45,9 @@ the chart. Helm ignores unknown values, so old values files continue to render.
 See the [manual v1alpha1-to-v1alpha2 migration guide](../../../doc/migration-v1alpha1-to-v1alpha2.md) for
 role inventory, per-role rollout, InstanceSet cleanup, and storage-version migration.
 
-If you install or upgrade without this hook, delete the empty v1alpha1-only CRDs
-yourself:
+The CRD Upgrader only creates or replaces CRDs; it never deletes them. After the
+migration guide confirms that `instances` and `instancesets` hold no objects,
+delete the two v1alpha1-only CRDs yourself:
 
 ```bash
 kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
@@ -235,9 +236,11 @@ controller image that supports the flags.
 
 Set `podLabelMigration.enabled=true` to opt in to a pre-upgrade Job using
 `/kubectl-rbg` from the controller image. The Job uses `rbgs-controller-sa` from the
-installed release and relies on its existing permissions. If the account cannot list
-legacy workload types, the CLI warns that the template report is incomplete. If either
-migration command fails, the Job logs a warning and Helm continues. Helm waits for hooks
+installed release; the same value renders a dedicated read-only
+`rbgs-pod-label-migration-role` (get/list on Deployments, StatefulSets and
+LeaderWorkerSets) bound to that ServiceAccount. The controller's own ClusterRole
+carries no legacy-workload permissions in v0.10.0. If either migration command
+fails, the Job logs a warning and Helm continues. Helm waits for hooks
 even without `--wait-for-jobs`, so a hook that cannot start or exceeds its
 deadline can fail the upgrade.
 

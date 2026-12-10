@@ -57,9 +57,7 @@ rules:
     resources: ["customresourcedefinitions"]
     verbs: ["create"]
   # Named access is restricted to the CRDs the upgrade hook installs or
-  # replaces. The v1alpha1-only Instance/InstanceSet CRDs remain in
-  # config/crd/bases (controller-gen output for the retained Go types), but the
-  # hook skips them, so they must not appear here.
+  # replaces. Keep this list in sync with config/crd/bases.
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["get", "update", "patch"]

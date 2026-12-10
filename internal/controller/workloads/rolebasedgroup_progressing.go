@@ -266,9 +266,12 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// No allRolesUseRoleInstanceSet guard here: in v0.10 a mixed-backend RBG is
 	// exactly the object preCheck freezes, and this is the only status path that
 	// runs for it. Skipping the write would leave a frozen object looking healthy
-	// in status, violating the generation-write contract above. The guard on the
+	// in status, violating the generation-write contract above. Both the
+	// Progressing blocker and the Degraded condition below are therefore
+	// intentionally written on this blocker path even for a mixed-backend RBG,
+	// which never carried a KEP-502 condition pair in v0.9. The guard on the
 	// normal-path condition computation (updateRBGWorkloadConditions and friends)
-	// still keeps KEP-502 conditions to the all-RoleInstanceSet reconcile.
+	// still keeps the KEP-502 family to the all-RoleInstanceSet reconcile.
 	reason, message = retainRBGBlockerFamily(rbg, entryBlocker, reason, message)
 	condition := metav1.Condition{
 		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),

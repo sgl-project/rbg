@@ -69,6 +69,12 @@ const (
 	// likely to arrive in.
 	fxPending = "up-pend"
 	fxMidRoll = "up-mid"
+	// fxFrozen still carries a deprecated StatefulSet role. It is created under
+	// the from-release, which reconciles it normally, so the upgrade meets a
+	// running legacy workload -- the population v0.10.0 freezes instead of
+	// reconciling. Phase 3 asserts the cutoff leaves the StatefulSet and its
+	// pod untouched while the RBG reports the InvalidSpec blocker.
+	fxFrozen = "up-frozen"
 	// fxV1alpha1Set is a RoleBasedGroupSet written through v1alpha1. Its conversion
 	// shares convertSpecV1alpha1ToV2 with RoleBasedGroup, so the shape the webhook
 	// writes is the same code and only the RoleBasedGroup half was covered.
@@ -83,6 +89,10 @@ const (
 
 	midRollReplicas = 3
 	midRollRole     = "roller"
+	// frozenRole is the deprecated StatefulSet role of fxFrozen, and
+	// frozenWorkload is the StatefulSet the from-release renders for it.
+	frozenRole     = "legacy"
+	frozenWorkload = "up-frozen-legacy"
 	// midRollPartition is how many of fxMidRoll's instances phase 2 pins at the old
 	// revision when it changes the template. Rolling the remaining
 	// midRollReplicas-midRollPartition and then halting is what holds the fixture
@@ -140,7 +150,24 @@ func buildFixtures(ns string) []*workloadsv1alpha2.RoleBasedGroup {
 		buildCustomComponentsFixture(ns),
 		buildMidRolloutFixture(ns),
 		buildLegacyStrategyFixture(ns),
+		buildFrozenDeprecatedFixture(ns),
 	}
+}
+
+// buildFrozenDeprecatedFixture is the one fixture that keeps a deprecated
+// workload role across the hop. The from-release reconciles it as a
+// StatefulSet; the upgraded controller rejects the role in preCheck, so its
+// phase 3 spec observes the frozen-not-reconciled contract end to end: the
+// StatefulSet, its pod and the RBG's stored spec all survive, while the RBG
+// surfaces an InvalidSpec Progressing blocker and advances observedGeneration.
+func buildFrozenDeprecatedFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
+	return wrappersv2.BuildBasicRoleBasedGroup(fxFrozen, ns).
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole(frozenRole).
+				WithReplicas(1).
+				WithWorkload("apps/v1", "StatefulSet").
+				Obj(),
+		}).Obj()
 }
 
 // buildLegacyDiscoveryFixture is a direct legacy RBG, not a RoleBasedGroupSet

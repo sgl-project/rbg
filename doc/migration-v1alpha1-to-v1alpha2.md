@@ -68,13 +68,7 @@ Interpret the inventory as follows:
 | A value with no `/` after its first character, such as `RoleInstanceSet` or `StatefulSet` | Not an `apiVersion/kind` selector. v0.10.0 rejects it on every create and update, including a role that already stores it. | Review the object with its owner. Remove the annotation, or set it to `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`. |
 | Any other value | No reconciler supports it, so it blocks the whole RBG. v0.10.0 rejects it on every create and update, including a role that already stores it. | Stop and review the object with its owner; do not guess. |
 
-General role validity, including pattern multiplicity, is not part of the version migration: a role without `standalonePattern`, `leaderWorkerPattern`, or `customComponentsPattern` failed to reconcile on v0.9.0 as well. In v0.10.0 admission rejects such roles on write, and the reconciler's preCheck rejects the stored object without affecting other RoleBasedGroups; it no longer blocks the whole controller. If a role carries two or more patterns, older releases reconciled them by silent precedence (standalone, then leader-worker, then custom-components); keep the pattern the controller actually used and remove the others.
-
-If you upgrade without the Helm CRD Upgrader, delete the empty v1alpha1-only CRDs manually:
-
-```bash
-kubectl delete crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
-```
+General role validity, including pattern multiplicity, is not part of the version migration: a role without `standalonePattern`, `leaderWorkerPattern`, or `customComponentsPattern` failed to reconcile on v0.9.0 as well. In v0.10.0 admission rejects a write that newly introduces such a role (stored objects keep the old-vs-new ratchet for this check), and the stored object still fails later, when the RoleInstanceSet constructor reports "no valid pattern found"; the failure is scoped to that RoleBasedGroup and no longer blocks the whole controller. If a role carries two or more patterns, older releases reconciled them by silent precedence (standalone, then leader-worker, then custom-components); keep the pattern the controller actually used and remove the others.
 
 The inventory is an impact report, not a rollout decision. The operator decides which role to migrate first and when to pause.
 
@@ -252,7 +246,13 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
 
 1. Repeat the role inventory. It must run successfully and produce no output.
 2. Confirm that reconciliation is complete and that no RBG-owned Deployment, StatefulSet, or LeaderWorkerSet remains. Confirm that every old v1alpha1 `InstanceSet` has also been deleted.
-3. For every RBG whose stored object still carries `conversion.workloads.x-k8s.io/v1alpha1-coordination`, verify the matching `CoordinatedPolicy` with the same name and namespace exists and holds the converted coordination rules:
+3. Delete the two v1alpha1-only CRDs, now that they hold no objects. This applies to every upgrade path, including the Helm CRD Upgrader: the upgrader only creates or replaces CRDs and never deletes them, so without this step the two CRDs keep serving v1alpha1 indefinitely. Deleting them earlier is destructive -- removing a CRD removes every object of that kind, including the old `InstanceSet`s the per-role migration still has to inspect and hand off:
+
+   ```bash
+   kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
+   ```
+
+4. For every RBG whose stored object still carries `conversion.workloads.x-k8s.io/v1alpha1-coordination`, verify the matching `CoordinatedPolicy` with the same name and namespace exists and holds the converted coordination rules:
 
    ```bash
    for rbg in $(kubectl get rolebasedgroups -A -o json | jq -r '.items[] | select(.metadata.annotations["conversion.workloads.x-k8s.io/v1alpha1-coordination"] // "" | . != "") | "\(.metadata.namespace)/\(.metadata.name)"'); do
@@ -263,11 +263,11 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
 
    v0.10.0 no longer re-applies the policy from the annotation on every reconcile. A missing or deleted policy silently disables coordination such as rolling `maxSkew`.
 
-   To restore a missing policy, refresh it while v0.9.0 is still running: the v0.9 controller re-applies the policy from the annotation on every reconcile, so an annotation change enqueues a reconcile that re-creates it, and the final `get` confirms the prerequisite now passes:
+   To restore a missing policy, refresh it while v0.9.0 is still running: the v0.9 controller re-applies the policy from the annotation on every reconcile, so an annotation change enqueues a reconcile that re-creates it. Do not gate the recovery on `wait --for=condition=ready`: that command returns immediately when the RBG is already Ready, and an annotation-only change does not bump the generation, so the following `get coordinatedpolicy` can race the re-apply and falsely conclude the policy is still missing. Poll for the policy itself, then verify its content with the final `get`:
 
    ```bash
    kubectl -n NAMESPACE annotate rolebasedgroup NAME upgrade-recovery/refresh="$(date +%s)" --overwrite
-   kubectl -n NAMESPACE wait --for=condition=ready rolebasedgroup NAME --timeout=5m
+   timeout 300 sh -c 'until kubectl -n NAMESPACE get coordinatedpolicy NAME >/dev/null 2>&1; do sleep 2; done'
    kubectl -n NAMESPACE get coordinatedpolicy NAME
    ```
 
@@ -278,10 +278,10 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
    ```
 
    A non-empty result must be fixed before upgrading: migrate the template's coordination intent into CoordinatedPolicies for its children, then remove the annotation from the template.
-4. Confirm from your rewrite records that every object of the kinds whose CRDs listed `v1alpha1` was rewritten; the API cannot report an object's encoding, so completeness comes from the records, not from a later read. Then update and verify all four `status.storedVersions` values as described above.
-5. Verify that a normal v1alpha2 update is not rejected by the deprecation gate.
-6. Move manifests, clients, and automation to `v1alpha2`.
-7. Retire the saved migration artifacts only after the recovery window agreed with the business owner has elapsed.
+5. Confirm from your rewrite records that every object of the kinds whose CRDs listed `v1alpha1` was rewritten; the API cannot report an object's encoding, so completeness comes from the records, not from a later read. Then update and verify all four `status.storedVersions` values as described above.
+6. Verify that a normal v1alpha2 update is not rejected by the deprecation gate.
+7. Move manifests, clients, and automation to `v1alpha2`.
+8. Retire the saved migration artifacts only after the recovery window agreed with the business owner has elapsed.
 
 Only then upgrade to `0.10.0`. v0.10.0 stops serving v1alpha1 and only reconciles the
 RoleInstanceSet workload type; the migration is the operator's responsibility, and the

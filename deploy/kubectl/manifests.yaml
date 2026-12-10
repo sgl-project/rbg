@@ -99878,14 +99878,6 @@ rules:
   - patch
   - update
 - apiGroups:
-  - apps
-  resources:
-  - deployments
-  - statefulsets
-  verbs:
-  - get
-  - list
-- apiGroups:
   - authentication.k8s.io
   resources:
   - tokenreviews
@@ -99909,13 +99901,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets
-  verbs:
-  - get
-  - list
 - apiGroups:
   - scheduling.volcano.sh
   - scheduling.x-k8s.io

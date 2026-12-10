@@ -80,16 +80,16 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 	boundedRbgSA := rbgsa.DeepCopy()
 	boundedRbgSA.Status.Phase = constants.AdapterPhaseBound
 
-	// Create RBG with StatefulSet workload type to match the test StatefulSet
+	// The v0.10 adapter binds against the role's RoleInstanceSet.
 	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
 		WithRoles([]workloadsv1alpha2.RoleSpec{
-			wrappersv2.BuildStandaloneRole("test-role").WithWorkload("apps/v1", "StatefulSet").Obj(),
+			wrappersv2.BuildStandaloneRole("test-role").Obj(),
 		}).Obj()
 	rbg.Status.RoleStatuses = []workloadsv1alpha2.RoleStatus{
 		{Name: "test-role", ReadyReplicas: 2, Replicas: 3},
 	}
 
-	sts := &appsv1.StatefulSet{
+	ris := &workloadsv1alpha2.RoleInstanceSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-rbg-test-role",
 			Namespace: "default",
@@ -103,7 +103,7 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 				},
 			},
 		},
-		Spec: appsv1.StatefulSetSpec{
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
 			Replicas: ptr.To(int32(1)),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
@@ -111,7 +111,6 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 					constants.RoleNameLabelKey:  "test-role",
 				},
 			},
-			Template: wrappers.BuildBasicPodTemplateSpec().Obj(),
 		},
 	}
 
@@ -121,7 +120,7 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 
 	rbgNoRoleStatuses := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
 		WithRoles([]workloadsv1alpha2.RoleSpec{
-			wrappersv2.BuildStandaloneRole("test-role").WithWorkload("apps/v1", "StatefulSet").Obj(),
+			wrappersv2.BuildStandaloneRole("test-role").Obj(),
 		}).Obj()
 	// no roleStatuses set
 
@@ -141,7 +140,7 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 	}{
 		{
 			name:                  "adapter bound successfully",
-			client:                fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(rbgsa, rbg, sts).Build(),
+			client:                fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(rbgsa, rbg, ris).Build(),
 			expectError:           false,
 			expectRequeue:         true,
 			expectedRequeueAfter:  1 * time.Second,
@@ -150,7 +149,7 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 		},
 		{
 			name:                  "adapter bound without roleStatus initializes readyReplicas to 0",
-			client:                fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(unboundAdapterForNoRoleStatus, rbgNoRoleStatuses, sts).Build(),
+			client:                fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(unboundAdapterForNoRoleStatus, rbgNoRoleStatuses, ris).Build(),
 			expectError:           false,
 			expectRequeue:         true,
 			expectedRequeueAfter:  1 * time.Second,
@@ -159,7 +158,7 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 		},
 		{
 			name:                 "unbound adapter with missing role requeues after 10s",
-			client:               fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(unboundRbgSA, rbg, sts).Build(),
+			client:               fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(unboundRbgSA, rbg, ris).Build(),
 			expectError:          false,
 			expectRequeue:        true,
 			expectedRequeueAfter: 10 * time.Second,
@@ -167,7 +166,7 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 		{
 			name: "bounded adapter scales role replicas",
 			client: fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
-				boundedRbgSA, rbg, sts,
+				boundedRbgSA, rbg, ris,
 			).Build(),
 			expectError:   false,
 			expectRequeue: false,
@@ -190,7 +189,7 @@ func TestRoleBasedGroupScalingAdapterReconciler_Reconcile(t *testing.T) {
 						return apierrors.NewInternalError(fmt.Errorf("fake client get error"))
 					},
 				},
-			).WithObjects(rbg, rbgsa, sts).Build(),
+			).WithObjects(rbg, rbgsa, ris).Build(),
 			expectError:   true,
 			expectRequeue: false,
 		},

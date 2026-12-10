@@ -130,7 +130,11 @@ func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 		}
 	})
 
-	ginkgo.It("keeps only read RBAC needed to scan deprecated workload types", func() {
+	ginkgo.It("grants the controller no deprecated-workload RBAC", func() {
+		// v0.10.0 removed every controller read of a deprecated backing. Read
+		// access has to go too, not only the writes: a leftover get/list rule
+		// would let a future regression scan those types again without any RBAC
+		// failure to point it out.
 		role, err := f.Clientset.RbacV1().ClusterRoles().Get(ctx(), controllerClusterRoleName, metav1.GetOptions{})
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 
@@ -149,19 +153,8 @@ func RunDeprecatedDisabledTestCases(f *framework.Framework) {
 		}
 		for _, a := range deprecatedResourceAttrs {
 			key := a.group + "/" + a.resource
-			if a.group == "workloads.x-k8s.io" {
-				gomega.Expect(verbs[key]).Should(gomega.BeEmpty(),
-					"ClusterRole must not grant %s", key)
-				continue
-			}
-			gomega.Expect(verbs[key]["get"]).Should(gomega.BeTrue(),
-				"ClusterRole must retain get on %s for the startup cutoff scan", key)
-			gomega.Expect(verbs[key]["list"]).Should(gomega.BeTrue(),
-				"ClusterRole must retain list on %s for the startup cutoff scan", key)
-			for _, verb := range []string{"create", "update", "patch", "delete", "watch"} {
-				gomega.Expect(verbs[key][verb]).Should(gomega.BeFalse(),
-					"ClusterRole must not retain %s on %s", verb, key)
-			}
+			gomega.Expect(verbs[key]).Should(gomega.BeEmpty(),
+				"ClusterRole must not grant %s", key)
 		}
 	})
 
