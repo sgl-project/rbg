@@ -187,16 +187,20 @@ func TestReconcileScalingAdapterLabelPatchFailure(t *testing.T) {
 				},
 			}).Build()
 			r := &RoleBasedGroupReconciler{client: c, recorder: record.NewFakeRecorder(10)}
-			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
-			require.ErrorIs(t, err, patchErr)
-			if conflict {
-				assert.NotErrorIs(t, err, businessErr)
-			} else {
-				assert.ErrorIs(t, err, businessErr)
-			}
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
 			got := &workloadsv1alpha2.RoleBasedGroup{}
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), got))
 			assert.NotContains(t, got.Labels, "rbg.workloads.x-k8s.io/has-scaling-adapter")
+			if conflict {
+				// The conflict is not reported as an error and the object is
+				// requeued. The workload reconcile is skipped because the
+				// spec is known to be stale.
+				assert.NoError(t, err)
+				assert.Equal(t, ctrl.Result{Requeue: true}, result) //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+				return
+			}
+			require.ErrorIs(t, err, patchErr)
+			assert.ErrorIs(t, err, businessErr)
 		})
 	}
 }
@@ -258,12 +262,21 @@ func TestReconcileScalingAdapterLabelPatchFailureWarns(t *testing.T) {
 	}
 	assert.Equal(t, 1, reconcile(obj.Name))
 
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), got))
+	got.Generation++
+	require.NoError(t, c.Update(ctx, got))
+	for range scalingAdapterLabelBackfillFailureLimit - 1 {
+		assert.Zero(t, reconcile(obj.Name), "a spec edit resets the failure count")
+	}
+	assert.Equal(t, 1, reconcile(obj.Name))
+
 	require.NoError(t, c.Create(ctx, &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{
 		Name: "conflict", Namespace: obj.Namespace, Labels: map[string]string{"rbg.workloads.x-k8s.io/has-scaling-adapter": "false"}},
 		Spec: obj.DeepCopy().Spec}))
-	for range scalingAdapterLabelBackfillFailureLimit + 1 {
-		assert.Zero(t, reconcile("conflict"), "a conflict is retried and is not reported as a failure")
-	}
+	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: obj.Namespace, Name: "conflict"}})
+	assert.NoError(t, err)
+	assert.Equal(t, ctrl.Result{Requeue: true}, result) //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+	assert.Zero(t, reconcile("conflict"), "a conflict is requeued and is not reported as a failure")
 }
 
 func TestScalingAdapterLabelConcurrentSpecUpdate(t *testing.T) {

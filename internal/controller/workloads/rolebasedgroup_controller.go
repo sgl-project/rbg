@@ -101,9 +101,10 @@ const scalingAdapterLabelBackfillFailureLimit = 3
 // RoleBasedGroup. A key is reconciled by one goroutine at a time, so it needs no
 // lock of its own.
 type scalingAdapterLabelBackfillFailureState struct {
-	uid      types.UID
-	attempts int
-	warned   bool
+	uid        types.UID
+	generation int64
+	attempts   int
+	warned     bool
 }
 
 // errInvalidRoleSpec marks local role-spec validation failures (dependency
@@ -243,15 +244,16 @@ func (r *RoleBasedGroupReconciler) forgetScalingAdapterLabelBackfill(key types.N
 
 // warnScalingAdapterLabelBackfillFailure emits one warning per object and
 // failure streak, once the patch has failed scalingAdapterLabelBackfillFailureLimit
-// times. Conflicts are not failures: the next reconcile retries them at once.
+// times. Conflicts are not failures: the conflict requeues the object and the
+// patch is retried on the next reconcile. A spec edit starts a new streak.
 func (r *RoleBasedGroupReconciler) warnScalingAdapterLabelBackfillFailure(
 	rbg *workloadsv1alpha2.RoleBasedGroup, err error,
 ) {
 	key := client.ObjectKeyFromObject(rbg)
 	value, _ := r.scalingAdapterLabelBackfillFailures.LoadOrStore(key, &scalingAdapterLabelBackfillFailureState{})
 	state := value.(*scalingAdapterLabelBackfillFailureState)
-	if state.uid != rbg.UID {
-		*state = scalingAdapterLabelBackfillFailureState{uid: rbg.UID}
+	if state.uid != rbg.UID || state.generation != rbg.Generation {
+		*state = scalingAdapterLabelBackfillFailureState{uid: rbg.UID, generation: rbg.Generation}
 	}
 	state.attempts++
 	if state.attempts < scalingAdapterLabelBackfillFailureLimit || state.warned {
@@ -297,12 +299,19 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		logger.Info("Finished reconciling", "duration", time.Since(start))
 	}()
 
-	// Patch before in-memory replica overrides, without gating workloads on discovery-label failures.
+	// Patch before in-memory replica overrides. Other errors are reported at the
+	// end of the reconcile and do not gate workloads. A conflict means the object
+	// changed since it was read, so this reconcile is requeued instead of
+	// continuing with a stale spec.
 	if err := r.reconcileScalingAdapterLabel(ctx, rbg); err != nil {
-		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+		switch {
+		case apierrors.IsConflict(err):
+			return ctrl.Result{Requeue: true}, nil //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+		case apierrors.IsNotFound(err):
 			return ctrl.Result{}, client.IgnoreNotFound(err)
+		default:
+			defer func() { reconcileErr = stderrors.Join(reconcileErr, err) }()
 		}
-		defer func() { reconcileErr = stderrors.Join(reconcileErr, err) }()
 	}
 
 	return r.reconcile(ctx, rbg)
