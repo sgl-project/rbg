@@ -96,6 +96,7 @@ func (v *ClusterEngineRuntimeProfileValidator) ValidateDelete(ctx context.Contex
 func (v *ClusterEngineRuntimeProfileValidator) rejectWhileReferenced(ctx context.Context, profileName, verb string) error {
 	var refs []EngineRuntimeProfileReference
 	var err error
+	scopedLookupMissed := false
 	if !EngineRuntimeLabelConverged() {
 		refs, err = ListAllEngineRuntimeProfileReferences(ctx, v.Reader, profileName)
 	} else {
@@ -108,6 +109,7 @@ func (v *ClusterEngineRuntimeProfileValidator) rejectWhileReferenced(ctx context
 			// lookup with the label-independent list before admitting a
 			// profile write.
 			refs, err = ListAllEngineRuntimeProfileReferences(ctx, v.Reader, profileName)
+			scopedLookupMissed = err == nil && len(refs) > 0
 		}
 	}
 	if err != nil {
@@ -123,7 +125,14 @@ func (v *ClusterEngineRuntimeProfileValidator) rejectWhileReferenced(ctx context
 	for i := range refs {
 		refStrings[i] = refs[i].String()
 	}
+	references := strings.Join(refStrings, ", ")
+	if scopedLookupMissed {
+		// Logged so operators can tell whether the confirmation above ever
+		// catches a reference in practice; if it never does, it can go (#597).
+		klog.InfoS("engine runtime profile references found only by the unscoped confirmation; the label-scoped lookup missed them",
+			"profile", profileName, "operation", verb, "references", references)
+	}
 	return fmt.Errorf(
 		"engine runtime profile %q is frozen: %s is rejected while a live reference exists (%s) — publish the revision as a new profile and migrate references one at a time",
-		profileName, verb, strings.Join(refStrings, ", "))
+		profileName, verb, references)
 }
