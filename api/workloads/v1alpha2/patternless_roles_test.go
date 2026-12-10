@@ -152,6 +152,37 @@ func TestRoleBasedGroupSetValidator_RejectsNewPatternlessRoles(t *testing.T) {
 	})
 }
 
+// TestRoleBasedGroupValidator_ValidateCreate_RejectsSetChildWithPatternlessRole
+// pins the v0.10.0 decision for RoleBasedGroupSet children. A set re-creates a
+// deleted child, and a Recreate rollout deletes the child before re-creating
+// it, from a template that may still store a pattern-less role. The old
+// set-template exemption is gone: such a child is rejected, even when the
+// controller owner reference proves the set accounts for the role, because an
+// unreconcilable template role is broken state and re-creating it would only
+// preserve it. The repair path stays open: the ratchet lets the template gain
+// a pattern, after which children re-create cleanly.
+func TestRoleBasedGroupValidator_ValidateCreate_RejectsSetChildWithPatternlessRole(t *testing.T) {
+	ctx := context.Background()
+	forBothDeprecatedModes(t, func(t *testing.T, enableDeprecated bool) {
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
+
+		child := rbgWithRoles(patternlessRole("broken"), patternedRole("healthy"))
+		child.Name = "set-0"
+		child.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: GroupVersion.String(), Kind: "RoleBasedGroupSet",
+			Name: "set", UID: "set-uid", Controller: ptr.To(true),
+		}}
+
+		_, err := v.ValidateCreate(ctx, child)
+		require.Error(t, err, "a re-created child must not preserve a pattern-less template role")
+		assert.Contains(t, err.Error(), `spec.roles[0] (role "broken"): no deployment pattern is set`)
+
+		set := &RoleBasedGroupSetValidator{}
+		_, err = set.ValidateUpdate(ctx, rbgSetWithRoles(patternlessRole("broken")), rbgSetWithRoles(patternedRole("broken")))
+		require.NoError(t, err, "repairing the stored template must stay possible")
+	})
+}
+
 // TestRoleSpecHasPatternCoversEveryPatternField keeps HasPattern in sync with
 // the Pattern type itself: the test enumerates the struct through reflection,
 // so a pattern variant added without extending HasPattern fails here instead

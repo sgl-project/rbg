@@ -68,7 +68,7 @@ printf '%s' "$inventory" | jq -r '.items[] | . as $o
 | 第一个字符之后不含 `/` 的值，例如 `RoleInstanceSet` 或 `StatefulSet` | 不是 `apiVersion/kind` 形式的选择器。v0.10.0 在每次创建和更新时都会拒绝它，包括已经存储该值的 Role。 | 与对象负责人一起审查。删除该注解，或设置为 `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`。 |
 | 其他值 | 没有 reconciler 支持该值，因此会阻塞整个 RBG。v0.10.0 在每次创建和更新时都会拒绝它，包括已经存储该值的 Role。 | 停止并与对象负责人审查，不要猜测。 |
 
-Role 的通用合法性（包括 Pattern 数量）不属于版本迁移范围：没有 `standalonePattern`、`leaderWorkerPattern` 或 `customComponentsPattern` 的 Role 在 v0.9.0 上同样无法 reconcile。v0.10.0 中 admission 会拒绝新引入这种 Role 的写入（存量对象在该检查上保留 old-vs-new ratchet），存量对象仍会在后续失败：RoleInstanceSet 构造时会报 "no valid pattern found"；该失败只影响对应的 RoleBasedGroup，不再阻塞整个 controller。如果 Role 同时携带多个 Pattern，旧版本按静默优先级（standalone、leader-worker、custom-components）reconcile；请保留控制器实际使用的 Pattern 并删除其余。
+Role 的通用合法性（包括 Pattern 数量）不属于版本迁移范围：没有 `standalonePattern`、`leaderWorkerPattern` 或 `customComponentsPattern` 的 Role 在 v0.9.0 上同样无法 reconcile。v0.10.0 中 admission 会拒绝新引入这种 Role 的写入（存量对象在该检查上保留 old-vs-new ratchet），存量对象仍会在后续失败：RoleInstanceSet 构造时会报 "no valid pattern found"；该失败只影响对应的 RoleBasedGroup，不再阻塞整个 controller。RoleBasedGroupSet 的子对象同样遵循该规则：v0.10.0 不再允许用仍存储无 Pattern Role 的模板重建子对象，因此这类 set 的子对象自愈和 Recreate rollout 会停止，直到模板本身被修复。请先修复模板——ratchet 保证该修复写入仍被接受——再让 set 重建子对象。如果 Role 同时携带多个 Pattern，旧版本按静默优先级（standalone、leader-worker、custom-components）reconcile；请保留控制器实际使用的 Pattern 并删除其余。
 
 盘点结果是影响面报告，不是 rollout 决策。操作者决定先迁移哪个 Role，以及何时暂停。
 
