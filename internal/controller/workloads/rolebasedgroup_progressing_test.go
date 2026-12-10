@@ -764,6 +764,28 @@ func TestReportBlockerWithIncompleteChildObservation(t *testing.T) {
 	require.Equal(t, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, degraded.Reason)
 }
 
+func TestPreservesSpecificReadyReason(t *testing.T) {
+	condition := func(reason string, status metav1.ConditionStatus, generation int64) *metav1.Condition {
+		return &metav1.Condition{
+			Type: string(workloadsv1alpha2.RoleBasedGroupReady), Status: status, Reason: reason,
+			ObservedGeneration: generation,
+		}
+	}
+	require.False(t, preservesSpecificReadyReason(nil, 7))
+	require.False(t, preservesSpecificReadyReason(
+		condition(readyReasonInvalidExcludedOrdinals, metav1.ConditionTrue, 7), 7,
+	))
+	require.False(t, preservesSpecificReadyReason(
+		condition(readyReasonInvalidExcludedOrdinals, metav1.ConditionFalse, 6), 7,
+	))
+	require.True(t, preservesSpecificReadyReason(
+		condition(readyReasonInvalidExcludedOrdinals, metav1.ConditionFalse, 7), 7,
+	))
+	require.False(t, preservesSpecificReadyReason(
+		condition("RoleNotReady", metav1.ConditionFalse, 7), 7,
+	))
+}
+
 func TestReportBlockerPreservesCurrentFalseReadyReason(t *testing.T) {
 	ctx := context.Background()
 	group := newProgressingRBG()
