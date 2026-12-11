@@ -604,6 +604,14 @@ func TestParsePercentage(t *testing.T) {
 			wantErr:    false,
 		},
 		{
+			// ParseFloat accepts Go hexadecimal floating-point literals, so the
+			// documented grammar admits them; 0x1p-2 is 0.25.
+			name:       "hexadecimal percentage",
+			percentStr: "0x1p-2%",
+			want:       0.0025,
+			wantErr:    false,
+		},
+		{
 			name:       "nan percentage",
 			percentStr: "NaN%",
 			wantErr:    true,

@@ -1,0 +1,259 @@
+/*
+Copyright 2026 The RBG Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package webhook
+
+import (
+	"fmt"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/test/envtest/testutil"
+)
+
+const coordinatedPolicyWebhookName = "vcoordinatedpolicy.kb.io"
+
+var _ = Describe("CoordinatedPolicy admission", func() {
+	var namespace string
+
+	BeforeEach(func() {
+		namespace = fmt.Sprintf("coordinatedpolicy-%d", time.Now().UnixNano())
+		testutil.CreateNamespace(namespace)
+	})
+
+	AfterEach(func() {
+		testutil.DeleteNamespace(namespace)
+	})
+
+	It("rejects a create whose scaling maxSkew is an absolute number", func() {
+		policy := buildCoordinatedPolicy("absolute-skew", namespace, intstr.FromInt32(5))
+
+		err := testutil.K8sClient.Create(testutil.Ctx, policy)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.policies[0].strategy.scaling.maxSkew"))
+		Expect(err.Error()).To(ContainSubstring("must be a percentage"))
+	})
+
+	It("admits a hexadecimal floating-point percentage", func() {
+		// The documented grammar is strconv.ParseFloat's, which accepts Go
+		// hexadecimal floating-point literals: 0x1p-2 is 0.25 percent.
+		policy := buildCoordinatedPolicy("hex-percentage", namespace, intstr.FromString("0x1p-2%"))
+
+		Expect(testutil.K8sClient.Create(testutil.Ctx, policy)).To(Succeed())
+
+		stored := getCoordinatedPolicy(policy.Name, namespace)
+		Expect(stored.Spec.Policies[0].Strategy.Scaling.MaxSkew.StrVal).To(Equal("0x1p-2%"))
+	})
+
+	It("admits a label-only update of a stored scaling violation and rejects a new one", func() {
+		// A policy written before this webhook validated scaling maxSkew: the CRD
+		// schema is x-kubernetes-int-or-string, so an absolute skew was persisted.
+		seedStoredPolicy(buildCoordinatedPolicy("stored-scaling-violation", namespace, intstr.FromInt32(5)))
+
+		stored := getCoordinatedPolicy("stored-scaling-violation", namespace)
+		Expect(stored.Spec.Policies[0].Strategy.Scaling.MaxSkew.IntValue()).To(Equal(5))
+
+		relabelled := getCoordinatedPolicy("stored-scaling-violation", namespace)
+		if relabelled.Labels == nil {
+			relabelled.Labels = map[string]string{}
+		}
+		relabelled.Labels["team"] = "inference"
+		Expect(testutil.K8sClient.Update(testutil.Ctx, relabelled)).To(Succeed())
+
+		introduced := getCoordinatedPolicy("stored-scaling-violation", namespace)
+		skew := intstr.FromString("150%")
+		introduced.Spec.Policies[0].Strategy.Scaling.MaxSkew = &skew
+		err := testutil.K8sClient.Update(testutil.Ctx, introduced)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring(`between "0%" and "100%"`))
+
+		// A new violation on a second rule while the stored one stays: rejected, and
+		// the stored violation the update is allowed to keep must not come back in the
+		// message, which is what ratcheting per leaf instead of per aggregate entry
+		// buys.
+		mixed := getCoordinatedPolicy("stored-scaling-violation", namespace)
+		added := intstr.FromString("150%")
+		mixed.Spec.Policies = append(mixed.Spec.Policies, workloadsv1alpha2.CoordinatedPolicyRule{
+			Name:  "scaling-second",
+			Roles: []string{"prefill"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{MaxSkew: &added},
+			},
+		})
+		err = testutil.K8sClient.Update(testutil.Ctx, mixed)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.policies[1].strategy.scaling.maxSkew"))
+		Expect(err.Error()).NotTo(ContainSubstring("spec.policies[0]"))
+	})
+
+	It("admits a stored gang violation on a label-only update and rejects a new one", func() {
+		// A policy whose per-role gang minimum names a role its rule does not list:
+		// the check is in the webhook, not the schema, so such a policy can predate
+		// it.
+		seedStoredPolicy(buildGangPolicy("stored-gang-violation", namespace, map[string]int32{"encoder": 2}))
+
+		stored := getCoordinatedPolicy("stored-gang-violation", namespace)
+		Expect(stored.Spec.Policies[0].Strategy.Scheduling.Gang.MinReplicas).To(HaveKeyWithValue("encoder", int32(2)))
+
+		relabelled := getCoordinatedPolicy("stored-gang-violation", namespace)
+		if relabelled.Labels == nil {
+			relabelled.Labels = map[string]string{}
+		}
+		relabelled.Labels["team"] = "inference"
+		Expect(testutil.K8sClient.Update(testutil.Ctx, relabelled)).To(Succeed())
+
+		introduced := getCoordinatedPolicy("stored-gang-violation", namespace)
+		introduced.Spec.Policies = append(introduced.Spec.Policies, workloadsv1alpha2.CoordinatedPolicyRule{
+			Name:  "gang-second",
+			Roles: []string{"prefill"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				Scheduling: &workloadsv1alpha2.SchedulingCoordinationStrategy{
+					Gang: &workloadsv1alpha2.GangSchedulingStrategy{MinReplicas: map[string]int32{"prefill": 0}},
+				},
+			},
+		})
+		err := testutil.K8sClient.Update(testutil.Ctx, introduced)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.policies[1].strategy.scheduling.gang.minReplicas[prefill]"))
+	})
+
+	It("rejects a violation introduced on a second rule while a stored one stays", func() {
+		seedStoredPolicy(buildCoordinatedPolicy("stored-then-gang", namespace, intstr.FromInt32(5)))
+
+		mixed := getCoordinatedPolicy("stored-then-gang", namespace)
+		mixed.Spec.Policies = append(mixed.Spec.Policies, workloadsv1alpha2.CoordinatedPolicyRule{
+			Name:  "gang-second",
+			Roles: []string{"prefill"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				Scheduling: &workloadsv1alpha2.SchedulingCoordinationStrategy{
+					Gang: &workloadsv1alpha2.GangSchedulingStrategy{MinReplicas: map[string]int32{"decode": 2}},
+				},
+			},
+		})
+		err := testutil.K8sClient.Update(testutil.Ctx, mixed)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.policies[1].strategy.scheduling.gang.minReplicas[decode]"))
+		Expect(err.Error()).NotTo(ContainSubstring("spec.policies[0]"))
+	})
+})
+
+// seedStoredPolicy persists a policy the webhook rejects, the way an upgrade
+// leaves one behind: the CoordinatedPolicy rule is taken out of force, the object
+// is created, the rule is put back, and enforcement is polled until a fresh create
+// of a rejected value fails again. Without that poll a green suite would only show
+// the API server had not yet picked the configuration up.
+func seedStoredPolicy(policy *workloadsv1alpha2.CoordinatedPolicy) {
+	config := getValidatingWebhookConfiguration()
+	kept := make([]admissionregistrationv1.ValidatingWebhook, 0, len(config.Webhooks))
+	var rule *admissionregistrationv1.ValidatingWebhook
+	for i := range config.Webhooks {
+		if config.Webhooks[i].Name == coordinatedPolicyWebhookName {
+			entry := config.Webhooks[i]
+			rule = &entry
+			continue
+		}
+		kept = append(kept, config.Webhooks[i])
+	}
+	Expect(rule).NotTo(BeNil(), "the test webhook configuration must carry the %s rule", coordinatedPolicyWebhookName)
+
+	config.Webhooks = kept
+	Expect(testutil.K8sClient.Update(testutil.Ctx, config)).To(Succeed())
+
+	Expect(testutil.K8sClient.Create(testutil.Ctx, policy)).To(Succeed())
+
+	config = getValidatingWebhookConfiguration()
+	config.Webhooks = append(config.Webhooks, *rule)
+	Expect(testutil.K8sClient.Update(testutil.Ctx, config)).To(Succeed())
+
+	Eventually(func() error {
+		probe := buildCoordinatedPolicy(
+			fmt.Sprintf("enforcement-probe-%d", time.Now().UnixNano()),
+			policy.Namespace,
+			intstr.FromInt32(5),
+		)
+		return testutil.K8sClient.Create(testutil.Ctx, probe)
+	}, 30*time.Second, 250*time.Millisecond).Should(HaveOccurred())
+}
+
+func getValidatingWebhookConfiguration() *admissionregistrationv1.ValidatingWebhookConfiguration {
+	config := &admissionregistrationv1.ValidatingWebhookConfiguration{}
+	Expect(testutil.K8sClient.Get(
+		testutil.Ctx,
+		types.NamespacedName{Name: "validating-webhook-configuration"},
+		config,
+	)).To(Succeed())
+	return config
+}
+
+func buildCoordinatedPolicy(
+	name, namespace string,
+	maxSkew intstr.IntOrString,
+) *workloadsv1alpha2.CoordinatedPolicy {
+	return &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "scaling",
+					Roles: []string{"prefill", "decode"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{MaxSkew: &maxSkew},
+					},
+				},
+			},
+		},
+	}
+}
+
+func buildGangPolicy(
+	name, namespace string,
+	minReplicas map[string]int32,
+) *workloadsv1alpha2.CoordinatedPolicy {
+	return &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "gang",
+					Roles: []string{"prefill", "decode"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						Scheduling: &workloadsv1alpha2.SchedulingCoordinationStrategy{
+							Gang: &workloadsv1alpha2.GangSchedulingStrategy{MinReplicas: minReplicas},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func getCoordinatedPolicy(name, namespace string) *workloadsv1alpha2.CoordinatedPolicy {
+	policy := &workloadsv1alpha2.CoordinatedPolicy{}
+	Expect(testutil.K8sClient.Get(
+		testutil.Ctx,
+		types.NamespacedName{Name: name, Namespace: namespace},
+		policy,
+	)).To(Succeed())
+	return policy
+}

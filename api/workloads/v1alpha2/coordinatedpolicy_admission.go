@@ -52,11 +52,17 @@ func (v *CoordinatedPolicyValidator) ValidateCreate(_ context.Context, obj runti
 // and repairs are admitted instead of being blocked by the stored violation. Create
 // keeps rejecting every violation.
 //
-// Violations are keyed by their field path, so a rule that moves to a different
-// index, by reordering spec.policies or deleting an earlier rule, is compared
-// against a key that is not stored and its violation is rejected again. That is
-// deliberate: keying by value alone would let a duplicate rule re-introduce the
-// same violation.
+// A violation is keyed by its full message, which begins with the field path:
+// violationKeys falls back to err.Error() because the gang and scaling checks
+// return plain errors rather than API status errors. The path, the offending value
+// and the wording are all part of the key, so the message text has to stay stable
+// across releases; rewording a message makes every stored violation of that kind
+// look newly introduced and blocks metadata-only updates again.
+//
+// Because the path is part of the key, a rule that moves to a different index, by
+// reordering spec.policies or deleting an earlier rule, is compared against a key
+// that is not stored and its violation is rejected again. That is deliberate:
+// keying by value alone would let a duplicate rule re-introduce the same violation.
 func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
 	oldPolicy, ok := oldObj.(*CoordinatedPolicy)
 	if !ok {
@@ -78,23 +84,48 @@ func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, n
 		oldViolation[key] = true
 	}
 
-	var newErrs []error
-	aggregate, ok := newErr.(interface{ Errors() []error })
-	if !ok {
-		return nil, newErr
-	}
-	for _, single := range aggregate.Errors() {
+	// Ratchet per violation rather than per aggregate entry. The scaling check
+	// returns a nested aggregate, so ratcheting its entry would return the whole
+	// scaling aggregate whenever one leaf is new, and the error would then also
+	// report the stored violation the update is allowed to keep.
+	var introduced []error
+	for _, single := range concreteViolations(newErr) {
 		if ratchetError(single, oldViolation) != nil {
-			newErrs = append(newErrs, single)
+			introduced = append(introduced, single)
 		}
 	}
 
 	// A single validation error is returned as-is rather than as a one-element
 	// aggregate, so the message a user sees is the violation itself.
-	if len(newErrs) == 1 {
-		return nil, newErrs[0]
+	if len(introduced) == 1 {
+		return nil, introduced[0]
 	}
-	return nil, utilerrors.NewAggregate(newErrs)
+	return nil, utilerrors.NewAggregate(introduced)
+}
+
+// concreteViolations splits err into the individual violations it reports, so a
+// nested aggregate does not count as one violation. It walks the same structure
+// violationKeys does: aggregate entries and multi-error unwraps are followed down
+// to the errors that carry a single key.
+func concreteViolations(err error) []error {
+	if err == nil {
+		return nil
+	}
+	if aggregate, ok := err.(interface{ Errors() []error }); ok {
+		var violations []error
+		for _, single := range aggregate.Errors() {
+			violations = append(violations, concreteViolations(single)...)
+		}
+		return violations
+	}
+	if aggregate, ok := err.(interface{ Unwrap() []error }); ok {
+		var violations []error
+		for _, single := range aggregate.Unwrap() {
+			violations = append(violations, concreteViolations(single)...)
+		}
+		return violations
+	}
+	return []error{err}
 }
 
 // ValidateDelete just implements admission.CustomValidator. This verb is currently no-op.

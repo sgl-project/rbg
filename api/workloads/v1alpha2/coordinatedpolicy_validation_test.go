@@ -303,4 +303,68 @@ func TestCoordinatedPolicyValidatorRatchetsStoredViolations(t *testing.T) {
 		_, err := v.ValidateCreate(context.Background(), stored)
 		assert.ErrorContains(t, err, "must be a percentage")
 	})
+
+	// The ratchet compares the whole old and new validation output, so it also
+	// changes update semantics for gang violations, which used to block every update
+	// once stored. These cases pin that behaviour.
+	gangStored := gangPolicy([]string{"prefill", "decode"}, map[string]int32{"encoder": 2})
+	gangStored.Name = "rbg"
+	gangStored.Namespace = "default"
+
+	t.Run("a stored gang violation stays updatable", func(t *testing.T) {
+		updated := gangStored.DeepCopy()
+		updated.Labels = map[string]string{"team": "inference"}
+
+		_, err := v.ValidateUpdate(context.Background(), gangStored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("a newly introduced gang violation is rejected", func(t *testing.T) {
+		updated := gangStored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scheduling: &SchedulingCoordinationStrategy{
+					Gang: &GangSchedulingStrategy{MinReplicas: map[string]int32{"prefill": 0}},
+				},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), gangStored, updated)
+		assert.ErrorContains(t, err,
+			"spec.policies[1].strategy.scheduling.gang.minReplicas[prefill]: must be at least 1, got 0")
+	})
+
+	t.Run("a new gang violation beside a stored scaling violation is reported alone", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scheduling: &SchedulingCoordinationStrategy{
+					Gang: &GangSchedulingStrategy{MinReplicas: map[string]int32{"decode": 2}},
+				},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, "spec.policies[1].strategy.scheduling.gang.minReplicas[decode]")
+		assert.NotContains(t, err.Error(), "spec.policies[0].strategy.scaling.maxSkew")
+	})
+
+	t.Run("a new violation is reported without the stored one beside it", func(t *testing.T) {
+		// The scaling check returns a nested aggregate, so ratcheting its aggregate
+		// entry would return every scaling violation in the policy, including the one
+		// the stored rule is allowed to keep.
+		updated := stored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scaling: &ScalingCoordinationStrategy{MaxSkew: skewString("150%")},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, "spec.policies[1].strategy.scaling.maxSkew")
+		assert.NotContains(t, err.Error(), "spec.policies[0].strategy.scaling.maxSkew")
+	})
 }

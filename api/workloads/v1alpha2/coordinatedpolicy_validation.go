@@ -103,9 +103,11 @@ func sortedKeys(m map[string]int32) []string {
 //
 // Scaling maxSkew is a skew between the scaling progress of the roles in a rule,
 // and the scaler resolves it as a percentage:
-// coordinationscaling.NewCoordinationScalerFromPolicy accepts a decimal number
-// followed by "%" between 0% and 100% and rejects everything else. The field is an
-// IntOrString, so an absolute value such as 5 passes schema validation and then
+// coordinationscaling.NewCoordinationScalerFromPolicy accepts a number followed by
+// "%" that strconv.ParseFloat can read, between 0% and 100%, and rejects everything
+// else. The accepted grammar is ParseFloat's, so it includes hexadecimal
+// floating-point literals such as "0x1p-1%", not only decimal numbers. The field is
+// an IntOrString, so an absolute value such as 5 passes schema validation and then
 // fails every reconcile with "failed to create coordination scaler", which leaves
 // the roles uncoordinated with no admission-time signal. Rejecting it here turns
 // that into one clear error at the point the policy is written.
@@ -143,10 +145,15 @@ func validateScalingPercentage(maxSkew *intstr.IntOrString) error {
 	return err
 }
 
-// ParseScalingPercentage parses the percentage form of a scaling maxSkew: a decimal
-// number followed by "%", between 0% and 100%, returned as a fraction between 0 and
-// 1. Everything else is rejected, including an absolute number, a missing percent
+// ParseScalingPercentage parses the percentage form of a scaling maxSkew: a number
+// followed by "%", between 0% and 100%, returned as a fraction between 0 and 1.
+// Everything else is rejected, including an absolute number, a missing percent
 // sign, and non-finite values such as "NaN%" and "Inf%".
+//
+// The number is whatever strconv.ParseFloat accepts, which is a Go floating-point
+// literal: hexadecimal forms such as "0x1p-1%" (0.5%) and underscore separators are
+// admitted too. The check is on the parsed value, so the grammar is wider than a
+// decimal number and is stated as such rather than as a narrower claim.
 //
 // It lives here rather than next to the scaler because
 // pkg/coordination/coordinationscaling imports this package, so the scaler cannot be
