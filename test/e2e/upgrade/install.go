@@ -244,9 +244,9 @@ func verifyOnFromRelease(f *framework.Framework) {
 // with `connection refused` when it loses the race.
 //
 // The probe is a dry-run create, so nothing is persisted and there is nothing to clean
-// up, while the apiserver still runs conversion and validation exactly as it would for
-// a real write. Both webhooks declare sideEffects: None, which is what makes a dry-run
-// request admissible for them.
+// up, while the apiserver still runs the from-release conversion and validation exactly
+// as it would for a real write. Both webhooks declare sideEffects: None, which is what
+// makes a dry-run request admissible for them.
 func waitFromReleaseServing(f *framework.Framework) {
 	probe := wrappersv2.BuildBasicRoleBasedGroup(servingProbeName, f.Namespace).
 		WithRoles(

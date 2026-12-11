@@ -282,8 +282,8 @@ production-integration work.
   Warmup are admitted whole; Warmup actions and timeouts are unaffected.
 - Rolling back to the previous image, and switching `--pod-cache-scope` both ways, keep every Pod
   visible.
-- The Helm pre-upgrade hook labels existing Pods, and `check` reports completion and the
-  deprecated workloads that still produce unmarked Pods.
+- The Helm pre-upgrade hook labels existing Pods, and `check` reports completion and
+  the remaining unmarked Pods.
 
 ### Graduation Criteria
 
