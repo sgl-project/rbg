@@ -3500,3 +3500,98 @@ func TestReconcileRequeuesConflictClearingRoleBlocker(t *testing.T) {
 	require.NoError(t, c.Get(ctx, req.NamespacedName, stored))
 	require.NotEqual(t, constants.ProgressingReasonPermissionDenied, apimeta.FindStatusCondition(stored.Status.Conditions, progressingType).Reason)
 }
+
+// Test_CalculateNextRollingTarget_AdvancesRolesInParallel pins the coordination
+// rolling update to advancing every role the skew allows in one round, rather
+// than only the slowest one. Serial advancement costs one reconcile per replica
+// in the coordination, so a 10/5 coordination needed 15 rounds.
+func Test_CalculateNextRollingTarget_AdvancesRolesInParallel(t *testing.T) {
+	maxSkew := "10%"
+	roles := sets.New[string]("prefill", "decode")
+	desiredReplicas := map[string]int32{"prefill": 10, "decode": 5}
+	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0}
+	readyReplicas := map[string]int32{"prefill": 0, "decode": 0}
+
+	target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
+
+	for _, role := range roles.UnsortedList() {
+		if target[role] <= updatedReplicas[role] {
+			t.Fatalf("role %s did not advance in the first round: target=%v updated=%v", role, target, updatedReplicas)
+		}
+	}
+}
+
+// Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew walks the whole
+// rollout and checks that every round stays inside maxSkew and that the
+// coordination converges in fewer rounds than one-replica-at-a-time needs.
+func Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew(t *testing.T) {
+	testCases := []struct {
+		name    string
+		maxSkew string
+		desired map[string]int32
+	}{
+		{name: "(10p, 5d): maxSkew=10%", maxSkew: "10%", desired: map[string]int32{"prefill": 10, "decode": 5}},
+		{name: "(20p, 10d): maxSkew=10%", maxSkew: "10%", desired: map[string]int32{"prefill": 20, "decode": 10}},
+		{name: "(7p, 5d, 3e): maxSkew=1%", maxSkew: "1%", desired: map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}},
+	}
+
+	for _, ts := range testCases {
+		t.Run(ts.name, func(t *testing.T) {
+			roles := sets.New[string]()
+			var serialRounds int
+			for role, replicas := range ts.desired {
+				roles.Insert(role)
+				serialRounds += int(replicas)
+			}
+			updated := make(map[string]int32, len(ts.desired))
+			for role := range ts.desired {
+				updated[role] = 0
+			}
+
+			skewAllowedBias := 0
+			for _, replicas := range ts.desired {
+				if bias := int(math.Ceil(10000.0 / float64(replicas))); bias > skewAllowedBias {
+					skewAllowedBias = bias
+				}
+			}
+			maxSkewValue, _ := utils.ParseIntStrAsNonZero(intstr.FromString(ts.maxSkew), 10000)
+
+			rounds := 0
+			for {
+				rounds++
+				if rounds > serialRounds+len(ts.desired) {
+					t.Fatalf("did not converge within %d rounds: updated=%v", rounds, updated)
+				}
+				target := calculateNextRollingTarget(&ts.maxSkew, roles, ts.desired, updated, ts.desired)
+				for role, newUpdated := range target {
+					updated[role] = newUpdated
+				}
+
+				fast, slow := getFastestAndSlowestRole(roles, ts.desired, updated)
+				fastRatio := float64(updated[fast]) / float64(ts.desired[fast])
+				slowRatio := float64(updated[slow]) / float64(ts.desired[slow])
+				skew := int(math.Ceil(10000.0 * (fastRatio - slowRatio)))
+				if skew > skewAllowedBias+int(maxSkewValue) {
+					t.Fatalf("round %d leaves the skew outside maxSkew: updated=%v fast=%s(%d/%d) slow=%s(%d/%d) skew=%d maxSkew=%d",
+						rounds, updated, fast, updated[fast], ts.desired[fast], slow, updated[slow], ts.desired[slow], skew, int(maxSkewValue))
+				}
+
+				done := true
+				for role, replicas := range ts.desired {
+					if updated[role] < replicas {
+						done = false
+						break
+					}
+				}
+				if done {
+					break
+				}
+			}
+
+			t.Logf("converged in %d rounds, serial bound %d", rounds, serialRounds)
+			if rounds >= serialRounds {
+				t.Errorf("coordination took %d rounds, no better than the serial %d", rounds, serialRounds)
+			}
+		})
+	}
+}
