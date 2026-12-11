@@ -3558,11 +3558,12 @@ func Test_CalculateNextRollingTarget_ParallelRespectsStalledSlowestRole(t *testi
 // replicas, and the rollout converges within the round budget measured for the
 // parallel behaviour.
 //
-// The skew assertion allows maxSkew plus one replica of granularity, because
-// calculateCoordinationUpdatedReplicasBound rounds to whole replicas: for a role
+// The skew assertion allows maxSkew plus one replica of granularity.
+// calculateCoordinationUpdatedReplicasBound rounds to nearest, so it needs at
+// most half a replica of slack, while the test allows a full one: for a role
 // with N desired replicas one replica is 10000/N basis points, so the band the
-// helper can actually enforce is maxSkew plus ceil(10000/N) for the smallest
-// desired count in the coordination.
+// test allows is maxSkew plus ceil(10000/N) for the smallest desired count in
+// the coordination.
 //
 // The two-role budgets are well below what one-role-at-a-time needs (15 and 30
 // rounds). The three-role shape at maxSkew 1% is kept as a guard rather than an
