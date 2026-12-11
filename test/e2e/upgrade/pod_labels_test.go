@@ -49,6 +49,30 @@ func TestExportReleaseChartWithoutCheckout(t *testing.T) {
 	require.Error(t, exportReleaseChart(root, "nonexistent-kep284-test-tag", t.TempDir()))
 }
 
+func TestScalingAdapterLabelUpgradeRecording(t *testing.T) {
+	for _, tt := range []struct {
+		name                           string
+		before, after, pinned, problem bool
+	}{
+		{name: "recorded backfill", after: true, pinned: true},
+		{name: "unchanged unused"},
+		{name: "unchanged enabled", before: true, after: true},
+		{name: "unexpected addition", after: true, problem: true},
+		{name: "unexpected removal", before: true, problem: true},
+		{name: "missing backfill", pinned: true, problem: true},
+		{name: "stale recording", before: true, after: true, pinned: true, problem: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := &findings{}
+			checkScalingAdapterLabelStable(fs,
+				map[string]RBGSnapshot{"group": {HasScalingAdapterLabel: tt.before}},
+				map[string]RBGSnapshot{"group": {HasScalingAdapterLabel: tt.after}},
+				map[string]bool{"group": tt.pinned})
+			require.Equal(t, tt.problem, len(fs.sections) != 0)
+		})
+	}
+}
+
 func TestPodLabelDiffOnlyAllowsMarkerAddition(t *testing.T) {
 	before := map[string]string{constants.GroupNameLabelKey: "group"}
 	after := map[string]string{constants.GroupNameLabelKey: "group", constants.ManagedLabelKey: "true"}

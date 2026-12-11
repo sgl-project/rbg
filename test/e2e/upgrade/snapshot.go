@@ -150,7 +150,8 @@ type RBGSnapshot struct {
 	// has-engine-runtimes label. Like the discovery version, it is metadata the
 	// spec comparison cannot see; unlike that version, the upgrade is allowed to add it only
 	// to the objects recorded in engineRuntimeLabelPins.
-	HasEngineRuntimeLabel bool
+	HasEngineRuntimeLabel  bool
+	HasScalingAdapterLabel bool
 	// RBGReady is the RBG's Ready condition being True.
 	RBGReady bool
 }
@@ -212,12 +213,13 @@ func captureAll(g gomega.Gomega, f *framework.Framework) map[string]RBGSnapshot 
 	for i := range setList.Items {
 		set := &setList.Items[i]
 		out[set.Name] = RBGSnapshot{
-			Kind:                  kindRBGSet,
-			Name:                  set.Name,
-			RBGUID:                set.UID,
-			Generation:            set.Generation,
-			Spec:                  specJSONMap(set.Spec),
-			HasEngineRuntimeLabel: set.Labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue,
+			Kind:                   kindRBGSet,
+			Name:                   set.Name,
+			RBGUID:                 set.UID,
+			Generation:             set.Generation,
+			Spec:                   specJSONMap(set.Spec),
+			HasEngineRuntimeLabel:  set.Labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue,
+			HasScalingAdapterLabel: set.Labels[constants.HasScalingAdapterLabelKey] == constants.HasScalingAdapterLabelValue,
 		}
 	}
 	return out
@@ -238,6 +240,7 @@ func captureRBG(g gomega.Gomega, f *framework.Framework, rbg *workloadsv1alpha2.
 
 		DiscoveryConfigVersion: string(rbg.GetDiscoveryConfigVersion()),
 		HasEngineRuntimeLabel:  rbg.Labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue,
+		HasScalingAdapterLabel: rbg.Labels[constants.HasScalingAdapterLabelKey] == constants.HasScalingAdapterLabelValue,
 	}
 
 	for _, role := range rbg.Spec.Roles {
@@ -581,6 +584,7 @@ func checkSnapshotDiff(fs *findings, f *framework.Framework, before, after map[s
 	checkNoRevisionExplosion(fs, f, before, after, rec.revisionAdds)
 	checkDiscoveryConfigVersionStable(fs, before, after)
 	checkEngineRuntimeLabelStable(fs, before, after, rec.engineRuntimeLabelPins)
+	checkScalingAdapterLabelStable(fs, before, after, rec.scalingAdapterLabelPins)
 	checkStillReady(fs, before, after)
 }
 
@@ -965,7 +969,8 @@ type recordedRewrites struct {
 	// the upgrade backfills. The entry asserts in both directions: the object must
 	// not carry the label before, and must carry it afterwards. Every other object
 	// has to keep the label state it had.
-	engineRuntimeLabelPins map[string]bool
+	engineRuntimeLabelPins  map[string]bool
+	scalingAdapterLabelPins map[string]bool
 }
 
 // healStoredStrategyType is the rewrite the mutating webhook performs on a stored
@@ -1290,6 +1295,28 @@ func checkEngineRuntimeLabelStable(
 	}
 	sort.Strings(problems)
 	fs.add("the has-engine-runtimes label changed outside the recorded backfill", problems)
+}
+
+func checkScalingAdapterLabelStable(fs *findings, before, after map[string]RBGSnapshot, pins map[string]bool) {
+	var problems []string
+	for name, beforeSnap := range before {
+		afterSnap, ok := after[name]
+		if !ok {
+			continue
+		}
+		was, is := beforeSnap.HasScalingAdapterLabel, afterSnap.HasScalingAdapterLabel
+		switch {
+		case !pins[name]:
+			if was != is {
+				problems = append(problems, fmt.Sprintf("%s: %t -> %t", name, was, is))
+			}
+		case was:
+			problems = append(problems, fmt.Sprintf("%s: already had the has-scaling-adapter label before the recorded backfill", name))
+		case !is:
+			problems = append(problems, fmt.Sprintf("%s: did not gain the has-scaling-adapter label recorded for backfill", name))
+		}
+	}
+	fs.add("the has-scaling-adapter label changed outside the recorded backfill", problems)
 }
 
 // describeRevisionChange renders one RBG's revision change, including a content diff

@@ -72,6 +72,320 @@ import (
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
+func TestReconcileScalingAdapterLabel(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	for _, tt := range []struct {
+		name     string
+		adapters []*workloadsv1alpha2.ScalingAdapter
+		labels   map[string]string
+		legacy   bool
+		deleting bool
+		want     string
+		patches  int
+	}{
+		{name: "enabled", adapters: []*workloadsv1alpha2.ScalingAdapter{{Enable: true}}, want: "true", patches: 1},
+		{name: "mixed roles", adapters: []*workloadsv1alpha2.ScalingAdapter{nil, {}, {Enable: true}}, want: "true", patches: 1},
+		{name: "repair value", adapters: []*workloadsv1alpha2.ScalingAdapter{{Enable: true}}, labels: map[string]string{key: "false"}, want: "true", patches: 1},
+		{name: "already labeled", adapters: []*workloadsv1alpha2.ScalingAdapter{{Enable: true}}, labels: map[string]string{key: "true"}, want: "true"},
+		{name: "disabled", adapters: []*workloadsv1alpha2.ScalingAdapter{{}}, labels: map[string]string{key: "true"}, patches: 1},
+		{name: "removed", labels: map[string]string{key: "true"}, patches: 1},
+		{name: "remove empty value", labels: map[string]string{key: ""}, patches: 1},
+		{name: "unused"},
+		{name: "legacy strategy", adapters: []*workloadsv1alpha2.ScalingAdapter{{Enable: true}}, legacy: true},
+		{name: "deleting", adapters: []*workloadsv1alpha2.ScalingAdapter{{Enable: true}}, deleting: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			obj := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{
+				Name: "label-test", Namespace: "default", UID: "label-test-uid", Labels: tt.labels,
+				Annotations: map[string]string{constants.GangSchedulingAnnotationKey: "true", constants.RoleInstanceGangSchedulingAnnotationKey: "true"},
+			}}
+			if obj.Labels == nil {
+				obj.Labels = map[string]string{}
+			}
+			obj.Labels["example.com/team"] = "inference"
+			for i, adapter := range tt.adapters {
+				obj.Spec.Roles = append(obj.Spec.Roles, workloadsv1alpha2.RoleSpec{Name: fmt.Sprintf("role-%d", i), ScalingAdapter: adapter})
+			}
+			if tt.legacy {
+				obj.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{RollingUpdate: &workloadsv1alpha2.RollingUpdate{}}
+			}
+			if tt.deleting {
+				obj.DeletionTimestamp = ptr.To(metav1.Now())
+				obj.Finalizers = []string{"example.com/test"}
+			}
+			before := obj.DeepCopy()
+			patches := 0
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj).WithObjects(obj).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, target client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					patches++
+					data, err := patch.Data(target)
+					require.NoError(t, err)
+					var body map[string]interface{}
+					require.NoError(t, json.Unmarshal(data, &body))
+					require.Len(t, body, 1)
+					metadata := body["metadata"].(map[string]interface{})
+					require.NotEmpty(t, metadata["resourceVersion"])
+					require.Len(t, metadata, 2)
+					require.Len(t, metadata["labels"], 1)
+					return c.Patch(ctx, target, patch, opts...)
+				}}).Build()
+			recorder := record.NewFakeRecorder(20)
+			r := &RoleBasedGroupReconciler{client: c, recorder: recorder}
+			for range 2 {
+				_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+			}
+			got := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), got))
+			assert.Equal(t, tt.want, got.Labels[key])
+			if tt.want == "" {
+				assert.NotContains(t, got.Labels, key)
+			}
+			assert.Equal(t, "inference", got.Labels["example.com/team"])
+			assert.Equal(t, before.Spec, got.Spec)
+			assert.Equal(t, before.Annotations, got.Annotations)
+			assert.Equal(t, tt.patches, patches)
+			skipped := 0
+			for len(recorder.Events) > 0 {
+				if strings.Contains(<-recorder.Events, "ScalingAdapterLabelBackfillSkipped") {
+					skipped++
+				}
+			}
+			if tt.legacy {
+				assert.Equal(t, 1, skipped)
+			} else {
+				assert.Zero(t, skipped)
+			}
+		})
+	}
+}
+
+func TestReconcileScalingAdapterLabelPatchFailure(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conflict=%t", conflict), func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			obj := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+				Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{{Name: "role", ScalingAdapter: &workloadsv1alpha2.ScalingAdapter{Enable: true}}}}}
+			patchErr := errors.New("metadata write denied")
+			if conflict {
+				patchErr = apierrors.NewConflict(schema.GroupResource{Group: "workloads.x-k8s.io", Resource: "rolebasedgroups"}, obj.Name, errors.New("concurrent update"))
+			}
+			businessErr := errors.New("adapter read failed")
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+					return patchErr
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, target client.Object, opts ...client.GetOption) error {
+					if _, ok := target.(*workloadsv1alpha2.RoleBasedGroupScalingAdapter); ok {
+						return businessErr
+					}
+					return c.Get(ctx, key, target, opts...)
+				},
+			}).Build()
+			r := &RoleBasedGroupReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+			got := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), got))
+			assert.NotContains(t, got.Labels, "rbg.workloads.x-k8s.io/has-scaling-adapter")
+			if conflict {
+				// The conflict is not reported as an error and the object is
+				// requeued. The workload reconcile is skipped because the
+				// spec is known to be stale.
+				assert.NoError(t, err)
+				assert.Equal(t, ctrl.Result{Requeue: true}, result) //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+				return
+			}
+			require.ErrorIs(t, err, patchErr)
+			assert.ErrorIs(t, err, businessErr)
+		})
+	}
+}
+
+// TestReconcileScalingAdapterLabelFailureKeepsWorkloadRequeue pins that a failed label
+// patch does not replace the requeue the workload asked for with an error.
+func TestReconcileScalingAdapterLabelFailureKeepsWorkloadRequeue(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(testScheme))
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").Obj()
+	rbg.Annotations = map[string]string{constants.GangSchedulingAnnotationKey: "true"}
+	rbg.Spec.Roles[0].ScalingAdapter = &workloadsv1alpha2.ScalingAdapter{Enable: true}
+	patchErr := errors.New("metadata write denied")
+	statusConflict := apierrors.NewConflict(schema.GroupResource{Group: "workloads.x-k8s.io", Resource: "rolebasedgroups"}, rbg.Name, errors.New("concurrent update"))
+	newReconciler := func(funcs interceptor.Funcs) (*RoleBasedGroupReconciler, client.Client) {
+		funcs.Patch = func(ctx context.Context, c client.WithWatch, target client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := target.(*workloadsv1alpha2.RoleBasedGroup); ok && patch.Type() == types.MergePatchType {
+				return patchErr
+			}
+			return c.Patch(ctx, target, patch, opts...)
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(rbg.DeepCopy()).
+			WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).
+			WithInterceptorFuncs(funcs).Build()
+		return &RoleBasedGroupReconciler{
+			client:             fakeClient,
+			apiReader:          fakeClient,
+			scheme:             testScheme,
+			recorder:           record.NewFakeRecorder(50),
+			workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+			gangScheduler:      &stubGangScheduler{err: common.NewIncompatibleGangConfigError("minReplicas for role %q is unsatisfiable", "test-role")},
+		}, fakeClient
+	}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rbg)}
+	isRBGStatus := func(subResourceName string, obj client.Object) bool {
+		return subResourceName == "status" && obj.GetObjectKind().GroupVersionKind().Kind == "RoleBasedGroup"
+	}
+
+	for _, tt := range []struct {
+		name   string
+		funcs  interceptor.Funcs
+		result ctrl.Result
+	}{{
+		name:  "delayed requeue",
+		funcs: interceptor.Funcs{},
+		//nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+		result: ctrl.Result{RequeueAfter: incompatibleGangConfigRequeue},
+	}, {
+		name: "conflict-only requeue",
+		funcs: interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if !isRBGStatus(subResourceName, obj) {
+					return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+				}
+				return statusConflict
+			},
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if !isRBGStatus(subResourceName, obj) {
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				}
+				return statusConflict
+			},
+		},
+		//nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+		result: ctrl.Result{Requeue: true},
+	}} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, fakeClient := newReconciler(tt.funcs)
+			result, err := r.Reconcile(ctx, request)
+			require.NoError(t, err)
+			assert.Equal(t, tt.result, result) //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+			got := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, got))
+			assert.NotContains(t, got.Labels, constants.HasScalingAdapterLabelKey)
+		})
+	}
+}
+
+func TestReconcileScalingAdapterLabelPatchFailureWarns(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	obj := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "test-uid"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{{Name: "role", ScalingAdapter: &workloadsv1alpha2.ScalingAdapter{Enable: true}}}}}
+	denied := true
+	patchErr := errors.New("metadata write denied")
+	conflictErr := apierrors.NewConflict(schema.GroupResource{Group: "workloads.x-k8s.io", Resource: "rolebasedgroups"}, obj.Name, errors.New("concurrent update"))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, target client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			switch {
+			case !denied:
+				return c.Patch(ctx, target, patch, opts...)
+			case target.GetName() == "conflict":
+				return conflictErr
+			default:
+				return patchErr
+			}
+		},
+	}).Build()
+	recorder := record.NewFakeRecorder(50)
+	r := &RoleBasedGroupReconciler{client: c, recorder: recorder,
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler)}
+
+	// reconcile runs one reconcile and returns how many failure warnings it emitted.
+	reconcile := func(name string) int {
+		_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: obj.Namespace, Name: name}})
+		warnings := 0
+		for len(recorder.Events) > 0 {
+			if strings.Contains(<-recorder.Events, "ScalingAdapterLabelBackfillFailed") {
+				warnings++
+			}
+		}
+		return warnings
+	}
+
+	for range scalingAdapterLabelBackfillFailureLimit - 1 {
+		assert.Zero(t, reconcile(obj.Name))
+	}
+	assert.Equal(t, 1, reconcile(obj.Name), "the warning is emitted on the third failed patch")
+	assert.Zero(t, reconcile(obj.Name), "the warning is not repeated")
+
+	denied = false
+	assert.Zero(t, reconcile(obj.Name))
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), got))
+	assert.Equal(t, "true", got.Labels["rbg.workloads.x-k8s.io/has-scaling-adapter"])
+
+	got.Labels = nil
+	require.NoError(t, c.Update(ctx, got))
+	denied = true
+	for range scalingAdapterLabelBackfillFailureLimit - 1 {
+		assert.Zero(t, reconcile(obj.Name), "a successful patch resets the failure count")
+	}
+	assert.Equal(t, 1, reconcile(obj.Name))
+
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), got))
+	got.Generation++
+	require.NoError(t, c.Update(ctx, got))
+	for range scalingAdapterLabelBackfillFailureLimit - 1 {
+		assert.Zero(t, reconcile(obj.Name), "a spec edit resets the failure count")
+	}
+	assert.Equal(t, 1, reconcile(obj.Name))
+
+	require.NoError(t, c.Create(ctx, &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{
+		Name: "conflict", Namespace: obj.Namespace, Labels: map[string]string{"rbg.workloads.x-k8s.io/has-scaling-adapter": "false"}},
+		Spec: obj.DeepCopy().Spec}))
+	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: obj.Namespace, Name: "conflict"}})
+	assert.NoError(t, err)
+	assert.Equal(t, ctrl.Result{Requeue: true}, result) //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+	assert.Zero(t, reconcile("conflict"), "a conflict is requeued and is not reported as a failure")
+}
+
+func TestScalingAdapterLabelConcurrentSpecUpdate(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	obj := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{{Name: "role", ScalingAdapter: &workloadsv1alpha2.ScalingAdapter{Enable: true}}}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, target client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			latest := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(target), latest))
+			latest.Spec.Roles[0].ScalingAdapter.Enable = false
+			latest.Labels = map[string]string{"concurrent-writer": "preserved"}
+			require.NoError(t, c.Update(ctx, latest))
+			return c.Patch(ctx, target, patch, opts...)
+		},
+	}).Build()
+	before := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), before))
+	r := &RoleBasedGroupReconciler{client: c}
+	err := r.reconcileScalingAdapterLabel(ctx, before)
+	require.True(t, apierrors.IsConflict(err), "stale capability must not be published: %v", err)
+	assert.Nil(t, before.Labels, "failed patch must not mutate the reconciliation input")
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), got))
+	assert.False(t, got.Spec.Roles[0].ScalingAdapter.Enable)
+	assert.Equal(t, map[string]string{"concurrent-writer": "preserved"}, got.Labels)
+}
+
 func TestRBGPredicateExclusiveTopologyAnnotation(t *testing.T) {
 	key := constants.GroupExclusiveTopologyKey
 	for _, tt := range []struct {

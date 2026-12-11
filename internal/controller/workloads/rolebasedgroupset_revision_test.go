@@ -76,6 +76,145 @@ func revisionTestChild(annotations map[string]string) *workloadsv1alpha2.RoleBas
 	}
 }
 
+func TestGroupSetScalingAdapterLabelRevisionIdentity(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	for _, labels := range []map[string]string{nil, {"user-label": "kept"}} {
+		t.Run(fmt.Sprint(labels), func(t *testing.T) {
+			ctx := context.Background()
+			template := revisionTestTemplate(map[string]string{"user-annotation": "<kept>"})
+			template.Labels = labels
+			set := revisionTestRollingSet(1, &groupSetRevision{template: template})
+			r, _ := revisionTestRollingReconciler(t, set)
+			// This is the pre-marker template, with no newly derived fields in its canonical bytes.
+			beforeData, err := canonicalGroupSetTemplateJSON(template)
+			require.NoError(t, err)
+			before, err := r.ensureGroupSetRevision(ctx, set, template)
+			require.NoError(t, err)
+			for _, value := range []string{"true", "false", "spoofed"} {
+				marked := template.DeepCopy()
+				if marked.Labels == nil {
+					marked.Labels = make(map[string]string)
+				}
+				marked.Labels[key] = value
+				original := marked.DeepCopy()
+				data, err := canonicalGroupSetTemplateJSON(normalizedGroupSetTemplate(marked))
+				require.NoError(t, err)
+				assert.Equal(t, string(beforeData), string(data), "marker-only changes must preserve canonical bytes")
+				child := &workloadsv1alpha2.RoleBasedGroup{
+					ObjectMeta: metav1.ObjectMeta{Labels: marked.Labels, Annotations: marked.Annotations}, Spec: marked.Spec,
+				}
+				assert.True(t, groupSetTemplatesEqual(groupSetChildTemplate(child), template))
+				after, err := r.ensureGroupSetRevision(ctx, set, marked)
+				require.NoError(t, err)
+				assert.Equal(t, before.name, after.name, "marker-only changes must reuse the stored revision")
+				assert.Equal(t, original, marked, "normalization must not mutate the input")
+			}
+			revisions := &appsv1.ControllerRevisionList{}
+			require.NoError(t, r.client.List(ctx, revisions))
+			assert.Len(t, revisions.Items, 1, "adding or spoofing the marker must not create revisions")
+			stored := &appsv1.ControllerRevision{}
+			require.NoError(t, r.client.Get(ctx, client.ObjectKey{Namespace: set.Namespace, Name: before.name}, stored))
+			assert.Equal(t, beforeData, stored.Data.Raw)
+		})
+	}
+}
+
+func TestSyncRollingGroupSetScalingAdapterLabelNoRollout(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	for _, strategy := range []workloadsv1alpha2.GroupUpdateStrategyType{
+		workloadsv1alpha2.InPlaceUpdateStrategyType, workloadsv1alpha2.RecreateStrategyType,
+	} {
+		for _, marker := range []string{"", "true", "spoofed"} {
+			t.Run(string(strategy)+"/marker="+marker, func(t *testing.T) {
+				template := revisionTestTemplate(map[string]string{"user-annotation": "kept"})
+				template.Labels = map[string]string{"user-label": "kept"}
+				template.Spec.Roles[0].ScalingAdapter = &workloadsv1alpha2.ScalingAdapter{Enable: true}
+				revision := &groupSetRevision{name: "existing", template: template}
+				set := revisionTestRollingSet(1, revision)
+				set.Spec.RolloutStrategy.Type = strategy
+				child := revisionTestReadyChild(set, 0, revision)
+				delete(child.Labels, key)
+				if marker != "" {
+					child.Labels[key] = marker
+				}
+				child.Annotations[constants.ConversionV1alpha1CoordinationAnnotationKey] = "foreign-controller-state"
+				child.Finalizers = []string{"foreign.example/keep"}
+				r, updates := revisionTestRollingReconciler(t, set, child)
+				before := revisionTestGetChild(t, r, set, 0)
+				limits, err := resolveGroupSetRollout(set)
+				require.NoError(t, err)
+				outdated, accounting := r.classifyGroupSetChildrenForRollout(
+					map[int]*workloadsv1alpha2.RoleBasedGroup{0: child}, 1, limits, revision)
+				assert.Empty(t, outdated, "a controller marker is not rollout drift")
+				assert.Zero(t, accounting.servingOutdated)
+				assert.Equal(t, 1, accounting.readyBase)
+				assert.True(t, r.groupSetMatchesRevision(child, revision))
+				for pass := 0; pass < 2; pass++ {
+					changed, children := revisionTestSync(t, r, set, revision, revision)
+					assert.False(t, changed, "marker-only changes must not cause writes, deletes, or rollout requests")
+					assert.Len(t, children.Items, 1)
+					got := revisionTestGetChild(t, r, set, 0)
+					assert.Equal(t, before, got, "all child metadata, spec, status and identity must stay untouched")
+					assert.NotContains(t, got.Annotations, constants.RolloutRequestAnnotationKey)
+				}
+				assert.Empty(t, *updates)
+			})
+		}
+	}
+}
+
+func TestSyncRollingGroupSetScalingAdapterLabelPartition(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			ctx := context.Background()
+			oldTemplate := revisionTestTemplate(map[string]string{"version": "held"})
+			oldTemplate.Spec.Roles[0].ScalingAdapter = &workloadsv1alpha2.ScalingAdapter{Enable: enabled}
+			current := &groupSetRevision{name: "held", template: oldTemplate}
+			newTemplate := oldTemplate.DeepCopy()
+			newTemplate.Spec.Roles[0].ScalingAdapter.Enable = !enabled
+			newTemplate.Annotations["version"] = "new"
+			update := &groupSetRevision{name: "new", template: newTemplate}
+			set := revisionTestRollingSet(2, update)
+			set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+			set.Spec.RolloutStrategy.Partition = ptr.To(intstr.FromInt(1))
+			held, latest := revisionTestReadyChild(set, 0, current), revisionTestReadyChild(set, 1, update)
+			// Model an RBG-controller backfill independently of the child creation helper.
+			if enabled {
+				held.Labels[key] = "true"
+			} else {
+				latest.Labels[key] = "true"
+			}
+			r, updates := revisionTestRollingReconciler(t, set, held, latest)
+			assert.True(t, r.groupSetMatchesRevision(held, current), "marker must not move a held child's revision")
+			beforeHeld, beforeLatest := revisionTestGetChild(t, r, set, 0), revisionTestGetChild(t, r, set, 1)
+			changed, _ := revisionTestSync(t, r, set, current, update)
+			assert.False(t, changed)
+			assert.Equal(t, beforeHeld, revisionTestGetChild(t, r, set, 0))
+			assert.Equal(t, beforeLatest, revisionTestGetChild(t, r, set, 1))
+			assert.Empty(t, *updates)
+
+			// Missing ordinals below the partition must use the held spec, not the live template.
+			require.NoError(t, r.client.Delete(ctx, beforeHeld))
+			changed, children := revisionTestSync(t, r, set, current, update)
+			require.True(t, changed)
+			require.Len(t, children.Items, 2)
+			rebuilt := revisionTestGetChild(t, r, set, 0)
+			assert.Equal(t, current.template.Spec, rebuilt.Spec)
+			assert.Equal(t, current.name, rebuilt.Labels[constants.GroupSetRevisionLabelKey])
+			assert.Equal(t, "held", rebuilt.Annotations["version"])
+			if enabled {
+				assert.Equal(t, "true", rebuilt.Labels[key])
+			} else {
+				assert.NotContains(t, rebuilt.Labels, key)
+			}
+			assert.NotContains(t, rebuilt.Annotations, constants.RolloutRequestAnnotationKey)
+			assert.Equal(t, beforeLatest, revisionTestGetChild(t, r, set, 1))
+			assert.Empty(t, *updates)
+		})
+	}
+}
+
 func TestPruneGroupSetRevisionsAdoptsOrphans(t *testing.T) {
 	ctx := context.Background()
 	set := revisionTestRollingSet(1, &groupSetRevision{template: revisionTestTemplate(nil)})

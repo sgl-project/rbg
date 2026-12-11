@@ -33,6 +33,33 @@ When `scalingAdapter.enable` is set to `true`:
 - The adapter's lifecycle is bound to the RoleBasedGroup
 - HPA can target the adapter's scale subresource
 
+## Discovering autoscaling-enabled groups
+
+The controller maintains the reserved RBG label `rbg.workloads.x-k8s.io/has-scaling-adapter=true` when **any** role has `spec.roles[].scalingAdapter.enable: true`. It removes the key when no role enables the adapter and repairs missing or incorrect values. The label describes configuration, not adapter existence, binding, readiness, ownership, or authorization; consumers must still inspect each role and the adapter's status.
+
+Use a server-side label selector to narrow List/Watch requests:
+
+```bash
+kubectl get rolebasedgroups -A -l rbg.workloads.x-k8s.io/has-scaling-adapter=true
+```
+
+For rbg-planner, the existing flag can use the same selector:
+
+```text
+--rbg-watch-label-selector=rbg.workloads.x-k8s.io/has-scaling-adapter=true
+```
+
+The marker is controller-maintained, not admission-defaulted. Directly created RBGs and historical objects become visible after reconciliation, including when webhooks are disabled. RoleBasedGroupSet admission rejects a template that newly enables a scaling adapter, so create an autoscaling group as a direct RoleBasedGroup. Children of a RoleBasedGroupSet whose stored template already enables it, for example one stored before admission rejected it or written while webhooks were disabled, derive the marker from their own role specs, including older revisions held by a rollout partition; the parent RBGS has no corresponding marker. The label is excluded from RBGS template/revision comparisons and is not propagated to workload or Pod templates.
+
+### Upgrade and rollback considerations
+
+- After a controller upgrade, verify convergence before enabling filtered consumers: compare all RBGs with enabled roles against the selector results. Do not assume every historical object has already been labeled.
+- A metadata-only patch can invoke the existing mutating webhook and normalize a historical spec. If current defaulting would change the stored spec, automatic label repair is skipped, with a `ScalingAdapterLabelBackfillSkipped` warning event on the RoleBasedGroup. This guard also applies with webhooks disabled. Workload reconciliation continues, but the label may remain absent or stale. Explicitly review and migrate such specs before relying on filtered discovery; a metadata edit alone is not guaranteed to be rollout-free.
+- Older RBGS controllers do not recognize this reserved label. If an older controller becomes active during upgrade overlap, failback, or downgrade, it can remove the label or treat it as template drift, potentially triggering child updates or rollouts. Avoid old/new controller overlap and old-controller reacquisition after labeling, and account for label removal and consumer discovery before rollback.
+- For already compatible specs, label maintenance uses an optimistic metadata-only patch: it does not intentionally rewrite the spec, templates, Services, or revisions. Third-party admission mutations are outside this guarantee.
+- If the label patch keeps failing, for example because the controller's RBAC for RoleBasedGroups was narrowed, the controller emits a `ScalingAdapterLabelBackfillFailed` warning event on the RoleBasedGroup after three failed attempts on the same object spec and keeps retrying. The label is retried on the next reconcile; when the workload schedules its own retry, for example the five-minute gang configuration requeue, that retry also retries the label. Workload reconciliation continues without the label, so label-filtered discovery misses the object until the write succeeds. An optimistic-lock conflict is not counted as a failed attempt: the reconcile is requeued and retries the patch on the changed object.
+- When the controller removes the label because no role enables the adapter any more, a watch filtered by this selector receives a `DELETED` event that carries the object as it was before the update, so a filtered informer drops the object at once. That event does not mean the RoleBasedGroup was deleted: read the object live before acting on its absence.
+
 ## RoleBasedGroupScalingAdapter CRD
 
 ```yaml
