@@ -495,7 +495,7 @@ func TestCalculateTargetReplicas(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "zero maxSkew keeps scaling in lockstep instead of stalling",
+			name:    "zero maxSkew lets the minimum-progress roles catch up one replica at a time",
 			maxSkew: "0%",
 			roleStates: map[string]RoleScalingState{
 				"prefill": {
@@ -956,8 +956,9 @@ func TestCalculateTargetReplicasZeroMaxSkewConverges(t *testing.T) {
 			}
 
 			// Bound the walk so a stall fails the test instead of hanging it.
-			// In lockstep a role advances at least one replica per cycle, so the
-			// total number of desired replicas is a safe upper bound.
+			// With the minimum-progress roles catching up one replica at a time,
+			// a role advances at least one replica per cycle, so the total number
+			// of desired replicas is a safe upper bound.
 			maxReconciles := len(tt.roles)
 			for _, desired := range tt.desired {
 				maxReconciles += int(desired)
@@ -1018,7 +1019,7 @@ func TestCalculateTargetReplicasZeroMaxSkewConverges(t *testing.T) {
 					return
 				}
 				if !advanced {
-					t.Fatalf("stalled at %v after reconcile %d: maxSkew \"0%%\" must keep scaling in lockstep", current, i)
+					t.Fatalf("stalled at %v after reconcile %d: maxSkew \"0%%\" must let the minimum-progress roles catch up one replica at a time", current, i)
 				}
 			}
 
