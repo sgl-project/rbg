@@ -210,13 +210,15 @@ func TestRoleSpecHasPatternCoversEveryPatternField(t *testing.T) {
 }
 
 // TestPatternlessRoleCheckGatesOnRequestVersion pins the scope of the check to
-// requests submitted through v1alpha2. A v1alpha1 request may carry its pattern
-// in the v1alpha1-dialect template field, which the typed decode drops: a
-// cluster with the conversion webhook delivers the request converted -- with
-// the pattern visible and the check a no-op -- while conversion-less CRDs
-// deliver the raw dialect shape. The raw v1alpha1-dialect write through the
-// v1alpha2 endpoint is the case the check rejects, and only the request
-// version tells the two apart.
+// requests submitted through v1alpha2. v0.10 no longer serves v1alpha1, so a
+// v1alpha1 request no longer reaches the webhook; these cases pin the gate's
+// version discrimination defensively. Historically a v1alpha1 request could
+// carry its pattern in the v1alpha1-dialect template field, which the typed
+// decode drops: a cluster with the conversion webhook delivered the request
+// converted -- with the pattern visible and the check a no-op -- while
+// conversion-less CRDs delivered the raw dialect shape. The raw
+// v1alpha1-dialect write through the v1alpha2 endpoint is the case the check
+// rejects, and only the request version tells the two apart.
 func TestPatternlessRoleCheckGatesOnRequestVersion(t *testing.T) {
 	rbgResource := metav1.GroupVersionResource{
 		Group: GroupVersion.Group, Version: GroupVersion.Version, Resource: "rolebasedgroups",
