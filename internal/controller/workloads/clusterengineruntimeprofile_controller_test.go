@@ -774,26 +774,107 @@ func TestClusterEngineRuntimeProfileLabelBackfillRetriesAfterWarning(t *testing.
 	err := errors.New("webhook rejected the patch")
 	now := time.Now()
 
-	for i := 0; i < engineRuntimeLabelBackfillRetryLimit; i++ {
-		_, _ = r.recordEngineRuntimeLabelBackfillFailure(obj, err, now)
+	for i := 1; i < engineRuntimeLabelBackfillRetryLimit; i++ {
+		retry, scheduledRetry := r.recordEngineRuntimeLabelBackfillFailure(obj, err, now)
+		require.True(t, retry, "a failure before the warning threshold returns an error for retry")
+		require.Zero(t, scheduledRetry)
 	}
 	retry, scheduledRetry := r.recordEngineRuntimeLabelBackfillFailure(obj, err, now)
 	assert.False(t, retry)
 	assert.Equal(t, engineRuntimeLabelBackfillRetryAfter, scheduledRetry)
 
-	afterRetryWindow := now.Add(engineRuntimeLabelBackfillRetryAfter + time.Second)
-	attempt, retryAfter := r.shouldAttemptEngineRuntimeLabelBackfill(obj, afterRetryWindow)
-	assert.True(t, attempt)
-	assert.Zero(t, retryAfter)
+	// Each failure after the warning doubles the wait, up to the cap.
+	for _, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+		attempt, _ := r.shouldAttemptEngineRuntimeLabelBackfill(obj, now.Add(scheduledRetry-time.Second))
+		assert.False(t, attempt, "no patch is attempted before the scheduled retry")
 
-	_, scheduledRetry = r.recordEngineRuntimeLabelBackfillFailure(obj, err, afterRetryWindow)
-	assert.Equal(t, engineRuntimeLabelBackfillRetryAfter, scheduledRetry,
-		"a failure after the warning window must schedule another retry")
+		now = now.Add(scheduledRetry + time.Second)
+		attempt, retryAfter := r.shouldAttemptEngineRuntimeLabelBackfill(obj, now)
+		assert.True(t, attempt)
+		assert.Zero(t, retryAfter)
+
+		retry, scheduledRetry = r.recordEngineRuntimeLabelBackfillFailure(obj, err, now)
+		assert.False(t, retry)
+		assert.Equal(t, want, scheduledRetry,
+			"a failure after the warning window must schedule a longer retry, up to the cap")
+	}
 
 	events := drainControllerEvents(recorder)
 	assert.Len(t, events, 1,
 		"the warning event must remain one-shot across repeated retries")
 	assert.Contains(t, events[0], ReasonEngineRuntimeLabelBackfillFailed)
+}
+
+// The convergence gate is global, so every profile reconcile runs the backfill
+// while one object is unlabeled and requeues on that object's retry. With five
+// profiles and one RoleBasedGroup whose label patch is always rejected, each
+// round reconciles every profile once, as the workqueue does when their
+// requeues fire. The requeue has to back off instead of staying at 30 seconds.
+func TestClusterEngineRuntimeProfileLabelBackfillRetryBacksOffAcrossProfiles(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	profiles := []string{"p-0", "p-1", "p-2", "p-3", "p-4"}
+	objs := make([]client.Object, 0, 1+len(profiles))
+	objs = append(objs, controllerRBG("grp-stuck", "ns-a", "p-0"))
+	for _, name := range profiles {
+		objs = append(objs, cerpFor(name))
+	}
+	patches := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&workloadsv1alpha2.ClusterEngineRuntimeProfile{}).
+		WithObjects(objs...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == "grp-stuck" {
+					patches++
+					return errors.New(`admission webhook "vrolebasedgroup.kb.io" denied the request`)
+				}
+				return c.Patch(ctx, obj, p, opts...)
+			},
+		}).Build()
+	workloadsv1alpha2.SetEngineRuntimeLabelConverged(false)
+	t.Cleanup(func() { workloadsv1alpha2.SetEngineRuntimeLabelConverged(false) })
+	r := &ClusterEngineRuntimeProfileReconciler{Client: c, Recorder: record.NewFakeRecorder(1024)}
+
+	all := func(d time.Duration) []time.Duration {
+		return []time.Duration{d, d, d, d, d}
+	}
+	rounds := []struct {
+		requeueAfter []time.Duration
+		errors       int
+		patches      int
+	}{
+		// The first two failures return errors; the third starts the scheduled retry.
+		{requeueAfter: []time.Duration{0, 0, 30 * time.Second, 30 * time.Second, 30 * time.Second}, errors: 2, patches: 3},
+		{requeueAfter: all(time.Minute), patches: 1},
+		{requeueAfter: all(2 * time.Minute), patches: 1},
+		{requeueAfter: all(4 * time.Minute), patches: 1},
+		{requeueAfter: all(5 * time.Minute), patches: 1},
+		{requeueAfter: all(5 * time.Minute), patches: 1},
+	}
+	for i, want := range rounds {
+		r.engineRuntimeLabelBackfillFailure.Range(func(_, value any) bool {
+			state := value.(*engineRuntimeLabelBackfillFailureState)
+			state.mu.Lock()
+			state.retryAt = time.Now().Add(-time.Second) // the scheduled retry is due
+			state.mu.Unlock()
+			return true
+		})
+		patches = 0
+		errs := 0
+		requeueAfter := make([]time.Duration, 0, len(profiles))
+		for _, name := range profiles {
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+			if err != nil {
+				errs++
+			}
+			requeueAfter = append(requeueAfter, result.RequeueAfter.Round(time.Second))
+		}
+		assert.Equal(t, want.requeueAfter, requeueAfter, "round %d: requeueAfter per profile", i+1)
+		assert.Equal(t, want.errors, errs, "round %d: reconcile errors", i+1)
+		assert.Equal(t, want.patches, patches, "round %d: label patches", i+1)
+	}
 }
 
 func TestClusterEngineRuntimeProfileLabelBackfillReturnsListErrors(t *testing.T) {

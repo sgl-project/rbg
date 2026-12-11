@@ -57,7 +57,12 @@ const (
 	ReasonEngineRuntimeLabelBackfillFailed           = "EngineRuntimeLabelBackfillFailed"
 
 	engineRuntimeLabelBackfillRetryLimit = 3
-	engineRuntimeLabelBackfillRetryAfter = 30 * time.Second
+	// engineRuntimeLabelBackfillRetryAfter is the first scheduled retry once an
+	// object's label patch has failed engineRuntimeLabelBackfillRetryLimit
+	// times. Each further failure doubles it, up to
+	// engineRuntimeLabelBackfillMaxRetryAfter.
+	engineRuntimeLabelBackfillRetryAfter    = 30 * time.Second
+	engineRuntimeLabelBackfillMaxRetryAfter = 5 * time.Minute
 	// engineRuntimeLabelDriftRescanAfter delays the rescan after a scan that
 	// drift invalidated while it ran.
 	engineRuntimeLabelDriftRescanAfter = time.Second
@@ -346,9 +351,24 @@ func engineRuntimeLabelBackfillNextRetry(current, candidate time.Duration) time.
 	return current
 }
 
+// engineRuntimeLabelBackfillRetryDelay returns how long to wait before the next
+// label patch after the given number of consecutive failures, once they have
+// reached engineRuntimeLabelBackfillRetryLimit. The gate is global, so every
+// profile reconcile requeues on the earliest retry; backing off keeps an object
+// whose patch keeps failing from requeueing every profile at a short fixed
+// interval for as long as it stays unlabeled.
+func engineRuntimeLabelBackfillRetryDelay(attempts int) time.Duration {
+	delay := engineRuntimeLabelBackfillRetryAfter
+	for i := engineRuntimeLabelBackfillRetryLimit; i < attempts && delay < engineRuntimeLabelBackfillMaxRetryAfter; i++ {
+		delay *= 2
+	}
+	return min(delay, engineRuntimeLabelBackfillMaxRetryAfter)
+}
+
 // recordEngineRuntimeLabelBackfillFailure records one failed label patch. Before
 // the warning threshold it asks the caller to retry with an error; at and after
-// the threshold it emits one warning and schedules the next bounded retry.
+// the threshold it emits one warning and schedules the next retry, backing off
+// up to engineRuntimeLabelBackfillMaxRetryAfter.
 func (r *ClusterEngineRuntimeProfileReconciler) recordEngineRuntimeLabelBackfillFailure(
 	obj client.Object, err error, now time.Time,
 ) (bool, time.Duration) {
@@ -382,12 +402,13 @@ func (r *ClusterEngineRuntimeProfileReconciler) recordEngineRuntimeLabelBackfill
 		state.warned = true
 		if r.Recorder != nil {
 			r.Recorder.Event(obj, corev1.EventTypeWarning, ReasonEngineRuntimeLabelBackfillFailed,
-				fmt.Sprintf("the engine runtime label backfill failed %d times: %v; the object stays unlabeled, admission keeps the unscoped lookup, and retries continue every %s",
-					state.attempts, err, engineRuntimeLabelBackfillRetryAfter))
+				fmt.Sprintf("the engine runtime label backfill failed %d times: %v; the object stays unlabeled, admission keeps the unscoped lookup, and retries continue after %s, doubling up to every %s",
+					state.attempts, err, engineRuntimeLabelBackfillRetryAfter, engineRuntimeLabelBackfillMaxRetryAfter))
 		}
 	}
-	state.retryAt = now.Add(engineRuntimeLabelBackfillRetryAfter)
-	return false, engineRuntimeLabelBackfillRetryAfter
+	retryAfter := engineRuntimeLabelBackfillRetryDelay(state.attempts)
+	state.retryAt = now.Add(retryAfter)
+	return false, retryAfter
 }
 
 // shouldAttemptEngineRuntimeLabelBackfill reports whether the object's retry
