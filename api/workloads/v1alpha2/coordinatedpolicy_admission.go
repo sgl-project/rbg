@@ -73,14 +73,14 @@ func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, n
 	}
 
 	var newErrs []error
-	if aggregate, ok := newErr.(interface{ Errors() []error }); ok {
-		for _, single := range aggregate.Errors() {
-			if ratchetError(single, oldViolation) != nil {
-				newErrs = append(newErrs, single)
-			}
+	aggregate, ok := newErr.(interface{ Errors() []error })
+	if !ok {
+		return nil, newErr
+	}
+	for _, single := range aggregate.Errors() {
+		if ratchetError(single, oldViolation) != nil {
+			newErrs = append(newErrs, single)
 		}
-	} else if ratchetError(newErr, oldViolation) != nil {
-		newErrs = append(newErrs, newErr)
 	}
 
 	// A single validation error is returned unwrapped so apierrors.IsInvalid and
