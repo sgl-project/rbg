@@ -495,6 +495,48 @@ func TestCalculateTargetReplicas(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "zero maxSkew lets the minimum-progress roles catch up one replica at a time",
+			maxSkew: "0%",
+			roleStates: map[string]RoleScalingState{
+				"prefill": {
+					RoleName:        "prefill",
+					DesiredReplicas: 10,
+					CurrentReplicas: 0,
+				},
+				"decode": {
+					RoleName:        "decode",
+					DesiredReplicas: 5,
+					CurrentReplicas: 0,
+				},
+			},
+			wantTargets: map[string]int32{
+				"prefill": 1,
+				"decode":  1,
+			},
+			wantErr: false,
+		},
+		{
+			name:    "zero maxSkew does not advance a role that is already ahead",
+			maxSkew: "0%",
+			roleStates: map[string]RoleScalingState{
+				"prefill": {
+					RoleName:        "prefill",
+					DesiredReplicas: 10,
+					CurrentReplicas: 4,
+				},
+				"decode": {
+					RoleName:        "decode",
+					DesiredReplicas: 5,
+					CurrentReplicas: 0,
+				},
+			},
+			wantTargets: map[string]int32{
+				"prefill": 4,
+				"decode":  1,
+			},
+			wantErr: false,
+		},
+		{
 			name:       "error - empty role states",
 			maxSkew:    "5%",
 			roleStates: map[string]RoleScalingState{},
@@ -858,6 +900,131 @@ func TestProgressionStrategy(t *testing.T) {
 					t.Errorf("CalculateTargetReplicas() role %s = %d, want %d", roleName, gotTarget, wantTarget)
 				}
 			}
+		})
+	}
+}
+
+// TestCalculateTargetReplicasZeroMaxSkewConverges feeds each reconcile result
+// back in as the next CurrentReplicas and asserts that a coordination with
+// maxSkew "0%" keeps making progress until every role reaches its desired
+// replicas. The stall shows up on the first reconcile in these states, which
+// the single-step cases already cover; feeding each result back in also catches
+// a future regression that advances once and then stops.
+func TestCalculateTargetReplicasZeroMaxSkewConverges(t *testing.T) {
+	tests := []struct {
+		name      string
+		roles     []string
+		desired   map[string]int32
+		current   map[string]int32
+		wantFirst map[string]int32
+	}{
+		{
+			name:      "both roles start at zero",
+			roles:     []string{"prefill", "decode"},
+			desired:   map[string]int32{"prefill": 10, "decode": 5},
+			current:   map[string]int32{"prefill": 0, "decode": 0},
+			wantFirst: map[string]int32{"prefill": 1, "decode": 1},
+		},
+		{
+			name:      "uneven start lets decode catch up before prefill advances again",
+			roles:     []string{"prefill", "decode"},
+			desired:   map[string]int32{"prefill": 10, "decode": 5},
+			current:   map[string]int32{"prefill": 4, "decode": 0},
+			wantFirst: map[string]int32{"prefill": 4, "decode": 1},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			coordination := &workloadsv1alpha2.CoordinatedPolicyRule{
+				Roles: tt.roles,
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{
+						MaxSkew:     ptr.To(intstr.FromString("0%")),
+						Progression: workloadsv1alpha2.OrderScheduledProgression,
+					},
+				},
+			}
+
+			scaler, err := NewCoordinationScalerFromPolicy(coordination)
+			if err != nil {
+				t.Fatalf("Failed to create scaler: %v", err)
+			}
+
+			current := make(map[string]int32, len(tt.roles))
+			for _, roleName := range tt.roles {
+				current[roleName] = tt.current[roleName]
+			}
+
+			// Bound the walk so a stall fails the test instead of hanging it.
+			// With the minimum-progress roles catching up one replica at a time,
+			// a role advances at least one replica per cycle, so the total number
+			// of desired replicas is a safe upper bound.
+			maxReconciles := len(tt.roles)
+			for _, desired := range tt.desired {
+				maxReconciles += int(desired)
+			}
+
+			for i := 0; i < maxReconciles; i++ {
+				// The progression gate is satisfied: every pod the current
+				// replicas expect has been scheduled, so the scaler is free to
+				// advance instead of waiting on the previous batch.
+				roleStates := make(map[string]RoleScalingState, len(tt.roles))
+				for _, roleName := range tt.roles {
+					roleStates[roleName] = RoleScalingState{
+						RoleName:        roleName,
+						DesiredReplicas: tt.desired[roleName],
+						CurrentReplicas: current[roleName],
+						ExpectedPods:    int64(current[roleName]),
+						ScheduledPods:   int64(current[roleName]),
+						ReadyReplicas:   current[roleName],
+					}
+				}
+
+				targets, err := scaler.CalculateTargetReplicas(roleStates)
+				if err != nil {
+					t.Fatalf("reconcile %d: CalculateTargetReplicas() error = %v", i, err)
+				}
+
+				if i == 0 {
+					for roleName, want := range tt.wantFirst {
+						if got := targets[roleName]; got != want {
+							t.Errorf("first reconcile: role %s = %d, want %d", roleName, got, want)
+						}
+					}
+				}
+
+				advanced := false
+				for _, roleName := range tt.roles {
+					got := targets[roleName]
+					if got < current[roleName] {
+						t.Errorf("reconcile %d: role %s scaled back from %d to %d while scaling out", i, roleName, current[roleName], got)
+					}
+					if got > tt.desired[roleName] {
+						t.Errorf("reconcile %d: role %s overshot desired replicas: got %d, want at most %d", i, roleName, got, tt.desired[roleName])
+					}
+					if got > current[roleName] {
+						advanced = true
+					}
+					current[roleName] = got
+				}
+
+				allAtDesired := true
+				for _, roleName := range tt.roles {
+					if current[roleName] < tt.desired[roleName] {
+						allAtDesired = false
+						break
+					}
+				}
+				if allAtDesired {
+					return
+				}
+				if !advanced {
+					t.Fatalf("stalled at %v after reconcile %d: maxSkew \"0%%\" must let the minimum-progress roles catch up one replica at a time", current, i)
+				}
+			}
+
+			t.Fatalf("did not converge within %d reconciles: current %v, desired %v", maxReconciles, current, tt.desired)
 		})
 	}
 }
