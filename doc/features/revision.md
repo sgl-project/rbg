@@ -46,8 +46,8 @@ data:
 The Role workload objects created by RBG will carry revision hash label.
 
 ```yaml
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleInstanceSet
 metadata:
   labels:
     rbg.workloads.x-k8s.io/group-uid: 4c81010f509b0ea495e76e1d66ed42ae9b0dc5ef
@@ -56,8 +56,8 @@ metadata:
     rbg.workloads.x-k8s.io/role-revision-worker: 6c98b798bd
   name: nginx-cluster-worker
 ---
-apiVersion: apps/v1
-kind: StatefulSet
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleInstanceSet
 metadata:
   labels:
     rbg.workloads.x-k8s.io/group-uid: 4c81010f509b0ea495e76e1d66ed42ae9b0dc5ef

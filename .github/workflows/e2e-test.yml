@@ -224,10 +224,6 @@ jobs:
             filter: "scheduler && !volcano && !scheduler-plugins && !v1alpha1"
             timeout_minutes: 35
             job_timeout_minutes: 45
-          - group: v1alpha1
-            filter: "v1alpha1 && !volcano && !scheduler-plugins"
-            timeout_minutes: 35
-            job_timeout_minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@v5.0.0
@@ -338,7 +334,7 @@ jobs:
       - name: Run manifest installation e2e
         run: |
           make test-e2e \
-            E2E_LABEL_FILTER='!volcano && !scheduler-plugins' \
+            E2E_LABEL_FILTER='!volcano && !scheduler-plugins && !v1alpha1' \
             E2E_TIMEOUT=45m \
             E2E_FAIL_FAST=false
 
@@ -375,8 +371,8 @@ jobs:
         if: always()
         run: kind delete cluster --name rbgs-manifest-e2e || true
 
-  e2e-deprecated-disabled:
-    name: Deprecated workloads disabled e2e
+  e2e-v1alpha1-cutoff:
+    name: v1alpha1 cutoff e2e
     needs:
       - check-changes
       - build-images
@@ -400,21 +396,20 @@ jobs:
           name: e2e-dependencies
           path: _artifacts/e2e-dependencies
 
-      - name: Setup Kind and RBGS with deprecated workloads disabled
+      - name: Setup Kind and RBGS
         uses: ./.github/actions/setup-e2e-cluster
         with:
           go_version: ${{ env.GO_VERSION }}
-          cluster_name: rbgs-deprecated-e2e
+          cluster_name: rbgs-cutoff-e2e
           install_mode: helm
           image_tag: ${{ env.E2E_IMAGE_TAG }}
           scheduler: default
-          deprecated_workload_types_disabled: "true"
           kubernetes_version: ${{ env.KUBERNETES_VERSION }}
           kind_version: ${{ env.KIND_VERSION }}
           dependencies_dir: _artifacts/e2e-dependencies
 
-      - name: Run deprecated-disabled e2e
-        run: make test-e2e-deprecated-disabled
+      - name: Run v1alpha1 cutoff e2e
+        run: make test-e2e-cutoff
 
       - name: Collect diagnostics
         if: failure() || cancelled()
@@ -425,13 +420,13 @@ jobs:
           kubectl describe pods -n rbgs-system -l control-plane=rbgs-controller || true
           echo "=== Events ==="
           kubectl get events -A --sort-by='.lastTimestamp' | tail -100 || true
-          kind export logs /tmp/kind-deprecated-logs --name rbgs-deprecated-e2e || true
+          kind export logs /tmp/kind-cutoff-logs --name rbgs-cutoff-e2e || true
 
       - name: Upload Ginkgo reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-deprecated-reports
+          name: e2e-cutoff-reports
           path: test/e2e/apicompat/artifacts
           retention-days: 7
           if-no-files-found: warn
@@ -440,14 +435,14 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-deprecated-kind-logs
-          path: /tmp/kind-deprecated-logs
+          name: e2e-cutoff-kind-logs
+          path: /tmp/kind-cutoff-logs
           retention-days: 7
           if-no-files-found: warn
 
       - name: Cleanup
         if: always()
-        run: kind delete cluster --name rbgs-deprecated-e2e || true
+        run: kind delete cluster --name rbgs-cutoff-e2e || true
 
   e2e-volcano-gang:
     name: Volcano gang scheduling e2e
@@ -488,7 +483,7 @@ jobs:
 
       - name: Run Volcano gang scheduling e2e
         run: |
-          make test-e2e E2E_LABEL_FILTER='volcano' E2E_TIMEOUT=30m
+          make test-e2e E2E_LABEL_FILTER='volcano && !v1alpha1' E2E_TIMEOUT=30m
 
       - name: Collect diagnostics
         if: failure() || cancelled()
@@ -565,7 +560,7 @@ jobs:
 
       - name: Run scheduler-plugins gang scheduling e2e
         run: |
-          make test-e2e E2E_LABEL_FILTER='scheduler-plugins' E2E_TIMEOUT=30m
+          make test-e2e E2E_LABEL_FILTER='scheduler-plugins && !v1alpha1' E2E_TIMEOUT=30m
 
       - name: Collect diagnostics
         if: failure() || cancelled()

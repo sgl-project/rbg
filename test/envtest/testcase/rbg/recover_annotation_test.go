@@ -275,7 +275,7 @@ var _ = Describe("Recover annotation on a role", func() {
 	// The deprecated workload types are written with server-side apply from their
 	// creation on, so an earlier build left the key in the Apply entry of the rbg
 	// field manager. They must lose it the same way, and only it.
-	DescribeTable("is removed from a deprecated workload that carries it", func(kind string, workload client.Object) {
+	PDescribeTable("historical deprecated-workload recovery annotation removal", func(kind string, workload client.Object) {
 		role := wrappers.BuildStandaloneRole("legacy").WithReplicas(1).
 			WithWorkload("apps/v1", kind).
 			WithAnnotations(map[string]string{

@@ -24,7 +24,7 @@ spec:
   versions:
   - deprecated: true
     deprecationWarning: workloads.x-k8s.io/v1alpha1 ClusterEngineRuntimeProfile is
-      deprecated and will be removed in 0.10.0; use workloads.x-k8s.io/v1alpha2 ClusterEngineRuntimeProfile
+      deprecated and no longer served in 0.10.0; use workloads.x-k8s.io/v1alpha2 ClusterEngineRuntimeProfile
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -4469,7 +4469,7 @@ spec:
                 type: integer
             type: object
         type: object
-    served: true
+    served: false
     storage: false
     subresources:
       status: {}
@@ -9183,7 +9183,7 @@ spec:
       type: date
     deprecated: true
     deprecationWarning: workloads.x-k8s.io/v1alpha1 RoleBasedGroup is deprecated and
-      will be removed in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroup
+      no longer served in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroup
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -25808,7 +25808,7 @@ spec:
             - roleStatuses
             type: object
         type: object
-    served: true
+    served: false
     storage: false
     subresources:
       status: {}
@@ -50101,7 +50101,7 @@ spec:
       type: date
     deprecated: true
     deprecationWarning: workloads.x-k8s.io/v1alpha1 RoleBasedGroupScalingAdapter is
-      deprecated and will be removed in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroupScalingAdapter
+      deprecated and no longer served in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroupScalingAdapter
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -50174,7 +50174,7 @@ spec:
                 type: string
             type: object
         type: object
-    served: true
+    served: false
     storage: false
     subresources:
       scale:
@@ -50321,7 +50321,7 @@ spec:
       type: date
     deprecated: true
     deprecationWarning: workloads.x-k8s.io/v1alpha1 RoleBasedGroupSet is deprecated
-      and will be removed in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroupSet
+      and no longer served in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroupSet
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -67185,7 +67185,7 @@ spec:
                 type: integer
             type: object
         type: object
-    served: true
+    served: false
     storage: false
     subresources:
       scale:
@@ -99860,8 +99860,6 @@ rules:
   - apps
   resources:
   - controllerrevisions
-  - deployments
-  - statefulsets
   verbs:
   - create
   - delete
@@ -99874,18 +99872,9 @@ rules:
   - apps
   resources:
   - controllerrevisions/status
-  - deployments/status
-  - statefulsets/status
   verbs:
   - get
   - patch
-  - update
-- apiGroups:
-  - apps
-  resources:
-  - deployments/finalizers
-  - statefulsets/finalizers
-  verbs:
   - update
 - apiGroups:
   - authentication.k8s.io
@@ -99911,26 +99900,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets/status
-  verbs:
-  - get
-  - patch
-  - update
 - apiGroups:
   - scheduling.volcano.sh
   - scheduling.x-k8s.io
@@ -99958,9 +99927,6 @@ rules:
   - workloads.x-k8s.io
   resources:
   - clusterengineruntimeprofiles/status
-  - coordinatedpolicies/status
-  - instances/status
-  - instancesets/status
   - rolebasedgroups/status
   - rolebasedgroupscalingadapters/status
   - rolebasedgroupsets/status
@@ -99975,8 +99941,13 @@ rules:
   - workloads.x-k8s.io
   resources:
   - coordinatedpolicies
-  - instances
-  - instancesets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
   - rolebasedgroups
   - rolebasedgroupscalingadapters
   - rolebasedgroupsets
@@ -99994,7 +99965,6 @@ rules:
 - apiGroups:
   - workloads.x-k8s.io
   resources:
-  - instancesets/finalizers
   - rolebasedgroups/finalizers
   - rolebasedgroupsets/finalizers
   - rolebasedgroupwarmups/finalizers

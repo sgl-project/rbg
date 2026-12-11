@@ -1,6 +1,6 @@
 # 手工从 v1alpha1 迁移到 v1alpha2
 
-本指南适用于 RBG `0.9.0`。该版本仍提供 `v1alpha1` API，存量对象可读写；每个 `v1alpha1` 请求都会返回 CRD 弃用警告，新的弃用 workload 类型使用会被拒绝。`v1alpha1` 将在 `0.10.0` 停止服务。
+本指南适用于 RBG `0.9.0` 迁移窗口。请在升级到 `0.10.0` 前完成本文流程。`0.9.0` 仍提供 `v1alpha1` API，存量对象可读写；每个 `v1alpha1` 请求都会返回 CRD 弃用警告，新的弃用 workload 类型使用会被拒绝。`0.10.0` 停止服务 `v1alpha1`，并移除弃用 workload 的 reconcile 能力。
 
 下文的存储版本重写适用于同时提供两个版本的四个 CRD：`RoleBasedGroup`、`RoleBasedGroupSet`、`RoleBasedGroupScalingAdapter` 和 `ClusterEngineRuntimeProfile`。前两者使用 conversion webhook；后两者使用 `None` 转换，且 v1alpha1 与 v1alpha2 schema 完全一致。workload 迁移覆盖特殊的 v1alpha1 `InstanceSet` 选择器；其他 v1alpha1 资源请按各自 CRD 弃用警告指定的替代版本迁移。
 
@@ -65,8 +65,10 @@ printf '%s' "$inventory" | jq -r '.items[] | . as $o
 | `apps/v1/StatefulSet` | Role 仍依赖 StatefulSet。 | 迁移到 `RoleInstanceSet`。 |
 | `leaderworkerset.x-k8s.io/v1/LeaderWorkerSet` | Role 仍依赖 LeaderWorkerSet。 | 迁移到 `RoleInstanceSet`。 |
 | `workloads.x-k8s.io/v1alpha1/InstanceSet` | 该选择器从 v0.7.0 起不再 reconcile，并阻塞整个 RBG。 | 迁移到 `RoleInstanceSet`；之后手工删除旧 InstanceSet。 |
-| 第一个字符之后不含 `/` 的值，例如 `RoleInstanceSet` 或 `StatefulSet` | 不是 `apiVersion/kind` 形式的选择器。无论它写的是什么，控制器都会回退为 `RoleInstanceSet`，因此该 Role 以 `RoleInstanceSet` 运行。新增 Role 或修改 Role 的取值时，admission 会拒绝它；已经存储该值的 Role 仍可写入。 | 与对象负责人一起审查。设置为 `workloads.x-k8s.io/v1alpha2/RoleInstanceSet` 或删除该注解；两者都保持该 Role 当前的运行方式。 |
-| 其他值 | 没有 reconciler 支持该值，因此会阻塞整个 RBG。新增 Role 或修改 Role 的取值时，admission 会拒绝它；已经存储该值的 Role 仍可写入。 | 停止并与对象负责人审查，不要猜测。 |
+| 第一个字符之后不含 `/` 的值，例如 `RoleInstanceSet` 或 `StatefulSet` | 不是 `apiVersion/kind` 形式的选择器。v0.10.0 在每次创建和更新时都会拒绝它，包括已经存储该值的 Role。 | 与对象负责人一起审查。删除该注解，或设置为 `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`。 |
+| 其他值 | 没有 reconciler 支持该值，因此会阻塞整个 RBG。v0.10.0 在每次创建和更新时都会拒绝它，包括已经存储该值的 Role。 | 停止并与对象负责人审查，不要猜测。 |
+
+Role 的通用合法性（包括 Pattern 数量）不属于版本迁移范围：没有 `standalonePattern`、`leaderWorkerPattern` 或 `customComponentsPattern` 的 Role 在 v0.9.0 上同样无法 reconcile。v0.10.0 中 admission 会拒绝新引入这种 Role 的写入（存量对象在该检查上保留 old-vs-new ratchet），存量对象仍会在后续失败：RoleInstanceSet 构造时会报 "no valid pattern found"；该失败只影响对应的 RoleBasedGroup，不再阻塞整个 controller。RoleBasedGroupSet 的子对象同样遵循该规则：v0.10.0 不再允许用仍存储无 Pattern Role 的模板重建子对象。这不仅是暂停 set 操作：Recreate rollout 或子对象自愈会先删除子对象，然后重建失败，因此该子对象——包括其中健康、独立 reconcile 的 Role——在模板修复之前会保持删除状态。请先修复模板——ratchet 保证该修复写入仍被接受——再让 set 重建子对象。如果 Role 同时携带多个 Pattern，旧版本按静默优先级（standalone、leader-worker、custom-components）reconcile；请保留控制器实际使用的 Pattern 并删除其余。
 
 盘点结果是影响面报告，不是 rollout 决策。操作者决定先迁移哪个 Role，以及何时暂停。
 
@@ -240,10 +242,47 @@ kubectl get customresourcedefinition \
 
 1. 重新执行 Role 盘点。命令必须成功执行且输出为空。
 2. 确认 reconcile 已完成，没有 RBG-owned Deployment、StatefulSet 或 LeaderWorkerSet 残留，并确认所有旧 v1alpha1 `InstanceSet` 也已删除。
-3. 根据重写记录确认：凡是所属 CRD 曾列出 `v1alpha1` 的 kind，其每个对象都已完成重写；API 无法报告对象编码，完整性只能来自记录本身。然后按上述说明更新并验证全部四个 `status.storedVersions` 值。
-4. 设置 `controller.deprecatedWorkloadTypes.enabled=false`，然后确认控制器健康，且普通 v1alpha2 更新不会被弃用 gate 拒绝。
-5. 将清单、客户端和自动化迁移到 `v1alpha2`。
-6. 只有在与业务负责人约定的恢复窗口结束后，才清理保存的迁移产物。
+3. 删除这两个 v1alpha1-only 的 CRD，此时它们已经不含任何对象。该步骤适用于所有升级路径，包括使用 Helm CRD Upgrader 的路径：upgrader 只创建或替换 CRD，从不删除，若跳过此步骤，这两个 CRD 会无限期地继续 serve v1alpha1。也必须等到这一步才能删除——更早删除是破坏性的：删除 CRD 会连带删除该 kind 的全部对象，包括逐 Role 迁移还需要检查和交接的旧 `InstanceSet`：
+
+   ```bash
+   kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
+   ```
+
+4. 对仍带 `conversion.workloads.x-k8s.io/v1alpha1-coordination` 注解的存量 RBG，确认同名同命名空间的 `CoordinatedPolicy` 存在且包含转换后的 coordination 规则：
+
+   ```bash
+   for rbg in $(kubectl get rolebasedgroups -A -o json | jq -r '.items[] | select(.metadata.annotations["conversion.workloads.x-k8s.io/v1alpha1-coordination"] // "" | . != "") | "\(.metadata.namespace)/\(.metadata.name)"'); do
+     ns=${rbg%/*}; name=${rbg#*/}
+     kubectl get coordinatedpolicy -n "$ns" "$name" || echo "missing CoordinatedPolicy for $rbg"
+   done
+   ```
+
+   v0.10.0 不再在每次 reconcile 时根据该注解重新应用 CoordinatedPolicy。缺失或被删除的 policy 会静默关闭 rolling `maxSkew` 等 coordination。
+
+   如果 policy 缺失，请在 v0.9.0 还在运行时恢复：v0.9 控制器会在每次 reconcile 时根据注解重新应用 policy，因此修改注解会触发一次 reconcile 并重建它。不要用 `wait --for=condition=ready` 判断恢复是否完成——RBG 已经 Ready 时该命令立即返回，而仅改注解不会更新 generation，随后的 `get coordinatedpolicy` 可能在控制器重新应用 policy 之前执行，从而误判 policy 仍缺失。改为轮询等待 policy 本身出现，最后再 `get` 确认内容：
+
+   ```bash
+   kubectl -n NAMESPACE annotate rolebasedgroup NAME upgrade-recovery/refresh="$(date +%s)" --overwrite
+   timeout 300 sh -c 'until kubectl -n NAMESPACE get coordinatedpolicy NAME >/dev/null 2>&1; do sleep 2; done'
+   kubectl -n NAMESPACE get coordinatedpolicy NAME
+   ```
+
+   RoleBasedGroupSet 模板会在 `spec.groupTemplate.annotations` 上携带同一注解，且 set 控制器会把它复制到升级后新建的每个子对象上——这些子对象没有物化器。请同时检查 set：
+
+   ```bash
+   kubectl get rolebasedgroupsets -A -o json | jq -r '.items[] | select(.spec.groupTemplate.annotations["conversion.workloads.x-k8s.io/v1alpha1-coordination"] // "" | . != "") | "\(.metadata.namespace)/\(.metadata.name)"'
+   ```
+
+   输出非空时必须在升级前处理：把模板中的 coordination 意图迁移为子对象对应的 CoordinatedPolicy，然后删除模板上的注解。
+
+   存储了弃用或不受支持的 workload type 的对象，还会阻塞引用该对象（而非其 spec）的写入：set 控制器尝试 adoption 携带此类 Role 的孤儿子对象时，该 adoption 更新会被 admission 拒绝，从而中断该 set 的 reconcile 循环（包括其健康的子对象），直到孤儿对象被修复或移除；垃圾回收也无法从这类 dependent 上移除陈旧的 owner reference。请修复该对象——移除弃用 workload type 的 v1alpha2 写入可以通过 admission——之后两条路径都会在下一次重试时恢复。
+5. 根据重写记录确认：凡是所属 CRD 曾列出 `v1alpha1` 的 kind，其每个对象都已完成重写；API 无法报告对象编码，完整性只能来自记录本身。然后按上述说明更新并验证全部四个 `status.storedVersions` 值。
+6. 确认普通 v1alpha2 更新不会被弃用 gate 拒绝。
+7. 将清单、客户端和自动化迁移到 `v1alpha2`。
+8. 只有在与业务负责人约定的恢复窗口结束后，才清理保存的迁移产物。
+
+此后才可升级到 `0.10.0`。v0.10.0 停止 serve v1alpha1 且只 reconcile RoleInstanceSet
+workload 类型；迁移是否完成由操作者负责，控制器不检查集群是如何到达当前状态的。
 
 ## 风险与失败模式
 
@@ -251,7 +290,7 @@ kubectl get customresourcedefinition \
 - **切换期间零容量：** 旧 workload 会在创建 `RoleInstanceSet` 的同一轮 reconcile 中删除，即使替代对象创建失败也会删除。替代对象 ready 之前该 Role 没有任何 Pod；没有 surge 或重叠期。
 - **部分 ready：** 每次只迁移一个 Role，不要自动化全部 Role。
 - **业务状态：** 仅 ready 可能不足。数据库、缓存、会话状态、流量摘除和调度行为必须由业务负责人审查。
-- **旧工作负载残留：** 兼容模式开启时，Role 切换到 `RoleInstanceSet` 后，孤儿清理会删除旧 Deployment、StatefulSet 或 LeaderWorkerSet。最终切断前必须验证清理已完成。除非控制器无法清理，否则不要手工删除。
+- **旧工作负载残留：** `0.9.0` 兼容模式下，Role 切换到 `RoleInstanceSet` 后，孤儿清理会删除旧 Deployment、StatefulSet 或 LeaderWorkerSet。升级前必须确认清理完成：`0.10.0` 不再 reconcile 或清理这些 workload，也不会在启动时检查是否存在 RBG-owned 残留。
 - **InstanceSet 残留：** 孤儿清理不会删除旧 v1alpha1 InstanceSet。替代对象 ready 后，旧对象的 Pod 会一直运行，直到操作者删除旧对象。
 - **存储幽灵对象：** `status.storedVersions` 记录曾经使用过的存储版本。必须先确认对象重写完整，再从列表中移除 `v1alpha1`；如果旧编码对象仍在而移除 API 版本，这些对象可能无法读取。
 - **静默类型回落：** 未完成内容迁移就直接删除 workload-type 注解，会使 Role 回落到 `RoleInstanceSet`。只有在 Pattern 和业务影响都经过审查后，才应执行该变更。

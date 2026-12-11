@@ -50,20 +50,15 @@ func (d *RoleBasedGroupSetDefaulter) Default(ctx context.Context, obj runtime.Ob
 	// only inside the template that child RBGs inherit their annotations from.
 	// A PUT that rebuilds the set and omits the template key carries the stored
 	// value forward instead of rolling the set and all of its children back to
-	// v1alpha1. A template with deprecated stateful roles cannot serialize
-	// compact content and defaults to v1alpha1 so the set controller can still
-	// recreate its children.
+	// v1alpha1. v0.10 admits only RoleInstanceSet roles, so a new template can
+	// always serialize compact content.
 	if isCreateAdmission(ctx) {
 		template := &rbgset.Spec.GroupTemplate
 		if template.Annotations == nil {
 			template.Annotations = make(map[string]string, 1)
 		}
 		if template.Annotations[constants.DiscoveryConfigVersionAnnotationKey] == "" {
-			version := constants.DiscoveryConfigVersionV1
-			if hasDeprecatedStatefulRole(rbgset.Spec.GroupTemplate.Spec.Roles) {
-				version = constants.DiscoveryConfigVersionV1Alpha1
-			}
-			template.Annotations[constants.DiscoveryConfigVersionAnnotationKey] = string(version)
+			template.Annotations[constants.DiscoveryConfigVersionAnnotationKey] = string(constants.DiscoveryConfigVersionV1)
 		}
 	} else if template := &rbgset.Spec.GroupTemplate; template.Annotations[constants.DiscoveryConfigVersionAnnotationKey] == "" {
 		if version := storedRoleBasedGroupSetDiscoveryConfigVersion(ctx); version != "" {

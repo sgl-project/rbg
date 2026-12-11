@@ -10,9 +10,10 @@
   - New fields go only into v1alpha2 types.
 - **v1alpha1 is deprecated.** Its kinds carry `+kubebuilder:deprecatedversion` warnings. Keep it
   round-trippable, but give it no new features.
-- **RoleInstanceSet is the workload for new features.** Deployment, StatefulSet and LeaderWorkerSet
-  role types are deprecated, behind the 0.9.0 compatibility gate (#524) and the
-  `--enable-deprecated-workload-types` flag. Fix them, don't extend them.
+- **RoleInstanceSet is the only supported workload.** v0.10.0 removed the Deployment, StatefulSet
+  and LeaderWorkerSet role types along with the 0.9.0 compatibility gate (#524) and the
+  `--enable-deprecated-workload-types` flag. Admission and controller preflight reject every
+  non-RoleInstanceSet selector.
 - **Minimum Kubernetes is 1.28** (`doc/install.md`). Design and test validation for that floor.
 
 ## Adding or changing a field
@@ -69,9 +70,9 @@
   `restartPolicyConfig`, so writes made through v1alpha1 change the stored shape; see
   `upgrade-compatibility.md`. Test the full v1alpha2 → v1alpha1 → v1alpha2 round trip for any new
   field with `scripts/v1alpha1-roundtrip.sh`.
-- **Know what a v1alpha1 round trip does on `main` today** (measured, VC-5 in
-  [verification-cases.md](verification-cases.md); tracked in #580). When the API server accepts a
-  no-op read and write through v1alpha1, the write:
+- **Know what a v1alpha1 round trip did before the v0.10.0 cutoff** (measured, VC-5 in
+  [verification-cases.md](verification-cases.md); tracked in #580). On v0.9 CRDs, where v1alpha1
+  was served, when the API server accepted a no-op read and write through v1alpha1, the write:
   - adds the `role-workload-type` annotation to every role, so every role hash changes
   - replaces the deprecated `restartPolicy` string with a defaulted `restartPolicyConfig`
   - resets configured backoff delays to the defaults and drops `activateAfter`, because v1alpha1

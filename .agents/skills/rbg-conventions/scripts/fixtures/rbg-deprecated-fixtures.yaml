@@ -2,9 +2,10 @@
 # next to rbg-fixtures.yaml (see references/verification-cases.md).
 # One RoleBasedGroup per deprecated workload type that runs on plain Kubernetes. LeaderWorkerSet
 # roles also need the LWS controller, so they are not included.
-# Creating these needs a controller under test that runs with --enable-deprecated-workload-types
-# (the default) and no RBG admission webhook on the cluster: with webhooks enabled, the 0.9.0 gate
-# rejects every new use of a deprecated type.
+# Creating these needs a controller built from a v0.9.x tree: v0.10.0 removed
+# --enable-deprecated-workload-types and rejects every new use of a deprecated type. Use these
+# fixtures only for old-controller verification or a v0.9-to-v0.10 upgrade leg; a current
+# controller freezes them with an InvalidSpec blocker.
 apiVersion: workloads.x-k8s.io/v1alpha2
 kind: RoleBasedGroup
 metadata:

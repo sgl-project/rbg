@@ -69,6 +69,12 @@ const (
 	// likely to arrive in.
 	fxPending = "up-pend"
 	fxMidRoll = "up-mid"
+	// fxFrozen still carries a deprecated StatefulSet role. It is created under
+	// the from-release, which reconciles it normally, so the upgrade meets a
+	// running legacy workload -- the population v0.10.0 freezes instead of
+	// reconciling. Phase 3 asserts the cutoff leaves the StatefulSet and its
+	// pod untouched while the RBG reports the InvalidSpec blocker.
+	fxFrozen = "up-frozen"
 	// fxV1alpha1Set is a RoleBasedGroupSet written through v1alpha1. Its conversion
 	// shares convertSpecV1alpha1ToV2 with RoleBasedGroup, so the shape the webhook
 	// writes is the same code and only the RoleBasedGroup half was covered.
@@ -83,6 +89,10 @@ const (
 
 	midRollReplicas = 3
 	midRollRole     = "roller"
+	// frozenRole is the deprecated StatefulSet role of fxFrozen, and
+	// frozenWorkload is the StatefulSet the from-release renders for it.
+	frozenRole     = "legacy"
+	frozenWorkload = "up-frozen-legacy"
 	// midRollPartition is how many of fxMidRoll's instances phase 2 pins at the old
 	// revision when it changes the template. Rolling the remaining
 	// midRollReplicas-midRollPartition and then halting is what holds the fixture
@@ -140,7 +150,24 @@ func buildFixtures(ns string) []*workloadsv1alpha2.RoleBasedGroup {
 		buildCustomComponentsFixture(ns),
 		buildMidRolloutFixture(ns),
 		buildLegacyStrategyFixture(ns),
+		buildFrozenDeprecatedFixture(ns),
 	}
+}
+
+// buildFrozenDeprecatedFixture is the one fixture that keeps a deprecated
+// workload role across the hop. The from-release reconciles it as a
+// StatefulSet; the upgraded controller rejects the role in preCheck, so its
+// phase 3 spec observes the frozen-not-reconciled contract end to end: the
+// StatefulSet, its pod and the RBG's stored spec all survive, while the RBG
+// surfaces an InvalidSpec Progressing blocker and advances observedGeneration.
+func buildFrozenDeprecatedFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
+	return wrappersv2.BuildBasicRoleBasedGroup(fxFrozen, ns).
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole(frozenRole).
+				WithReplicas(1).
+				WithWorkload("apps/v1", "StatefulSet").
+				Obj(),
+		}).Obj()
 }
 
 // buildLegacyDiscoveryFixture is a direct legacy RBG, not a RoleBasedGroupSet
@@ -171,38 +198,33 @@ func buildStandaloneFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 		}).Obj()
 }
 
-// buildDeploymentFixture covers the deprecated Deployment workload type, which the
-// current chart still enables by default.
+// buildDeploymentFixture covers a standalone RoleInstanceSet role.
 func buildDeploymentFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 	return wrappersv2.BuildBasicRoleBasedGroup(fxDeploy, ns).
 		WithRoles([]workloadsv1alpha2.RoleSpec{
 			wrappersv2.BuildStandaloneRole("web").
-				WithWorkload("apps/v1", "Deployment").
 				WithReplicas(1).
 				Obj(),
 		}).Obj()
 }
 
-// buildStatefulSetFixture exists for its stable pod names. A StatefulSet recreating
-// a pod reuses the name, so this is the fixture that catches a replacement that
-// checkNoPodChurn could only see through the UID.
+// buildStatefulSetFixture exists for its stable pod names. A RoleInstanceSet
+// recreating a pod reuses the name, so this is the fixture that catches a
+// replacement that checkNoPodChurn could only see through the UID.
 func buildStatefulSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 	return wrappersv2.BuildBasicRoleBasedGroup(fxSts, ns).
 		WithRoles([]workloadsv1alpha2.RoleSpec{
 			wrappersv2.BuildStandaloneRole("db").
-				WithWorkload("apps/v1", "StatefulSet").
 				WithReplicas(1).
 				Obj(),
 		}).Obj()
 }
 
-// buildLWSFixture covers the deprecated LeaderWorkerSet workload type, which also
-// pulls in the external LWS CRD and controller.
+// buildLWSFixture covers a RoleInstanceSet role with a leader-worker pattern.
 func buildLWSFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 	return wrappersv2.BuildBasicRoleBasedGroup(fxLws, ns).
 		WithRoles([]workloadsv1alpha2.RoleSpec{
 			wrappersv2.BuildLeaderWorkerRole("lws").
-				WithWorkload("leaderworkerset.x-k8s.io/v1", "LeaderWorkerSet").
 				WithReplicas(1).
 				WithSize(2).
 				Obj(),
@@ -501,9 +523,9 @@ func buildEngineRuntimeSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSe
 	return set
 }
 
-// buildV1alpha1Fixture is created through the v1alpha1 API, so writing it and every
-// later read of it goes through the conversion webhook. It is stored as v1alpha2
-// either way, so its pods are labelled like any other RBG's and captureAll sees it.
+// buildV1alpha1Fixture is created through the pre-upgrade v1alpha1 API. After the
+// upgrade it is read only as v1alpha2, but the pre-upgrade write still exercises
+// conversion. Its pods are labelled like any other RBG's and captureAll sees it.
 //
 // The second role exists because the v1alpha1 conversion changes in this release are on
 // the LeaderWorkerPattern and CustomComponents branches of convertRoleV1alpha1ToV2; a
@@ -518,25 +540,21 @@ func buildEngineRuntimeSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSe
 // components pattern has no role-level template to build a pod from. So there are no
 // pods of such a role for this suite to watch across the upgrade.
 func buildV1alpha1Fixture(ns string) *workloadsv1alpha1.RoleBasedGroup {
-	// The shared v1alpha1 wrappers default to RoleInstanceSet since the 0.9.0
-	// admission gate, but this fixture must recreate what a pre-upgrade install
-	// actually stored: deprecated workload types. Select them explicitly so the
-	// upgrade suite keeps covering deprecated-type reconciliation and the
-	// historical conversion branches.
+	// The shared v1alpha1 wrappers default to RoleInstanceSet. Keep that default:
+	// v0.10.0 rejects deprecated workload types on upgrade.
 	return wrappersv1.BuildBasicRoleBasedGroup(fxV1alpha1, ns).
 		WithRoles([]workloadsv1alpha1.RoleSpec{
 			wrappersv1.BuildBasicRole("legacy").
 				WithReplicas(1).
-				WithWorkload(workloadsv1alpha1.StatefulSetWorkloadType).
 				Obj(),
 			wrappersv1.BuildLeaderWorkerRole(v1alpha1LwsRole).
 				WithReplicas(1).
-				WithWorkload(workloadsv1alpha1.LeaderWorkerSetWorkloadType).
 				Obj(),
 		}).Obj()
 }
 
-// buildV1alpha1SetFixture is a RoleBasedGroupSet created through the v1alpha1 API.
+// buildV1alpha1SetFixture is a RoleBasedGroupSet created through the pre-upgrade
+// v1alpha1 API.
 //
 // RoleBasedGroupSet.ConvertTo delegates to convertSpecV1alpha1ToV2, the same function
 // the RoleBasedGroup conversion uses, so anything the webhook rewrites on a
@@ -551,7 +569,6 @@ func buildV1alpha1SetFixture(ns string) *workloadsv1alpha1.RoleBasedGroupSet {
 	set.Spec.Template.Roles = []workloadsv1alpha1.RoleSpec{
 		wrappersv1.BuildLeaderWorkerRole(v1alpha1LwsRole).
 			WithReplicas(1).
-			WithWorkload(workloadsv1alpha1.LeaderWorkerSetWorkloadType).
 			Obj(),
 	}
 	return set

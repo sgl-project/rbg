@@ -157,7 +157,7 @@ var _ = Describe("engine runtime targetContainers presence rule", func() {
 		Expect(err.Error()).To(ContainSubstring("targetContainers requires component to be set"))
 	})
 
-	Context("v1alpha1 writes through Equivalent matchPolicy", func() {
+	PContext("historical v1alpha1 writes (unserved in v0.10.0)", func() {
 		// The webhook config registers v1alpha2 rules with the default
 		// matchPolicy=Equivalent, so a v1alpha1 write is admitted through the
 		// same validator with the object converted to the v1alpha2 shape —

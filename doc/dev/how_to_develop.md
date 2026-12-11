@@ -71,9 +71,12 @@ $ make generate
 `make manifests` also regenerates the Helm chart's ClusterRole
 (`deploy/helm/rbgs/templates/rbac/clusterrole.yaml`) from `config/rbac/role.yaml`, so a change to
 kubebuilder RBAC markers reaches the chart as well. Do not edit that template by hand: the generator
-(`hack/gen-helm-rbac`) is what wraps the rules for the deprecated workload types in the
-`controller.deprecatedWorkloadTypes.enabled` conditional. CI runs `make manifests` and fails when the
-result differs from what is committed.
+(`hack/gen-helm-rbac`) renders the rules directly; v0.10.0 grants the controller no access to
+the deprecated Deployment, StatefulSet, or LeaderWorkerSet backings. The opt-in
+pod-label-migration hook shares the controller ServiceAccount, scans and marks only
+legacy-labeled Pods, and requires no additional RBAC. CI runs
+`make manifests` and fails when the result differs
+from what is committed.
 
 ### Build Binary
 
@@ -156,11 +159,9 @@ In the following steps, we assume you have properly configured `KUBECONFIG` envi
     Check CRD with:
 
     ```shell
-    $ kubectl get crd | grep -e rolebasedgroup -e roleinstance -e clusterengineruntimeprofile -e coordinatedpolicy -e instance
+    $ kubectl get crd | grep -e rolebasedgroup -e roleinstance -e clusterengineruntimeprofile -e coordinatedpolicy
     clusterengineruntimeprofiles.workloads.x-k8s.io                  2025-09-01T09:22:57Z
     coordinatedpolicies.workloads.x-k8s.io                           2025-09-01T09:22:57Z
-    instances.workloads.x-k8s.io                                     2025-09-01T09:22:57Z
-    instancesets.workloads.x-k8s.io                                  2025-09-01T09:22:57Z
     rolebasedgroups.workloads.x-k8s.io                               2025-09-01T09:22:58Z
     rolebasedgroupscalingadapters.workloads.x-k8s.io                 2025-09-01T09:22:58Z
     rolebasedgroupsets.workloads.x-k8s.io                            2025-09-01T09:22:58Z
@@ -257,11 +258,9 @@ The RGB controller supports local operation or debugging. Before running the con
     Check CRD with:
 
     ```shell
-    $ kubectl get crd | grep -e rolebasedgroup -e roleinstance -e clusterengineruntimeprofile -e coordinatedpolicy -e instance
+    $ kubectl get crd | grep -e rolebasedgroup -e roleinstance -e clusterengineruntimeprofile -e coordinatedpolicy
     clusterengineruntimeprofiles.workloads.x-k8s.io                  2025-09-01T09:22:57Z
     coordinatedpolicies.workloads.x-k8s.io                           2025-09-01T09:22:57Z
-    instances.workloads.x-k8s.io                                     2025-09-01T09:22:57Z
-    instancesets.workloads.x-k8s.io                                  2025-09-01T09:22:57Z
     rolebasedgroups.workloads.x-k8s.io                               2025-09-01T09:22:58Z
     rolebasedgroupscalingadapters.workloads.x-k8s.io                 2025-09-01T09:22:58Z
     rolebasedgroupsets.workloads.x-k8s.io                            2025-09-01T09:22:58Z

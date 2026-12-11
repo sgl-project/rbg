@@ -19,7 +19,6 @@ package migrate
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -28,19 +27,14 @@ import (
 
 	"github.com/spf13/cobra"
 	"golang.org/x/time/rate"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
 
@@ -76,7 +70,7 @@ func NewMigrateCmd(cf *genericclioptions.ConfigFlags) *cobra.Command {
 				return err
 			}
 		}
-		// Use the command's shared limiter for both REST clients.
+		// Use the command's limiter for the Pod REST client.
 		config = rest.CopyConfig(config)
 		config.QPS = -1
 		config.RateLimiter = nil
@@ -87,16 +81,10 @@ func NewMigrateCmd(cf *genericclioptions.ConfigFlags) *cobra.Command {
 		ctx, cancel := context.WithTimeout(cmd.Context(), o.timeout)
 		defer cancel()
 		m := migrator{kube: kube, namespace: ns, limiter: rate.NewLimiter(rate.Limit(o.qps), 1), out: cmd.OutOrStdout()}
-		podErr := m.run(ctx, check, o.dryRun)
-		if check && ctx.Err() == nil {
-			if err := m.reportLegacyTemplates(ctx, config); err != nil {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: legacy workload template report is incomplete: %v\n", err)
-			}
-		}
-		return podErr
+		return m.run(ctx, check, o.dryRun)
 	}
 	pods.RunE = func(cmd *cobra.Command, _ []string) error { return run(cmd, false) }
-	pods.AddCommand(&cobra.Command{Use: "check", Short: "Report unmarked legacy Pods and workload templates", Args: cobra.NoArgs,
+	pods.AddCommand(&cobra.Command{Use: "check", Short: "Report unmarked legacy Pods", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return run(cmd, true) }})
 	root.AddCommand(pods)
 	return root
@@ -185,110 +173,6 @@ func (m *migrator) run(ctx context.Context, check, dryRun bool) error {
 		return fmt.Errorf("%d Pod patches failed; re-run pod-labels or check to report remaining work", failed)
 	}
 	return nil
-}
-
-func (m *migrator) reportLegacyTemplates(ctx context.Context, config *rest.Config) error {
-	workloads, err := dynamic.NewForConfig(config)
-	if err != nil {
-		return err
-	}
-	const specField = "spec"
-	appTemplate := [][]string{{specField, "template"}}
-	leaderWorkerSets := lwsv1.GroupVersion.WithResource("leaderworkersets")
-	workloadTypes := []struct {
-		kind     string
-		resource schema.GroupVersionResource
-		paths    [][]string
-	}{
-		{"Deployment", appsv1.SchemeGroupVersion.WithResource("deployments"), appTemplate},
-		{"StatefulSet", appsv1.SchemeGroupVersion.WithResource("statefulsets"), appTemplate},
-		{"LeaderWorkerSet", leaderWorkerSets, [][]string{
-			{specField, "leaderWorkerTemplate", "leaderTemplate"},
-			{specField, "leaderWorkerTemplate", "workerTemplate"},
-		}},
-	}
-	unmarked := 0
-	var failures []error
-	for _, workload := range workloadTypes {
-		resource := workloads.Resource(workload.resource).Namespace(m.namespace)
-		count, err := m.reportResourceTemplates(ctx, resource, workload.kind, workload.paths)
-		unmarked += count
-		if err == nil || (workload.resource == leaderWorkerSets && apierrors.IsNotFound(err)) {
-			continue
-		}
-		failures = append(failures, fmt.Errorf("%s: %w", workload.kind, err))
-	}
-	summary := fmt.Sprintf("Legacy workload templates: unmarked=%d (informational)\n", unmarked)
-	if unmarked > 0 {
-		summary += "WARNING: The reported workloads can still create Pods without managed=true. " +
-			"Plan to migrate the affected roles to RoleInstanceSet using the v1alpha2 API.\n"
-	}
-	if _, err := fmt.Fprint(m.out, summary); err != nil {
-		failures = append(failures, err)
-	}
-	return errors.Join(failures...)
-}
-
-func (m *migrator) reportResourceTemplates(ctx context.Context, resource dynamic.ResourceInterface, kind string, paths [][]string) (int, error) {
-	unmarked := 0
-	seen := make(map[types.UID]bool)
-	for _, labelKey := range []string{constants.GroupNameLabelKey, constants.LegacyGroupNameLabelKey} {
-		count, err := m.reportTemplatesForLabel(ctx, resource, kind, paths, labelKey, seen)
-		unmarked += count
-		if err != nil {
-			return unmarked, err
-		}
-	}
-	return unmarked, nil
-}
-
-func (m *migrator) reportTemplatesForLabel(
-	ctx context.Context, resource dynamic.ResourceInterface, kind string, paths [][]string,
-	labelKey string, seen map[types.UID]bool,
-) (int, error) {
-	unmarked := 0
-	opts := metav1.ListOptions{LabelSelector: labelKey, Limit: listPageSize}
-	for {
-		if err := m.limiter.Wait(ctx); err != nil {
-			return unmarked, err
-		}
-		list, err := resource.List(ctx, opts)
-		if err != nil {
-			return unmarked, err
-		}
-		for _, obj := range list.Items {
-			uid := obj.GetUID()
-			if seen[uid] {
-				continue
-			}
-			seen[uid] = true
-			for _, path := range paths {
-				template, found, err := unstructured.NestedFieldNoCopy(obj.Object, path...)
-				if err != nil {
-					return unmarked, err
-				}
-				if !found || template == nil {
-					continue
-				}
-				marker, _, err := unstructured.NestedString(obj.Object, append(path, "metadata", "labels", constants.ManagedLabelKey)...)
-				if err != nil {
-					return unmarked, err
-				}
-				if marker == constants.ManagedLabelValue {
-					continue
-				}
-				if _, err := fmt.Fprintf(m.out, "unmarked template %s %s/%s (%s)\n",
-					kind, obj.GetNamespace(), obj.GetName(), strings.Join(path, ".")); err != nil {
-					return unmarked, err
-				}
-				unmarked++
-			}
-		}
-		opts.Continue = list.GetContinue()
-		if opts.Continue == "" {
-			return unmarked, nil
-		}
-	}
 }
 
 func (m *migrator) mark(ctx context.Context, candidate *corev1.Pod) (bool, error) {

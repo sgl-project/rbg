@@ -170,9 +170,11 @@ more.
 - **Pre-existing objects.** State what the first reconcile after the upgrade does to objects created
   earlier, and put it in the release note or squash message. For example, a timeout measured from
   `creationTimestamp` fails already-running objects immediately (#478).
-- **Deprecated surfaces.** v1alpha1 and Deployment/StatefulSet/LWS roles get fixes only, no new
-  features. Upgrades must still leave existing deprecated objects untouched; they are gated by
-  `--enable-deprecated-workload-types` (#524).
+- **Deprecated surfaces.** v1alpha1 is deprecated but must stay round-trippable for conversion.
+  The v0.10.0 cutoff removed Deployment/StatefulSet/LWS role types and the
+  `--enable-deprecated-workload-types` gate (#524): stored mixed-backend objects are frozen behind
+  an InvalidSpec blocker and their legacy workloads are left untouched for operator migration, not
+  reconciled or cleaned up by the controller.
 
 ## How to verify
 

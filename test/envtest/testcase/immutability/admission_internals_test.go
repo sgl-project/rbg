@@ -257,7 +257,7 @@ var _ = Describe("admission internals", func() {
 			"a CREATE is not a spec change: the recreate fires no drift signal")
 	})
 
-	It("carries the updateStrategy deprecation marker in both served schemas", func() {
+	It("carries the updateStrategy deprecation marker and leaves v1alpha1 unserved", func() {
 		// controller-gen renders the doc comment's Deprecated: marker into
 		// the CRD's OpenAPI description; pinning it keeps the deprecation
 		// visible to schema-reading tooling in both served versions.
@@ -265,7 +265,7 @@ var _ = Describe("admission internals", func() {
 		Expect(testutil.K8sClient.Get(testutil.Ctx,
 			types.NamespacedName{Name: "clusterengineruntimeprofiles.workloads.x-k8s.io"}, crd)).To(Succeed())
 
-		for _, version := range []string{"v1alpha1", "v1alpha2"} {
+		for _, version := range []string{"v1alpha2"} {
 			var served *apiextensionsv1.CustomResourceDefinitionVersion
 			for i := range crd.Spec.Versions {
 				if crd.Spec.Versions[i].Name == version {
@@ -281,6 +281,11 @@ var _ = Describe("admission internals", func() {
 			Expect(ok).To(BeTrue(), "%s spec.updateStrategy must exist in the schema", version)
 			Expect(updateStrategy.Description).To(ContainSubstring("Deprecated"),
 				"the %s updateStrategy description carries the deprecation marker", version)
+		}
+		for i := range crd.Spec.Versions {
+			if crd.Spec.Versions[i].Name == "v1alpha1" {
+				Expect(crd.Spec.Versions[i].Served).To(BeFalse())
+			}
 		}
 	})
 })

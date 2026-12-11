@@ -95,7 +95,7 @@ test-coverage-html: test
 	go tool cover -html=cover.out -o cover.html
 
 .PHONY: test-chart
-test-chart: ## Render the Helm chart and the install manifests and check the deprecated-workload-types toggle, the manager health probes and preStop drain, the Pod cache controls, and the manager PDB and topology spread. Requires helm; needs no cluster.
+test-chart: ## Render the Helm chart and the install manifests and check the v0.10.0 cutoff RBAC, the ignored legacy deprecated-workload-types value, the manager health probes and preStop drain, the Pod cache controls, and the manager PDB and topology spread. Requires helm; needs no cluster.
 	go test ./test/chart/ -v
 
 .PHONY: test-e2e-matrix-coverage
@@ -108,7 +108,7 @@ test-e2e-matrix-coverage: ## Verify that the E2E matrix slices cover the legacy 
 # - CERT_MANAGER_INSTALL_SKIP=true
 # No quotes in the value: the recipe already single-quotes it, and nested quotes would let
 # the shell split the go test command at the filter's `&&`.
-E2E_LABEL_FILTER ?= !volcano && !scheduler-plugins
+E2E_LABEL_FILTER ?= !volcano && !scheduler-plugins && !v1alpha1
 E2E_TIMEOUT ?= 45m
 E2E_FAIL_FAST ?= true
 # The e2e pods run nginx:latest unless E2E_DEFAULT_IMAGE is set; hack/preload-e2e-images.sh
@@ -116,7 +116,7 @@ E2E_FAIL_FAST ?= true
 
 .PHONY: test-e2e
 test-e2e:  ## Run the full default-scheduler e2e suite by default; override E2E_LABEL_FILTER for focused runs.
-	# 45m, not 30m: the full default-scheduler v1alpha1 and v1alpha2 suite regularly brushes 30m on a
+	# 45m, not 30m: the full default-scheduler v1alpha2 suite regularly brushes 30m on a
 	# single-node Kind runner. A go test timeout that fires mid-suite reports a panic
 	# instead of a spec failure, so keep the budget above the suite's real wall-clock.
 	mkdir -p test/e2e/artifacts
@@ -126,12 +126,11 @@ test-e2e:  ## Run the full default-scheduler e2e suite by default; override E2E_
 		--ginkgo.json-report=artifacts/report.json \
 		-timeout $(E2E_TIMEOUT)
 
-# Runs against a cluster where the chart was installed with
-# controller.deprecatedWorkloadTypes.enabled=false. A BeforeSuite preflight fails fast
-# with setup instructions if that precondition is not met, so do not point this at an
-# ordinary (enabled) release. See test/e2e/apicompat.
-.PHONY: test-e2e-deprecated-disabled
-test-e2e-deprecated-disabled: ## Run the deprecated-workload-types-disabled e2e suite.
+# Runs against a v0.10.0 chart install: v1alpha1 is unserved and every role must
+# use RoleInstanceSet. A BeforeSuite preflight fails fast with setup instructions
+# when discovery still serves v1alpha1. See test/e2e/apicompat.
+.PHONY: test-e2e-cutoff
+test-e2e-cutoff: ## Run the v1alpha1-cutoff e2e suite.
 	mkdir -p test/e2e/apicompat/artifacts
 	go test ./test/e2e/apicompat/ -v -ginkgo.v --ginkgo.fail-fast \
 		--ginkgo.junit-report=artifacts/junit.xml \
@@ -336,11 +335,13 @@ helm-deploy: manifests ## Deploy controller via Helm to the K8s cluster specifie
 .PHONY: install-crds
 install-crds: manifests ## Install CRDs into the K8s cluster.
 	@echo "Installing CRDs..."
-	$(KUBECTL) apply --server-side -f config/crd/bases/
+	@for crd in config/crd/bases/*.yaml; do \
+		$(KUBECTL) apply --server-side -f "$$crd" || exit 1; \
+	done
 
 .PHONY: uninstall-crds
 uninstall-crds: ## Uninstall CRDs from the K8s cluster (WARNING: deletes all CR instances).
-	@echo "WARNING: This will delete all RoleBasedGroup/InstanceSet resources!"
+	@echo "WARNING: This will delete the shipped CRDs and all their resources (RoleBasedGroup, RoleInstanceSet, RoleInstance, RoleBasedGroupSet, ...)."
 	$(KUBECTL) delete -f config/crd/bases/ --ignore-not-found
 
 .PHONY: helm-undeploy

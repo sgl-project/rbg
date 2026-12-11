@@ -12,8 +12,9 @@
 # fixtures with __IMAGE__ replaced. IMAGE defaults to $RBG_FIXTURE_IMAGE or busybox:1.36; any
 # image with `sh` and `sleep` the nodes can pull works.
 # --with-deprecated also applies fixtures/rbg-deprecated-fixtures.yaml: StatefulSet and Deployment
-# roles. They need a controller with --enable-deprecated-workload-types (the default) and no RBG
-# admission webhook on the cluster, because the webhook rejects new uses of deprecated types.
+# roles. They need a controller built from a v0.9.x tree, because v0.10.0 removed
+# --enable-deprecated-workload-types and rejects every new use of a deprecated type; use them only
+# for old-controller verification or a v0.9-to-v0.10 upgrade leg.
 # --wait waits until every RoleBasedGroup is Ready, which needs nodes that run pods.
 # delete removes NAMESPACE only if the local ownership record matches it. The delete carries the
 # recorded UID as a precondition, so a namespace recreated under the same name is never deleted.

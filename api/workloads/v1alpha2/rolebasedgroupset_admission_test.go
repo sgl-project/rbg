@@ -25,6 +25,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
 
 // TestValidateGroupSetRolloutStrategy covers the rollout budget rules the CRD cannot express:
@@ -196,7 +198,7 @@ func TestValidateGroupSetRolloutStrategy(t *testing.T) {
 // TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs checks the complete budget
 // matrix, including mixed zero forms and positive percentages that round down to zero.
 func TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs(t *testing.T) {
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	build := func(strategy *GroupSetRolloutStrategy) *RoleBasedGroupSet {
 		return &RoleBasedGroupSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs", Namespace: "default"},
@@ -312,8 +314,45 @@ func TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs(t *testing.T) {
 	}
 }
 
+// TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow
+// pins the deletion escape hatch for the v0.10.0 cutoff. A set template persisted
+// with a deprecated or unsupported workload type cannot pass a normal update, so
+// the deletion writes that reach validators through PATCHes carrying a
+// deletionTimestamp must stay allowed. Both PATCH shapes are pinned: the first
+// deletion PATCH flips old.DeletionTimestamp from nil to set (deciding whether
+// the frozen set may start deleting), and the later finalizer-removal PATCH
+// carries a deletionTimestamp on both sides.
+func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow(t *testing.T) {
+	for _, workloadType := range []string{
+		constants.StatefulSetWorkloadType,
+		constants.InstanceSetWorkloadType,
+		"apps/v1/DaemonSet",
+	} {
+		t.Run(workloadType, func(t *testing.T) {
+			for _, oldAlreadyDeleting := range []bool{false, true} {
+				name := "finalizer removal"
+				if !oldAlreadyDeleting {
+					name = "initial deletion PATCH"
+				}
+				t.Run(name, func(t *testing.T) {
+					newSet := rbgSetWithRoles(roleWithWorkloadType("worker", workloadType))
+					newSet.DeletionTimestamp = ptr.To(metav1.Now())
+					oldSet := newSet.DeepCopy()
+					if !oldAlreadyDeleting {
+						oldSet.DeletionTimestamp = nil
+					}
+
+					v := &RoleBasedGroupSetValidator{}
+					_, err := v.ValidateUpdate(context.Background(), oldSet, newSet)
+					require.NoError(t, err, "%v", err)
+				})
+			}
+		})
+	}
+}
+
 func TestRoleBasedGroupSetValidator_RolloutStrategyTransitions(t *testing.T) {
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	for _, surge := range []intstr.IntOrString{intstr.FromInt32(1), intstr.FromString("1%")} {
 		for _, targetType := range []GroupUpdateStrategyType{InPlaceUpdateStrategyType, ""} {
 			t.Run("recreate to type="+string(targetType)+"/surge="+surge.String(), func(t *testing.T) {
@@ -358,7 +397,7 @@ func TestRoleBasedGroupSetValidator_RolloutStrategyTransitions(t *testing.T) {
 // the partition, so admission does not bound the partition by replicas at all; the controller
 // resolves min(partition, replicas), as StatefulSet does.
 func TestRoleBasedGroupSetValidator_PartitionAboveReplicasIsAdmitted(t *testing.T) {
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	build := func(replicas, partition int32) *RoleBasedGroupSet {
 		return &RoleBasedGroupSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs", Namespace: "default"},
@@ -442,7 +481,7 @@ func TestRoleBasedGroupSetDefaulter_RolloutStrategy(t *testing.T) {
 // enabling an adapter is never allowed, but a set that already carries one stays updatable, so
 // upgrading the operator cannot lock pre-existing objects out of unrelated changes.
 func TestRoleBasedGroupSetValidator_ScalingAdapterTransitions(t *testing.T) {
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	build := func(roles ...RoleSpec) *RoleBasedGroupSet {
 		return &RoleBasedGroupSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs", Namespace: "default"},

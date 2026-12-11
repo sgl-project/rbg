@@ -1,6 +1,6 @@
 # Manually migrating from v1alpha1 to v1alpha2
 
-This guide applies to RBG `0.9.0`. In this release, `v1alpha1` is still served so existing objects remain readable and writable, every `v1alpha1` request returns a CRD deprecation warning, and new uses of the deprecated workload types are rejected. `v1alpha1` will stop being served in `0.10.0`.
+This guide applies to the RBG `0.9.0` migration window. Complete it before upgrading to `0.10.0`. In `0.9.0`, `v1alpha1` is still served so existing objects remain readable and writable, every `v1alpha1` request returns a CRD deprecation warning, and new uses of the deprecated workload types are rejected. `v0.10.0` stops serving `v1alpha1` and removes deprecated workload reconciliation.
 
 The storage-version rewrite below applies to the four CRDs that serve both versions: `RoleBasedGroup`, `RoleBasedGroupSet`, `RoleBasedGroupScalingAdapter`, and `ClusterEngineRuntimeProfile`. `RoleBasedGroup` and `RoleBasedGroupSet` use conversion webhooks; the other two use `None` conversion, and their v1alpha1 and v1alpha2 schemas are identical. The workload migration also covers the special v1alpha1 `InstanceSet` role selector. For other v1alpha1 kinds, use the replacement named by the CRD deprecation warning and review the v1alpha2 schema before changing manifests or clients.
 
@@ -65,8 +65,10 @@ Interpret the inventory as follows:
 | `apps/v1/StatefulSet` | The role still depends on a StatefulSet. | Migrate to `RoleInstanceSet`. |
 | `leaderworkerset.x-k8s.io/v1/LeaderWorkerSet` | The role still depends on a LeaderWorkerSet. | Migrate to `RoleInstanceSet`. |
 | `workloads.x-k8s.io/v1alpha1/InstanceSet` | The selector has not been reconciled since v0.7.0 and blocks the whole RBG. | Migrate to `RoleInstanceSet`; then delete the old InstanceSet manually. |
-| A value with no `/` after its first character, such as `RoleInstanceSet` or `StatefulSet` | Not an `apiVersion/kind` selector. The controller falls back to `RoleInstanceSet` for it, whatever it names, so the role runs as a `RoleInstanceSet`. Admission rejects it on a new role and on a role whose value changes; a role that already stores it stays writable. | Review the object with its owner. Set `workloads.x-k8s.io/v1alpha2/RoleInstanceSet` or remove the annotation; either keeps what the role runs. |
-| Any other value | No reconciler supports it, so it blocks the whole RBG. Admission rejects it on a new role and on a role whose value changes; a role that already stores it stays writable. | Stop and review the object with its owner; do not guess. |
+| A value with no `/` after its first character, such as `RoleInstanceSet` or `StatefulSet` | Not an `apiVersion/kind` selector. v0.10.0 rejects it on every create and update, including a role that already stores it. | Review the object with its owner. Remove the annotation, or set it to `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`. |
+| Any other value | No reconciler supports it, so it blocks the whole RBG. v0.10.0 rejects it on every create and update, including a role that already stores it. | Stop and review the object with its owner; do not guess. |
+
+General role validity, including pattern multiplicity, is not part of the version migration: a role without `standalonePattern`, `leaderWorkerPattern`, or `customComponentsPattern` failed to reconcile on v0.9.0 as well. In v0.10.0 admission rejects a write that newly introduces such a role (stored objects keep the old-vs-new ratchet for this check), and the stored object still fails later, when the RoleInstanceSet constructor reports "no valid pattern found"; the failure is scoped to that RoleBasedGroup and no longer blocks the whole controller. RoleBasedGroupSet children follow the same rule: v0.10.0 no longer admits a child re-created from a template that still stores a pattern-less role. This does not merely pause set operations: a Recreate rollout or child healing deletes the child first and then fails to re-create it, so the child -- including its healthy, independently reconciled roles -- stays deleted until the template is repaired. Repair the template first -- the ratchet keeps that repair write accepted -- and then let the set re-create its children. If a role carries two or more patterns, older releases reconciled them by silent precedence (standalone, then leader-worker, then custom-components); keep the pattern the controller actually used and remove the others.
 
 The inventory is an impact report, not a rollout decision. The operator decides which role to migrate first and when to pause.
 
@@ -244,10 +246,56 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
 
 1. Repeat the role inventory. It must run successfully and produce no output.
 2. Confirm that reconciliation is complete and that no RBG-owned Deployment, StatefulSet, or LeaderWorkerSet remains. Confirm that every old v1alpha1 `InstanceSet` has also been deleted.
-3. Confirm from your rewrite records that every object of the kinds whose CRDs listed `v1alpha1` was rewritten; the API cannot report an object's encoding, so completeness comes from the records, not from a later read. Then update and verify all four `status.storedVersions` values as described above.
-4. Set `controller.deprecatedWorkloadTypes.enabled=false`, then verify that the controller remains healthy and that a normal v1alpha2 update is not rejected by the deprecation gate.
-5. Move manifests, clients, and automation to `v1alpha2`.
-6. Retire the saved migration artifacts only after the recovery window agreed with the business owner has elapsed.
+3. Delete the two v1alpha1-only CRDs, now that they hold no objects. This applies to every upgrade path, including the Helm CRD Upgrader: the upgrader only creates or replaces CRDs and never deletes them, so without this step the two CRDs keep serving v1alpha1 indefinitely. Deleting them earlier is destructive -- removing a CRD removes every object of that kind, including the old `InstanceSet`s the per-role migration still has to inspect and hand off:
+
+   ```bash
+   kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
+   ```
+
+4. For every RBG whose stored object still carries `conversion.workloads.x-k8s.io/v1alpha1-coordination`, verify the matching `CoordinatedPolicy` with the same name and namespace exists and holds the converted coordination rules:
+
+   ```bash
+   for rbg in $(kubectl get rolebasedgroups -A -o json | jq -r '.items[] | select(.metadata.annotations["conversion.workloads.x-k8s.io/v1alpha1-coordination"] // "" | . != "") | "\(.metadata.namespace)/\(.metadata.name)"'); do
+     ns=${rbg%/*}; name=${rbg#*/}
+     kubectl get coordinatedpolicy -n "$ns" "$name" || echo "missing CoordinatedPolicy for $rbg"
+   done
+   ```
+
+   v0.10.0 no longer re-applies the policy from the annotation on every reconcile. A missing or deleted policy silently disables coordination such as rolling `maxSkew`.
+
+   To restore a missing policy, refresh it while v0.9.0 is still running: the v0.9 controller re-applies the policy from the annotation on every reconcile, so an annotation change enqueues a reconcile that re-creates it. Do not gate the recovery on `wait --for=condition=ready`: that command returns immediately when the RBG is already Ready, and an annotation-only change does not bump the generation, so the following `get coordinatedpolicy` can race the re-apply and falsely conclude the policy is still missing. Poll for the policy itself, then verify its content with the final `get`:
+
+   ```bash
+   kubectl -n NAMESPACE annotate rolebasedgroup NAME upgrade-recovery/refresh="$(date +%s)" --overwrite
+   timeout 300 sh -c 'until kubectl -n NAMESPACE get coordinatedpolicy NAME >/dev/null 2>&1; do sleep 2; done'
+   kubectl -n NAMESPACE get coordinatedpolicy NAME
+   ```
+
+   RoleBasedGroupSet templates carry the same annotation on `spec.groupTemplate.annotations`, and the set controller copies it onto every child created after the upgrade — children that have no materializer. Check the sets too:
+
+   ```bash
+   kubectl get rolebasedgroupsets -A -o json | jq -r '.items[] | select(.spec.groupTemplate.annotations["conversion.workloads.x-k8s.io/v1alpha1-coordination"] // "" | . != "") | "\(.metadata.namespace)/\(.metadata.name)"'
+   ```
+
+   A non-empty result must be fixed before upgrading: migrate the template's coordination intent into CoordinatedPolicies for its children, then remove the annotation from the template.
+
+   A stored deprecated or unsupported workload type also blocks the writes that
+   reference the object rather than its spec: a set controller that tries to
+   adopt an orphaned child carrying such a role fails admission for the adoption
+   update, which aborts that set's reconcile loop (including its healthy
+   children) until the orphan is repaired or removed, and garbage collection
+   cannot remove a stale owner reference from such a dependent. Repair the
+   object -- a v1alpha2 write that removes the deprecated workload type passes
+   admission -- and both paths resume on their next retry.
+
+5. Confirm from your rewrite records that every object of the kinds whose CRDs listed `v1alpha1` was rewritten; the API cannot report an object's encoding, so completeness comes from the records, not from a later read. Then update and verify all four `status.storedVersions` values as described above.
+6. Verify that a normal v1alpha2 update is not rejected by the deprecation gate.
+7. Move manifests, clients, and automation to `v1alpha2`.
+8. Retire the saved migration artifacts only after the recovery window agreed with the business owner has elapsed.
+
+Only then upgrade to `0.10.0`. v0.10.0 stops serving v1alpha1 and only reconciles the
+RoleInstanceSet workload type; the migration is the operator's responsibility, and the
+controller does not gate on how the cluster arrived at its current state.
 
 ## Risks and failure modes
 
@@ -255,7 +303,7 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
 - **Zero capacity during cutover:** the old workload is deleted in the same reconcile pass that creates the `RoleInstanceSet`, even if that creation fails. The role has zero Pods until the replacement is Ready; there is no surge or overlap period.
 - **Partial readiness:** migrate one role at a time. Do not automate the full set of roles.
 - **Business state:** readiness alone may not be sufficient. Databases, caches, session state, traffic draining, and scheduler behavior must be reviewed by the service owner.
-- **Stale old workloads:** while compatibility is enabled, orphan cleanup removes an old Deployment, StatefulSet, or LeaderWorkerSet after its role moves to `RoleInstanceSet`. Verify that cleanup completed before the final cutoff. Do not manually delete one unless the controller cannot.
+- **Stale old workloads:** in `0.9.0`, compatibility-mode orphan cleanup removes an old Deployment, StatefulSet, or LeaderWorkerSet after its role moves to `RoleInstanceSet`. Verify that cleanup completed before upgrading: `0.10.0` no longer reconciles or cleans up those workloads.
 - **InstanceSet residue:** orphan cleanup does not remove old v1alpha1 InstanceSets. Their Pods continue running until the operator deletes the old object after the replacement is ready.
 - **Storage ghosts:** `status.storedVersions` records storage versions that have been used. Confirm a complete object rewrite before removing `v1alpha1` from that list; if old-encoded objects remain when the API version is removed, they can become unreadable.
 - **Silent type fallback:** deleting the workload-type annotation without completing the content migration changes the role to `RoleInstanceSet`. Make that change only after the Pattern and business impact have been reviewed.

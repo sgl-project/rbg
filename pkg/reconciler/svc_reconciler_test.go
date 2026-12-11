@@ -289,50 +289,6 @@ func TestServiceReconciler_reconcileHeadlessService_UpdatesSelectorInPlace_Rever
 	assert.NotContains(t, svc.Spec.Selector, constants.ComponentNameLabelKey)
 }
 
-// A StatefulSet role may also declare a leaderWorkerPattern, but its pods never receive the
-// component-name label, so the implicit LeaderOnly default must not narrow the selector there.
-func TestServiceReconciler_reconcileHeadlessService_StatefulSetLeaderWorkerKeepsAllSelector(t *testing.T) {
-	s := runtime.NewScheme()
-	require.NoError(t, workloadsv1alpha2.AddToScheme(s))
-	require.NoError(t, appsv1.AddToScheme(s))
-	require.NoError(t, corev1.AddToScheme(s))
-
-	role := wrappersv2.BuildLeaderWorkerRole("test-role").WithWorkload("apps/v1", "StatefulSet").Obj()
-	require.Nil(t, role.LeaderWorkerPattern.SharedServiceSelection)
-
-	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").WithRoles(
-		[]workloadsv1alpha2.RoleSpec{role},
-	).Obj()
-
-	statefulset := &appsv1.StatefulSet{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       "StatefulSet",
-			APIVersion: "apps/v1",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
-			Namespace: rbg.Namespace,
-			UID:       "test-sts",
-		},
-	}
-
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(rbg, statefulset).Build()
-	reconciler := NewServiceReconciler(cl)
-
-	roleRef := &rbg.Spec.Roles[0]
-	require.NoError(t, reconciler.reconcileHeadlessService(context.Background(), rbg, roleRef, statefulset))
-
-	svcName, err := utils.GetCompatibleHeadlessServiceName(context.Background(), cl, rbg, roleRef)
-	require.NoError(t, err)
-
-	svc := &corev1.Service{}
-	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: svcName, Namespace: rbg.Namespace}, svc))
-	assert.Equal(t, map[string]string{
-		constants.GroupNameLabelKey: rbg.Name,
-		constants.RoleNameLabelKey:  roleRef.Name,
-	}, svc.Spec.Selector)
-}
-
 func TestSemanticallyEqualService(t *testing.T) {
 	baseSvc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{

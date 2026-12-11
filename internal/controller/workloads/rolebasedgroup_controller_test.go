@@ -818,11 +818,11 @@ func TestRoleBasedGroupReconciler_Reconcile(t *testing.T) {
 	}
 }
 
-// TestRoleBasedGroupReconciler_CleanupRunsWhenOwnedWorkloadTerminating pins the "cleanup must keep
-// running" invariant: when one role's workload is terminating but still owned by the rbg, the
-// reconcile must not abort before the cleanup step, so a role removed from the spec still gets its
-// leftover workload deleted.
-func TestRoleBasedGroupReconciler_CleanupRunsWhenOwnedWorkloadTerminating(t *testing.T) {
+// TestRoleBasedGroupReconciler_RefusesDeprecatedWorkloadCleanup pins the v0.10.0
+// cutoff: a role still selecting a deprecated workload fails closed, and an
+// orphaned legacy workload is left for the operator instead of being silently
+// deleted or replaced.
+func TestRoleBasedGroupReconciler_RefusesDeprecatedWorkloadCleanup(t *testing.T) {
 	testScheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(testScheme)
 	_ = workloadsv1alpha2.AddToScheme(testScheme)
@@ -836,8 +836,9 @@ func TestRoleBasedGroupReconciler_CleanupRunsWhenOwnedWorkloadTerminating(t *tes
 		UID:        rbgUID,
 	}
 
-	// Role "keep" stays in the spec; its workload is terminating but still owned by the rbg.
-	// Role "removed" is gone from the spec; its leftover workload must be cleaned up.
+	// Role "keep" stays in the spec; its workload is terminating but still owned by the RBG.
+	// Role "removed" is gone from the spec; v0.10.0 no longer cleans up its leftover
+	// workload, so the operator must delete it after migration.
 	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
 		WithRoles([]workloadsv1alpha2.RoleSpec{
 			wrappersv2.BuildStandaloneRole("keep").WithWorkload("apps/v1", "StatefulSet").Obj(),
@@ -884,23 +885,164 @@ func TestRoleBasedGroupReconciler_CleanupRunsWhenOwnedWorkloadTerminating(t *tes
 		Build()
 
 	r := &RoleBasedGroupReconciler{
-		client:                        fakeClient,
-		apiReader:                     fakeClient,
-		scheme:                        testScheme,
-		recorder:                      record.NewFakeRecorder(20),
-		workloadReconciler:            make(map[string]reconciler.WorkloadReconciler),
-		enableDeprecatedWorkloadTypes: true,
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           record.NewFakeRecorder(20),
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
 	}
 
 	logger := zap.New().WithValues("env", "unit-test")
 	ctx := ctrl.LoggerInto(context.TODO(), logger)
 
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-rbg", Namespace: "default"}})
-	require.NoError(t, err, "reconcile must not abort before cleanup: a terminating workload the RBG owns must stay claimable")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported workload type")
 
 	got := &appsv1.StatefulSet{}
 	err = fakeClient.Get(ctx, types.NamespacedName{Name: "test-rbg-removed", Namespace: "default"}, got)
-	assert.True(t, apierrors.IsNotFound(err), "orphaned workload must be deleted by cleanup, got err=%v", err)
+	require.NoError(t, err)
+	assert.NotNil(t, got, "a legacy orphan is operator-owned after the v0.10.0 cutoff")
+}
+
+// TestRoleBasedGroupReconciler_PreCheckFailureStillCleansUp pins the object-isolation
+// contract of the v0.10.0 cutoff: a stored role that preCheck rejects freezes that
+// RBG's reconciliation, but a RoleInstanceSet left behind by a role already removed
+// from the spec must still be deleted. Otherwise one invalid role strands the
+// resources of every removed role until the object is repaired.
+func TestRoleBasedGroupReconciler_PreCheckFailureStillCleansUp(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(testScheme)
+	_ = workloadsv1alpha2.AddToScheme(testScheme)
+
+	const rbgUID = types.UID("rbg-test-uid")
+	ownerRef := metav1.OwnerReference{
+		APIVersion: workloadsv1alpha2.GroupVersion.String(),
+		Kind:       "RoleBasedGroup",
+		Name:       "test-rbg",
+		Controller: ptr.To(true),
+		UID:        rbgUID,
+	}
+
+	// Role "invalid" selects a deprecated workload type, so preCheck fails before
+	// role reconciliation. Role "removed" is gone from the spec; its leftover
+	// RoleInstanceSet is current-version garbage the controller owns.
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("invalid").WithWorkload("apps/v1", "StatefulSet").Obj(),
+		}).Obj()
+	rbg.UID = rbgUID
+	// A stored object always carries a non-zero Generation, and the fake client
+	// does not assign one. Without it the observedGeneration assertions below
+	// compare 0 against 0 and pin nothing.
+	rbg.Generation = 7
+
+	orphanedRIS := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-rbg-removed",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.GroupNameLabelKey: "test-rbg",
+				constants.RoleNameLabelKey:  "removed",
+			},
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbg, orphanedRIS).
+		Build()
+
+	r := &RoleBasedGroupReconciler{
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           record.NewFakeRecorder(20),
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+
+	logger := zap.New().WithValues("env", "unit-test")
+	ctx := ctrl.LoggerInto(context.TODO(), logger)
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-rbg", Namespace: "default"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported workload type")
+
+	got := &workloadsv1alpha2.RoleInstanceSet{}
+	err = fakeClient.Get(ctx, types.NamespacedName{Name: "test-rbg-removed", Namespace: "default"}, got)
+	assert.True(t, apierrors.IsNotFound(err),
+		"a RoleInstanceSet left by a removed role must be cleaned up even when preCheck fails, got: %v", err)
+
+	// The frozen object must also surface why it is frozen: an InvalidSpec
+	// Progressing blocker and an advancing observedGeneration, not a silent,
+	// healthy-looking status. This is the only status path that runs for a
+	// mixed-backend RBG in v0.10, so the legacy mixed-backend skip does not
+	// apply here.
+	fetched := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: "test-rbg", Namespace: "default"}, fetched))
+	condition := apimeta.FindStatusCondition(fetched.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if assert.NotNil(t, condition, "frozen RBG must carry a Progressing blocker") {
+		assert.Equal(t, metav1.ConditionTrue, condition.Status)
+		assert.Equal(t, constants.ProgressingReasonInvalidSpec, condition.Reason)
+		assert.Contains(t, condition.Message, "unsupported workload type")
+		assert.Equal(t, rbg.Generation, condition.ObservedGeneration,
+			"the Progressing blocker must report the generation it failed on")
+	}
+	assert.Equal(t, rbg.Generation, fetched.Status.ObservedGeneration,
+		"a preCheck failure must not skip the observedGeneration write")
+}
+
+// TestRoleBasedGroupReconciler_PreCheckFailureEmitsOneWarning pins the
+// edge-triggered preCheck event: a frozen object requeues forever, so an
+// ungated warning would repeat on every retry. Two reconciles of the same
+// unmodified object emit exactly one FailedReconcileWorkload event.
+func TestRoleBasedGroupReconciler_PreCheckFailureEmitsOneWarning(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(testScheme)
+	_ = workloadsv1alpha2.AddToScheme(testScheme)
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("invalid").WithWorkload("apps/v1", "StatefulSet").Obj(),
+		}).Obj()
+	rbg.Generation = 7
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbg).
+		Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupReconciler{
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           recorder,
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-rbg", Namespace: "default"}}
+	_, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.Error(t, err)
+
+	// The first reconcile emits the validation failure; the second must not
+	// repeat the same message for the same generation.
+	count := 0
+	for {
+		select {
+		case event := <-recorder.Events:
+			if strings.Contains(event, FailedReconcileWorkload) {
+				count++
+			}
+		default:
+			assert.Equal(t, 1, count,
+				"a repeated preCheck failure for the same generation must not re-emit its warning")
+			return
+		}
+	}
 }
 
 func TestRoleBasedGroupReconciler_ReconcileScalingAdapter(t *testing.T) {

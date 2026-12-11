@@ -19,29 +19,26 @@ package reconciler
 import (
 	"context"
 	"errors"
-	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
+
+const expectedRevisionHash = "revision-hash-value"
 
 func TestConstructRoleStatue(t *testing.T) {
 	rbg := &workloadsv1alpha2.RoleBasedGroup{
@@ -107,7 +104,7 @@ func TestConstructRoleStatue(t *testing.T) {
 	}
 }
 
-func TestCleanupOrphanedObjs(t *testing.T) {
+func TestCleanupOrphanedRoleInstanceSets(t *testing.T) {
 	rbg := &workloadsv1alpha2.RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-rbg",
@@ -116,93 +113,82 @@ func TestCleanupOrphanedObjs(t *testing.T) {
 		},
 		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
 			Roles: []workloadsv1alpha2.RoleSpec{
-				{
-					Name: "valid-role",
-					Annotations: map[string]string{
-						constants.RoleWorkloadTypeAnnotationKey: "workloads.x-k8s.io/v1alpha1/InstanceSet",
-					},
-				},
+				// No workload annotation: the v0.10 default is RoleInstanceSet.
+				{Name: "valid-role"},
 			},
 		},
 	}
+	ownerRef := metav1.OwnerReference{
+		APIVersion: workloadsv1alpha2.GroupVersion.String(),
+		Kind:       "RoleBasedGroup",
+		Name:       "test-rbg",
+		UID:        "rbg-uid",
+		Controller: ptr.To(true),
+	}
+	groupLabels := map[string]string{constants.GroupNameLabelKey: "test-rbg"}
 
-	// Create valid object (should not be deleted)
-	validObj := &unstructured.Unstructured{}
-	validObj.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "workloads.x-k8s.io",
-		Version: "v1alpha1",
-		Kind:    "InstanceSet",
-	})
-	validObj.SetName("test-rbg-valid-role")
-	validObj.SetNamespace("default")
-	validObj.SetOwnerReferences([]metav1.OwnerReference{
-		{
-			APIVersion: "workloads.x-k8s.io/v1alpha1",
-			Kind:       "RoleBasedGroup",
-			Name:       "test-rbg",
-			UID:        "rbg-uid",
-			Controller: ptr.To(true),
+	validObj := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "test-rbg-valid-role",
+			Namespace:       "default",
+			Labels:          groupLabels,
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
 		},
-	})
-	validObj.SetLabels(map[string]string{
-		constants.GroupNameLabelKey: "test-rbg",
-	})
-
-	orphanedObj := &unstructured.Unstructured{}
-	orphanedObj.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "workloads.x-k8s.io",
-		Version: "v1alpha1",
-		Kind:    "InstanceSet",
-	})
-	orphanedObj.SetName("test-rbg-orphaned-role")
-	orphanedObj.SetNamespace("default")
-	orphanedObj.SetOwnerReferences([]metav1.OwnerReference{
-		{
-			APIVersion: "workloads.x-k8s.io/v1alpha1",
-			Kind:       "RoleBasedGroup",
-			Name:       "test-rbg",
-			UID:        "rbg-uid",
-			Controller: ptr.To(true),
+	}
+	orphanedObj := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "test-rbg-orphaned-role",
+			Namespace:       "default",
+			Labels:          groupLabels,
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
 		},
-	})
-	orphanedObj.SetLabels(map[string]string{
-		constants.GroupNameLabelKey: "test-rbg",
-	})
+	}
+	// Carries the group label but is controlled by a different RBG: the label is
+	// only a list pre-filter, the controller reference is the ownership check.
+	foreignObj := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-rbg-foreign",
+			Namespace: "default",
+			Labels:    groupLabels,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.GroupVersion.String(),
+				Kind:       "RoleBasedGroup",
+				Name:       "test-rbg",
+				UID:        "other-rbg-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+	}
 
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)
 
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(validObj, orphanedObj).
+		WithObjects(validObj, orphanedObj, foreignObj).
 		Build()
 
-	gvk := schema.GroupVersionKind{
-		Group:   "workloads.x-k8s.io",
-		Version: "v1alpha1",
-		Kind:    "InstanceSet",
-	}
-
-	// Execute cleanup
-	err := CleanupOrphanedObjs(context.Background(), fakeClient, rbg, gvk)
+	err := CleanupOrphanedRoleInstanceSets(context.Background(), fakeClient, rbg)
 	assert.NoError(t, err)
 
-	// Verify valid object still exists
-	existingValidObj := &unstructured.Unstructured{}
-	existingValidObj.SetGroupVersionKind(gvk)
+	// The role's own workload survives.
 	err = fakeClient.Get(context.Background(),
 		client.ObjectKey{Name: "test-rbg-valid-role", Namespace: "default"},
-		existingValidObj)
+		&workloadsv1alpha2.RoleInstanceSet{})
 	assert.NoError(t, err)
 
-	// Verify orphaned object was deleted
-	deletedObj := &unstructured.Unstructured{}
-	deletedObj.SetGroupVersionKind(gvk)
+	// A workload left by a role removed from the spec is deleted.
 	err = fakeClient.Get(context.Background(),
 		client.ObjectKey{Name: "test-rbg-orphaned-role", Namespace: "default"},
-		deletedObj)
+		&workloadsv1alpha2.RoleInstanceSet{})
 	assert.Error(t, err)
 	assert.True(t, apierrors.IsNotFound(err))
+
+	// A foreign-owned workload that merely carries the label is untouched.
+	err = fakeClient.Get(context.Background(),
+		client.ObjectKey{Name: "test-rbg-foreign", Namespace: "default"},
+		&workloadsv1alpha2.RoleInstanceSet{})
+	assert.NoError(t, err)
 }
 
 const (
@@ -217,23 +203,6 @@ type claimTestWorkload struct {
 	object     func(meta metav1.ObjectMeta) client.Object
 	empty      func() client.Object
 	reconciler func(s *runtime.Scheme, c client.Client) WorkloadReconciler
-	// equalOrphan builds the workload exactly as the reconciler's apply would persist it, except
-	// with a UID and no controller reference: the shape left by kubectl delete --cascade=orphan
-	// followed by a re-apply of the same manifest. Nil for kinds whose reconcile always patches.
-	equalOrphan func(t *testing.T, s *runtime.Scheme, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) client.Object
-}
-
-// claimTestAppliedObject converts an apply configuration into the object the apiserver would have
-// persisted, stripped of owner references so it stands in for an orphaned workload.
-func claimTestAppliedObject[T client.Object](t *testing.T, applyConfig any, obj T) T {
-	t.Helper()
-	raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(applyConfig)
-	require.NoError(t, err)
-	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(raw, obj))
-	obj.SetUID("pre-existing-uid")
-	obj.SetGeneration(1)
-	obj.SetOwnerReferences(nil)
-	return obj
 }
 
 func claimTestWorkloads() []claimTestWorkload {
@@ -255,82 +224,6 @@ func claimTestWorkloads() []claimTestWorkload {
 				return NewRoleInstanceSetReconciler(s, c)
 			},
 		},
-		{
-			kind: "Deployment",
-			role: wrappersv2.BuildStandaloneRole("worker").WithWorkload("apps/v1", "Deployment").Obj(),
-			object: func(meta metav1.ObjectMeta) client.Object {
-				return &appsv1.Deployment{
-					ObjectMeta: meta,
-					Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
-					Status: appsv1.DeploymentStatus{
-						ObservedGeneration: 1, Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1,
-					},
-				}
-			},
-			empty: func() client.Object { return &appsv1.Deployment{} },
-			reconciler: func(s *runtime.Scheme, c client.Client) WorkloadReconciler {
-				return NewDeploymentReconciler(s, c)
-			},
-			equalOrphan: func(t *testing.T, s *runtime.Scheme, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) client.Object {
-				c := fake.NewClientBuilder().WithScheme(s).Build()
-				cfg, err := NewDeploymentReconciler(s, c).constructDeployApplyConfiguration(
-					context.Background(), rbg, role, &appsv1.Deployment{}, nil, expectedRevisionHash)
-				require.NoError(t, err)
-				return claimTestAppliedObject(t, cfg, &appsv1.Deployment{})
-			},
-		},
-		{
-			kind: "StatefulSet",
-			role: wrappersv2.BuildStandaloneRole("worker").WithWorkload("apps/v1", "StatefulSet").Obj(),
-			object: func(meta metav1.ObjectMeta) client.Object {
-				return &appsv1.StatefulSet{
-					ObjectMeta: meta,
-					Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1))},
-					Status: appsv1.StatefulSetStatus{
-						ObservedGeneration: 1, Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1,
-					},
-				}
-			},
-			empty: func() client.Object { return &appsv1.StatefulSet{} },
-			reconciler: func(s *runtime.Scheme, c client.Client) WorkloadReconciler {
-				return NewStatefulSetReconciler(s, c)
-			},
-			equalOrphan: func(t *testing.T, s *runtime.Scheme, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) client.Object {
-				c := fake.NewClientBuilder().WithScheme(s).Build()
-				cfg, err := NewStatefulSetReconciler(s, c).constructStatefulSetApplyConfiguration(
-					context.Background(), rbg, role, &appsv1.StatefulSet{}, expectedRevisionHash)
-				require.NoError(t, err)
-				sts := claimTestAppliedObject(t, cfg, &appsv1.StatefulSet{})
-				// the apiserver defaults updateStrategy, and the reconcile path reads it
-				sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
-					Type:          appsv1.RollingUpdateStatefulSetStrategyType,
-					RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: ptr.To(int32(0))},
-				}
-				return sts
-			},
-		},
-		{
-			kind: "LeaderWorkerSet",
-			role: wrappersv2.BuildLeaderWorkerRole("worker").Obj(),
-			object: func(meta metav1.ObjectMeta) client.Object {
-				return &lwsv1.LeaderWorkerSet{
-					ObjectMeta: meta,
-					Spec:       lwsv1.LeaderWorkerSetSpec{Replicas: ptr.To(int32(1))},
-					Status:     lwsv1.LeaderWorkerSetStatus{Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1},
-				}
-			},
-			empty: func() client.Object { return &lwsv1.LeaderWorkerSet{} },
-			reconciler: func(s *runtime.Scheme, c client.Client) WorkloadReconciler {
-				return NewLeaderWorkerSetReconciler(s, c)
-			},
-			equalOrphan: func(t *testing.T, s *runtime.Scheme, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) client.Object {
-				c := fake.NewClientBuilder().WithScheme(s).Build()
-				cfg, err := NewLeaderWorkerSetReconciler(s, c).constructLWSApplyConfiguration(
-					context.Background(), rbg, role, nil, expectedRevisionHash)
-				require.NoError(t, err)
-				return claimTestAppliedObject(t, cfg, &lwsv1.LeaderWorkerSet{})
-			},
-		},
 	}
 }
 
@@ -338,8 +231,6 @@ func claimTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, appsv1.AddToScheme(scheme))
-	require.NoError(t, lwsv1.AddToScheme(scheme))
 	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
 	return scheme
 }
@@ -497,38 +388,6 @@ func TestWorkloadReconcilers_ClaimTerminatingWorkloadTheyOwn(t *testing.T) {
 	}
 }
 
-// TestWorkloadReconcilers_AdoptEqualOrphan pins the skip path: an orphaned workload whose spec
-// already matches the desired one must still be applied so the controller reference comes back.
-// Kinds whose reconcile always patches are covered by the adoption test above.
-func TestWorkloadReconcilers_AdoptEqualOrphan(t *testing.T) {
-	scheme := claimTestScheme(t)
-
-	for _, wl := range claimTestWorkloads() {
-		if wl.equalOrphan == nil {
-			continue
-		}
-		t.Run(wl.kind, func(t *testing.T) {
-			ctx := context.Background()
-			role := wl.role
-			rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
-				WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
-			rbg.UID = claimTestCurrentUID
-
-			orphan := wl.equalOrphan(t, scheme, rbg, &role)
-			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(orphan).Build()
-			rec := wl.reconciler(scheme, c)
-
-			require.NoError(t, rec.Reconciler(ctx, rbg, &role, nil, expectedRevisionHash))
-
-			got := wl.empty()
-			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(orphan), got))
-			controller := metav1.GetControllerOf(got)
-			require.NotNil(t, controller, "an orphaned workload must be re-adopted even when its spec is already equal")
-			assert.Equal(t, claimTestCurrentUID, controller.UID)
-		})
-	}
-}
-
 // TestWorkloadReconcilers_ManageTheirOwnWorkload is the counterpart guard: a workload the RBG does
 // control is read and applied as usual, so the ownership check cannot degrade into refusing
 // everything.
@@ -567,69 +426,6 @@ func TestWorkloadReconcilers_ManageTheirOwnWorkload(t *testing.T) {
 			controller := metav1.GetControllerOf(got)
 			require.NotNil(t, controller)
 			assert.Equal(t, claimTestCurrentUID, controller.UID)
-		})
-	}
-}
-
-// TestDeprecatedWorkloadBuildersDropRecoverAnnotation keeps the deprecated
-// workload builders on the same rule as the RoleInstanceSet builder.
-func TestDeprecatedWorkloadBuildersDropRecoverAnnotation(t *testing.T) {
-	ctx := context.Background()
-	scheme := claimTestScheme(t)
-	annotations := map[string]string{
-		constants.RoleInstanceRecoverAnnotationKey: "true",
-		"team": "a",
-	}
-	newGroup := func(role workloadsv1alpha2.RoleSpec) *workloadsv1alpha2.RoleBasedGroup {
-		return wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
-			WithRoles([]workloadsv1alpha2.RoleSpec{role}).
-			Obj()
-	}
-
-	tests := []struct {
-		name  string
-		build func(t *testing.T, c client.Client) client.Object
-	}{
-		{
-			name: "Deployment",
-			build: func(t *testing.T, c client.Client) client.Object {
-				role := wrappersv2.BuildStandaloneRole("worker").WithWorkload("apps/v1", "Deployment").
-					WithAnnotations(maps.Clone(annotations)).Obj()
-				cfg, err := NewDeploymentReconciler(scheme, c).constructDeployApplyConfiguration(
-					ctx, newGroup(role), &role, &appsv1.Deployment{}, nil, expectedRevisionHash)
-				require.NoError(t, err)
-				return claimTestAppliedObject(t, cfg, &appsv1.Deployment{})
-			},
-		},
-		{
-			name: "StatefulSet",
-			build: func(t *testing.T, c client.Client) client.Object {
-				role := wrappersv2.BuildStandaloneRole("worker").WithWorkload("apps/v1", "StatefulSet").
-					WithAnnotations(maps.Clone(annotations)).Obj()
-				cfg, err := NewStatefulSetReconciler(scheme, c).constructStatefulSetApplyConfiguration(
-					ctx, newGroup(role), &role, &appsv1.StatefulSet{}, expectedRevisionHash)
-				require.NoError(t, err)
-				return claimTestAppliedObject(t, cfg, &appsv1.StatefulSet{})
-			},
-		},
-		{
-			name: "LeaderWorkerSet",
-			build: func(t *testing.T, c client.Client) client.Object {
-				role := wrappersv2.BuildLeaderWorkerRole("worker").Obj()
-				role.Annotations = maps.Clone(annotations)
-				cfg, err := NewLeaderWorkerSetReconciler(scheme, c).constructLWSApplyConfiguration(
-					ctx, newGroup(role), &role, nil, expectedRevisionHash)
-				require.NoError(t, err)
-				return claimTestAppliedObject(t, cfg, &lwsv1.LeaderWorkerSet{})
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			workload := tt.build(t, fake.NewClientBuilder().WithScheme(scheme).Build())
-			assert.NotContains(t, workload.GetAnnotations(), constants.RoleInstanceRecoverAnnotationKey)
-			assert.Equal(t, "a", workload.GetAnnotations()["team"], "user annotations on the role must still reach the workload")
 		})
 	}
 }
@@ -683,42 +479,6 @@ func TestWorkloadReconcilers_CheckWorkloadReady_MaxSkewCoordination(t *testing.T
 				ris.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(*st.partition))
 			}
 			return ris
-		case "StatefulSet":
-			sts := &appsv1.StatefulSet{
-				ObjectMeta: meta,
-				Spec:       appsv1.StatefulSetSpec{Replicas: st.specReplicas},
-				Status: appsv1.StatefulSetStatus{
-					Replicas: st.replicas, ReadyReplicas: st.readyReplicas,
-					UpdatedReplicas: st.updatedReplicas, CurrentRevision: st.currentRev, UpdateRevision: st.updateRev,
-				},
-			}
-			if st.partition != nil {
-				sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
-					Type:          appsv1.RollingUpdateStatefulSetStrategyType,
-					RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: st.partition},
-				}
-			}
-			return sts
-		case "Deployment":
-			return &appsv1.Deployment{
-				ObjectMeta: meta,
-				Spec:       appsv1.DeploymentSpec{Replicas: st.specReplicas},
-				Status: appsv1.DeploymentStatus{
-					Replicas: st.replicas, ReadyReplicas: st.readyReplicas, UpdatedReplicas: st.updatedReplicas,
-				},
-			}
-		case "LeaderWorkerSet":
-			lws := &lwsv1.LeaderWorkerSet{
-				ObjectMeta: meta,
-				Spec:       lwsv1.LeaderWorkerSetSpec{Replicas: st.specReplicas},
-				Status: lwsv1.LeaderWorkerSetStatus{
-					Replicas: st.replicas, ReadyReplicas: st.readyReplicas, UpdatedReplicas: st.updatedReplicas,
-				},
-			}
-			if st.partition != nil {
-				lws.Spec.RolloutStrategy.RollingUpdateConfiguration = &lwsv1.RollingUpdateConfiguration{Partition: st.partition}
-			}
-			return lws
 		default:
 			t.Fatalf("unexpected kind %q", kind)
 			return nil
@@ -805,32 +565,6 @@ func TestWorkloadReconcilers_CheckWorkloadReady_MaxSkewCoordination(t *testing.T
 	}
 
 	for _, wl := range claimTestWorkloads() {
-		if wl.kind == "Deployment" {
-			// Deployment cannot enforce partition-based skew pacing, so it never
-			// uses the maxSkew readiness exception or reads CoordinatedPolicy.
-			t.Run("Deployment/rolling update with maxSkew policy stays not ready", func(t *testing.T) {
-				role := wl.role
-				rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
-					WithRoles([]workloadsv1alpha2.RoleSpec{role, peerRole}).Obj()
-				meta := metav1.ObjectMeta{
-					Name:            rbg.GetWorkloadName(&role),
-					Namespace:       rbg.Namespace,
-					OwnerReferences: claimTestOwnedBy(rbg),
-				}
-				deploy := buildObj("Deployment", meta, state{
-					specReplicas: ptr.To(int32(3)), replicas: 3, readyReplicas: 1, updatedReplicas: 1,
-				})
-				c := fake.NewClientBuilder().WithScheme(scheme).
-					WithObjects(deploy, maxSkewPolicy).
-					WithInterceptorFuncs(policyReadInterceptor).
-					Build()
-				ready, err := wl.reconciler(scheme, c).CheckWorkloadReady(context.Background(), rbg, &role)
-				require.NoError(t, err)
-				assert.False(t, ready)
-			})
-			continue
-		}
-
 		for _, tc := range cases {
 			t.Run(wl.kind+"/"+tc.name, func(t *testing.T) {
 				role := wl.role

@@ -524,40 +524,11 @@ func effectivePositions(
 // standalonePattern). This is the render-time twin of the write-time
 // mapping in api/workloads/v1alpha2/rolebasedgroup_validation.go
 // (validateEngineRuntimeComponentVocabulary, engineRuntimeEffectiveComponents);
-// the two are an intentional mirror, not a shared helper — see the
-// divergence note in the legacy collapse below and the twin's comment.
+// the two are an intentional mirror, not a shared helper; see the twin's
+// comment.
 func positionVocabulary(role *workloadsv1alpha2.RoleSpec) (map[string]struct{}, []string, []string) {
-	// A legacy Deployment/StatefulSet render produces one template — the role
-	// template — whatever the role's pattern, and main's pod reconciler ran
-	// the sidecar injector into it unconditionally. KEP-531 compatibility
-	// keeps that behavior verbatim: the vocabulary collapses to the single
-	// role-named position, so scenario-1 references (the only shape those
-	// surfaces can carry — the new fields are rejected at write time and
-	// re-rejected by the render-time validation re-run) key by role.Name,
-	// which is the position the Deployment/StatefulSet reconcilers render.
-	// The write-time mapping deliberately does NOT collapse here: D6 overlap
-	// is judged on pattern semantics regardless of render path. LWS is not
-	// collapsed either: its render is a two-template (leader/worker) path,
-	// so the pattern vocabulary applies. The one exception is a
-	// LeaderWorkerSet-typed role whose pattern is not leaderWorkerPattern —
-	// reachable only from a v1alpha1 object whose Workload field disagrees
-	// with its structure, or from a v1alpha2 author writing the
-	// system-managed role-workload-type annotation against convention. That
-	// grandfathered shape collapses to {leader, worker} with leader the
-	// default: main's LWS path injected the leader template unconditionally
-	// and skipped the worker, whatever the pattern, and KEP-531
-	// compatibility keeps that published behavior.
-	switch role.GetWorkloadType() {
-	case constants.DeploymentWorkloadType, constants.StatefulSetWorkloadType:
-		vocabulary := map[string]struct{}{role.Name: {}}
-		return vocabulary, []string{role.Name}, []string{role.Name}
-	case constants.LeaderWorkerSetWorkloadType:
-		if role.GetLeaderWorkerPattern() == nil {
-			leader := string(constants.LeaderComponentType)
-			worker := string(constants.WorkerComponentType)
-			return map[string]struct{}{leader: {}, worker: {}}, []string{leader, worker}, []string{leader}
-		}
-	}
+	// v0.10.0 renders only RoleInstanceSet, so the vocabulary is defined by the
+	// role's pattern alone; no workload-kind collapse exists anymore.
 	switch {
 	case role.GetStandalonePattern() != nil:
 		// The standalone component is named after the role — main's renderer

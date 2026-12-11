@@ -23,7 +23,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -85,47 +83,6 @@ var _ = Describe("RoleBasedGroup container patch injection", func() {
 				ContainerPatches: patches,
 			},
 		}
-	}
-
-	// makeRBG builds a v1alpha2 RBG whose worker role is a Deployment
-	// workload. The storage version is v1alpha2 and this suite wires no
-	// conversion webhooks, so a v1alpha1 RBG would lose its role pattern in
-	// the apiserver's structural version conversion ("no valid pattern found").
-	// The role-workload-type annotation below is exactly the one the v1alpha1
-	// conversion writes (rolebasedgroup_conversion.go), so the v1alpha1
-	// entrypoint and this fixture dispatch to the same Deployment reconciler.
-	makeRBG := func(name string, runtimes []workloadsv1alpha2.EngineRuntime) *workloadsv1alpha2.RoleBasedGroup {
-		return &workloadsv1alpha2.RoleBasedGroup{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNs},
-			Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-				Roles: []workloadsv1alpha2.RoleSpec{{
-					Name:     "worker",
-					Replicas: ptr.To(int32(1)),
-					Annotations: map[string]string{
-						constants.RoleWorkloadTypeAnnotationKey: constants.DeploymentWorkloadType,
-					},
-					Pattern: workloadsv1alpha2.Pattern{
-						StandalonePattern: &workloadsv1alpha2.StandalonePattern{
-							TemplateSource: workloadsv1alpha2.TemplateSource{
-								Template: ptr.To(corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-									Name:    "engine",
-									Image:   "nginx:latest",
-									Command: []string{"nginx"},
-									Env:     []corev1.EnvVar{{Name: "PYTHONPATH", Value: "/usr/lib/python"}},
-								}}}}),
-							},
-						},
-					},
-					EngineRuntimes: runtimes,
-				}},
-			},
-		}
-	}
-
-	listDeployments := func() []appsv1.Deployment {
-		list := &appsv1.DeploymentList{}
-		ExpectWithOffset(1, testutil.K8sClient.List(testutil.Ctx, list, client.InNamespace(testNs))).To(Succeed())
-		return list.Items
 	}
 
 	// makeLeaderWorkerRBG creates a v1alpha2 RBG whose single role is a
@@ -253,75 +210,6 @@ var _ = Describe("RoleBasedGroup container patch injection", func() {
 		Expect(leaderEngine).NotTo(BeNil())
 		_, ok = envValue(leaderEngine, "IK_SITE")
 		Expect(ok).To(BeFalse(), "leader: the patches must not fire outside the named component")
-	})
-
-	It("unaimed patch: fragments inject, patch does not fire, warning event", func() {
-		profile := makeProfile("ik-unaimed", []workloadsv1alpha2.ContainerPatch{
-			addOp("/env/-", corev1.EnvVar{Name: "IK_SITE", Value: "/opt/ik/site"}),
-		})
-		Expect(testutil.K8sClient.Create(testutil.Ctx, profile)).To(Succeed())
-		Expect(testutil.K8sClient.Create(testutil.Ctx, makeRBG("unaimed", []workloadsv1alpha2.EngineRuntime{{
-			ProfileName: "ik-unaimed", // no targetContainers consent
-		}}))).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			deps := listDeployments()
-			g.Expect(deps).To(HaveLen(1))
-			c := findContainer(deps[0].Spec.Template.Spec.Containers, "engine")
-			g.Expect(c).NotTo(BeNil())
-			// profile volume injected... (compared by name: the live volume
-			// carries the profile's emptyDir source, which defeats
-			// ContainElement's deep equality)
-			g.Expect(hasVolume(deps[0].Spec.Template.Spec.Volumes, "ik-unaimed-vol")).
-				To(BeTrue(), "expected the profile volume ik-unaimed-vol in the rendered pod spec")
-			// ...but the patch did not fire
-			_, added := envValue(c, "IK_SITE")
-			g.Expect(added).To(BeFalse(), "the patch must not fire without targetContainers consent")
-			val, ok := envValue(c, "PYTHONPATH")
-			g.Expect(ok).To(BeTrue(), "PYTHONPATH env var not found")
-			g.Expect(val).To(Equal("/usr/lib/python"))
-			events := &corev1.EventList{}
-			g.Expect(testutil.K8sClient.List(testutil.Ctx, events, client.InNamespace(testNs))).To(Succeed())
-			var found bool
-			for _, ev := range events.Items {
-				if ev.Reason == discovery.ReasonUnaimedContainerPatch {
-					found = true
-				}
-			}
-			g.Expect(found).To(BeTrue(), "expected an UnaimedContainerPatch warning event")
-		}, timeout, interval).Should(Succeed())
-	})
-
-	It("legacy single-template render: a scenario-1 reference on a Deployment-annotated leaderWorkerPattern role injects into the role template", func() {
-		// KEP-531 compatibility: the legacy Deployment/StatefulSet render
-		// produces one template — the role template — whatever the role's
-		// pattern, and main's pod reconciler ran the sidecar injector into
-		// it unconditionally. A scenario-1 reference (profileName only —
-		// the new fields are rejected on deprecated surfaces) must therefore
-		// inject into that single template even under leaderWorkerPattern,
-		// whose RoleInstanceSet vocabulary would otherwise default the
-		// reference to the leader position.
-		profile := makeProfile("ik-legacy-lwp", nil)
-		Expect(testutil.K8sClient.Create(testutil.Ctx, profile)).To(Succeed())
-
-		role := wrappersv2.BuildLeaderWorkerRole("worker").Obj()
-		base := role.LeaderWorkerPattern.Template
-		base.Spec.Containers[0].Name = "engine"
-		role.Annotations = map[string]string{
-			constants.RoleWorkloadTypeAnnotationKey: constants.DeploymentWorkloadType,
-		}
-		role.EngineRuntimes = []workloadsv1alpha2.EngineRuntime{{ProfileName: "ik-legacy-lwp"}}
-		rbg := wrappersv2.BuildBasicRoleBasedGroup("legacy-lwp", testNs).
-			WithRoles([]workloadsv1alpha2.RoleSpec{role}).
-			Obj()
-		Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			deps := listDeployments()
-			g.Expect(deps).To(HaveLen(1))
-			g.Expect(hasVolume(deps[0].Spec.Template.Spec.Volumes, "ik-legacy-lwp-vol")).
-				To(BeTrue(), "expected the profile volume in the single role template")
-		}, timeout, interval).Should(Succeed())
 	})
 
 	It("render error: no child workload is created and a warning event fires", func() {

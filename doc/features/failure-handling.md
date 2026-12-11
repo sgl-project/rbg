@@ -117,24 +117,22 @@ its deletion deadline (for example on a finalizer that is never removed), a
 gone; remove the foreign finalizer or force-delete the stuck Pod and the wave then completes
 on its own.
 
-`activateAfter` is supported by native RoleInstanceSet workloads. LeaderWorkerSet-backed
-roles keep the policy they had; their behavior is already ungated (LWS recreates the group on
-`ContainerRestarted` or `PodDeleted` with no start or Ready gate) and the vendored LWS v0.7
-adapter exposes no field to express the distinction. StatefulSet and Deployment roles have no
-instance-level recreate path.
+`activateAfter` is supported by native RoleInstanceSet workloads, which v0.10.0 renders
+for every role.
 
-**Deleting a single member now rebuilds the whole RoleInstance.** That is the intended
+**Deleting a single member rebuilds the whole RoleInstance.** That is the intended
 semantics for this policy — the members of a multi-rank workload agree on a one-shot
-membership at startup, so replacing one rank in place does not recover it — and it matches
-LeaderWorkerSet. Use the `restart-trigger-policy: Ignore` annotation on auxiliary components
+membership at startup, so replacing one rank in place does not recover it. Use the
+`restart-trigger-policy: Ignore` annotation on auxiliary components
 whose failures should not affect the main workload.
 
-Both served RBG APIs accept the existing restart policy, but **only v1alpha2 expresses
-`activateAfter`**, in the pattern's `restartPolicyConfig`. v1alpha1 has only
-`spec.roles[].restartPolicy`. A GET through v1alpha1 omits `activateAfter` from the response;
-it neither drops the persisted configuration nor changes running behavior. A
-read-modify-write through v1alpha1 drops the setting and resolves to the default `Ready`,
-as it already does for the backoff delays. Use v1alpha2 to preserve these settings.
+**`activateAfter` is expressed only in v1alpha2**, in the pattern's
+`restartPolicyConfig`. Before the v0.10.0 cutoff, v1alpha1 had only
+`spec.roles[].restartPolicy`, and a v1alpha1 read-modify-write dropped
+`activateAfter` and resolved it to the default `Ready`, as it already did for the
+backoff delays. In v0.10.0 and later the four dual-version CRDs serve v1alpha2
+only, so use v1alpha2 to preserve these settings. See
+[v1alpha1 to v1alpha2 migration](../migration-v1alpha1-to-v1alpha2.md).
 
 ## Configuration
 
@@ -287,12 +285,12 @@ kubectl get rbg -A -o json | jq -r '.items[] | . as $g | .spec.roles[]
 Run the same query for `rbgs` (RoleBasedGroupSet) with `.spec.groupTemplate.spec.roles[]`.
 
 `maxGroupRestarts` is supported only by v1alpha2, like `activateAfter` and the
-backoff delays. Configure the budget through v1alpha2. A GET through v1alpha1
-omits these fields but does not change the persisted object. A v1alpha1
-read-modify-write of the spec drops them: an omitted budget means unlimited
-recovery, not the previous limit. Do not use v1alpha1 spec writes to manage a
-budgeted workload. This compatibility boundary is covered by conversion tests
-and the real API-server conversion path.
+backoff delays; configure the budget through v1alpha2. Before the v0.10.0
+cutoff, a v1alpha1 read-modify-write of the spec dropped these fields: an
+omitted budget meant unlimited recovery, not the previous limit. In v0.10.0
+and later the four dual-version CRDs serve v1alpha2 only, so this cross-version
+write hazard no longer applies to a cluster on current CRDs. The conversion
+boundary itself remains covered by the conversion unit tests.
 
 For native RoleInstanceSet workloads, set `restartPolicyConfig.maxGroupRestarts` on
 `leaderWorkerPattern` or `customComponentsPattern` (or on a directly managed
@@ -307,8 +305,7 @@ restartPolicyConfig:
 
 The optional non-negative limit applies to the native
 `RecreateRoleInstanceOnPodRestart` policy with either activation setting.
-Specify `type` explicitly when setting a budget. `None` and backing
-LeaderWorkerSet, Deployment, and StatefulSet workloads do not support a budget.
+Specify `type` explicitly when setting a budget. `None` does not support a budget.
 An unset limit preserves unbounded automatic recovery. `0` permits healthy initial
 creation, but stops recovery on the first eligible fault; `2` permits exactly two
 accepted whole-group rebuilds, then stops on the next eligible fault. Ignored

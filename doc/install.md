@@ -12,6 +12,19 @@ Installing RBG to a Kubernetes Cluster
 
 ### Install by kubectl
 
+This one-file path is for a fresh cluster. For an existing v0.9 cluster,
+complete [the migration guide](migration-v1alpha1-to-v1alpha2.md) first; the controller only reconciles the
+v0.10 API surface.
+
+The v1alpha1-only CRDs outlive every install path: the CRD Upgrader only
+creates or replaces CRDs and never deletes them. After the migration guide
+confirms that `instances` and `instancesets` hold no objects, delete the two
+CRDs yourself:
+
+```bash
+kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
+```
+
 ```bash
 kubectl apply --server-side -f ./deploy/kubectl/manifests.yaml
 ```
@@ -86,8 +99,13 @@ To uninstall RoleBasedGroup installed via Helm:
 # Uninstall controller (CRDs are preserved)
 helm uninstall rbgs --namespace rbgs-system
 
-# Optional: Delete CRDs (WARNING: this will delete all RoleBasedGroup/InstanceSet resources)
+# Optional: Delete the shipped CRDs (WARNING: this deletes all resources of every
+# shipped RBG kind, including RoleBasedGroup and RoleInstanceSet)
 kubectl delete -f config/crd/bases/
+
+# The two v1alpha1-only CRDs left by pre-v0.10 installs are not in config/crd/bases.
+# After confirming they hold no objects, remove them manually (see the migration guide):
+kubectl delete --ignore-not-found crd instances.workloads.x-k8s.io instancesets.workloads.x-k8s.io
 ```
 
 Or use the Makefile shortcuts:

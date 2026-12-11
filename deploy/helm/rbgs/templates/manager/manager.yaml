@@ -69,13 +69,6 @@ spec:
             {{- with $gangScheduling.schedulerProfileName }}
             - --scheduler-profile-name={{ . }}
             {{- end }}
-            {{- $deprecatedWorkloadTypes := .Values.controller.deprecatedWorkloadTypes | default dict }}
-            {{- $deprecatedEnabled := or (not (hasKey $deprecatedWorkloadTypes "enabled")) $deprecatedWorkloadTypes.enabled }}
-            {{- if $deprecatedEnabled }}
-            - --enable-deprecated-workload-types=true
-            {{- else }}
-            - --enable-deprecated-workload-types=false
-            {{- end }}
             {{- if $pprof.enabled }}
             - --enable-pprof=true
             - --pprof-bind-address={{ $pprof.bindAddress | default ":6060" }}

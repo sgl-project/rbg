@@ -30,7 +30,6 @@ import (
 	goruntime "runtime"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
@@ -156,8 +155,6 @@ func main() {
 		// Pprof profiling
 		enablePprof bool
 		pprofAddr   string
-		// Deprecated workload types: when false, Deployment/StatefulSet/LeaderWorkerSet support is off
-		enableDeprecatedWorkloadTypes bool
 	)
 	flag.StringVar(
 		&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -226,12 +223,6 @@ func main() {
 	)
 	flag.BoolVar(&enablePprof, "enable-pprof", false, "Enable pprof profiling server for performance debugging.")
 	flag.StringVar(&pprofAddr, "pprof-bind-address", ":6060", "The address the pprof endpoint binds to.")
-	flag.BoolVar(
-		&enableDeprecatedWorkloadTypes, "enable-deprecated-workload-types", true,
-		"Enable compatibility for existing deprecated workload types (Deployment, StatefulSet, LeaderWorkerSet). "+
-			"Enabled by default during migration. New uses are rejected in both modes; existing roles are accepted "+
-			"only while this flag is true. Set false after every role has migrated to RoleInstanceSet.",
-	)
 
 	// Register logger flags before Parse so that zap flags (--zap-log-level etc.) are recognized.
 	opts := zap.Options{
@@ -375,7 +366,7 @@ func main() {
 		// subGroupPolicy, which the scheduler-plugins PodGroup CRD has no
 		// equivalent for.
 		perRoleGangMinimumsSupported := scheduler.SchedulerPluginType(schedulerName) == scheduler.VolcanoSchedulerPlugin
-		webhookResult, err = bootstrapWebhookCerts(mgr, enableDeprecatedWorkloadTypes, perRoleGangMinimumsSupported)
+		webhookResult, err = bootstrapWebhookCerts(mgr, perRoleGangMinimumsSupported)
 		if err != nil {
 			setupLog.Error(err, "unable to bootstrap webhook certs")
 			os.Exit(1)
@@ -399,7 +390,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err = rbgReconciler.SetupWithManager(mgr, options, enableDeprecatedWorkloadTypes); err != nil {
+	if err = rbgReconciler.SetupWithManager(mgr, options); err != nil {
 		setupLog.Error(err, "unable to create rbg controller", "controller", "RoleBasedGroup")
 		os.Exit(1)
 	}
@@ -571,7 +562,7 @@ func newManagerOptions(webhookMode string, webhookServer webhook.Server, metrics
 // bootstrapWebhookCerts bootstraps the self-signed TLS certificate for the
 // conversion webhook, patches the caBundle on CRDs, and registers conversion
 // webhooks with the manager. This should only be called when webhook is enabled.
-func bootstrapWebhookCerts(mgr ctrl.Manager, enableDeprecatedWorkloadTypes bool, perRoleGangMinimumsSupported bool) (*webhookBootstrapResult, error) {
+func bootstrapWebhookCerts(mgr ctrl.Manager, perRoleGangMinimumsSupported bool) (*webhookBootstrapResult, error) {
 	webhookServiceNamespace := os.Getenv("POD_NAMESPACE")
 	if webhookServiceNamespace == "" {
 		setupLog.Info("WARNING: POD_NAMESPACE env not found; caBundle patching may fail")
@@ -612,10 +603,10 @@ func bootstrapWebhookCerts(mgr ctrl.Manager, enableDeprecatedWorkloadTypes bool,
 	}
 
 	// Register conversion webhooks so the API server can convert between v1alpha1 and v1alpha2.
-	if err = (&workloadsv1alpha2.RoleBasedGroup{}).SetupWebhookWithManager(mgr, enableDeprecatedWorkloadTypes); err != nil {
+	if err = (&workloadsv1alpha2.RoleBasedGroup{}).SetupWebhookWithManager(mgr); err != nil {
 		return nil, fmt.Errorf("unable to create conversion webhook for RoleBasedGroup: %w", err)
 	}
-	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(mgr, enableDeprecatedWorkloadTypes); err != nil {
+	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(mgr); err != nil {
 		return nil, fmt.Errorf("unable to create conversion webhook for RoleBasedGroupSet: %w", err)
 	}
 	if err = (&workloadsv1alpha2.CoordinatedPolicy{}).SetupWebhookWithManager(mgr, perRoleGangMinimumsSupported); err != nil {
@@ -685,13 +676,6 @@ func startPprofServer(ctx context.Context, pprofAddr string) error {
 
 // cacheOptions restricts the cache to objects this controller owns, keyed by the
 // group-name label.
-//
-// The deprecated workload types are listed unconditionally, and deliberately so:
-// ByObject is per-type cache configuration, not an allowlist. It does not create an
-// informer — informers are built lazily on the first Get/List/Owns of a type — so an
-// entry here costs nothing when the type is never read, and gating it would only strip
-// the label bound from an informer that started anyway, leaving it to cache every
-// StatefulSet and Deployment in the cluster.
 func cacheOptions() cache.Options {
 	keyExistsRequirement, err := labels.NewRequirement(constants.GroupNameLabelKey, selection.Exists, nil)
 	if err != nil {
@@ -702,10 +686,8 @@ func cacheOptions() cache.Options {
 	return cache.Options{
 		Scheme: scheme,
 		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Service{}:     {Label: keyExistsSelector},
-			&corev1.ConfigMap{}:   {Label: keyExistsSelector},
-			&appsv1.StatefulSet{}: {Label: keyExistsSelector},
-			&appsv1.Deployment{}:  {Label: keyExistsSelector},
+			&corev1.Service{}:   {Label: keyExistsSelector},
+			&corev1.ConfigMap{}: {Label: keyExistsSelector},
 		},
 	}
 }
