@@ -372,7 +372,7 @@ Error classification and root causes in `errors.log`:
 | API throttling | `Throttling request took Xs` | `kube-api-qps` too low | Increase `kube-api-qps` and `kube-api-burst` |
 | Optimistic lock conflict | `the object has been modified` | Concurrent Reconcile competing for same object | < 1% normal; > 5% needs lower `max-concurrent-reconciles` |
 | Timeout | `context deadline exceeded` | Single Reconcile taking too long | Increase timeout or reduce single Reconcile workload |
-| Workload type | `unsupported workload type` | Role missing `role-workload-type` annotation | Stress test template needs correct annotation |
+| Workload type | `unsupported workload type` | Role carries a non-RoleInstanceSet workload selector | Remove `role-workload-type` or set it to `workloads.x-k8s.io/v1alpha2/RoleInstanceSet` |
 | Panic | `panic` / `runtime error` | Controller internal error | Critical issue, needs code investigation |
 
 **Error rate reference**: < 1% acceptable (transient conflicts), > 5% indicates a systemic problem.

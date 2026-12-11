@@ -239,10 +239,9 @@ When a role references an engine runtime profile, delivery follows the reference
 | render path | templates receiving pod-level injection |
 |---|---|
 | RoleInstanceSet, standalonePattern or customComponentsPattern | every component template |
-| RoleInstanceSet or LWS, leaderWorkerPattern | the leader template only (the worker chain omits the sidecar injector) |
-| legacy Deployment / StatefulSet (deprecated) | the single role template |
+| RoleInstanceSet, leaderWorkerPattern | the leader template only (the worker chain omits the sidecar injector) |
 
-The legacy rows, and the LWS half of the leaderWorkerPattern row, record existing behavior: those surfaces are deprecated; every new dimension is scoped to the RoleInstanceSet path; a deprecated-path render keeps main's behavior verbatim for the references it can carry. The new fields are rejected there, not given meaning — at write time via the shared validation function riding the existing webhooks, the workload-type-annotation flip included; at render for the objects the webhook-absent window admits. Under leaderWorkerPattern, `component: worker` is new capability, not a narrowing: it reaches a component the default never touches.
+v0.10.0 and later render every role as a RoleInstanceSet, so the table above covers every supported workload. The deprecated Deployment, StatefulSet, and LeaderWorkerSet backends were removed; see [v1alpha1 to v1alpha2 migration](../migration-v1alpha1-to-v1alpha2.md) for their historical behavior. Under leaderWorkerPattern, `component: worker` is new capability, not a narrowing: it reaches a component the default never touches.
 
 Application order, per rendered component template:
 

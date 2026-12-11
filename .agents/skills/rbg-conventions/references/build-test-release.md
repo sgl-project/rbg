@@ -63,7 +63,7 @@ kustomize (`config/`), and `deploy/kubectl/manifests.yaml`.
 | `make fmt vet lint` | gofmt, go vet, golangci-lint (incl. `gocyclo`) | every PR (Project Check) |
 | `make test` | unit tests; runs `manifests generate fmt vet` first | every PR (Project Check) |
 | `make test-envtest` | real API server: CRD validation, defaulting, conversion, webhooks, SSA | PRs touching relevant paths (Envtest runs the equivalent `go test`) |
-| `make test-e2e` | Kind e2e; narrow with `E2E_LABEL_FILTER` (default `!volcano && !scheduler-plugins`) | PRs touching relevant paths (E2E Test) |
+| `make test-e2e` | Kind e2e; narrow with `E2E_LABEL_FILTER` (default `!volcano && !scheduler-plugins && !v1alpha1`) | PRs touching relevant paths (E2E Test) |
 | `make test-e2e-cutoff` | `test/e2e/apicompat`, run against a v0.10.0 chart install that no longer serves v1alpha1 | PRs touching relevant paths (E2E Test) |
 | `make test-chart` | renders the chart without a cluster | every PR (Project Check) |
 | `make test-e2e-matrix-coverage` | checks that the E2E matrix slices cover the default suite, without a cluster | every PR (Project Check) |
