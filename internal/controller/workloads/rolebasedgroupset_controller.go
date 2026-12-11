@@ -793,6 +793,8 @@ func newRBGForSet(rbgset *workloadsv1alpha2.RoleBasedGroupSet, index int) *workl
 	// Stamp the engine-runtime reference marker the same way the admission
 	// defaulters do, so a fresh child is selectable from its first write.
 	workloadsv1alpha2.SetHasEngineRuntimesLabel(rbg)
+	// The scaling-adapter marker is not stamped by admission: it is derived from
+	// the template spec here so a fresh child is selectable from its first write.
 	workloadsv1alpha2.SetHasScalingAdapterLabel(rbg)
 	return rbg
 }
