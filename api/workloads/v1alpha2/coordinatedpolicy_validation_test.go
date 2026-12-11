@@ -324,6 +324,17 @@ func TestCoordinatedPolicyValidatorRatchetsStoredViolations(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("renaming a rule with a stored violation is rejected", func(t *testing.T) {
+		// The name is part of the key, so a renamed rule is compared against a key
+		// that was never stored. That is deliberate anti-evasion semantics, and this
+		// case keeps a future keying change from turning it into a ratchet bypass.
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Name = "renamed"
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, "spec.policies[name=renamed].strategy.scaling.maxSkew")
+	})
+
 	t.Run("create still rejects the same value", func(t *testing.T) {
 		_, err := v.ValidateCreate(context.Background(), stored)
 		assert.ErrorContains(t, err, "must be a percentage")

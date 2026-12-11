@@ -261,8 +261,9 @@ type roleProgress struct {
 // parsePercentage parses a percentage string (e.g., "5%") to a float64 (e.g., 0.05).
 //
 // The grammar is shared with the CoordinatedPolicy admission webhook through
-// ParseScalingPercentage, so a maxSkew that admission accepts is never one the
-// scaler rejects at reconcile time.
+// ParseScalingPercentage, so a maxSkew that admission accepts on a new write is never
+// one the scaler rejects at reconcile time. An update that keeps a stored absolute or
+// non-finite value is admitted by the ratchet and still rejected here.
 func parsePercentage(percentStr string) (float64, error) {
 	return workloadsv1alpha2.ParseScalingPercentage(percentStr)
 }

@@ -155,9 +155,9 @@ type RollingUpdateCoordinationStrategy struct {
 
 // ScalingCoordinationStrategy defines the coordination parameters for scaling.
 type ScalingCoordinationStrategy struct {
-	// MaxSkew is the maximum allowed skew between the scaling progress of different roles.
-	// Must be a percentage such as "10%", between "0%" and "100%". An absolute value is
-	// rejected at admission.
+	// MaxSkew is the maximum skew allowed between roles' scaling progress. A
+	// percentage like "10%" (0-100%) parsed by strconv.ParseFloat, hex included.
+	// Rejected on write; stored values stay updatable.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
 	MaxSkew *intstr.IntOrString `json:"maxSkew,omitempty"`

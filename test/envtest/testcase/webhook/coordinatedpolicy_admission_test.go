@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -178,22 +179,13 @@ func seedStoredPolicy(policy *workloadsv1alpha2.CoordinatedPolicy) {
 	}
 	Expect(rule).NotTo(BeNil(), "the test webhook configuration must carry the %s rule", coordinatedPolicyWebhookName)
 
+	// Register the restore before the write that removes the rule: if that write
+	// commits server-side and the client still returns an error, this spec fails but
+	// the shared configuration is put back for the specs that run after it.
+	DeferCleanup(func() { restoreCoordinatedPolicyRule(*rule, policy.Namespace) })
+
 	config.Webhooks = kept
 	Expect(testutil.K8sClient.Update(testutil.Ctx, config)).To(Succeed())
-
-	// Put the rule back even if an assertion below fails: the configuration is shared
-	// by the whole suite, so leaving it without this rule would run later specs
-	// unenforced and fail them for the wrong reason.
-	DeferCleanup(func() {
-		restored := getValidatingWebhookConfiguration()
-		for _, entry := range restored.Webhooks {
-			if entry.Name == coordinatedPolicyWebhookName {
-				return
-			}
-		}
-		restored.Webhooks = append(restored.Webhooks, *rule)
-		Expect(testutil.K8sClient.Update(testutil.Ctx, restored)).To(Succeed())
-	})
 
 	// The API server caches admission state briefly, so the create can still be
 	// denied right after the rule is removed; the immutability suite retries for the
@@ -207,16 +199,44 @@ func seedStoredPolicy(policy *workloadsv1alpha2.CoordinatedPolicy) {
 	}, 30*time.Second, 250*time.Millisecond).Should(Succeed(),
 		"with the CoordinatedPolicy rule removed the violating object has to be accepted")
 
-	config = getValidatingWebhookConfiguration()
-	config.Webhooks = append(config.Webhooks, *rule)
-	Expect(testutil.K8sClient.Update(testutil.Ctx, config)).To(Succeed())
+	restoreCoordinatedPolicyRule(*rule, policy.Namespace)
+}
 
-	// Only the expected denial counts as enforcement: any other create error, or an
-	// admitted create, means the rule is not live yet.
+// restoreCoordinatedPolicyRule puts the CoordinatedPolicy rule back if it is missing
+// and waits until a probe create with an absolute maxSkew is denied again, so the
+// caller knows enforcement is live rather than assuming the API server has picked the
+// configuration up. It is idempotent, and both the success path and the cleanup path
+// run it, so a failure between the removal and the re-enable cannot leave the shared
+// configuration without the rule.
+func restoreCoordinatedPolicyRule(rule admissionregistrationv1.ValidatingWebhook, namespace string) {
+	config := getValidatingWebhookConfiguration()
+	present := false
+	for _, entry := range config.Webhooks {
+		if entry.Name == coordinatedPolicyWebhookName {
+			present = true
+			break
+		}
+	}
+	if !present {
+		config.Webhooks = append(config.Webhooks, rule)
+		Expect(testutil.K8sClient.Update(testutil.Ctx, config)).To(Succeed())
+	}
+
+	// A namespace that is gone or on its way out cannot host the probe. The rule is
+	// back either way, which is what the caller needs, and the next spec that seeds
+	// proves enforcement again.
+	ns := &corev1.Namespace{}
+	if err := testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{Name: namespace}, ns); err != nil ||
+		ns.DeletionTimestamp != nil {
+		return
+	}
+
+	// Only the expected denial counts as enforcement: an admitted probe or any other
+	// create error means the rule is not live yet.
 	Eventually(func() error {
 		probe := buildCoordinatedPolicy(
 			fmt.Sprintf("enforcement-probe-%d", time.Now().UnixNano()),
-			policy.Namespace,
+			namespace,
 			intstr.FromInt32(5),
 		)
 		err := testutil.K8sClient.Create(testutil.Ctx, probe)
