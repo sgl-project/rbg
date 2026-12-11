@@ -187,7 +187,10 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 	// at or beyond maxAllowedProgress and the loop above holds all of them at
 	// their current replicas: the coordination would never make progress again.
 	// When nothing advanced in this cycle, advance the roles at the minimum
-	// progress by one replica so they scale in lockstep instead of stalling.
+	// progress by one replica so the laggards catch up one replica at a time
+	// instead of the coordination stalling. Progress ratios can still differ
+	// between roles with different desired counts: an exact zero progress skew
+	// is not representable in whole replicas.
 	if !progressed {
 		for _, rp := range roleProgresses {
 			if rp.currentReplicas >= rp.desiredReplicas || rp.progress > minProgress {
