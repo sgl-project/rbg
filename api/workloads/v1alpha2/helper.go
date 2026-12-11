@@ -47,6 +47,10 @@ func (rbg *RoleBasedGroup) HasEnabledScalingAdapter() bool {
 	return false
 }
 
+// SetHasScalingAdapterLabel sets the has-scaling-adapter label when any role of the
+// RoleBasedGroup enables its scaling adapter, and removes it otherwise. The label is
+// derived from the spec alone and ignores its current value, so repeated calls are
+// idempotent.
 func SetHasScalingAdapterLabel(rbg *RoleBasedGroup) {
 	if rbg.HasEnabledScalingAdapter() {
 		if rbg.Labels == nil {

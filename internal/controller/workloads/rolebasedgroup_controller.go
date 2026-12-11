@@ -318,8 +318,9 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return result, reconcileErr
 	}
 	// Returning the label error would drop a workload requeue delay and put the object
-	// on the error backoff instead, so it is reported only when nothing else retries.
-	if reconcileErr != nil || result.RequeueAfter == 0 {
+	// on the error backoff instead, so it is reported only when the workload schedules
+	// no retry. A workload Requeue already uses that backoff.
+	if reconcileErr != nil || (result.RequeueAfter == 0 && !result.Requeue) { //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
 		reconcileErr = stderrors.Join(reconcileErr, labelErr)
 		return result, reconcileErr
 	}

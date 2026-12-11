@@ -206,7 +206,7 @@ func TestReconcileScalingAdapterLabelPatchFailure(t *testing.T) {
 }
 
 // TestReconcileScalingAdapterLabelFailureKeepsWorkloadRequeue pins that a failed label
-// patch does not replace the requeue delay the workload asked for with the error backoff.
+// patch does not replace the requeue the workload asked for with an error.
 func TestReconcileScalingAdapterLabelFailureKeepsWorkloadRequeue(t *testing.T) {
 	testScheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
@@ -216,35 +216,72 @@ func TestReconcileScalingAdapterLabelFailureKeepsWorkloadRequeue(t *testing.T) {
 	rbg.Annotations = map[string]string{constants.GangSchedulingAnnotationKey: "true"}
 	rbg.Spec.Roles[0].ScalingAdapter = &workloadsv1alpha2.ScalingAdapter{Enable: true}
 	patchErr := errors.New("metadata write denied")
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(testScheme).
-		WithObjects(rbg).
-		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: func(ctx context.Context, c client.WithWatch, target client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				if _, ok := target.(*workloadsv1alpha2.RoleBasedGroup); ok && patch.Type() == types.MergePatchType {
-					return patchErr
-				}
-				return c.Patch(ctx, target, patch, opts...)
-			},
-		}).Build()
-	r := &RoleBasedGroupReconciler{
-		client:             fakeClient,
-		apiReader:          fakeClient,
-		scheme:             testScheme,
-		recorder:           record.NewFakeRecorder(50),
-		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
-		gangScheduler:      &stubGangScheduler{err: common.NewIncompatibleGangConfigError("minReplicas for role %q is unsatisfiable", "test-role")},
+	statusConflict := apierrors.NewConflict(schema.GroupResource{Group: "workloads.x-k8s.io", Resource: "rolebasedgroups"}, rbg.Name, errors.New("concurrent update"))
+	newReconciler := func(funcs interceptor.Funcs) (*RoleBasedGroupReconciler, client.Client) {
+		funcs.Patch = func(ctx context.Context, c client.WithWatch, target client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := target.(*workloadsv1alpha2.RoleBasedGroup); ok && patch.Type() == types.MergePatchType {
+				return patchErr
+			}
+			return c.Patch(ctx, target, patch, opts...)
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(rbg.DeepCopy()).
+			WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).
+			WithInterceptorFuncs(funcs).Build()
+		return &RoleBasedGroupReconciler{
+			client:             fakeClient,
+			apiReader:          fakeClient,
+			scheme:             testScheme,
+			recorder:           record.NewFakeRecorder(50),
+			workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+			gangScheduler:      &stubGangScheduler{err: common.NewIncompatibleGangConfigError("minReplicas for role %q is unsatisfiable", "test-role")},
+		}, fakeClient
 	}
 	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
 	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rbg)}
+	isRBGStatus := func(subResourceName string, obj client.Object) bool {
+		return subResourceName == "status" && obj.GetObjectKind().GroupVersionKind().Kind == "RoleBasedGroup"
+	}
 
-	result, err := r.Reconcile(ctx, request)
-	require.NoError(t, err)
-	assert.Equal(t, incompatibleGangConfigRequeue, result.RequeueAfter)
-	got := &workloadsv1alpha2.RoleBasedGroup{}
-	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, got))
-	assert.NotContains(t, got.Labels, constants.HasScalingAdapterLabelKey)
+	for _, tt := range []struct {
+		name   string
+		funcs  interceptor.Funcs
+		result ctrl.Result
+	}{{
+		name:  "delayed requeue",
+		funcs: interceptor.Funcs{},
+		//nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+		result: ctrl.Result{RequeueAfter: incompatibleGangConfigRequeue},
+	}, {
+		name: "conflict-only requeue",
+		funcs: interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if !isRBGStatus(subResourceName, obj) {
+					return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+				}
+				return statusConflict
+			},
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if !isRBGStatus(subResourceName, obj) {
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				}
+				return statusConflict
+			},
+		},
+		//nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+		result: ctrl.Result{Requeue: true},
+	}} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, fakeClient := newReconciler(tt.funcs)
+			result, err := r.Reconcile(ctx, request)
+			require.NoError(t, err)
+			assert.Equal(t, tt.result, result) //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+			got := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, got))
+			assert.NotContains(t, got.Labels, constants.HasScalingAdapterLabelKey)
+		})
+	}
 }
 
 func TestReconcileScalingAdapterLabelPatchFailureWarns(t *testing.T) {

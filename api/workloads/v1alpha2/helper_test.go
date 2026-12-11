@@ -44,10 +44,14 @@ func TestSetHasScalingAdapterLabel(t *testing.T) {
 	assert.Equal(t, map[string]string{key: "true"}, rbg.Labels)
 	assert.Equal(t, *before, rbg.Spec)
 	assert.NotContains(t, rbg.GetCommonLabelsFromRole(&rbg.Spec.Roles[1]), key)
+	SetHasScalingAdapterLabel(rbg)
+	assert.Equal(t, map[string]string{key: "true"}, rbg.Labels, "an enabled role keeps the label")
 	rbg.Labels["example.com/owner"] = "team"
 	rbg.Spec.Roles[1].ScalingAdapter.Enable = false
 	SetHasScalingAdapterLabel(rbg)
 	assert.Equal(t, map[string]string{"example.com/owner": "team"}, rbg.Labels)
+	SetHasScalingAdapterLabel(rbg)
+	assert.Equal(t, map[string]string{"example.com/owner": "team"}, rbg.Labels, "a disabled role keeps the label absent")
 }
 
 // TestRoleSpec_GetResolvedTemplate tests the GetResolvedTemplate method

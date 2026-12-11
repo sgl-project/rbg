@@ -49,7 +49,7 @@ For rbg-planner, the existing flag can use the same selector:
 --rbg-watch-label-selector=rbg.workloads.x-k8s.io/has-scaling-adapter=true
 ```
 
-The marker is controller-maintained, not admission-defaulted. Directly created RBGs and historical objects become visible after reconciliation, including when webhooks are disabled. RBGS-created children derive it from their own role specs, including older revisions held by a rollout partition; the parent RBGS has no corresponding marker. The label is excluded from RBGS template/revision comparisons and is not propagated to workload or Pod templates.
+The marker is controller-maintained, not admission-defaulted. Directly created RBGs and historical objects become visible after reconciliation, including when webhooks are disabled. RoleBasedGroupSet admission rejects a template that newly enables a scaling adapter, so create an autoscaling group as a direct RoleBasedGroup. Children of a RoleBasedGroupSet whose stored template already enables it, for example one stored before admission rejected it or written while webhooks were disabled, derive the marker from their own role specs, including older revisions held by a rollout partition; the parent RBGS has no corresponding marker. The label is excluded from RBGS template/revision comparisons and is not propagated to workload or Pod templates.
 
 ### Upgrade and rollback considerations
 
