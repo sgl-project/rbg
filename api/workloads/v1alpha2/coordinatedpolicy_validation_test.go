@@ -231,3 +231,56 @@ func TestCoordinatedPolicyValidatorRejectsAbsoluteScalingMaxSkew(t *testing.T) {
 	_, err := v.ValidateCreate(context.Background(), scalingPolicy(skewInt(5)))
 	assert.ErrorContains(t, err, "must be a percentage")
 }
+
+func TestCoordinatedPolicyValidatorRatchetsStoredViolations(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+
+	// A policy written before this webhook validated scaling maxSkew: the CRD schema
+	// is x-kubernetes-int-or-string and the earlier admission only checked gang
+	// settings, so an absolute skew is already persisted.
+	stored := scalingPolicy(skewInt(5))
+	stored.Name = "rbg"
+	stored.Namespace = "default"
+
+	t.Run("label-only update of a stored violation is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Labels = map[string]string{"team": "inference"}
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("repairing a stored violation is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.Scaling.MaxSkew = skewString("10%")
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("a newly introduced violation is rejected", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.Scaling.MaxSkew = skewString("150%")
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, `between "0%" and "100%"`)
+	})
+
+	t.Run("a violation added on a new policy is rejected", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scaling: &ScalingCoordinationStrategy{MaxSkew: skewString("5")},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, "spec.policies[1].strategy.scaling.maxSkew")
+	})
+
+	t.Run("create still rejects the same value", func(t *testing.T) {
+		_, err := v.ValidateCreate(context.Background(), stored)
+		assert.ErrorContains(t, err, "must be a percentage")
+	})
+}

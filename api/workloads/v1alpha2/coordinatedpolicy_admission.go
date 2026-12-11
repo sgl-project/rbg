@@ -45,8 +45,50 @@ func (v *CoordinatedPolicyValidator) ValidateCreate(_ context.Context, obj runti
 }
 
 // ValidateUpdate validates a CoordinatedPolicy on update.
-func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, _, newObj runtime.Object) (admission.Warnings, error) {
-	return nil, v.validate(newObj)
+//
+// Only violations the update newly introduces are rejected. A policy that already
+// stores a value this webhook now rejects, such as an absolute scaling maxSkew
+// written before the scaling check existed, stays updatable: metadata-only changes
+// and repairs are admitted instead of being blocked by the stored violation. Create
+// keeps rejecting every violation.
+func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
+	oldPolicy, ok := oldObj.(*CoordinatedPolicy)
+	if !ok {
+		return nil, fmt.Errorf("expected *CoordinatedPolicy but got %T", oldObj)
+	}
+	newPolicy, ok := newObj.(*CoordinatedPolicy)
+	if !ok {
+		return nil, fmt.Errorf("expected *CoordinatedPolicy but got %T", newObj)
+	}
+	klog.V(4).InfoS("validating CoordinatedPolicy on update", "name", newPolicy.Name, "namespace", newPolicy.Namespace)
+
+	newErr := v.validate(newPolicy)
+	if newErr == nil {
+		return nil, nil
+	}
+
+	oldViolation := make(map[string]bool)
+	for _, key := range violationKeys(v.validate(oldPolicy)) {
+		oldViolation[key] = true
+	}
+
+	var newErrs []error
+	if aggregate, ok := newErr.(interface{ Errors() []error }); ok {
+		for _, single := range aggregate.Errors() {
+			if ratchetError(single, oldViolation) != nil {
+				newErrs = append(newErrs, single)
+			}
+		}
+	} else if ratchetError(newErr, oldViolation) != nil {
+		newErrs = append(newErrs, newErr)
+	}
+
+	// A single validation error is returned unwrapped so apierrors.IsInvalid and
+	// friends keep recognizing the rejection type.
+	if len(newErrs) == 1 {
+		return nil, newErrs[0]
+	}
+	return nil, utilerrors.NewAggregate(newErrs)
 }
 
 // ValidateDelete just implements admission.CustomValidator. This verb is currently no-op.
