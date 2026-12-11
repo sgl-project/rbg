@@ -20,9 +20,10 @@ the most important rules on a cluster. Each one is described, with its last veri
   both versions (RoleBasedGroup, RoleBasedGroupSet, RoleBasedGroupScalingAdapter,
   ClusterEngineRuntimeProfile). `v1alpha1` is deprecated: keep it round-trippable and add nothing to
   it.
-- New features target RoleInstanceSet. Deployment, StatefulSet and LeaderWorkerSet roles are
-  deprecated, behind the 0.9.0 gate and `--enable-deprecated-workload-types`. They get fixes only,
-  and upgrades must not disturb them.
+- New features target RoleInstanceSet. As of v0.10.0 the deprecated Deployment, StatefulSet and
+  LeaderWorkerSet role types were removed: `--enable-deprecated-workload-types` no longer exists,
+  admission and controller preflight reject every non-RoleInstanceSet selector, and upgrades freeze
+  stored mixed-backend objects behind an InvalidSpec blocker instead of reconciling them.
 - The minimum Kubernetes version is 1.28. That means no CRD validation ratcheting by default and no
   ValidatingAdmissionPolicy. Envtest and CI default to 1.31.
 - Admission can be bypassed: `--enable-webhooks=none` is a local-debugging mode. The controller

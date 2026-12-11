@@ -337,7 +337,7 @@ func detectIssues(phases []PhaseReport, logAnalysis LogAnalysis) []string {
 		issues = append(issues, fmt.Sprintf("API throttling detected (%d occurrences) — increase kube-api-qps/burst", logAnalysis.ThrottleErrors))
 	}
 	if logAnalysis.WorkloadTypeErrs > 0 {
-		issues = append(issues, fmt.Sprintf("Workload type errors (%d) — controller image may not support the default workload type, ensure role-workload-type annotation is set", logAnalysis.WorkloadTypeErrs))
+		issues = append(issues, fmt.Sprintf("Workload type errors (%d) — a role carries a non-RoleInstanceSet workload selector; remove the role-workload-type annotation or set it to workloads.x-k8s.io/v1alpha2/RoleInstanceSet (deprecated workload types were removed in v0.10.0)", logAnalysis.WorkloadTypeErrs))
 	}
 	if logAnalysis.PanicErrors > 0 {
 		issues = append(issues, fmt.Sprintf("CRITICAL: %d panic(s) detected in controller logs", logAnalysis.PanicErrors))

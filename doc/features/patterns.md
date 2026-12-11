@@ -39,7 +39,7 @@ spec:
 ### Features
 
 - Each replica creates exactly one pod
-- Pods are managed as StatefulSet or Deployment based on configuration
+- Pods are managed by the RoleInstanceSet workload
 - Supports in-place updates when configured
 
 ## leaderWorkerPattern
@@ -420,7 +420,7 @@ Each instance creates 6 pods (1 leader + 4 workers + 1 router) with ordered star
 | Pods per instance | 1 | 1 + N (leader+workers) | Multiple heterogeneous |
 | Pod types | Same | Same with patches | Different |
 | Use case | Simple services | TP inference | Disaggregated |
-| Backend workload | StatefulSet/Deployment | RoleInstanceSet (or external LeaderWorkerSet) | RoleInstanceSet |
+| Backend workload | RoleInstanceSet | RoleInstanceSet | RoleInstanceSet |
 
 ## Examples
 

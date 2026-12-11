@@ -341,7 +341,7 @@ install-crds: manifests ## Install CRDs into the K8s cluster.
 
 .PHONY: uninstall-crds
 uninstall-crds: ## Uninstall CRDs from the K8s cluster (WARNING: deletes all CR instances).
-	@echo "WARNING: This will delete all RoleBasedGroup/InstanceSet resources!"
+	@echo "WARNING: This will delete the shipped CRDs and all their resources (RoleBasedGroup, RoleInstanceSet, RoleInstance, RoleBasedGroupSet, ...)."
 	$(KUBECTL) delete -f config/crd/bases/ --ignore-not-found
 
 .PHONY: helm-undeploy

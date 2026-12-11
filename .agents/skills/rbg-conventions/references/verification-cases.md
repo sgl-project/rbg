@@ -179,9 +179,10 @@ failed snapshot runs can never compare as identical.
 components, roleTemplate). `rbg-fixtures.sh apply --with-deprecated` adds a StatefulSet role and a
 Deployment role from `fixtures/rbg-deprecated-fixtures.yaml`.
 
-- Creating them needs a controller with `--enable-deprecated-workload-types` (the default) and no
-  RBG admission webhook on the cluster: with webhooks enabled, the 0.9.0 gate rejects every new use
-  of a deprecated type.
+- Creating them needs a controller built from a v0.9.x tree, because v0.10.0 removed
+  `--enable-deprecated-workload-types` and rejects every new use of a deprecated type. Run the
+  deprecated fixtures only for verifying an old controller or a v0.9-to-v0.10 upgrade leg; a
+  current controller freezes them with an InvalidSpec blocker and leaves their workloads untouched.
 - LeaderWorkerSet roles also need the LWS controller. Cover them with `make test-e2e-upgrade` on a
   disposable cluster.
 
@@ -277,6 +278,10 @@ script.
 - **Last verified:** 2026-11-11, on the cluster and on envtest: PASS.
 
 ### VC-5: A v1alpha1 round trip leaves the object unchanged
+
+> Historical, pre-v0.10.0 case: the four dual-version CRDs now serve v1alpha2 only, so a
+> v1alpha1 write is not reachable on current CRDs. Re-run this case only against a v0.9.x
+> cluster/CRD set, or after a future change that re-serves v1alpha1.
 
 - **Proves or disproves** that conversion is lossless ([api-and-admission.md](api-and-admission.md),
   "Conversion").
