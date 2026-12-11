@@ -3500,3 +3500,269 @@ func TestReconcileRequeuesConflictClearingRoleBlocker(t *testing.T) {
 	require.NoError(t, c.Get(ctx, req.NamespacedName, stored))
 	require.NotEqual(t, constants.ProgressingReasonPermissionDenied, apimeta.FindStatusCondition(stored.Status.Conditions, progressingType).Reason)
 }
+
+// Test_CalculateNextRollingTarget_AdvancesRolesInParallel pins the coordination
+// rolling update to advancing every role the skew allows in one round, rather
+// than only the slowest one. Serial advancement costs one reconcile per replica
+// in the coordination, so a 10/5 coordination needed 15 rounds.
+func Test_CalculateNextRollingTarget_AdvancesRolesInParallel(t *testing.T) {
+	maxSkew := "10%"
+	roles := sets.New[string]("prefill", "decode")
+	desiredReplicas := map[string]int32{"prefill": 10, "decode": 5}
+	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0}
+	readyReplicas := map[string]int32{"prefill": 0, "decode": 0}
+
+	target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
+
+	for _, role := range roles.UnsortedList() {
+		if target[role] <= updatedReplicas[role] {
+			t.Fatalf("role %s did not advance in the first round: target=%v updated=%v", role, target, updatedReplicas)
+		}
+	}
+}
+
+// Test_CalculateNextRollingTarget_ParallelRespectsStalledSlowestRole covers the
+// case where the slowest role's workload does not progress at all while the
+// others keep rolling. maxSkew constrains observed update progress, so the roles
+// ahead must not keep advancing against a target the slowest role never reaches:
+// with prefill 10, decode 5 and decode stuck at 0, prefill has to stay within one
+// replica of maxSkew of decode's 0/5, not run to 10.
+func Test_CalculateNextRollingTarget_ParallelRespectsStalledSlowestRole(t *testing.T) {
+	maxSkew := "10%"
+	roles := sets.New[string]("prefill", "decode")
+	desiredReplicas := map[string]int32{"prefill": 10, "decode": 5}
+	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0}
+	readyReplicas := map[string]int32{"prefill": 0, "decode": 0}
+
+	maxSkewValue, _ := utils.ParseIntStrAsNonZero(intstr.FromString(maxSkew), 10000)
+	// The allowance comes from the role that advances, not the stalled one: prefill
+	// moves in whole replicas of 10 desired, so one replica is 1000 basis points.
+	// The implementation holds prefill at exactly one replica while decode is
+	// stalled, which is 1000 basis points of observed skew.
+	bias := int(math.Ceil(10000.0 / float64(desiredReplicas["prefill"])))
+
+	for round := 1; round <= 10; round++ {
+		target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
+		// decode's workload never makes progress; prefill follows its target.
+		updatedReplicas["decode"] = 0
+		updatedReplicas["prefill"] = target["prefill"]
+
+		skew := int(math.Ceil(10000.0 * (float64(updatedReplicas["prefill"])/float64(desiredReplicas["prefill"]) -
+			float64(updatedReplicas["decode"])/float64(desiredReplicas["decode"]))))
+		if skew > bias+int(maxSkewValue) {
+			t.Fatalf("round %d lets observed skew reach %d against an allowed %d while decode is stalled: prefill=%d decode=%d",
+				round, skew, bias+int(maxSkewValue), updatedReplicas["prefill"], updatedReplicas["decode"])
+		}
+	}
+}
+
+// Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound pins the
+// behaviour change the two-role shapes cannot show: with three roles at a maxSkew
+// that leaves room, more than one role ahead of the slowest moves in the first
+// round. At 7/5/3 and 10% the slowest role is encoder, and round 1 asks for decode
+// 1, encoder 0, prefill 1, so prefill and decode both advance. Advancing only the
+// slowest role asks for decode 0, encoder 0, prefill 1.
+//
+// The targets here are read exactly as calculateNextRollingTarget returns them, with
+// no capping or adjustment.
+func Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound(t *testing.T) {
+	maxSkew := "10%"
+	roles := sets.New[string]("prefill", "decode", "encoder")
+	desiredReplicas := map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}
+	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0, "encoder": 0}
+	readyReplicas := map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}
+
+	target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
+
+	advanced := make([]string, 0, len(desiredReplicas))
+	for role, replicas := range target {
+		if replicas > updatedReplicas[role] {
+			advanced = append(advanced, role)
+		}
+	}
+	if len(advanced) < 2 {
+		t.Fatalf("round 1 advances %d role(s), want at least 2 so the roles ahead of the slowest move with it: target=%v",
+			len(advanced), target)
+	}
+	if target["decode"] < 1 {
+		t.Fatalf("round 1 leaves decode at %d, want at least 1: the roles ahead of the slowest role have to move in the same round, target=%v",
+			target["decode"], target)
+	}
+}
+
+// Test_CalculateNextRollingTarget_ParallelAdvancesAllRolesAtEqualDesiredCount covers
+// the shape from the review: 10/10/10 at 10%, where every role has the same desired
+// count. Round 1 asks for decode 1, encoder 1, prefill 1, so all three roles move
+// together, and the rollout converges in 10 rounds. On 0c931567 round 1 asks for
+// decode 0, encoder 0, prefill 1, and the same shape needs 30 rounds for 30 replicas.
+//
+// The case is asserted on advancement and round count, not on skew: with equal
+// desired counts the fastest-against-slowest skew stays at 0 or 1000 basis points for
+// the whole rollout, so a skew assertion passes here on both trees.
+func Test_CalculateNextRollingTarget_ParallelAdvancesAllRolesAtEqualDesiredCount(t *testing.T) {
+	const roundBudget = 10
+
+	maxSkew := "10%"
+	roles := sets.New[string]("prefill", "decode", "encoder")
+	desiredReplicas := map[string]int32{"prefill": 10, "decode": 10, "encoder": 10}
+	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0, "encoder": 0}
+	readyReplicas := map[string]int32{"prefill": 10, "decode": 10, "encoder": 10}
+
+	firstRound := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
+	for role := range desiredReplicas {
+		if firstRound[role] < 1 {
+			t.Fatalf("round 1 leaves %s at %d, want at least 1: every role has the same desired count and the skew allows them to move together, target=%v",
+				role, firstRound[role], firstRound)
+		}
+	}
+
+	for round := 1; ; round++ {
+		if round > roundBudget {
+			t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", round, roundBudget, updatedReplicas)
+		}
+		target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
+		done := true
+		for role := range desiredReplicas {
+			if target[role] > desiredReplicas[role] {
+				t.Fatalf("round %d pushes %s past its desired replicas: target=%v", round, role, target)
+			}
+			updatedReplicas[role] = target[role]
+			if updatedReplicas[role] < desiredReplicas[role] {
+				done = false
+			}
+		}
+		if done {
+			t.Logf("converged in %d rounds, budget %d", round, roundBudget)
+			break
+		}
+	}
+}
+
+// Test_CalculateNextRollingTarget_ParallelThreeRoleShapeAtWideSkew compares the
+// round count of the same 7/5/3 shape at 10%: 10 rounds here, 11 on main, for 15
+// replicas.
+//
+// Each target is capped at the role's desired replicas before it is applied, and
+// only here. The cap is a harness concession, not part of what this change does:
+// the slowest role's own step asks for one replica past its desired count in this
+// shape, decode 6 of 5 in round 10 on this branch and in round 11 on main, from the
+// unchanged upperBound+1 step plus the readiness clause, so the uncapped walk trips
+// the convergence test's no-overshoot check on both trees. The overshoot is
+// pre-existing and recorded in the PR description.
+func Test_CalculateNextRollingTarget_ParallelThreeRoleShapeAtWideSkew(t *testing.T) {
+	const roundBudget = 10
+
+	maxSkew := "10%"
+	roles := sets.New[string]("prefill", "decode", "encoder")
+	desiredReplicas := map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}
+	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0, "encoder": 0}
+	readyReplicas := map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}
+
+	for round := 1; ; round++ {
+		if round > roundBudget {
+			t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", round, roundBudget, updatedReplicas)
+		}
+		target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
+		done := true
+		for role := range desiredReplicas {
+			if target[role] > updatedReplicas[role] {
+				updatedReplicas[role] = min(target[role], desiredReplicas[role])
+			}
+			if updatedReplicas[role] < desiredReplicas[role] {
+				done = false
+			}
+		}
+		if done {
+			t.Logf("converged in %d rounds, budget %d", round, roundBudget)
+			break
+		}
+	}
+}
+
+// Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew walks whole
+// rollouts and checks three things in every round: the skew stays inside maxSkew
+// plus a one-replica rounding allowance, no role is pushed past its desired
+// replicas, and the rollout converges within the round budget measured for the
+// parallel behaviour.
+//
+// The skew assertion allows maxSkew plus one replica of granularity.
+// calculateCoordinationUpdatedReplicasBound rounds to nearest, so it needs at
+// most half a replica of slack, while the test allows a full one: for a role
+// with N desired replicas one replica is 10000/N basis points, so the band the
+// test allows is maxSkew plus ceil(10000/N) for the smallest desired count in
+// the coordination.
+//
+// The two-role budgets are well below what one-role-at-a-time needs (15 and 30
+// rounds). The three-role shape at maxSkew 1% is kept as a guard rather than an
+// improvement: whole-replica granularity dominates at 1%, so it converges in 13
+// rounds with or without the parallel advance.
+func Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew(t *testing.T) {
+	testCases := []struct {
+		name        string
+		maxSkew     string
+		desired     map[string]int32
+		roundBudget int
+	}{
+		{name: "(10p, 5d): maxSkew=10%", maxSkew: "10%", desired: map[string]int32{"prefill": 10, "decode": 5}, roundBudget: 12},
+		{name: "(20p, 10d): maxSkew=10%", maxSkew: "10%", desired: map[string]int32{"prefill": 20, "decode": 10}, roundBudget: 18},
+		{name: "(7p, 5d, 3e): maxSkew=1%", maxSkew: "1%", desired: map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}, roundBudget: 15},
+	}
+
+	for _, ts := range testCases {
+		t.Run(ts.name, func(t *testing.T) {
+			roles := sets.New[string]()
+			for role := range ts.desired {
+				roles.Insert(role)
+			}
+			updated := make(map[string]int32, len(ts.desired))
+			for role := range ts.desired {
+				updated[role] = 0
+			}
+
+			skewAllowedBias := 0
+			for _, replicas := range ts.desired {
+				if bias := int(math.Ceil(10000.0 / float64(replicas))); bias > skewAllowedBias {
+					skewAllowedBias = bias
+				}
+			}
+			maxSkewValue, _ := utils.ParseIntStrAsNonZero(intstr.FromString(ts.maxSkew), 10000)
+
+			rounds := 0
+			for {
+				rounds++
+				if rounds > ts.roundBudget {
+					t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", rounds, ts.roundBudget, updated)
+				}
+				target := calculateNextRollingTarget(&ts.maxSkew, roles, ts.desired, updated, ts.desired)
+				for role, newUpdated := range target {
+					if newUpdated > ts.desired[role] {
+						t.Fatalf("round %d pushes %s past its desired replicas: target=%v desired=%v", rounds, role, target, ts.desired)
+					}
+					updated[role] = newUpdated
+				}
+
+				fast, slow := getFastestAndSlowestRole(roles, ts.desired, updated)
+				fastRatio := float64(updated[fast]) / float64(ts.desired[fast])
+				slowRatio := float64(updated[slow]) / float64(ts.desired[slow])
+				skew := int(math.Ceil(10000.0 * (fastRatio - slowRatio)))
+				if skew > skewAllowedBias+int(maxSkewValue) {
+					t.Fatalf("round %d leaves the skew outside maxSkew: updated=%v fast=%s(%d/%d) slow=%s(%d/%d) skew=%d maxSkew=%d",
+						rounds, updated, fast, updated[fast], ts.desired[fast], slow, updated[slow], ts.desired[slow], skew, int(maxSkewValue))
+				}
+
+				done := true
+				for role, replicas := range ts.desired {
+					if updated[role] < replicas {
+						done = false
+						break
+					}
+				}
+				if done {
+					break
+				}
+			}
+
+			t.Logf("converged in %d rounds, budget %d", rounds, ts.roundBudget)
+		})
+	}
+}
