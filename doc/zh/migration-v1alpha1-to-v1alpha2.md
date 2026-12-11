@@ -68,7 +68,7 @@ printf '%s' "$inventory" | jq -r '.items[] | . as $o
 | 第一个字符之后不含 `/` 的值，例如 `RoleInstanceSet` 或 `StatefulSet` | 不是 `apiVersion/kind` 形式的选择器。v0.10.0 在每次创建和更新时都会拒绝它，包括已经存储该值的 Role。 | 与对象负责人一起审查。删除该注解，或设置为 `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`。 |
 | 其他值 | 没有 reconciler 支持该值，因此会阻塞整个 RBG。v0.10.0 在每次创建和更新时都会拒绝它，包括已经存储该值的 Role。 | 停止并与对象负责人审查，不要猜测。 |
 
-Role 的通用合法性（包括 Pattern 数量）不属于版本迁移范围：没有 `standalonePattern`、`leaderWorkerPattern` 或 `customComponentsPattern` 的 Role 在 v0.9.0 上同样无法 reconcile。v0.10.0 中 admission 会拒绝新引入这种 Role 的写入（存量对象在该检查上保留 old-vs-new ratchet），存量对象仍会在后续失败：RoleInstanceSet 构造时会报 "no valid pattern found"；该失败只影响对应的 RoleBasedGroup，不再阻塞整个 controller。RoleBasedGroupSet 的子对象同样遵循该规则：v0.10.0 不再允许用仍存储无 Pattern Role 的模板重建子对象，因此这类 set 的子对象自愈和 Recreate rollout 会停止，直到模板本身被修复。请先修复模板——ratchet 保证该修复写入仍被接受——再让 set 重建子对象。如果 Role 同时携带多个 Pattern，旧版本按静默优先级（standalone、leader-worker、custom-components）reconcile；请保留控制器实际使用的 Pattern 并删除其余。
+Role 的通用合法性（包括 Pattern 数量）不属于版本迁移范围：没有 `standalonePattern`、`leaderWorkerPattern` 或 `customComponentsPattern` 的 Role 在 v0.9.0 上同样无法 reconcile。v0.10.0 中 admission 会拒绝新引入这种 Role 的写入（存量对象在该检查上保留 old-vs-new ratchet），存量对象仍会在后续失败：RoleInstanceSet 构造时会报 "no valid pattern found"；该失败只影响对应的 RoleBasedGroup，不再阻塞整个 controller。RoleBasedGroupSet 的子对象同样遵循该规则：v0.10.0 不再允许用仍存储无 Pattern Role 的模板重建子对象。这不仅是暂停 set 操作：Recreate rollout 或子对象自愈会先删除子对象，然后重建失败，因此该子对象——包括其中健康、独立 reconcile 的 Role——在模板修复之前会保持删除状态。请先修复模板——ratchet 保证该修复写入仍被接受——再让 set 重建子对象。如果 Role 同时携带多个 Pattern，旧版本按静默优先级（standalone、leader-worker、custom-components）reconcile；请保留控制器实际使用的 Pattern 并删除其余。
 
 盘点结果是影响面报告，不是 rollout 决策。操作者决定先迁移哪个 Role，以及何时暂停。
 
@@ -274,6 +274,8 @@ kubectl get customresourcedefinition \
    ```
 
    输出非空时必须在升级前处理：把模板中的 coordination 意图迁移为子对象对应的 CoordinatedPolicy，然后删除模板上的注解。
+
+   存储了弃用或不受支持的 workload type 的对象，还会阻塞引用该对象（而非其 spec）的写入：set 控制器尝试 adoption 携带此类 Role 的孤儿子对象时，该 adoption 更新会被 admission 拒绝，从而中断该 set 的 reconcile 循环（包括其健康的子对象），直到孤儿对象被修复或移除；垃圾回收也无法从这类 dependent 上移除陈旧的 owner reference。请修复该对象——移除弃用 workload type 的 v1alpha2 写入可以通过 admission——之后两条路径都会在下一次重试时恢复。
 5. 根据重写记录确认：凡是所属 CRD 曾列出 `v1alpha1` 的 kind，其每个对象都已完成重写；API 无法报告对象编码，完整性只能来自记录本身。然后按上述说明更新并验证全部四个 `status.storedVersions` 值。
 6. 确认普通 v1alpha2 更新不会被弃用 gate 拒绝。
 7. 将清单、客户端和自动化迁移到 `v1alpha2`。

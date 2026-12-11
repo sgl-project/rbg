@@ -328,7 +328,9 @@ func waitV1Alpha2Readable(f *framework.Framework, name string) {
 // the new process mints its own certificate, so until it has patched the webhook
 // configurations and the conversion CRDs, the caBundle out there belongs to a key
 // nobody holds any more. conversionProbeName is the object read through
-// v1alpha2, which separates a caBundle that is present from one that works.
+// v1alpha2, the only served version: the read proves a stored object is
+// readable after the bundle and webhook patches, not that conversion ran
+// (v1alpha1 is unserved after the cutoff).
 func restartController(f *framework.Framework, conversionProbeName string) {
 	ns := controllerNamespace()
 	old, err := managerPodNames(f)

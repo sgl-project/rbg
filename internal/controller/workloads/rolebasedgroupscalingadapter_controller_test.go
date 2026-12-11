@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +31,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1159,4 +1162,140 @@ func TestExtractLabelSelectorDefault(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// TestScalingAdapterFrozenDeprecatedRole pins the adapter's two states against a
+// frozen deprecated role. The RoleInstanceSet is never created, so a not-yet-bound
+// adapter fails the selector lookup and requeues with the error; an already-Bound
+// adapter keeps its phase, keeps syncing readyReplicas from the frozen RBG's stale
+// role status, and fails the scale attempt when the admission webhook rejects the
+// spec patch, without mutating the RBG or advancing the adapter's status.replicas.
+func TestScalingAdapterFrozenDeprecatedRole(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	frozenRBG := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("test-role").
+				WithWorkload("apps/v1", "StatefulSet").
+				WithReplicas(1).
+				Obj(),
+		}).Obj()
+	frozenRBG.UID = "rbg-test-uid"
+	frozenRBG.Status.RoleStatuses = []workloadsv1alpha2.RoleStatus{
+		{Name: "test-role", ReadyReplicas: 3, Replicas: 1},
+	}
+
+	baseAdapter := &workloadsv1alpha2.RoleBasedGroupScalingAdapter{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-adapter",
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion:         "workloads.x-k8s.io/v1alpha2",
+					Kind:               "RoleBasedGroup",
+					Name:               "test-rbg",
+					UID:                "rbg-test-uid",
+					BlockOwnerDeletion: ptr.To(true),
+				},
+			},
+		},
+		Spec: workloadsv1alpha2.RoleBasedGroupScalingAdapterSpec{
+			Replicas: ptr.To(int32(5)),
+			ScaleTargetRef: &workloadsv1alpha2.AdapterScaleTargetRef{
+				Name: "test-rbg",
+				Role: "test-role",
+			},
+		},
+	}
+
+	reconcileCtx := func() context.Context {
+		return ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	}
+	requestFor := func(adapter *workloadsv1alpha2.RoleBasedGroupScalingAdapter) reconcile.Request {
+		return reconcile.Request{NamespacedName: types.NamespacedName{
+			Name:      adapter.Name,
+			Namespace: adapter.Namespace,
+		}}
+	}
+
+	t.Run("not yet bound: no RoleInstanceSet means no binding", func(t *testing.T) {
+		adapter := baseAdapter.DeepCopy()
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithRuntimeObjects(adapter, frozenRBG.DeepCopy()).
+			Build()
+		recorder := record.NewFakeRecorder(100)
+		reconciler := &RoleBasedGroupScalingAdapterReconciler{client: fakeClient, recorder: recorder}
+
+		_, err := reconciler.Reconcile(reconcileCtx(), requestFor(adapter))
+		require.Error(t, err)
+		require.True(t, apierrors.IsNotFound(err), "expected the missing RoleInstanceSet, got: %v", err)
+
+		updated := &workloadsv1alpha2.RoleBasedGroupScalingAdapter{}
+		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(adapter), updated))
+		assert.NotEqual(t, constants.AdapterPhaseBound, updated.Status.Phase)
+	})
+
+	t.Run("already bound: stale status sync continues, rejected scale does not mutate", func(t *testing.T) {
+		adapter := baseAdapter.DeepCopy()
+		adapter.Status.Phase = constants.AdapterPhaseBound
+
+		admissionErr := apierrors.NewInvalid(
+			schema.GroupKind{Group: "workloads.x-k8s.io", Kind: "RoleBasedGroup"},
+			"test-rbg",
+			field.ErrorList{field.Invalid(
+				field.NewPath("spec", "roles").Index(0),
+				constants.StatefulSetWorkloadType,
+				"deprecated workload types were removed in v0.10.0",
+			)},
+		)
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithRuntimeObjects(adapter, frozenRBG.DeepCopy()).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					// The v1alpha2 admission webhook rejects the frozen RBG's spec
+					// update; only updateRoleReplicas patches the main resource here.
+					return admissionErr
+				},
+			}).
+			Build()
+		recorder := record.NewFakeRecorder(100)
+		reconciler := &RoleBasedGroupScalingAdapterReconciler{client: fakeClient, recorder: recorder}
+
+		_, err := reconciler.Reconcile(reconcileCtx(), requestFor(adapter))
+		require.Error(t, err)
+		require.True(t, apierrors.IsInvalid(err), "expected the admission rejection, got: %v", err)
+
+		// The frozen RBG is untouched: the rejected scale never landed.
+		updatedRBG := &workloadsv1alpha2.RoleBasedGroup{}
+		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(frozenRBG), updatedRBG))
+		require.NotNil(t, updatedRBG.Spec.Roles[0].Replicas)
+		assert.Equal(t, int32(1), *updatedRBG.Spec.Roles[0].Replicas)
+
+		updatedAdapter := &workloadsv1alpha2.RoleBasedGroupScalingAdapter{}
+		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(adapter), updatedAdapter))
+		assert.Equal(t, constants.AdapterPhaseBound, updatedAdapter.Status.Phase)
+		require.NotNil(t, updatedAdapter.Status.ReadyReplicas, "stale role status still syncs")
+		assert.Equal(t, int32(3), *updatedAdapter.Status.ReadyReplicas)
+		assert.Nil(t, updatedAdapter.Status.Replicas, "a rejected scale must not advance status.replicas")
+
+		drainEvent := func() string {
+			select {
+			case ev := <-recorder.Events:
+				return ev
+			default:
+				return ""
+			}
+		}
+		var sawFailedScale bool
+		for ev := drainEvent(); ev != ""; ev = drainEvent() {
+			if strings.Contains(ev, FailedScale) {
+				sawFailedScale = true
+			}
+		}
+		assert.True(t, sawFailedScale, "expected a FailedScale warning event")
+	})
 }

@@ -110,55 +110,6 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 	})
 
 	Context("When creating a RoleBasedGroup", func() {
-		PIt("historical v1alpha1 child Deployment creation (unserved in v0.10.0)", func() {
-			rbgName := "test-rbg-basic"
-
-			rbg := &workloadsv1alpha1.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      rbgName,
-					Namespace: testNs,
-				},
-				Spec: workloadsv1alpha1.RoleBasedGroupSpec{
-					Roles: []workloadsv1alpha1.RoleSpec{
-						{
-							Name:     "worker",
-							Replicas: ptr.To(int32(1)),
-							Workload: workloadsv1alpha1.WorkloadSpec{
-								APIVersion: "apps/v1",
-								Kind:       "Deployment",
-							},
-							TemplateSource: workloadsv1alpha1.TemplateSource{
-								Template: ptr.To(corev1.PodTemplateSpec{
-									Spec: corev1.PodSpec{
-										Containers: []corev1.Container{
-											{
-												Name:  "nginx",
-												Image: "nginx:latest",
-											},
-										},
-									},
-								}),
-							},
-						},
-					},
-				},
-			}
-
-			// Create RoleBasedGroup
-			Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).Should(Succeed())
-
-			// Verify RoleBasedGroup is created
-			rbgLookupKey := types.NamespacedName{Name: rbgName, Namespace: testNs}
-			createdRBG := &workloadsv1alpha1.RoleBasedGroup{}
-
-			Eventually(func() error {
-				return testutil.K8sClient.Get(testutil.Ctx, rbgLookupKey, createdRBG)
-			}, timeout, interval).Should(Succeed())
-
-			Expect(createdRBG.Spec.Roles).To(HaveLen(1))
-			Expect(createdRBG.Spec.Roles[0].Name).To(Equal("worker"))
-		})
-
 		It("Should reject v1alpha2 custom components with duplicate names", func() {
 			rbg := &workloadsv1alpha2.RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{
@@ -182,35 +133,6 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 											Template: nginxPodTemplate(),
 										},
 									},
-								},
-							},
-						},
-					},
-				},
-			}
-
-			expectInvalidCreate(rbg)
-		})
-
-		PIt("historical v1alpha1 duplicate component rejection (unserved in v0.10.0)", func() {
-			rbg := &workloadsv1alpha1.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "duplicate-v1alpha1-components",
-					Namespace: testNs,
-				},
-				Spec: workloadsv1alpha1.RoleBasedGroupSpec{
-					Roles: []workloadsv1alpha1.RoleSpec{
-						{
-							Name:     "worker",
-							Replicas: ptr.To(int32(1)),
-							Components: []workloadsv1alpha1.InstanceComponent{
-								{
-									Name:     "worker",
-									Template: nginxPodTemplate(),
-								},
-								{
-									Name:     "worker",
-									Template: nginxPodTemplate(),
 								},
 							},
 						},

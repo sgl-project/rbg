@@ -251,8 +251,7 @@ cutoff, a v1alpha1 read-modify-write of the spec dropped these fields: an
 omitted budget meant unlimited recovery, not the previous limit. In v0.10.0
 and later the four dual-version CRDs serve v1alpha2 only, so this cross-version
 write hazard no longer applies to a cluster on current CRDs. The conversion
-boundary itself remains covered by conversion tests and the real API-server
-conversion path.
+boundary itself remains covered by the conversion unit tests.
 
 For native RoleInstanceSet workloads, set `restartPolicyConfig.maxGroupRestarts` on
 `leaderWorkerPattern` or `customComponentsPattern` (or on a directly managed

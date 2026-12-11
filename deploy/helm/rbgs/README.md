@@ -24,9 +24,11 @@ CRD upgrade Job into your Kubernetes cluster.
 
 ## Deprecated workload types
 
-`v0.10.0` removes the `v1alpha1` API and the deprecated workload types. Only
-`workloads.x-k8s.io/v1alpha2` is served, and every role must use
-`workloads.x-k8s.io/v1alpha2/RoleInstanceSet`.
+`v0.10.0` removes the `v1alpha1` API and the deprecated workload types. Only the
+`workloads.x-k8s.io/v1alpha2` API surface is served, and every role must use
+`workloads.x-k8s.io/v1alpha2/RoleInstanceSet`. On clusters upgraded from v0.9 or
+earlier, the stale v1alpha1-only Instance/InstanceSet CRDs may still serve
+`v1alpha1` until they are removed manually (see the migration guide).
 
 The CRD upgrade hook (a Helm `pre-install`/`pre-upgrade` Job, not a Kubernetes
 admission webhook) only installs and replaces CRDs. Completing the

@@ -62,11 +62,13 @@ In this example:
 ## Existing workloads
 
 Enabling or changing exclusive topology on a running RBG changes its Pod templates and may replace
-Pods. A controller upgrade to v0.10.0 or later replaces the generated `group-unique-hash` affinity
-selector with `group-uid` on already-configured RoleInstanceSet workloads. This may replace their
-Pods, including running Pods whose templates carry the old label as a workaround. The upgrade
-activates the namespace-scoped mutual exclusion for newly scheduled Pods, including Pods of groups
-without the annotation.
+Pods. The `group-unique-hash` → `group-uid` affinity selector migration shipped in v0.9.0: a
+controller upgrade from a release older than v0.9.0 replaces the generated `group-unique-hash`
+affinity selector with `group-uid` on already-configured RoleInstanceSet workloads and may replace
+their Pods, including running Pods whose templates carry the old label as a workaround. The same
+upgrade activates the namespace-scoped mutual exclusion for newly scheduled Pods, including Pods of
+groups without the annotation. For the documented v0.9 → v0.10 upgrade, workloads already
+configured by v0.9.0 carry `group-uid` and are not re-rolled by this migration.
 
 Before upgrading, verify that replacement Pods can satisfy both the same-group affinity and the
 cross-group anti-affinity for the configured topology key. A group using the `group-unique-hash`

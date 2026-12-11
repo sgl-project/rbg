@@ -13,9 +13,12 @@ Check the controller:
   kubectl -n {{ .Release.Namespace }} get pods -l control-plane=rbgs-controller
 
 NOTE: v0.10.0 removed the v1alpha1 API and the deprecated workload types.
-Only workloads.x-k8s.io/v1alpha2 is served, and every role must use
-RoleInstanceSet. Complete the migration guide before upgrading; the controller
-only reconciles the v0.10 API surface. See doc/migration-v1alpha1-to-v1alpha2.md.
+Only the workloads.x-k8s.io/v1alpha2 API surface is served, and every role must
+use RoleInstanceSet. On clusters upgraded from v0.9 or earlier, the stale
+v1alpha1-only Instance/InstanceSet CRDs may still serve v1alpha1 until they are
+removed manually (see the migration guide). Complete the migration guide before
+upgrading; the controller only reconciles the v0.10 API surface. See
+doc/migration-v1alpha1-to-v1alpha2.md.
 
 NOTE: chart v0.8.0 introduced a BREAKING CHANGE: values were regrouped under
 `global`, `controller`, and `crdUpgrade`. Old top-level keys (e.g. `image.*`,
