@@ -2229,17 +2229,20 @@ func calculateNextRollingTarget(
 	rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, upperBound+1)
 
 	// Advance every other role to the highest replica count the skew still allows
-	// against the slowest role's new position. Advancing only the slowest role
-	// costs one reconcile per replica in the coordination; the roles ahead of it
-	// can move in the same round as long as the progress difference stays inside
-	// maxSkew.
+	// against the slowest role's observed progress. Advancing only the slowest
+	// role costs one reconcile per replica in the coordination; the roles ahead of
+	// it can move in the same round as long as the progress difference stays
+	// inside maxSkew. The bound uses the slowest role's updatedReplicas, not its
+	// target for this round, so a slowest role whose workload has not progressed
+	// still holds the others back: maxSkew has to constrain observed progress, not
+	// the plan.
 	if rollingTarget[slowestRole] > updatedReplicas[slowestRole] {
 		for role := range coordinationRoles {
 			if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
 				continue
 			}
 			_, roleUpper := calculateCoordinationUpdatedReplicasBound(
-				intstr.FromString(*maxSkewPercent), rollingTarget[slowestRole],
+				intstr.FromString(*maxSkewPercent), updatedReplicas[slowestRole],
 				desiredReplicas[slowestRole], desiredReplicas[role])
 			if roleUpper > rollingTarget[role] {
 				rollingTarget[role] = min(roleUpper, desiredReplicas[role])
