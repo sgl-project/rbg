@@ -484,6 +484,26 @@ func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *wor
 	return expectedRolesRevisionHash, nil
 }
 
+// recordPreCheckEventf emits a preCheck warning only on the first failure for
+// a given generation. A permanently invalid object returns an error from every
+// reconcile, so an ungated event would repeat the same warning on each retry.
+// The gate keys on the generation, matching the edge-triggered
+// InvalidExcludedOrdinals event: a repair or a new generation re-enqueues the
+// object and emits again.
+func (r *RoleBasedGroupReconciler) recordPreCheckEventf(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	reason string, message string,
+) {
+	previous := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	if previous != nil &&
+		previous.Status == metav1.ConditionTrue &&
+		previous.Reason == constants.ProgressingReasonInvalidSpec &&
+		previous.ObservedGeneration == rbg.Generation {
+		return
+	}
+	r.recorder.Event(rbg, corev1.EventTypeWarning, reason, message)
+}
+
 func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
 	logger := log.FromContext(ctx)
 
@@ -522,9 +542,9 @@ func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv
 		workloadReconciler, err := r.getOrCreateWorkloadReconciler(roleCtx, role.GetWorkloadSpec())
 		if err != nil {
 			logger.Error(err, "Failed to create workload reconciler")
-			r.recorder.Eventf(
-				rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
-				"Failed to validate role %s, err: %v", role.Name, err,
+			r.recordPreCheckEventf(
+				rbg, FailedReconcileWorkload,
+				fmt.Sprintf("Failed to validate role %s, err: %v", role.Name, err),
 			)
 			errs = append(errs, fmt.Errorf("role %s: %w", role.Name, err))
 			continue
@@ -532,9 +552,9 @@ func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv
 
 		if err := workloadReconciler.Validate(roleCtx, &role); err != nil {
 			logger.Error(err, "Failed to validate role declaration")
-			r.recorder.Eventf(
-				rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
-				"Failed to validate role %s declaration, err: %v", role.Name, err,
+			r.recordPreCheckEventf(
+				rbg, FailedReconcileWorkload,
+				fmt.Sprintf("Failed to validate role %s declaration, err: %v", role.Name, err),
 			)
 			errs = append(errs, fmt.Errorf("role %s: %w", role.Name, err))
 		}

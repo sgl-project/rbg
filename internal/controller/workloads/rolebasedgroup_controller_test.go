@@ -984,6 +984,58 @@ func TestRoleBasedGroupReconciler_PreCheckFailureStillCleansUp(t *testing.T) {
 		"a preCheck failure must not skip the observedGeneration write")
 }
 
+// TestRoleBasedGroupReconciler_PreCheckFailureEmitsOneWarning pins the
+// edge-triggered preCheck event: a frozen object requeues forever, so an
+// ungated warning would repeat on every retry. Two reconciles of the same
+// unmodified object emit exactly one FailedReconcileWorkload event.
+func TestRoleBasedGroupReconciler_PreCheckFailureEmitsOneWarning(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(testScheme)
+	_ = workloadsv1alpha2.AddToScheme(testScheme)
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("invalid").WithWorkload("apps/v1", "StatefulSet").Obj(),
+		}).Obj()
+	rbg.Generation = 7
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbg).
+		Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupReconciler{
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           recorder,
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-rbg", Namespace: "default"}}
+	_, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.Error(t, err)
+
+	// The first reconcile emits the validation failure; the second must not
+	// repeat the same message for the same generation.
+	count := 0
+	for {
+		select {
+		case event := <-recorder.Events:
+			if strings.Contains(event, FailedReconcileWorkload) {
+				count++
+			}
+		default:
+			assert.Equal(t, 1, count,
+				"a repeated preCheck failure for the same generation must not re-emit its warning")
+			return
+		}
+	}
+}
+
 func TestRoleBasedGroupReconciler_ReconcileScalingAdapter(t *testing.T) {
 	testScheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(testScheme)
