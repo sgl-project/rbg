@@ -753,70 +753,111 @@ func TestReportBlockerWithIncompleteChildObservation(t *testing.T) {
 	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, got.Reason)
 	require.Equal(t, "invalid spec", got.Message)
 
-	ready := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
-	require.NotNil(t, ready)
-	require.Equal(t, metav1.ConditionFalse, ready.Status)
-	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, ready.Reason)
-	require.Equal(t, "reconciliation is blocked: invalid spec", ready.Message)
+	// all-RoleInstanceSet RBGs keep the KEP-502 compatibility contract: Ready is
+	// owned by updateRBGStatus and must not be rewritten by the blocker path.
+	require.Nil(t, apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)))
 	degraded := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	require.NotNil(t, degraded)
 	require.Equal(t, metav1.ConditionTrue, degraded.Status)
 	require.Equal(t, workloadconstants.ProgressingReasonGroupRestartBudgetExceeded, degraded.Reason)
 }
 
-func TestPreservesSpecificReadyReason(t *testing.T) {
-	condition := func(reason string, status metav1.ConditionStatus, generation int64) *metav1.Condition {
-		return &metav1.Condition{
-			Type: string(workloadsv1alpha2.RoleBasedGroupReady), Status: status, Reason: reason,
-			ObservedGeneration: generation,
-		}
-	}
-	require.False(t, preservesSpecificReadyReason(nil, 7))
-	require.False(t, preservesSpecificReadyReason(
-		condition(readyReasonInvalidExcludedOrdinals, metav1.ConditionTrue, 7), 7,
-	))
-	require.False(t, preservesSpecificReadyReason(
-		condition(readyReasonInvalidExcludedOrdinals, metav1.ConditionFalse, 6), 7,
-	))
-	require.True(t, preservesSpecificReadyReason(
-		condition(readyReasonInvalidExcludedOrdinals, metav1.ConditionFalse, 7), 7,
-	))
-	require.False(t, preservesSpecificReadyReason(
-		condition("RoleNotReady", metav1.ConditionFalse, 7), 7,
-	))
-}
-
-func TestReportBlockerPreservesCurrentFalseReadyReason(t *testing.T) {
+func TestReportBlockerReadyBehaviorByBackend(t *testing.T) {
 	ctx := context.Background()
-	group := newProgressingRBG()
-	group.Name, group.Namespace, group.UID = "invalid", "default", "group-uid"
-	group.Generation = 7
-	group.Status.ObservedGeneration = 7
-	apimeta.SetStatusCondition(&group.Status.Conditions, metav1.Condition{
-		Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
-		Status:             metav1.ConditionFalse,
-		Reason:             readyReasonInvalidExcludedOrdinals,
-		Message:            "reversed ordinal range",
-		ObservedGeneration: group.Generation,
+
+	mixedBackend := func() *workloadsv1alpha2.RoleBasedGroup {
+		group := newProgressingRBG()
+		group.Name, group.Namespace, group.UID = "frozen", "default", "group-uid"
+		group.Generation = 7
+		group.Status.ObservedGeneration = 7
+		// The role persisted before the v0.10 cutoff still names a StatefulSet.
+		group.Spec.Roles[0].Annotations = map[string]string{
+			workloadconstants.RoleWorkloadTypeAnnotationKey: workloadconstants.StatefulSetWorkloadType,
+		}
+		// preCheck freezes this object before updateRBGStatus, so Ready=True is
+		// the stale verdict the blocker path must replace.
+		apimeta.SetStatusCondition(&group.Status.Conditions, metav1.Condition{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+			Status:             metav1.ConditionTrue,
+			Reason:             "AllRolesReady",
+			Message:            "All roles are ready",
+			ObservedGeneration: 6,
+		})
+		return group
+	}
+
+	build := func(group *workloadsv1alpha2.RoleBasedGroup) *RoleBasedGroupReconciler {
+		scheme := runtime.NewScheme()
+		require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(group).
+			WithObjects(group).
+			Build()
+		return &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(2)}
+	}
+
+	t.Run("all-RoleInstanceSet keeps updateRBGStatus-owned Ready untouched", func(t *testing.T) {
+		group := newProgressingRBG()
+		group.Name, group.Namespace, group.UID = "invalid", "default", "group-uid"
+		group.Generation = 7
+		group.Status.ObservedGeneration = 7
+		apimeta.SetStatusCondition(&group.Status.Conditions, metav1.Condition{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+			Status:             metav1.ConditionFalse,
+			Reason:             readyReasonInvalidExcludedOrdinals,
+			Message:            "reversed ordinal range",
+			ObservedGeneration: group.Generation,
+		})
+
+		r := build(group)
+		require.NoError(t, r.reportRBGProgressingBlocker(
+			ctx, group, nil, workloadconstants.ProgressingReasonInvalidSpec, "invalid role spec",
+		))
+		ready := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
+		require.NotNil(t, ready)
+		require.Equal(t, metav1.ConditionFalse, ready.Status)
+		require.Equal(t, readyReasonInvalidExcludedOrdinals, ready.Reason)
+		require.Equal(t, "reversed ordinal range", ready.Message)
+		require.Equal(t, group.Generation, ready.ObservedGeneration)
 	})
 
-	scheme := runtime.NewScheme()
-	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
-	c := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(group).
-		WithObjects(group).
-		Build()
-	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(2)}
+	t.Run("all-RoleInstanceSet keeps RoleNotReady untouched", func(t *testing.T) {
+		group := newProgressingRBG()
+		group.Name, group.Namespace, group.UID = "scaling", "default", "group-uid"
+		group.Generation = 7
+		group.Status.ObservedGeneration = 7
+		apimeta.SetStatusCondition(&group.Status.Conditions, metav1.Condition{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+			Status:             metav1.ConditionFalse,
+			Reason:             "RoleNotReady",
+			Message:            "Not all role ready",
+			ObservedGeneration: group.Generation,
+		})
 
-	require.NoError(t, r.reportRBGProgressingBlocker(
-		ctx, group, nil, workloadconstants.ProgressingReasonInvalidSpec, "invalid role spec",
-	))
-	ready := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
-	require.NotNil(t, ready)
-	require.Equal(t, metav1.ConditionFalse, ready.Status)
-	require.Equal(t, readyReasonInvalidExcludedOrdinals, ready.Reason)
-	require.Equal(t, "reversed ordinal range", ready.Message)
+		r := build(group)
+		require.NoError(t, r.reportRBGProgressingBlocker(
+			ctx, group, nil, workloadconstants.ProgressingReasonWaitingForQuota, "quota exceeded",
+		))
+		ready := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
+		require.NotNil(t, ready)
+		require.Equal(t, "RoleNotReady", ready.Reason)
+		require.Equal(t, "Not all role ready", ready.Message)
+	})
+
+	t.Run("mixed backend replaces a stale Ready=True", func(t *testing.T) {
+		group := mixedBackend()
+		r := build(group)
+		require.NoError(t, r.reportRBGProgressingBlocker(
+			ctx, group, nil, workloadconstants.ProgressingReasonInvalidSpec, "deprecated workload type",
+		))
+		ready := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
+		require.NotNil(t, ready)
+		require.Equal(t, metav1.ConditionFalse, ready.Status)
+		require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, ready.Reason)
+		require.Equal(t, "reconciliation is blocked: deprecated workload type", ready.Message)
+		require.Equal(t, group.Generation, ready.ObservedGeneration)
+	})
 }
 
 func TestOwnBlockerCompetesWithFreshChildBlockers(t *testing.T) {
