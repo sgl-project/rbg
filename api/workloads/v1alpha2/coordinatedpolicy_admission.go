@@ -52,17 +52,18 @@ func (v *CoordinatedPolicyValidator) ValidateCreate(_ context.Context, obj runti
 // and repairs are admitted instead of being blocked by the stored violation. Create
 // keeps rejecting every violation.
 //
-// A violation is keyed by its full message, which begins with the field path:
-// violationKeys falls back to err.Error() because the gang and scaling checks
-// return plain errors rather than API status errors. The path, the offending value
-// and the wording are all part of the key, so the message text has to stay stable
-// across releases; rewording a message makes every stored violation of that kind
-// look newly introduced and blocks metadata-only updates again.
+// A violation is keyed by its message, which starts with a field path built from the
+// rule's name: spec.policies is a list-map keyed by name, so a rule keeps its key
+// when another rule is deleted or reordered, and the message carries only the
+// violation itself rather than incidental context such as the rule's roles slice.
+// Both objects are validated by this binary in the same request, so rewording a
+// message in a release changes the old and the new keys together and cannot make a
+// stored violation look newly introduced.
 //
-// Because the path is part of the key, a rule that moves to a different index, by
-// reordering spec.policies or deleting an earlier rule, is compared against a key
-// that is not stored and its violation is rejected again. That is deliberate:
-// keying by value alone would let a duplicate rule re-introduce the same violation.
+// The name is part of the key, so a rule renamed in an update is compared against a
+// key that is not stored and its violation is reported again. That is deliberate:
+// keying by the violation alone would let a duplicate rule re-introduce the same
+// violation.
 func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
 	oldPolicy, ok := oldObj.(*CoordinatedPolicy)
 	if !ok {

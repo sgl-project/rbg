@@ -57,7 +57,7 @@ func ValidateCoordinatedPolicyGang(
 			continue
 		}
 
-		path := fmt.Sprintf("spec.policies[%d].strategy.scheduling.gang.minReplicas", i)
+		path := fmt.Sprintf("spec.policies[name=%s].strategy.scheduling.gang.minReplicas", rule.Name)
 		if !perRoleMinimumsSupported {
 			allErrs = append(allErrs, fmt.Errorf(
 				"%s: per-role gang minimums require --scheduler-name=volcano with Volcano >= 1.14; "+
@@ -74,8 +74,8 @@ func ValidateCoordinatedPolicyGang(
 			minReplicas := gang.MinReplicas[roleName]
 			if _, inScope := scope[roleName]; !inScope {
 				allErrs = append(allErrs, fmt.Errorf(
-					"%s[%s]: role is not listed in spec.policies[%d].roles %v, so the minimum would be silently ignored",
-					path, roleName, i, rule.Roles))
+					"%s[%s]: role is not listed in this rule's roles, so the minimum would be silently ignored",
+					path, roleName))
 				continue
 			}
 			if minReplicas < 1 {
@@ -124,7 +124,7 @@ func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
 			continue
 		}
 
-		path := fmt.Sprintf("spec.policies[%d].strategy.scaling.maxSkew", i)
+		path := fmt.Sprintf("spec.policies[name=%s].strategy.scaling.maxSkew", rule.Name)
 		if err := validateScalingPercentage(rule.Strategy.Scaling.MaxSkew); err != nil {
 			allErrs = append(allErrs, fmt.Errorf("%s: %s", path, err))
 		}

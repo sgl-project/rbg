@@ -1,5 +1,5 @@
-# RBG/RBGSet/CoordinatedPolicy content validation; no RIS validating webhook or
-# identity checks.
+# RBG/RBGSet/CoordinatedPolicy content validation. RoleInstanceSet registers a
+# defaulter only, so it has no validating webhook, and there are no identity checks.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:

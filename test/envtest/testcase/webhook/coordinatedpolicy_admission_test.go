@@ -18,6 +18,7 @@ package webhook
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -50,7 +51,7 @@ var _ = Describe("CoordinatedPolicy admission", func() {
 
 		err := testutil.K8sClient.Create(testutil.Ctx, policy)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("spec.policies[0].strategy.scaling.maxSkew"))
+		Expect(err.Error()).To(ContainSubstring("spec.policies[name=scaling].strategy.scaling.maxSkew"))
 		Expect(err.Error()).To(ContainSubstring("must be a percentage"))
 	})
 
@@ -103,8 +104,8 @@ var _ = Describe("CoordinatedPolicy admission", func() {
 		})
 		err = testutil.K8sClient.Update(testutil.Ctx, mixed)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("spec.policies[1].strategy.scaling.maxSkew"))
-		Expect(err.Error()).NotTo(ContainSubstring("spec.policies[0]"))
+		Expect(err.Error()).To(ContainSubstring("spec.policies[name=scaling-second].strategy.scaling.maxSkew"))
+		Expect(err.Error()).NotTo(ContainSubstring("spec.policies[name=scaling]"))
 	})
 
 	It("admits a stored gang violation on a label-only update and rejects a new one", func() {
@@ -135,7 +136,7 @@ var _ = Describe("CoordinatedPolicy admission", func() {
 		})
 		err := testutil.K8sClient.Update(testutil.Ctx, introduced)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("spec.policies[1].strategy.scheduling.gang.minReplicas[prefill]"))
+		Expect(err.Error()).To(ContainSubstring("spec.policies[name=gang-second].strategy.scheduling.gang.minReplicas[prefill]"))
 	})
 
 	It("rejects a violation introduced on a second rule while a stored one stays", func() {
@@ -153,8 +154,8 @@ var _ = Describe("CoordinatedPolicy admission", func() {
 		})
 		err := testutil.K8sClient.Update(testutil.Ctx, mixed)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("spec.policies[1].strategy.scheduling.gang.minReplicas[decode]"))
-		Expect(err.Error()).NotTo(ContainSubstring("spec.policies[0]"))
+		Expect(err.Error()).To(ContainSubstring("spec.policies[name=gang-second].strategy.scheduling.gang.minReplicas[decode]"))
+		Expect(err.Error()).NotTo(ContainSubstring("spec.policies[name=scaling]"))
 	})
 })
 
@@ -180,6 +181,20 @@ func seedStoredPolicy(policy *workloadsv1alpha2.CoordinatedPolicy) {
 	config.Webhooks = kept
 	Expect(testutil.K8sClient.Update(testutil.Ctx, config)).To(Succeed())
 
+	// Put the rule back even if an assertion below fails: the configuration is shared
+	// by the whole suite, so leaving it without this rule would run later specs
+	// unenforced and fail them for the wrong reason.
+	DeferCleanup(func() {
+		restored := getValidatingWebhookConfiguration()
+		for _, entry := range restored.Webhooks {
+			if entry.Name == coordinatedPolicyWebhookName {
+				return
+			}
+		}
+		restored.Webhooks = append(restored.Webhooks, *rule)
+		Expect(testutil.K8sClient.Update(testutil.Ctx, restored)).To(Succeed())
+	})
+
 	// The API server caches admission state briefly, so the create can still be
 	// denied right after the rule is removed; the immutability suite retries for the
 	// same reason (test/envtest/testcase/immutability/cerp_immutability_test.go).
@@ -196,14 +211,23 @@ func seedStoredPolicy(policy *workloadsv1alpha2.CoordinatedPolicy) {
 	config.Webhooks = append(config.Webhooks, *rule)
 	Expect(testutil.K8sClient.Update(testutil.Ctx, config)).To(Succeed())
 
+	// Only the expected denial counts as enforcement: any other create error, or an
+	// admitted create, means the rule is not live yet.
 	Eventually(func() error {
 		probe := buildCoordinatedPolicy(
 			fmt.Sprintf("enforcement-probe-%d", time.Now().UnixNano()),
 			policy.Namespace,
 			intstr.FromInt32(5),
 		)
-		return testutil.K8sClient.Create(testutil.Ctx, probe)
-	}, 30*time.Second, 250*time.Millisecond).Should(HaveOccurred())
+		err := testutil.K8sClient.Create(testutil.Ctx, probe)
+		if apierrors.IsForbidden(err) && strings.Contains(err.Error(), "maxSkew") {
+			return nil
+		}
+		if err == nil {
+			return fmt.Errorf("the probe create was admitted, so the rule is not in force yet")
+		}
+		return fmt.Errorf("the probe create failed for an unexpected reason: %w", err)
+	}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 }
 
 func getValidatingWebhookConfiguration() *admissionregistrationv1.ValidatingWebhookConfiguration {

@@ -39,8 +39,9 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
-// SetupWebhookTestEnv serves the three defaulters and the RBG, RBGSet, RoleInstanceSet
-// and CoordinatedPolicy validators without starting workload controllers.
+// SetupWebhookTestEnv serves the three defaulters and the RBG, RBGSet and
+// CoordinatedPolicy validators without starting workload controllers. RoleInstanceSet
+// registers a defaulter only, so it has no validating webhook here.
 func SetupWebhookTestEnv() {
 	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
 
