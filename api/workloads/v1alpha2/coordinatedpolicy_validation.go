@@ -110,9 +110,9 @@ func sortedKeys(m map[string]int32) []string {
 // the roles uncoordinated with no admission-time signal. Rejecting it here turns
 // that into one clear error at the point the policy is written.
 //
-// The percentage check is repeated here rather than imported because
-// pkg/coordination/coordinationscaling imports this package, so importing it back
-// would be a cycle.
+// The percentage grammar itself lives in ParseScalingPercentage, which the
+// coordination scaler also calls at reconcile time, so admission and the scaler
+// accept exactly the same strings.
 func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
 	var allErrs []error
 
@@ -131,29 +131,43 @@ func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
 	return utilerrors.NewAggregate(allErrs)
 }
 
-// validateScalingPercentage applies the same format the scaling scaler requires at
-// reconcile time: a decimal number followed by "%", between 0% and 100%.
+// validateScalingPercentage rejects any maxSkew the scaling scaler would refuse at
+// reconcile time.
 func validateScalingPercentage(maxSkew *intstr.IntOrString) error {
 	if maxSkew.Type != intstr.String {
 		return fmt.Errorf("must be a percentage such as \"10%%\", got %s: an absolute skew is not supported for scaling progress",
 			maxSkew.String())
 	}
 
-	value := strings.TrimSpace(maxSkew.StrVal)
+	_, err := ParseScalingPercentage(maxSkew.StrVal)
+	return err
+}
+
+// ParseScalingPercentage parses the percentage form of a scaling maxSkew: a decimal
+// number followed by "%", between 0% and 100%, returned as a fraction between 0 and
+// 1. Everything else is rejected, including an absolute number, a missing percent
+// sign, and non-finite values such as "NaN%" and "Inf%".
+//
+// It lives here rather than next to the scaler because
+// pkg/coordination/coordinationscaling imports this package, so the scaler cannot be
+// imported back. The scaler calls it at reconcile time, which keeps admission and
+// the scaler on one grammar instead of two copies that drift apart.
+func ParseScalingPercentage(percentStr string) (float64, error) {
+	value := strings.TrimSpace(percentStr)
 	if !strings.HasSuffix(value, "%") {
-		return fmt.Errorf("must be a percentage such as \"10%%\", got %q", maxSkew.StrVal)
+		return 0, fmt.Errorf("must be a percentage such as \"10%%\", got %q", percentStr)
 	}
 
 	number, err := strconv.ParseFloat(strings.TrimSuffix(value, "%"), 64)
 	if err != nil {
-		return fmt.Errorf("must be a percentage such as \"10%%\", got %q: %v", maxSkew.StrVal, err)
+		return 0, fmt.Errorf("must be a percentage such as \"10%%\", got %q: %v", percentStr, err)
 	}
 	if math.IsNaN(number) || math.IsInf(number, 0) {
-		return fmt.Errorf("must be a finite number, got %q", maxSkew.StrVal)
+		return 0, fmt.Errorf("must be a finite number, got %q", percentStr)
 	}
 	if number < 0 || number > 100 {
-		return fmt.Errorf("must be between \"0%%\" and \"100%%\", got %q", maxSkew.StrVal)
+		return 0, fmt.Errorf("must be between \"0%%\" and \"100%%\", got %q", percentStr)
 	}
 
-	return nil
+	return number / 100.0, nil
 }
