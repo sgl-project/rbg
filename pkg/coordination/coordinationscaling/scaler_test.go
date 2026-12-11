@@ -907,8 +907,9 @@ func TestProgressionStrategy(t *testing.T) {
 // TestCalculateTargetReplicasZeroMaxSkewConverges feeds each reconcile result
 // back in as the next CurrentReplicas and asserts that a coordination with
 // maxSkew "0%" keeps making progress until every role reaches its desired
-// replicas. A single-step assertion cannot catch the stall this guards
-// against: the first cycle can succeed while a later cycle stops advancing.
+// replicas. The stall shows up on the first reconcile in these states, which
+// the single-step cases already cover; feeding each result back in also catches
+// a future regression that advances once and then stops.
 func TestCalculateTargetReplicasZeroMaxSkewConverges(t *testing.T) {
 	tests := []struct {
 		name      string
