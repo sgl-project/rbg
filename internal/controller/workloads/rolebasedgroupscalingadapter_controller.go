@@ -166,7 +166,7 @@ func (r *RoleBasedGroupScalingAdapterReconciler) Reconcile(ctx context.Context, 
 			return ctrl.Result{}, err
 		}
 
-		selector, err := r.extractLabelSelectorDefault(rbg, targetRole)
+		selector, err := r.extractLabelSelectorDefault(ctx, rbg, targetRole)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -527,14 +527,14 @@ func (r *RoleBasedGroupScalingAdapterReconciler) updateRoleReplicas(
 }
 
 func (r *RoleBasedGroupScalingAdapterReconciler) extractLabelSelectorDefault(
-	rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
 ) (string, error) {
 	// v0.10 reconciles only RoleInstanceSet, so the adapter's scale selector is
 	// the selector of that current-version workload. A role still naming a
 	// deprecated kind is frozen by preCheck; its adapter cannot bind.
 	set := &workloadsv1alpha2.RoleInstanceSet{}
 	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
-	if err := r.client.Get(context.TODO(), key, set); err != nil {
+	if err := r.client.Get(ctx, key, set); err != nil {
 		return "", err
 	}
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)

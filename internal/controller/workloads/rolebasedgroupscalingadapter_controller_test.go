@@ -1154,7 +1154,7 @@ func TestExtractLabelSelectorDefault(t *testing.T) {
 			r := &RoleBasedGroupScalingAdapterReconciler{
 				client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(ris).Build(),
 			}
-			got, err := r.extractLabelSelectorDefault(rbg, &rbg.Spec.Roles[0])
+			got, err := r.extractLabelSelectorDefault(context.Background(), rbg, &rbg.Spec.Roles[0])
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
