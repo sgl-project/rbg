@@ -95,8 +95,8 @@ flags, so update command lines before upgrading. The former
 `controller.deprecatedWorkloadTypes` Helm value is no longer declared; Helm
 ignores unknown values. The controller no longer reads, reconciles, or cleans up
 Deployment, StatefulSet, or LeaderWorkerSet backings. The opt-in pod-label-migration
-hook, which shares the controller ServiceAccount and renders its own read-only
-ClusterRole, is the component that scans legacy workloads during migration.
+hook shares the controller ServiceAccount, scans and marks only legacy-labeled Pods,
+and requires no additional RBAC.
 
 See the [manual v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) for role inventory, per-role rollout, RoleBasedGroupSet ordering, rollback, InstanceSet cleanup, and storage-version migration.
 

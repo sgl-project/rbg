@@ -180,9 +180,8 @@ avoids that in two ways:
 - Patches carry a UID precondition; `--dry-run`, a rate limit, and safe re-runs are supported.
 - No owner-chain validation: the legacy label already identifies the Pod, and admission is not
   ownership.
-- A read-only `check` mode reports unmarked Pods and deprecated workload templates without the
-  marker. It is the observable completion criterion that an in-controller background job could
-  not provide.
+- A read-only `check` mode reports unmarked Pods. It is the observable completion
+  criterion that an in-controller background job could not provide.
 - Helm runs it as a best-effort `pre-upgrade` hook: on failure it reports what is left and does not
   block the upgrade. Manifest installs run it once by hand.
 

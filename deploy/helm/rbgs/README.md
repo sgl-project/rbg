@@ -34,9 +34,9 @@ admission webhook) only installs and replaces CRDs. Completing the
 the operator's responsibility; the controller reconciles only the v0.10 API surface.
 
 The controller no longer reads, reconciles, or cleans up Deployment, StatefulSet,
-or LeaderWorkerSet backings. The opt-in pod-label-migration hook, which shares the
-controller ServiceAccount, is the component that scans legacy workloads during
-migration. `--enable-deprecated-workload-types` is removed: the manager rejects
+or LeaderWorkerSet backings. The opt-in pod-label-migration hook shares the
+controller ServiceAccount, scans and marks only legacy-labeled Pods, and requires no
+additional RBAC. `--enable-deprecated-workload-types` is removed: the manager rejects
 unknown flags, so update command lines before upgrading.
 
 The former `controller.deprecatedWorkloadTypes` value is no longer declared by
