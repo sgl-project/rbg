@@ -279,6 +279,26 @@ func TestCoordinatedPolicyValidatorRatchetsStoredViolations(t *testing.T) {
 		assert.ErrorContains(t, err, "spec.policies[1].strategy.scaling.maxSkew")
 	})
 
+	t.Run("a stored violation repeated on a new policy is rejected", func(t *testing.T) {
+		// The stored rule already carries the invalid value; adding a second rule
+		// with the same value is still a newly introduced violation, so the key
+		// has to include the field path and not only the message text.
+		percentStored := scalingPolicy(skewString("150%"))
+		percentStored.Name = "rbg"
+		percentStored.Namespace = "default"
+
+		updated := percentStored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scaling: &ScalingCoordinationStrategy{MaxSkew: skewString("150%")},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), percentStored, updated)
+		assert.ErrorContains(t, err, "spec.policies[1].strategy.scaling.maxSkew")
+	})
+
 	t.Run("create still rejects the same value", func(t *testing.T) {
 		_, err := v.ValidateCreate(context.Background(), stored)
 		assert.ErrorContains(t, err, "must be a percentage")

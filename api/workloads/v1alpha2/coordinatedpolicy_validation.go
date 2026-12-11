@@ -124,7 +124,7 @@ func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
 
 		path := fmt.Sprintf("spec.policies[%d].strategy.scaling.maxSkew", i)
 		if err := validateScalingPercentage(rule.Strategy.Scaling.MaxSkew); err != nil {
-			allErrs = append(allErrs, fmt.Errorf("%s: %w", path, err))
+			allErrs = append(allErrs, fmt.Errorf("%s: %s", path, err))
 		}
 	}
 

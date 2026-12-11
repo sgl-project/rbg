@@ -83,8 +83,8 @@ func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, n
 		}
 	}
 
-	// A single validation error is returned unwrapped so apierrors.IsInvalid and
-	// friends keep recognizing the rejection type.
+	// A single validation error is returned as-is rather than as a one-element
+	// aggregate, so the message a user sees is the violation itself.
 	if len(newErrs) == 1 {
 		return nil, newErrs[0]
 	}
