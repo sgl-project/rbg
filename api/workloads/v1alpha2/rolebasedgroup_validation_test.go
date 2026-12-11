@@ -470,6 +470,30 @@ func TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabled(
 	})
 }
 
+// TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow
+// pins the deletion escape hatch for the v0.10.0 cutoff. Objects persisted with
+// deprecated or unsupported workload types cannot pass a normal update, so
+// garbage collection and finalizer removal -- which reach validators through
+// PATCHes that carry a deletionTimestamp -- must stay allowed.
+func TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow(t *testing.T) {
+	for _, workloadType := range []string{
+		constants.StatefulSetWorkloadType,
+		constants.InstanceSetWorkloadType,
+		"apps/v1/DaemonSet",
+	} {
+		t.Run(workloadType, func(t *testing.T) {
+			newRBG := rbgWithRoles(roleWithWorkloadType("worker", workloadType))
+			newRBG.DeletionTimestamp = ptr.To(metav1.Now())
+			oldRBG := newRBG.DeepCopy()
+			oldRBG.DeletionTimestamp = ptr.To(metav1.Now())
+
+			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
+			_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
+			require.NoError(t, err, "%v", err)
+		})
+	}
+}
+
 // TestRoleBasedGroupValidator_ValidateUpdate_InstanceSetWorkloadType pins the
 // v0.10.0 hard cutoff for the v1alpha1 InstanceSet selector.
 func TestRoleBasedGroupValidator_ValidateUpdate_InstanceSetWorkloadType(t *testing.T) {

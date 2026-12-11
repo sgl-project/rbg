@@ -25,6 +25,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
 
 // TestValidateGroupSetRolloutStrategy covers the rollout budget rules the CRD cannot express:
@@ -308,6 +310,30 @@ func TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs(t *testing.T) {
 					})
 				}
 			}
+		})
+	}
+}
+
+// TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow
+// pins the deletion escape hatch for the v0.10.0 cutoff. A set template persisted
+// with a deprecated or unsupported workload type cannot pass a normal update, so
+// garbage collection and finalizer removal -- which reach validators through
+// PATCHes that carry a deletionTimestamp -- must stay allowed.
+func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow(t *testing.T) {
+	for _, workloadType := range []string{
+		constants.StatefulSetWorkloadType,
+		constants.InstanceSetWorkloadType,
+		"apps/v1/DaemonSet",
+	} {
+		t.Run(workloadType, func(t *testing.T) {
+			newSet := rbgSetWithRoles(roleWithWorkloadType("worker", workloadType))
+			newSet.DeletionTimestamp = ptr.To(metav1.Now())
+			oldSet := newSet.DeepCopy()
+			oldSet.DeletionTimestamp = ptr.To(metav1.Now())
+
+			v := &RoleBasedGroupSetValidator{}
+			_, err := v.ValidateUpdate(context.Background(), oldSet, newSet)
+			require.NoError(t, err, "%v", err)
 		})
 	}
 }
