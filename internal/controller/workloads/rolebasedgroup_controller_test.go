@@ -3521,27 +3521,28 @@ func Test_CalculateNextRollingTarget_AdvancesRolesInParallel(t *testing.T) {
 	}
 }
 
-// Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew walks the whole
-// rollout and checks that every round stays inside maxSkew and that the
-// coordination converges in fewer rounds than one-replica-at-a-time needs.
+// Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew walks whole
+// rollouts and checks three things in every round: the skew stays inside
+// maxSkew, no role is pushed past its desired replicas, and the rollout
+// converges within the round budget measured for the parallel behaviour.
+// The budgets are well below what one-role-at-a-time needs on these shapes.
 func Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew(t *testing.T) {
 	testCases := []struct {
-		name    string
-		maxSkew string
-		desired map[string]int32
+		name        string
+		maxSkew     string
+		desired     map[string]int32
+		roundBudget int
 	}{
-		{name: "(10p, 5d): maxSkew=10%", maxSkew: "10%", desired: map[string]int32{"prefill": 10, "decode": 5}},
-		{name: "(20p, 10d): maxSkew=10%", maxSkew: "10%", desired: map[string]int32{"prefill": 20, "decode": 10}},
-		{name: "(7p, 5d, 3e): maxSkew=1%", maxSkew: "1%", desired: map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}},
+		{name: "(10p, 5d): maxSkew=10%", maxSkew: "10%", desired: map[string]int32{"prefill": 10, "decode": 5}, roundBudget: 8},
+		{name: "(20p, 10d): maxSkew=10%", maxSkew: "10%", desired: map[string]int32{"prefill": 20, "decode": 10}, roundBudget: 12},
+		{name: "(7p, 5d, 3e): maxSkew=1%", maxSkew: "1%", desired: map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}, roundBudget: 8},
 	}
 
 	for _, ts := range testCases {
 		t.Run(ts.name, func(t *testing.T) {
 			roles := sets.New[string]()
-			var serialRounds int
-			for role, replicas := range ts.desired {
+			for role := range ts.desired {
 				roles.Insert(role)
-				serialRounds += int(replicas)
 			}
 			updated := make(map[string]int32, len(ts.desired))
 			for role := range ts.desired {
@@ -3559,11 +3560,14 @@ func Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew(t *testing.T) {
 			rounds := 0
 			for {
 				rounds++
-				if rounds > serialRounds+len(ts.desired) {
-					t.Fatalf("did not converge within %d rounds: updated=%v", rounds, updated)
+				if rounds > ts.roundBudget {
+					t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", rounds, ts.roundBudget, updated)
 				}
 				target := calculateNextRollingTarget(&ts.maxSkew, roles, ts.desired, updated, ts.desired)
 				for role, newUpdated := range target {
+					if newUpdated > ts.desired[role] {
+						t.Fatalf("round %d pushes %s past its desired replicas: target=%v desired=%v", rounds, role, target, ts.desired)
+					}
 					updated[role] = newUpdated
 				}
 
@@ -3588,10 +3592,7 @@ func Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew(t *testing.T) {
 				}
 			}
 
-			t.Logf("converged in %d rounds, serial bound %d", rounds, serialRounds)
-			if rounds >= serialRounds {
-				t.Errorf("coordination took %d rounds, no better than the serial %d", rounds, serialRounds)
-			}
+			t.Logf("converged in %d rounds, budget %d", rounds, ts.roundBudget)
 		})
 	}
 }
