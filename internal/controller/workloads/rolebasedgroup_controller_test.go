@@ -3553,9 +3553,10 @@ func Test_CalculateNextRollingTarget_ParallelRespectsStalledSlowestRole(t *testi
 }
 
 // Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew walks whole
-// rollouts and checks three things in every round: the skew stays inside
-// maxSkew, no role is pushed past its desired replicas, and the rollout
-// converges within the round budget measured for the parallel behaviour.
+// rollouts and checks three things in every round: the skew stays inside maxSkew
+// plus a one-replica rounding allowance, no role is pushed past its desired
+// replicas, and the rollout converges within the round budget measured for the
+// parallel behaviour.
 //
 // The skew assertion allows maxSkew plus one replica of granularity, because
 // calculateCoordinationUpdatedReplicasBound rounds to whole replicas: for a role
