@@ -18,9 +18,13 @@ package v1alpha2
 
 import (
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
+	"strings"
 
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // ValidateCoordinatedPolicyGang validates every scheduling.gang strategy in the policy.
@@ -53,7 +57,7 @@ func ValidateCoordinatedPolicyGang(
 			continue
 		}
 
-		path := fmt.Sprintf("spec.policies[%d].strategy.scheduling.gang.minReplicas", i)
+		path := fmt.Sprintf("spec.policies[name=%s].strategy.scheduling.gang.minReplicas", rule.Name)
 		if !perRoleMinimumsSupported {
 			allErrs = append(allErrs, fmt.Errorf(
 				"%s: per-role gang minimums require --scheduler-name=volcano with Volcano >= 1.14; "+
@@ -70,8 +74,8 @@ func ValidateCoordinatedPolicyGang(
 			minReplicas := gang.MinReplicas[roleName]
 			if _, inScope := scope[roleName]; !inScope {
 				allErrs = append(allErrs, fmt.Errorf(
-					"%s[%s]: role is not listed in spec.policies[%d].roles %v, so the minimum would be silently ignored",
-					path, roleName, i, rule.Roles))
+					"%s[%s]: role is not listed in this rule's roles, so the minimum would be silently ignored",
+					path, roleName))
 				continue
 			}
 			if minReplicas < 1 {
@@ -93,4 +97,84 @@ func sortedKeys(m map[string]int32) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// ValidateCoordinatedPolicyScaling validates every scaling strategy in the policy.
+//
+// Scaling maxSkew is a skew between the scaling progress of the roles in a rule,
+// and the scaler resolves it as a percentage:
+// coordinationscaling.NewCoordinationScalerFromPolicy accepts a number followed by
+// "%" that strconv.ParseFloat can read, between 0% and 100%, and rejects everything
+// else. The accepted grammar is ParseFloat's, so it includes hexadecimal
+// floating-point literals such as "0x1p-1%", not only decimal numbers. The field is
+// an IntOrString, so an absolute value such as 5 passes schema validation and then
+// fails every reconcile with "failed to create coordination scaler", which leaves
+// the roles uncoordinated with no admission-time signal. Rejecting it here turns
+// that into one clear error at the point the policy is written.
+//
+// The percentage grammar itself lives in ParseScalingPercentage, which the
+// coordination scaler also calls at reconcile time, so admission and the scaler
+// accept exactly the same strings.
+func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
+	var allErrs []error
+
+	for i := range policy.Spec.Policies {
+		rule := &policy.Spec.Policies[i]
+		if rule.Strategy.Scaling == nil || rule.Strategy.Scaling.MaxSkew == nil {
+			continue
+		}
+
+		path := fmt.Sprintf("spec.policies[name=%s].strategy.scaling.maxSkew", rule.Name)
+		if err := validateScalingPercentage(rule.Strategy.Scaling.MaxSkew); err != nil {
+			allErrs = append(allErrs, fmt.Errorf("%s: %s", path, err))
+		}
+	}
+
+	return utilerrors.NewAggregate(allErrs)
+}
+
+// validateScalingPercentage rejects any maxSkew the scaling scaler would refuse at
+// reconcile time.
+func validateScalingPercentage(maxSkew *intstr.IntOrString) error {
+	if maxSkew.Type != intstr.String {
+		return fmt.Errorf("must be a percentage such as \"10%%\", got %s: an absolute skew is not supported for scaling progress",
+			maxSkew.String())
+	}
+
+	_, err := ParseScalingPercentage(maxSkew.StrVal)
+	return err
+}
+
+// ParseScalingPercentage parses the percentage form of a scaling maxSkew: a number
+// followed by "%", between 0% and 100%, returned as a fraction between 0 and 1.
+// Everything else is rejected, including an absolute number, a missing percent
+// sign, and non-finite values such as "NaN%" and "Inf%".
+//
+// The number is whatever strconv.ParseFloat accepts, which is a Go floating-point
+// literal: hexadecimal forms such as "0x1p-1%" (0.5%) and underscore separators are
+// admitted too. The check is on the parsed value, so the grammar is wider than a
+// decimal number and is stated as such rather than as a narrower claim.
+//
+// It lives here rather than next to the scaler because
+// pkg/coordination/coordinationscaling imports this package, so the scaler cannot be
+// imported back. The scaler calls it at reconcile time, which keeps admission and
+// the scaler on one grammar instead of two copies that drift apart.
+func ParseScalingPercentage(percentStr string) (float64, error) {
+	value := strings.TrimSpace(percentStr)
+	if !strings.HasSuffix(value, "%") {
+		return 0, fmt.Errorf("must be a percentage such as \"10%%\", got %q", percentStr)
+	}
+
+	number, err := strconv.ParseFloat(strings.TrimSuffix(value, "%"), 64)
+	if err != nil {
+		return 0, fmt.Errorf("must be a percentage such as \"10%%\", got %q: %v", percentStr, err)
+	}
+	if math.IsNaN(number) || math.IsInf(number, 0) {
+		return 0, fmt.Errorf("must be a finite number, got %q", percentStr)
+	}
+	if number < 0 || number > 100 {
+		return 0, fmt.Errorf("must be between \"0%%\" and \"100%%\", got %q", percentStr)
+	}
+
+	return number / 100.0, nil
 }

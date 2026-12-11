@@ -39,7 +39,9 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
-// SetupWebhookTestEnv serves the three defaulters and RBG/RBGSet validators without starting workload controllers.
+// SetupWebhookTestEnv serves the three defaulters and the RBG, RBGSet and
+// CoordinatedPolicy validators without starting workload controllers. RoleInstanceSet
+// registers a defaulter only, so it has no validating webhook here.
 func SetupWebhookTestEnv() {
 	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
 
@@ -100,6 +102,9 @@ func SetupWebhookTestEnv() {
 	}
 	if err = (&workloadsv1alpha2.RoleInstanceSet{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleInstanceSet admission webhook: " + err.Error())
+	}
+	if err = (&workloadsv1alpha2.CoordinatedPolicy{}).SetupWebhookWithManager(TestMgr, true); err != nil {
+		Fail("unable to create CoordinatedPolicy admission webhook: " + err.Error())
 	}
 
 	// Start the manager so the webhook server begins serving.

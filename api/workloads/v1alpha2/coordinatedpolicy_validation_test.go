@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func gangPolicy(roles []string, minReplicas map[string]int32) *CoordinatedPolicy {
@@ -28,6 +29,7 @@ func gangPolicy(roles []string, minReplicas map[string]int32) *CoordinatedPolicy
 		Spec: CoordinatedPolicySpec{
 			Policies: []CoordinatedPolicyRule{
 				{
+					Name:  "gang",
 					Roles: roles,
 					Strategy: CoordinatedPolicyStrategy{
 						Scheduling: &SchedulingCoordinationStrategy{
@@ -72,7 +74,7 @@ func TestValidateCoordinatedPolicyGang(t *testing.T) {
 			name:                     "role outside the rule scope",
 			policy:                   gangPolicy([]string{"prefill"}, map[string]int32{"decode": 1}),
 			perRoleMinimumsSupported: true,
-			errContains:              "is not listed in spec.policies[0].roles",
+			errContains:              "is not listed in this rule's roles",
 		},
 		{
 			name:                     "minReplicas below one",
@@ -126,5 +128,292 @@ func TestCoordinatedPolicyValidator(t *testing.T) {
 		v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: false}
 		_, err := v.ValidateCreate(context.Background(), namedGangPolicy(map[string]int32{"decode": 1}))
 		assert.ErrorContains(t, err, "require --scheduler-name=volcano")
+	})
+}
+
+func skewString(s string) *intstr.IntOrString {
+	v := intstr.FromString(s)
+	return &v
+}
+
+func skewInt(i int32) *intstr.IntOrString {
+	v := intstr.FromInt32(i)
+	return &v
+}
+
+func scalingPolicy(maxSkew *intstr.IntOrString) *CoordinatedPolicy {
+	return &CoordinatedPolicy{
+		Spec: CoordinatedPolicySpec{
+			Policies: []CoordinatedPolicyRule{
+				{
+					Name:  "scaling",
+					Roles: []string{"prefill", "decode"},
+					Strategy: CoordinatedPolicyStrategy{
+						Scaling: &ScalingCoordinationStrategy{MaxSkew: maxSkew},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestValidateCoordinatedPolicyScaling(t *testing.T) {
+	tests := []struct {
+		name        string
+		policy      *CoordinatedPolicy
+		errContains string
+	}{
+		{
+			name:   "no scaling strategy",
+			policy: &CoordinatedPolicy{Spec: CoordinatedPolicySpec{Policies: []CoordinatedPolicyRule{{Roles: []string{"prefill"}}}}},
+		},
+		{
+			name:   "nil maxSkew keeps the default",
+			policy: scalingPolicy(nil),
+		},
+		{
+			name:   "percentage maxSkew",
+			policy: scalingPolicy(skewString("10%")),
+		},
+		{
+			name:   "zero percent is allowed and still scales",
+			policy: scalingPolicy(skewString("0%")),
+		},
+		{
+			name:   "hundred percent is allowed",
+			policy: scalingPolicy(skewString("100%")),
+		},
+		{
+			name:        "absolute maxSkew is rejected",
+			policy:      scalingPolicy(skewInt(5)),
+			errContains: "must be a percentage",
+		},
+		{
+			name:        "string without a percent sign is rejected",
+			policy:      scalingPolicy(skewString("5")),
+			errContains: "must be a percentage",
+		},
+		{
+			name:        "percentage above one hundred is rejected",
+			policy:      scalingPolicy(skewString("150%")),
+			errContains: `between "0%" and "100%"`,
+		},
+		{
+			name:        "nan percentage is rejected",
+			policy:      scalingPolicy(skewString("NaN%")),
+			errContains: "must be a finite number",
+		},
+		{
+			name:        "negative percentage is rejected",
+			policy:      scalingPolicy(skewString("-10%")),
+			errContains: `between "0%" and "100%"`,
+		},
+		{
+			name:        "unparseable percentage is rejected",
+			policy:      scalingPolicy(skewString("abc%")),
+			errContains: "must be a percentage",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateCoordinatedPolicyScaling(tt.policy)
+			if tt.errContains == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.errContains)
+			assert.ErrorContains(t, err, "spec.policies[name=scaling].strategy.scaling.maxSkew")
+		})
+	}
+}
+
+func TestCoordinatedPolicyValidatorRejectsAbsoluteScalingMaxSkew(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+	_, err := v.ValidateCreate(context.Background(), scalingPolicy(skewInt(5)))
+	assert.ErrorContains(t, err, "must be a percentage")
+}
+
+func TestCoordinatedPolicyValidatorRatchetsStoredViolations(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+
+	// A policy written before this webhook validated scaling maxSkew: the CRD schema
+	// is x-kubernetes-int-or-string and the earlier admission only checked gang
+	// settings, so an absolute skew is already persisted.
+	stored := scalingPolicy(skewInt(5))
+	stored.Name = "rbg"
+	stored.Namespace = "default"
+
+	t.Run("label-only update of a stored violation is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Labels = map[string]string{"team": "inference"}
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("repairing a stored violation is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.Scaling.MaxSkew = skewString("10%")
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("a newly introduced violation is rejected", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.Scaling.MaxSkew = skewString("150%")
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, `between "0%" and "100%"`)
+	})
+
+	t.Run("a violation added on a new policy is rejected", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Name:  "second",
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scaling: &ScalingCoordinationStrategy{MaxSkew: skewString("5")},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, "spec.policies[name=second].strategy.scaling.maxSkew")
+	})
+
+	t.Run("a stored violation repeated on a new policy is rejected", func(t *testing.T) {
+		// The stored rule already carries the invalid value; adding a second rule
+		// with the same value is still a newly introduced violation, so the key
+		// has to include the field path and not only the message text.
+		percentStored := scalingPolicy(skewString("150%"))
+		percentStored.Name = "rbg"
+		percentStored.Namespace = "default"
+
+		updated := percentStored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Name:  "second",
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scaling: &ScalingCoordinationStrategy{MaxSkew: skewString("150%")},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), percentStored, updated)
+		assert.ErrorContains(t, err, "spec.policies[name=second].strategy.scaling.maxSkew")
+	})
+
+	t.Run("deleting a preceding rule keeps the stored violation updatable", func(t *testing.T) {
+		// spec.policies is a list-map keyed by name, so an unchanged rule keeps its
+		// key when an earlier rule disappears; an index-based key would move it.
+		withLeading := scalingPolicy(skewInt(5))
+		withLeading.Name = "rbg"
+		withLeading.Namespace = "default"
+		withLeading.Spec.Policies = append([]CoordinatedPolicyRule{{
+			Name:  "leading",
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scaling: &ScalingCoordinationStrategy{MaxSkew: skewString("10%")},
+			},
+		}}, withLeading.Spec.Policies...)
+
+		updated := withLeading.DeepCopy()
+		updated.Spec.Policies = updated.Spec.Policies[1:]
+
+		_, err := v.ValidateUpdate(context.Background(), withLeading, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("renaming a rule with a stored violation is rejected", func(t *testing.T) {
+		// The name is part of the key, so a renamed rule is compared against a key
+		// that was never stored. That is deliberate anti-evasion semantics, and this
+		// case keeps a future keying change from turning it into a ratchet bypass.
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Name = "renamed"
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, "spec.policies[name=renamed].strategy.scaling.maxSkew")
+	})
+
+	t.Run("create still rejects the same value", func(t *testing.T) {
+		_, err := v.ValidateCreate(context.Background(), stored)
+		assert.ErrorContains(t, err, "must be a percentage")
+	})
+
+	// The ratchet compares the whole old and new validation output, so it also
+	// changes update semantics for gang violations, which used to block every update
+	// once stored. These cases pin that behaviour.
+	gangStored := gangPolicy([]string{"prefill", "decode"}, map[string]int32{"encoder": 2})
+	gangStored.Name = "rbg"
+	gangStored.Namespace = "default"
+
+	t.Run("a stored gang violation stays updatable", func(t *testing.T) {
+		updated := gangStored.DeepCopy()
+		updated.Labels = map[string]string{"team": "inference"}
+
+		_, err := v.ValidateUpdate(context.Background(), gangStored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("a newly introduced gang violation is rejected", func(t *testing.T) {
+		updated := gangStored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Name:  "gang-second",
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scheduling: &SchedulingCoordinationStrategy{
+					Gang: &GangSchedulingStrategy{MinReplicas: map[string]int32{"prefill": 0}},
+				},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), gangStored, updated)
+		assert.ErrorContains(t, err,
+			"spec.policies[name=gang-second].strategy.scheduling.gang.minReplicas[prefill]: must be at least 1, got 0")
+	})
+
+	t.Run("adding an unrelated role keeps the stored violation updatable", func(t *testing.T) {
+		// The gang message used to quote the rule's roles slice, so adding a role
+		// changed the key of a violation that had not moved.
+		updated := gangStored.DeepCopy()
+		updated.Spec.Policies[0].Roles = []string{"prefill", "decode", "encoder-extra"}
+
+		_, err := v.ValidateUpdate(context.Background(), gangStored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("a new gang violation beside a stored scaling violation is reported alone", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Name:  "gang-second",
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scheduling: &SchedulingCoordinationStrategy{
+					Gang: &GangSchedulingStrategy{MinReplicas: map[string]int32{"decode": 2}},
+				},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, "spec.policies[name=gang-second].strategy.scheduling.gang.minReplicas[decode]")
+		assert.NotContains(t, err.Error(), "spec.policies[name=scaling]")
+	})
+
+	t.Run("a new violation is reported without the stored one beside it", func(t *testing.T) {
+		// The scaling check returns a nested aggregate, so ratcheting its aggregate
+		// entry would return every scaling violation in the policy, including the one
+		// the stored rule is allowed to keep.
+		updated := stored.DeepCopy()
+		updated.Spec.Policies = append(updated.Spec.Policies, CoordinatedPolicyRule{
+			Name:  "second",
+			Roles: []string{"prefill"},
+			Strategy: CoordinatedPolicyStrategy{
+				Scaling: &ScalingCoordinationStrategy{MaxSkew: skewString("150%")},
+			},
+		})
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.ErrorContains(t, err, "spec.policies[name=second].strategy.scaling.maxSkew")
+		assert.NotContains(t, err.Error(), "spec.policies[name=scaling]")
 	})
 }
