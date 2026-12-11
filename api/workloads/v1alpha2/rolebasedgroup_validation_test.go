@@ -379,18 +379,6 @@ func TestRoleBasedGroupValidator_ValidateCreate_DeprecatedWorkloadTypesDisabled(
 			},
 			expectError: true,
 		},
-		{
-			name: "StatefulSet is rejected regardless of the former flag - error",
-			rbg: &RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg"},
-				Spec: RoleBasedGroupSpec{
-					Roles: []RoleSpec{
-						role(constants.StatefulSetWorkloadType),
-					},
-				},
-			},
-			expectError: true,
-		},
 	}
 
 	for _, tt := range tests {
@@ -472,9 +460,12 @@ func TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypesDisabled(
 
 // TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow
 // pins the deletion escape hatch for the v0.10.0 cutoff. Objects persisted with
-// deprecated or unsupported workload types cannot pass a normal update, so
-// garbage collection and finalizer removal -- which reach validators through
-// PATCHes that carry a deletionTimestamp -- must stay allowed.
+// deprecated or unsupported workload types cannot pass a normal update, so the
+// deletion writes that reach validators through PATCHes carrying a
+// deletionTimestamp must stay allowed. Both PATCH shapes are pinned: the first
+// deletion PATCH flips old.DeletionTimestamp from nil to set (deciding whether
+// the frozen object may start deleting), and the later finalizer-removal PATCH
+// carries a deletionTimestamp on both sides.
 func TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow(t *testing.T) {
 	for _, workloadType := range []string{
 		constants.StatefulSetWorkloadType,
@@ -482,14 +473,24 @@ func TestRoleBasedGroupValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFl
 		"apps/v1/DaemonSet",
 	} {
 		t.Run(workloadType, func(t *testing.T) {
-			newRBG := rbgWithRoles(roleWithWorkloadType("worker", workloadType))
-			newRBG.DeletionTimestamp = ptr.To(metav1.Now())
-			oldRBG := newRBG.DeepCopy()
-			oldRBG.DeletionTimestamp = ptr.To(metav1.Now())
+			for _, oldAlreadyDeleting := range []bool{false, true} {
+				name := "finalizer removal"
+				if !oldAlreadyDeleting {
+					name = "initial deletion PATCH"
+				}
+				t.Run(name, func(t *testing.T) {
+					newRBG := rbgWithRoles(roleWithWorkloadType("worker", workloadType))
+					newRBG.DeletionTimestamp = ptr.To(metav1.Now())
+					oldRBG := newRBG.DeepCopy()
+					if !oldAlreadyDeleting {
+						oldRBG.DeletionTimestamp = nil
+					}
 
-			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
-			_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
-			require.NoError(t, err, "%v", err)
+					v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
+					_, err := v.ValidateUpdate(context.Background(), oldRBG, newRBG)
+					require.NoError(t, err, "%v", err)
+				})
+			}
 		})
 	}
 }
@@ -527,7 +528,7 @@ func TestRoleBasedGroupValidator_ValidateUpdate_InstanceSetWorkloadType(t *testi
 		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
-	t.Run("an existing InstanceSet role is rejected", func(t *testing.T) {
+	t.Run("a stored InstanceSet role is rejected on every update", func(t *testing.T) {
 		newRBG := oldInstanceSet.DeepCopy()
 		newRBG.Spec.Roles[0].Replicas = ptr.To(int32(3))
 		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
@@ -536,15 +537,6 @@ func TestRoleBasedGroupValidator_ValidateUpdate_InstanceSetWorkloadType(t *testi
 		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
 	})
 
-	t.Run("the cutoff does not depend on the compatibility flag", func(t *testing.T) {
-		newRBG := oldInstanceSet.DeepCopy()
-		newRBG.Spec.Roles[0].Replicas = ptr.To(int32(3))
-		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
-		_, err := v.ValidateUpdate(context.Background(), oldInstanceSet, newRBG)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "workloads.x-k8s.io/v1alpha1/InstanceSet")
-		assert.Contains(t, err.Error(), "deprecated workload types were removed in v0.10.0")
-	})
 }
 
 // TestRoleBasedGroupValidator_ValidateUpdate_RejectsDeprecatedRole pins the strict
@@ -622,23 +614,6 @@ func TestRoleBasedGroupSetValidator_ValidateCreate_DeprecatedWorkloadTypesDisabl
 		},
 		{
 			name: "Deployment - error",
-			rbgs: &RoleBasedGroupSet{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs"},
-				Spec: RoleBasedGroupSetSpec{
-					Replicas: ptr.To(int32(1)),
-					GroupTemplate: RoleBasedGroupTemplateSpec{
-						Spec: RoleBasedGroupSpec{
-							Roles: []RoleSpec{
-								role(constants.DeploymentWorkloadType),
-							},
-						},
-					},
-				},
-			},
-			expectError: true,
-		},
-		{
-			name: "Deployment is rejected regardless of the former flag - error",
 			rbgs: &RoleBasedGroupSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-rbgs"},
 				Spec: RoleBasedGroupSetSpec{

@@ -531,7 +531,12 @@ func (r *RoleBasedGroupScalingAdapterReconciler) extractLabelSelectorDefault(
 ) (string, error) {
 	// v0.10 reconciles only RoleInstanceSet, so the adapter's scale selector is
 	// the selector of that current-version workload. A role still naming a
-	// deprecated kind is frozen by preCheck; its adapter cannot bind.
+	// deprecated kind is frozen by preCheck, so its RoleInstanceSet is never
+	// created: an adapter that has not bound yet fails this lookup and requeues
+	// with the reconcile error, while an adapter that was already Bound keeps
+	// its phase, keeps syncing readyReplicas from the frozen RBG's stale role
+	// status, and fails every scale attempt when the admission webhook rejects
+	// the spec patch.
 	set := &workloadsv1alpha2.RoleInstanceSet{}
 	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
 	if err := r.client.Get(ctx, key, set); err != nil {

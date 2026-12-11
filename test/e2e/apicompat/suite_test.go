@@ -22,8 +22,9 @@ limitations under the License.
 //
 // Because the validating webhook is cluster-scoped, the assertions only make sense
 // against a release actually enforcing the cutoff. A BeforeSuite preflight fails fast
-// with setup instructions when discovery still serves v1alpha1, rather than letting
-// every spec fail with a confusing "webhook accepted a Deployment" error.
+// with setup instructions when the four dual-version CRDs still serve v1alpha1,
+// rather than letting every spec fail with a confusing "webhook accepted a
+// Deployment" error.
 package apicompat
 
 import (
@@ -35,6 +36,8 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/rbgs/test/e2e/framework"
 )
@@ -88,36 +91,52 @@ func TestV1Alpha1Cutoff(t *testing.T) {
 	ginkgo.RunSpecs(t, "run rbg v1alpha1-cutoff e2e test")
 }
 
-// preflightRequireCutoff verifies the release under test really enforces the v0.10.0
-// cutoff by checking discovery: v1alpha1 must be absent from the served
-// workloads.x-k8s.io group. On any mismatch it aborts the whole suite with
-// instructions for preparing a conforming environment, so a run against an older
-// release produces one actionable message instead of a wall of misleading spec
-// failures.
+// preflightRequireCutoff verifies the release under test really enforces the
+// v0.10.0 cutoff by checking the four dual-version CRDs directly: their
+// v1alpha1 endpoints must stop serving while v1alpha2 serves and stores. The
+// v1alpha1-only Instance and InstanceSet CRDs intentionally outlive an upgrade
+// and keep serving v1alpha1 until they are removed manually, so group-wide
+// discovery cannot be the preflight assertion here. On any mismatch it aborts
+// the whole suite with instructions for preparing a conforming environment, so
+// a run against an older release produces one actionable message instead of a
+// wall of misleading spec failures.
 func preflightRequireCutoff(f *framework.Framework) {
-	groups, err := f.Clientset.Discovery().ServerGroups()
-	if err != nil {
-		ginkgo.Fail(prepInstructions(fmt.Sprintf("could not read server groups: %v", err)))
-		return
-	}
-
-	servedVersions := "none"
-	for _, group := range groups.Groups {
-		if group.Name != "workloads.x-k8s.io" {
-			continue
+	for _, name := range []string{
+		"rolebasedgroups.workloads.x-k8s.io",
+		"rolebasedgroupsets.workloads.x-k8s.io",
+		"rolebasedgroupscalingadapters.workloads.x-k8s.io",
+		"clusterengineruntimeprofiles.workloads.x-k8s.io",
+	} {
+		crd := &apiextv1.CustomResourceDefinition{}
+		if err := f.Client.Get(f.Ctx, client.ObjectKey{Name: name}, crd); err != nil {
+			ginkgo.Fail(prepInstructions(fmt.Sprintf("could not read CRD %s: %v", name, err)))
+			return
 		}
-		for _, version := range group.Versions {
-			if version.Version == "v1alpha1" {
-				ginkgo.Fail(prepInstructions(
-					"discovery still serves workloads.x-k8s.io/v1alpha1; the release predates the v0.10.0 cutoff"))
-				return
+		findVersion := func(version string) *apiextv1.CustomResourceDefinitionVersion {
+			for i := range crd.Spec.Versions {
+				if crd.Spec.Versions[i].Name == version {
+					return &crd.Spec.Versions[i]
+				}
 			}
+			return nil
 		}
-		servedVersions = fmt.Sprintf("%v", group.Versions)
-	}
-	if servedVersions == "none" {
-		ginkgo.Fail(prepInstructions(
-			"discovery does not serve the workloads.x-k8s.io API group; is RBG installed?"))
+		v1alpha1 := findVersion("v1alpha1")
+		if v1alpha1 == nil {
+			ginkgo.Fail(prepInstructions(
+				fmt.Sprintf("CRD %s lost its v1alpha1 version; is this a v0.10.0 bundle?", name)))
+			return
+		}
+		if v1alpha1.Served {
+			ginkgo.Fail(prepInstructions(fmt.Sprintf(
+				"CRD %s still serves v1alpha1; the release predates the v0.10.0 cutoff", name)))
+			return
+		}
+		v1alpha2 := findVersion("v1alpha2")
+		if v1alpha2 == nil || !v1alpha2.Served {
+			ginkgo.Fail(prepInstructions(fmt.Sprintf(
+				"CRD %s does not serve v1alpha2; is RBG installed?", name)))
+			return
+		}
 	}
 }
 

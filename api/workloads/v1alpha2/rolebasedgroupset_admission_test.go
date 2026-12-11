@@ -317,8 +317,11 @@ func TestRoleBasedGroupSetValidator_RolloutStrategyOnBothVerbs(t *testing.T) {
 // TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow
 // pins the deletion escape hatch for the v0.10.0 cutoff. A set template persisted
 // with a deprecated or unsupported workload type cannot pass a normal update, so
-// garbage collection and finalizer removal -- which reach validators through
-// PATCHes that carry a deletionTimestamp -- must stay allowed.
+// the deletion writes that reach validators through PATCHes carrying a
+// deletionTimestamp must stay allowed. Both PATCH shapes are pinned: the first
+// deletion PATCH flips old.DeletionTimestamp from nil to set (deciding whether
+// the frozen set may start deleting), and the later finalizer-removal PATCH
+// carries a deletionTimestamp on both sides.
 func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletionFlow(t *testing.T) {
 	for _, workloadType := range []string{
 		constants.StatefulSetWorkloadType,
@@ -326,14 +329,24 @@ func TestRoleBasedGroupSetValidator_ValidateUpdate_DeprecatedWorkloadTypeDeletio
 		"apps/v1/DaemonSet",
 	} {
 		t.Run(workloadType, func(t *testing.T) {
-			newSet := rbgSetWithRoles(roleWithWorkloadType("worker", workloadType))
-			newSet.DeletionTimestamp = ptr.To(metav1.Now())
-			oldSet := newSet.DeepCopy()
-			oldSet.DeletionTimestamp = ptr.To(metav1.Now())
+			for _, oldAlreadyDeleting := range []bool{false, true} {
+				name := "finalizer removal"
+				if !oldAlreadyDeleting {
+					name = "initial deletion PATCH"
+				}
+				t.Run(name, func(t *testing.T) {
+					newSet := rbgSetWithRoles(roleWithWorkloadType("worker", workloadType))
+					newSet.DeletionTimestamp = ptr.To(metav1.Now())
+					oldSet := newSet.DeepCopy()
+					if !oldAlreadyDeleting {
+						oldSet.DeletionTimestamp = nil
+					}
 
-			v := &RoleBasedGroupSetValidator{}
-			_, err := v.ValidateUpdate(context.Background(), oldSet, newSet)
-			require.NoError(t, err, "%v", err)
+					v := &RoleBasedGroupSetValidator{}
+					_, err := v.ValidateUpdate(context.Background(), oldSet, newSet)
+					require.NoError(t, err, "%v", err)
+				})
+			}
 		})
 	}
 }

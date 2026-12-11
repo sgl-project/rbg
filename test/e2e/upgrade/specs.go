@@ -258,8 +258,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			ginkgo.By(fmt.Sprintf("captured %d RoleBasedGroups before the upgrade", len(before)))
 			printSnapshots(before)
 
-			// The deprecated-role fixture's workload is not part of RBGSnapshot,
-			// which watches pods and RBG-owned objects only.
+			// RBGSnapshot captures the RBG-owned workloads' specs but not their
+			// status fields, so the frozen StatefulSet is captured separately.
 			frozenSTS, err := f.Clientset.AppsV1().StatefulSets(f.Namespace).Get(
 				f.Ctx, frozenWorkload, metav1.GetOptions{},
 			)
