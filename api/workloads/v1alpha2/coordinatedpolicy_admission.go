@@ -51,6 +51,12 @@ func (v *CoordinatedPolicyValidator) ValidateCreate(_ context.Context, obj runti
 // written before the scaling check existed, stays updatable: metadata-only changes
 // and repairs are admitted instead of being blocked by the stored violation. Create
 // keeps rejecting every violation.
+//
+// Violations are keyed by their field path, so a rule that moves to a different
+// index, by reordering spec.policies or deleting an earlier rule, is compared
+// against a key that is not stored and its violation is rejected again. That is
+// deliberate: keying by value alone would let a duplicate rule re-introduce the
+// same violation.
 func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
 	oldPolicy, ok := oldObj.(*CoordinatedPolicy)
 	if !ok {
