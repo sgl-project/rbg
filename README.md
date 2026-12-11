@@ -84,8 +84,11 @@ For detailed instructions, see [Installation Guide](doc/install.md).
 #### Deprecated workload types
 
 `v0.10.0` removes the `v1alpha1` API and the deprecated workload types. Only
-`workloads.x-k8s.io/v1alpha2` is served, and every role must use
-`workloads.x-k8s.io/v1alpha2/RoleInstanceSet`.
+the `workloads.x-k8s.io/v1alpha2` API surface is served, and every role must
+use `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`. On clusters upgraded from
+v0.9 or earlier, the stale v1alpha1-only Instance/InstanceSet CRDs may still
+serve `v1alpha1` until the operator removes them manually (see the migration
+guide).
 
 Complete the migration guide before upgrading: the controller only reconciles the
 v0.10 API surface and does not inspect how the cluster arrived at it.
