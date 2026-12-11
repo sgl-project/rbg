@@ -200,9 +200,11 @@ func verifyPodLabelMigrationHook(f *framework.Framework, beforeJobs map[string]b
 //     caBundle. The chart ships both with an empty caBundle and failurePolicy:
 //     Fail, so until the controller patches them every RBG create and update is
 //     rejected.
-//  5. Conversion actually round-trips. A caBundle that is present but wrong is a
-//     real failure mode that step 3 cannot see, because it only checks the field
-//     is non-empty.
+//  5. A stored object is readable through v1alpha2. A caBundle that is present
+//     but wrong is a real failure mode that step 3 cannot see, because it only
+//     checks the field is non-empty. The read no longer exercises v1alpha1
+//     conversion (unserved after the cutoff); the conversion contract itself is
+//     covered by the v1alpha1 conversion unit tests.
 func waitForUpgradeReady(f *framework.Framework, conversionProbeName string) {
 	ginkgo.By("waiting for the new CRD bundle to be applied")
 	waitCRDsUpgraded(f)
@@ -219,7 +221,7 @@ func waitForUpgradeReady(f *framework.Framework, conversionProbeName string) {
 	ginkgo.By("waiting for the mutating webhook caBundle to be injected")
 	waitMutatingWebhookCABundle(f)
 
-	ginkgo.By("verifying conversion actually round-trips")
+	ginkgo.By("verifying a stored object is readable through v1alpha2")
 	waitV1Alpha2Readable(f, conversionProbeName)
 }
 
@@ -325,8 +327,8 @@ func waitV1Alpha2Readable(f *framework.Framework, name string) {
 // The certificate gates are the same ones the upgrade waits on, and for the same reason:
 // the new process mints its own certificate, so until it has patched the webhook
 // configurations and the conversion CRDs, the caBundle out there belongs to a key
-// nobody holds any more. conversionProbeName is the object the round-trip is read through,
-// which is what separates a caBundle that is present from one that works.
+// nobody holds any more. conversionProbeName is the object read through
+// v1alpha2, which separates a caBundle that is present from one that works.
 func restartController(f *framework.Framework, conversionProbeName string) {
 	ns := controllerNamespace()
 	old, err := managerPodNames(f)
