@@ -73,8 +73,8 @@ $ make generate
 kubebuilder RBAC markers reaches the chart as well. Do not edit that template by hand: the generator
 (`hack/gen-helm-rbac`) renders the rules directly; v0.10.0 grants the controller no access to
 the deprecated Deployment, StatefulSet, or LeaderWorkerSet backings. The opt-in
-pod-label-migration hook shares the controller ServiceAccount and renders its own read-only
-ClusterRole; it is the component that scans legacy workloads during migration. CI runs
+pod-label-migration hook shares the controller ServiceAccount, scans and marks only
+legacy-labeled Pods, and requires no additional RBAC. CI runs
 `make manifests` and fails when the result differs
 from what is committed.
 

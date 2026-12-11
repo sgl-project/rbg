@@ -108,18 +108,17 @@ func TestValidateRulesRejectsResourcelessRule(t *testing.T) {
 	assert.Contains(t, err.Error(), "declares no resources")
 }
 
-// TestRenderKeepsDeprecatedReadRulesUnconditional pins the v0.10.0 behavior: the
-// legacy controller.deprecatedWorkloadTypes value is gone, so read-only rules for
-// the deprecated workload types must be emitted without any Helm conditional.
-func TestRenderKeepsDeprecatedReadRulesUnconditional(t *testing.T) {
+// TestRenderCopiesRulesVerbatim pins the v0.10.0 behavior: the generator no
+// longer wraps any rule in a Helm conditional; rules are copied verbatim.
+func TestRenderCopiesRulesVerbatim(t *testing.T) {
 	out, err := render([]rbacv1.PolicyRule{{
-		APIGroups: []string{"apps"},
-		Resources: []string{"deployments", "statefulsets"},
+		APIGroups: []string{"workloads.x-k8s.io"},
+		Resources: []string{"roleinstances", "roleinstancesets"},
 		Verbs:     []string{"get", "list"},
 	}})
 	require.NoError(t, err)
 	rendered := string(out)
-	assert.Contains(t, rendered, "resources:\n  - deployments\n  - statefulsets")
+	assert.Contains(t, rendered, "resources:\n  - roleinstances\n  - roleinstancesets")
 	assert.Contains(t, rendered, "verbs:\n  - get\n  - list")
 	for _, marker := range []string{"if ", "end ", "deprecatedWorkloadTypes"} {
 		assert.NotContains(t, rendered, marker, "rendered output must not contain Helm conditionals")
