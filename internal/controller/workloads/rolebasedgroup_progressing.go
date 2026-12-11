@@ -272,9 +272,12 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// which never carried a KEP-502 condition pair in v0.9. The guard on the
 	// normal-path condition computation (updateRBGWorkloadConditions and friends)
 	// still keeps the KEP-502 family to the all-RoleInstanceSet reconcile.
-	// Ready is written here too: this path does not recompute roleStatuses, so
-	// leaving a historical Ready=True would make a blocked or frozen object look
-	// healthy to consumers such as RoleBasedGroupSet child aggregation.
+	// Ready is the exception: updateRBGStatus owns Ready for all-RoleInstanceSet
+	// RBGs with the KEP-502 compatibility semantics (all-replicas-ready plus the
+	// InvalidExcludedOrdinals reason), so this path must not rewrite it. A
+	// mixed-backend RBG never reaches updateRBGStatus in v0.10, so its historical
+	// Ready=True is rewritten here to keep a frozen object from looking healthy to
+	// consumers such as RoleBasedGroupSet child aggregation.
 	reason, message = retainRBGBlockerFamily(rbg, entryBlocker, reason, message)
 	condition := metav1.Condition{
 		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
@@ -298,10 +301,7 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 		condition.Reason, condition.Message = selected, detail
 	}
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, condition)
-	ready := apimeta.FindStatusCondition(
-		rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady),
-	)
-	if !preservesSpecificReadyReason(ready, rbg.Generation) {
+	if !allRolesUseRoleInstanceSet(rbg) {
 		apimeta.SetStatusCondition(&rbg.Status.Conditions, metav1.Condition{
 			Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
 			Status:             metav1.ConditionFalse,
@@ -312,22 +312,6 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	}
 	rbg.Status.ObservedGeneration = rbg.Generation
 	return r.applyGroupStatus(ctx, rbg, warnOnDegraded)
-}
-
-// preservesSpecificReadyReason reports whether updateRBGStatus has already
-// published a current-generation Ready condition with a status-specific reason
-// that a generic blocker must not overwrite. Add new reasons here when
-// updateRBGStatus starts publishing another specific Ready reason.
-func preservesSpecificReadyReason(ready *metav1.Condition, generation int64) bool {
-	if ready == nil || ready.Status == metav1.ConditionTrue || ready.ObservedGeneration != generation {
-		return false
-	}
-	switch ready.Reason {
-	case readyReasonInvalidExcludedOrdinals:
-		return true
-	default:
-		return false
-	}
 }
 
 // finalizeRBGProgressingCondition recomputes the Progressing condition after the
