@@ -946,8 +946,8 @@ const patternlessRoleHint = "fix: give the role exactly one of standalonePattern
 	"customComponentsPattern; a pattern-less role most often reaches admission when a v1alpha1-shaped " +
 	"spec.roles array (template/workload fields) is submitted through the v1alpha2 endpoint, for example " +
 	"with kubectl patch rbg, whose merge patch replaces the roles array wholesale and drops the pattern; " +
-	"submit the role with its v1alpha2 pattern, or write through the v1alpha1 endpoint, which converts it; " +
-	"roles stored pattern-less while admission was unavailable remain updatable until repaired"
+	"submit the role with its v1alpha2 pattern; roles stored pattern-less while admission was unavailable " +
+	"remain updatable until repaired"
 
 // validateNoNewPatternlessRoles checks that a write does not leave a role
 // without any deployment pattern: no standalonePattern, leaderWorkerPattern or
