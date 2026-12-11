@@ -84,8 +84,10 @@ helm upgrade --install rbgs https://github.com/sgl-project/rbg/releases/download
 #### 已弃用的 workload 类型
 
 `v0.10.0` 移除 `v1alpha1` API 与弃用的 workload 类型。控制器只服务
-`workloads.x-k8s.io/v1alpha2`，所有 role 必须使用
-`workloads.x-k8s.io/v1alpha2/RoleInstanceSet`。
+`workloads.x-k8s.io/v1alpha2` API 面，所有 role 必须使用
+`workloads.x-k8s.io/v1alpha2/RoleInstanceSet`。从 v0.9 或更早版本升级的
+集群上，残留的 v1alpha1-only Instance/InstanceSet CRD 在 operator 手工
+删除之前仍会 serve `v1alpha1`（见迁移指南）。
 
 升级前请先完成迁移指南：控制器只 reconcile v0.10 API 面，不会检查集群
 是如何到达当前状态的。
