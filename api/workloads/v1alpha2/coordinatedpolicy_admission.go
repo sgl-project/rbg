@@ -89,7 +89,7 @@ func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, n
 	// scaling aggregate whenever one leaf is new, and the error would then also
 	// report the stored violation the update is allowed to keep.
 	var introduced []error
-	for _, single := range concreteViolations(newErr) {
+	for _, single := range violationLeaves(newErr) {
 		if ratchetError(single, oldViolation) != nil {
 			introduced = append(introduced, single)
 		}
@@ -101,31 +101,6 @@ func (v *CoordinatedPolicyValidator) ValidateUpdate(_ context.Context, oldObj, n
 		return nil, introduced[0]
 	}
 	return nil, utilerrors.NewAggregate(introduced)
-}
-
-// concreteViolations splits err into the individual violations it reports, so a
-// nested aggregate does not count as one violation. It walks the same structure
-// violationKeys does: aggregate entries and multi-error unwraps are followed down
-// to the errors that carry a single key.
-func concreteViolations(err error) []error {
-	if err == nil {
-		return nil
-	}
-	if aggregate, ok := err.(interface{ Errors() []error }); ok {
-		var violations []error
-		for _, single := range aggregate.Errors() {
-			violations = append(violations, concreteViolations(single)...)
-		}
-		return violations
-	}
-	if aggregate, ok := err.(interface{ Unwrap() []error }); ok {
-		var violations []error
-		for _, single := range aggregate.Unwrap() {
-			violations = append(violations, concreteViolations(single)...)
-		}
-		return violations
-	}
-	return []error{err}
 }
 
 // ValidateDelete just implements admission.CustomValidator. This verb is currently no-op.

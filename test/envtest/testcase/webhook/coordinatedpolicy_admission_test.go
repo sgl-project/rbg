@@ -180,7 +180,17 @@ func seedStoredPolicy(policy *workloadsv1alpha2.CoordinatedPolicy) {
 	config.Webhooks = kept
 	Expect(testutil.K8sClient.Update(testutil.Ctx, config)).To(Succeed())
 
-	Expect(testutil.K8sClient.Create(testutil.Ctx, policy)).To(Succeed())
+	// The API server caches admission state briefly, so the create can still be
+	// denied right after the rule is removed; the immutability suite retries for the
+	// same reason (test/envtest/testcase/immutability/cerp_immutability_test.go).
+	Eventually(func() error {
+		err := testutil.K8sClient.Create(testutil.Ctx, policy)
+		if apierrors.IsAlreadyExists(err) {
+			return nil
+		}
+		return err
+	}, 30*time.Second, 250*time.Millisecond).Should(Succeed(),
+		"with the CoordinatedPolicy rule removed the violating object has to be accepted")
 
 	config = getValidatingWebhookConfiguration()
 	config.Webhooks = append(config.Webhooks, *rule)
