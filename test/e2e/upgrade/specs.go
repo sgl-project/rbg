@@ -451,6 +451,26 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		gomega.Expect(frozen.Spec.Roles).To(gomega.HaveLen(1))
 		gomega.Expect(frozen.Spec.Roles[0].GetWorkloadType()).To(gomega.Equal(constants.StatefulSetWorkloadType))
 
+		// The dedicated checks above cover the intended status transition; this
+		// runs the suite's full snapshot comparison so the "nothing but status
+		// moved" claim is checked the same way as every other fixture: UID,
+		// generation, the whole spec, revisions, owned objects and Services.
+		// checkStillReady is dropped rather than taught about the freeze: the
+		// conditions are already asserted above, and every other detector must
+		// hold exactly.
+		frozenAfterAll := captureAll(gomega.Default, f)
+		frozenDiff := &findings{}
+		checkSameRBGSet(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
+		checkNoPodChurn(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
+		checkNoRestarts(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
+		checkPodMetadataStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
+		checkServicesStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll, nil)
+		checkOwnersStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll, nil)
+		checkNoRevisionExplosion(frozenDiff, f, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll, nil)
+		checkDiscoveryConfigVersionStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
+		checkEngineRuntimeLabelStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll, nil)
+		frozenDiff.report()
+
 		sts, err := f.Clientset.AppsV1().StatefulSets(f.Namespace).Get(f.Ctx, frozenWorkload, metav1.GetOptions{})
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 		gomega.Expect(sts.UID).To(gomega.Equal(frozenSTSBefore.UID), "the StatefulSet was replaced")

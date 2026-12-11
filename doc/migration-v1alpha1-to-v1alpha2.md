@@ -68,7 +68,7 @@ Interpret the inventory as follows:
 | A value with no `/` after its first character, such as `RoleInstanceSet` or `StatefulSet` | Not an `apiVersion/kind` selector. v0.10.0 rejects it on every create and update, including a role that already stores it. | Review the object with its owner. Remove the annotation, or set it to `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`. |
 | Any other value | No reconciler supports it, so it blocks the whole RBG. v0.10.0 rejects it on every create and update, including a role that already stores it. | Stop and review the object with its owner; do not guess. |
 
-General role validity, including pattern multiplicity, is not part of the version migration: a role without `standalonePattern`, `leaderWorkerPattern`, or `customComponentsPattern` failed to reconcile on v0.9.0 as well. In v0.10.0 admission rejects a write that newly introduces such a role (stored objects keep the old-vs-new ratchet for this check), and the stored object still fails later, when the RoleInstanceSet constructor reports "no valid pattern found"; the failure is scoped to that RoleBasedGroup and no longer blocks the whole controller. RoleBasedGroupSet children follow the same rule: v0.10.0 no longer admits a child re-created from a template that still stores a pattern-less role, so child healing and Recreate rollouts of such a set stop until the template itself is repaired. Repair the template first -- the ratchet keeps that repair write accepted -- and then let the set re-create its children. If a role carries two or more patterns, older releases reconciled them by silent precedence (standalone, then leader-worker, then custom-components); keep the pattern the controller actually used and remove the others.
+General role validity, including pattern multiplicity, is not part of the version migration: a role without `standalonePattern`, `leaderWorkerPattern`, or `customComponentsPattern` failed to reconcile on v0.9.0 as well. In v0.10.0 admission rejects a write that newly introduces such a role (stored objects keep the old-vs-new ratchet for this check), and the stored object still fails later, when the RoleInstanceSet constructor reports "no valid pattern found"; the failure is scoped to that RoleBasedGroup and no longer blocks the whole controller. RoleBasedGroupSet children follow the same rule: v0.10.0 no longer admits a child re-created from a template that still stores a pattern-less role. This does not merely pause set operations: a Recreate rollout or child healing deletes the child first and then fails to re-create it, so the child -- including its healthy, independently reconciled roles -- stays deleted until the template is repaired. Repair the template first -- the ratchet keeps that repair write accepted -- and then let the set re-create its children. If a role carries two or more patterns, older releases reconciled them by silent precedence (standalone, then leader-worker, then custom-components); keep the pattern the controller actually used and remove the others.
 
 The inventory is an impact report, not a rollout decision. The operator decides which role to migrate first and when to pause.
 
@@ -278,6 +278,16 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
    ```
 
    A non-empty result must be fixed before upgrading: migrate the template's coordination intent into CoordinatedPolicies for its children, then remove the annotation from the template.
+
+   A stored deprecated or unsupported workload type also blocks the writes that
+   reference the object rather than its spec: a set controller that tries to
+   adopt an orphaned child carrying such a role fails admission for the adoption
+   update, which aborts that set's reconcile loop (including its healthy
+   children) until the orphan is repaired or removed, and garbage collection
+   cannot remove a stale owner reference from such a dependent. Repair the
+   object -- a v1alpha2 write that removes the deprecated workload type passes
+   admission -- and both paths resume on their next retry.
+
 5. Confirm from your rewrite records that every object of the kinds whose CRDs listed `v1alpha1` was rewritten; the API cannot report an object's encoding, so completeness comes from the records, not from a later read. Then update and verify all four `status.storedVersions` values as described above.
 6. Verify that a normal v1alpha2 update is not rejected by the deprecation gate.
 7. Move manifests, clients, and automation to `v1alpha2`.
