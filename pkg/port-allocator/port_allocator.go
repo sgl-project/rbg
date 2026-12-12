@@ -57,7 +57,12 @@ type PortAllocatorInterface interface {
 	Start(client client.Client) error
 	// Release releases a port, input the port to release
 	Release(port int32) error
-	// AllocateBatch allocates multiple ports, input the number of ports to allocate, output the list of allocated port numbers
+	// AllocateBatch allocates multiple ports, input the number of ports to allocate, output the list of allocated port numbers.
+	// Implementations must follow two invariants that allocatePodScopedPorts relies on:
+	//   - every returned port lies in [startPort, startPort+portRange) as passed to the factory;
+	//   - the ports returned by a single call are distinct.
+	// Together they guarantee that a batch of N+R ports, with R reserved ports in range,
+	// always yields at least N ports outside the reserved set.
 	AllocateBatch(num int32) ([]int32, error)
 }
 

@@ -439,8 +439,10 @@ func (ssc *defaultStatefulInstanceSetControl) getInstanceSetRevisions(
 // fillMissingReplicas fills the empty in-range slots of replicas. A slot whose
 // position (not its real ordinal, topo.ordinal(position)) is below partition
 // uses currentRev (per newVersionedInstance), the rest get updateRev, including
-// surge slots. A failed PodScoped port allocation is returned so the caller
-// does not create an instance that would never get its ports.
+// surge slots. A port allocation error from newVersionedInstance (a failed
+// PodScoped allocation, or a RoleScoped port that is missing or unparsable in
+// the set annotations) is returned so the caller does not create an instance
+// that would never get its ports.
 func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topology,
 	currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string) error {
 	for position := topo.startOrdinal; position < topo.endOrdinal; position++ {
