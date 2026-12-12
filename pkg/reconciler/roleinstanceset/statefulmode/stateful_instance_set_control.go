@@ -436,6 +436,26 @@ func (ssc *defaultStatefulInstanceSetControl) getInstanceSetRevisions(
 	return currentRevision, updateRevision, collisionCount, nil
 }
 
+// fillMissingReplicas fills the empty in-range slots of replicas. ord < partition
+// uses currentRev (per newVersionedInstance), the rest get updateRev, including
+// surge slots. A failed PodScoped port allocation is returned so the caller
+// does not create an instance that would never get its ports.
+func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topology,
+	currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string) error {
+	for ord := topo.startOrdinal; ord < topo.endOrdinal; ord++ {
+		idx := ord - topo.startOrdinal
+		if replicas[idx] != nil {
+			continue
+		}
+		instance, err := newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, topo.ordinal(ord), ord)
+		if err != nil {
+			return err
+		}
+		replicas[idx] = instance
+	}
+	return nil
+}
+
 // updateStatefulInstanceSet drives a single reconcile pass over the
 // RoleInstanceSet, in four ordered phases that each have a clear contract:
 //
@@ -515,17 +535,8 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 			condemned = append(condemned, instances[i])
 		}
 	}
-	// Fill empty in-range slots. ord < partition uses currentRev (per
-	// newVersionedInstance), the rest get updateRev — including surge slots.
-	for ord := topo.startOrdinal; ord < topo.endOrdinal; ord++ {
-		idx := ord - topo.startOrdinal
-		if replicas[idx] == nil {
-			instance, err := newVersionedInstance(currentSet, updateSet, currentRevision.Name, updateRevision.Name, topo.ordinal(ord), ord)
-			if err != nil {
-				return &status, err
-			}
-			replicas[idx] = instance
-		}
+	if err := fillMissingReplicas(replicas, topo, currentSet, updateSet, currentRevision.Name, updateRevision.Name); err != nil {
+		return &status, err
 	}
 	sort.Sort(descendingOrdinal(condemned))
 	_, firstUnhealthyInstance := countUnhealthy(replicas, condemned)

@@ -83,7 +83,6 @@ func (c *commonControl) NewVersionedInstances(currentSet, updateSet *workloadsv1
 	expectedCreations, expectedCurrentCreations int,
 	availableIDs []string,
 ) ([]*workloadsv1alpha2.RoleInstance, error) {
-	var newInstances []*workloadsv1alpha2.RoleInstance
 	if expectedCreations <= expectedCurrentCreations {
 		return c.newVersionedInstances(currentSet, currentRevision, expectedCreations, &availableIDs)
 	}

@@ -89,3 +89,20 @@ func TestNewVersionedInstancesReturnsPortAllocationError(t *testing.T) {
 		})
 	}
 }
+
+// With a port-free current revision and a port-enabled update revision, the
+// current-revision instances are built and the update-revision allocation is
+// the one that fails; its error must still reach the caller.
+func TestNewVersionedInstancesReturnsUpdateRevisionPortAllocationError(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	currentSet := newPortTestSet(t, false)
+	updateSet := newPortTestSet(t, true)
+
+	instances, err := New(updateSet).NewVersionedInstances(currentSet, updateSet, "current-rev", "update-rev",
+		2, 1, []string{"a", "b"})
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Contains(t, err.Error(), "test-set-b")
+	require.NotContains(t, err.Error(), "test-set-a")
+	require.Nil(t, instances)
+}

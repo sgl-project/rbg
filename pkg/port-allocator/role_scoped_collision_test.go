@@ -272,3 +272,20 @@ func TestAllocatePortsForInstanceReturnsRoleScopedParseError(t *testing.T) {
 	assert.Contains(t, err.Error(), key)
 	assert.Contains(t, err.Error(), "component worker")
 }
+
+func TestAllocatePortsForInstanceReturnsConfigParseError(t *testing.T) {
+	// A malformed port allocator annotation cannot be parsed; the failure must
+	// surface from allocation with the component name, not be skipped.
+	random, err := newRandomAllocator(30000, 100)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 100}
+
+	instance, _ := mixedScopeInstance(t, 1)
+	instance.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] = "{not json"
+
+	err = AllocatePortsForInstance(instance, &workloadsv1alpha2.RoleInstanceSet{})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "component worker")
+	assert.Contains(t, err.Error(), "failed to parse port allocator config")
+}
