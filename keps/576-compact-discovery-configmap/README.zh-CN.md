@@ -257,7 +257,8 @@ Service 兼容逻辑位于：
   `rbg.workloads.x-k8s.io/discovery-config-version` annotation，取值为
   `v1alpha1` 和 `v1`。
 - **已提交 membership**：child RoleInstanceSet 上已持久化的成员集合。
-  discovery 投影该状态，不直接投影用户侧 exclusion annotation。
+  discovery 按[成员编码](#成员编码)中的规则选择成员。`excludedOrdinals`
+  记录最高选中序号以下的空洞。
 - **成员**：被 discovery 选中的 RoleInstance 序号。
 - **组件**：RoleInstanceSet 实例内的一个命名 Pod 组。
 - `<rbg>`：RBG 对象名。
