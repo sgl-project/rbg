@@ -1563,10 +1563,10 @@ object, emits an `EngineRuntimeLabelBackfillSkipped` warning, and leaves the
 object unlabeled so admission keeps the unscoped fallback. Repeated patch
 failures emit one `EngineRuntimeLabelBackfillFailed` warning and keep
 retrying, 30 seconds after the warning and then twice as long after each
-further failure up to every 5 minutes, until the patch succeeds or the object
-changes, leaving the gate unconverged in the meantime. A later user write
-heals the stored spec and labels the object through the normal admission
-path.
+further failure up to every 5 minutes, until the patch succeeds or the
+object's spec changes, leaving the gate unconverged in the meantime. A later
+user write heals the stored spec and labels the object through the normal
+admission path.
 
 **Rollback.** `helm rollback` restores the previous controller and webhook
 configuration but keeps the new CRDs, because the CRD upgrader runs only on
