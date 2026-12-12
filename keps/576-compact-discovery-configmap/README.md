@@ -276,7 +276,7 @@ kubelet redistributes it to every node with a mounting Pod.
 - **Committed membership**: the member set persisted on the child
   RoleInstanceSet. Discovery selects members according to the rules in
   [Membership Encoding](#membership-encoding). `excludedOrdinals` records
-  gaps below the highest selected ordinal.
+  holes below the highest selected ordinal.
 - **Member**: a RoleInstance ordinal selected for discovery.
 - **Component**: a named Pod group inside a RoleInstanceSet instance.
 - `<rbg>`: the RBG object name.
