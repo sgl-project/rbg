@@ -785,8 +785,9 @@ func TestClusterEngineRuntimeProfileLabelBackfillRetriesAfterWarning(t *testing.
 
 	// Each failure after the warning doubles the wait, up to the cap.
 	for _, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
-		attempt, _ := r.shouldAttemptEngineRuntimeLabelBackfill(obj, now.Add(scheduledRetry-time.Second))
+		attempt, wait := r.shouldAttemptEngineRuntimeLabelBackfill(obj, now.Add(scheduledRetry-time.Second))
 		assert.False(t, attempt, "no patch is attempted before the scheduled retry")
+		assert.Equal(t, time.Second, wait, "the wait runs to the scheduled retry")
 
 		now = now.Add(scheduledRetry + time.Second)
 		attempt, retryAfter := r.shouldAttemptEngineRuntimeLabelBackfill(obj, now)
@@ -820,11 +821,17 @@ func TestClusterEngineRuntimeProfileLabelBackfillRetryBacksOffAcrossProfiles(t *
 	for _, name := range profiles {
 		objs = append(objs, cerpFor(name))
 	}
-	patches := 0
+	rbgLists, patches := 0, 0
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&workloadsv1alpha2.ClusterEngineRuntimeProfile{}).
 		WithObjects(objs...).
 		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*workloadsv1alpha2.RoleBasedGroupList); ok {
+					rbgLists++
+				}
+				return c.List(ctx, list, opts...)
+			},
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 				if obj.GetName() == "grp-stuck" {
 					patches++
@@ -861,7 +868,7 @@ func TestClusterEngineRuntimeProfileLabelBackfillRetryBacksOffAcrossProfiles(t *
 			state.mu.Unlock()
 			return true
 		})
-		patches = 0
+		rbgLists, patches = 0, 0
 		errs := 0
 		requeueAfter := make([]time.Duration, 0, len(profiles))
 		for _, name := range profiles {
@@ -869,11 +876,19 @@ func TestClusterEngineRuntimeProfileLabelBackfillRetryBacksOffAcrossProfiles(t *
 			if err != nil {
 				errs++
 			}
-			requeueAfter = append(requeueAfter, result.RequeueAfter.Round(time.Second))
+			requeueAfter = append(requeueAfter, result.RequeueAfter)
 		}
-		assert.Equal(t, want.requeueAfter, requeueAfter, "round %d: requeueAfter per profile", i+1)
+		// The profiles after the one that patched read the time left until the
+		// retry it scheduled, so allow for the time the round itself takes.
+		for j, name := range profiles {
+			assert.InDelta(t, want.requeueAfter[j].Seconds(), requeueAfter[j].Seconds(), 5,
+				"round %d: requeueAfter of %s", i+1, name)
+		}
 		assert.Equal(t, want.errors, errs, "round %d: reconcile errors", i+1)
 		assert.Equal(t, want.patches, patches, "round %d: label patches", i+1)
+		// Each reconcile lists RoleBasedGroups twice: once to count references
+		// and once to scan the gate. Backing off makes rounds rarer, not cheaper.
+		assert.Equal(t, 2*len(profiles), rbgLists, "round %d: RoleBasedGroup Lists", i+1)
 	}
 }
 

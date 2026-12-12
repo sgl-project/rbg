@@ -439,7 +439,7 @@ func (r *ClusterEngineRuntimeProfileReconciler) shouldAttemptEngineRuntimeLabelB
 		return true, 0
 	}
 	if now.Before(state.retryAt) {
-		return false, time.Until(state.retryAt)
+		return false, state.retryAt.Sub(now)
 	}
 	return true, 0
 }
