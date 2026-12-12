@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
@@ -36,6 +37,15 @@ func mustNewVersionedInstance(t testing.TB, currentSet, updateSet *workloadsv1al
 	instance, err := newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, ordinal, position)
 	require.NoError(t, err)
 	return instance
+}
+
+func withPortConfig(t *testing.T, set *workloadsv1alpha2.RoleInstanceSet, alloc portallocator.PortAllocation) {
+	t.Helper()
+	raw, err := json.Marshal(&portallocator.PortAllocatorConfig{Allocations: []portallocator.PortAllocation{alloc}})
+	require.NoError(t, err)
+	set.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		portallocator.PortAllocatorAnnotationKey: string(raw),
+	}
 }
 
 // withPodScopedPort gives the set's component a PodScoped port, which needs the
@@ -80,5 +90,40 @@ func TestUpdateStatefulInstanceSetDoesNotCreateInstanceWithoutPorts(t *testing.T
 		nil, []*apps.ControllerRevision{current})
 
 	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Empty(t, h.objects.created)
+}
+
+// A RoleScoped allocation added after the set was created has no port in the
+// set annotations; the reconcile must fail with that cause instead of creating
+// an instance whose Pods would fail with "port not found".
+func TestUpdateStatefulInstanceSetDoesNotCreateInstanceWithoutRoleScopedPort(t *testing.T) {
+	h := newRollbackTestHarness(t, "role-port", 2, 0, 0)
+	withPortConfig(t, h.set, portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped})
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+
+	_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+		nil, []*apps.ControllerRevision{current})
+
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	require.Empty(t, h.objects.created)
+}
+
+// A terminating set creates nothing, so a failing allocation for its empty
+// slots must not error every reconcile until the set is gone.
+func TestUpdateStatefulInstanceSetSkipsFillForTerminatingSet(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	h := newRollbackTestHarness(t, "port-alloc-deleting", 2, 0, 0)
+	withPodScopedPort(t, h.set)
+	h.set.DeletionTimestamp = ptr.To(metav1.Now())
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+
+	_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+		nil, []*apps.ControllerRevision{current})
+
+	require.NoError(t, err)
 	require.Empty(t, h.objects.created)
 }

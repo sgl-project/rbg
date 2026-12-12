@@ -436,18 +436,19 @@ func (ssc *defaultStatefulInstanceSetControl) getInstanceSetRevisions(
 	return currentRevision, updateRevision, collisionCount, nil
 }
 
-// fillMissingReplicas fills the empty in-range slots of replicas. ord < partition
+// fillMissingReplicas fills the empty in-range slots of replicas. A slot whose
+// position (not its real ordinal, topo.ordinal(position)) is below partition
 // uses currentRev (per newVersionedInstance), the rest get updateRev, including
 // surge slots. A failed PodScoped port allocation is returned so the caller
 // does not create an instance that would never get its ports.
 func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topology,
 	currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string) error {
-	for ord := topo.startOrdinal; ord < topo.endOrdinal; ord++ {
-		idx := ord - topo.startOrdinal
+	for position := topo.startOrdinal; position < topo.endOrdinal; position++ {
+		idx := position - topo.startOrdinal
 		if replicas[idx] != nil {
 			continue
 		}
-		instance, err := newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, topo.ordinal(ord), ord)
+		instance, err := newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, topo.ordinal(position), position)
 		if err != nil {
 			return err
 		}
@@ -535,15 +536,16 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 			condemned = append(condemned, instances[i])
 		}
 	}
+	// A terminating set creates nothing, so return before filling: a failing
+	// allocation would otherwise error on every reconcile until it is gone.
+	if set.DeletionTimestamp != nil {
+		return &status, nil
+	}
 	if err := fillMissingReplicas(replicas, topo, currentSet, updateSet, currentRevision.Name, updateRevision.Name); err != nil {
 		return &status, err
 	}
 	sort.Sort(descendingOrdinal(condemned))
 	_, firstUnhealthyInstance := countUnhealthy(replicas, condemned)
-
-	if set.DeletionTimestamp != nil {
-		return &status, nil
-	}
 
 	if err := ssc.persistTerminatingRolloutReplacement(ctx, set, &status, instances, topo, currentRevision.Name, updateRevision.Name); err != nil {
 		return &status, err

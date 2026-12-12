@@ -106,3 +106,24 @@ func TestNewVersionedInstancesReturnsUpdateRevisionPortAllocationError(t *testin
 	require.NotContains(t, err.Error(), "test-set-a")
 	require.Nil(t, instances)
 }
+
+// A RoleScoped allocation missing from the set annotations (declared after the
+// set was created) must fail creation with that cause.
+func TestNewVersionedInstancesReturnsMissingRoleScopedPortError(t *testing.T) {
+	set := newPortTestSet(t, false)
+	raw, err := json.Marshal(&portallocator.PortAllocatorConfig{
+		Allocations: []portallocator.PortAllocation{
+			{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped},
+		},
+	})
+	require.NoError(t, err)
+	set.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		portallocator.PortAllocatorAnnotationKey: string(raw),
+	}
+
+	instances, err := New(set).NewVersionedInstances(set, set, "rev", "rev", 1, 1, []string{"a"})
+
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	require.Contains(t, err.Error(), portallocator.FormatRoleScopedPortKey("worker", "dist-port"))
+	require.Nil(t, instances)
+}

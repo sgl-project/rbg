@@ -366,9 +366,12 @@ func CollectAllPortsForInstance(instanceSetAnnotations map[string]string, compon
 // It runs only when the instance is created and nothing retries it, so an
 // instance created after a PodScoped allocation failure would lack those
 // annotations and its Pods would fail with a less specific "port not found"
-// error. Allocation and config parse failures are returned (joined) so callers
-// can fail the creation and surface the root cause; the annotations that could
-// be allocated are still set.
+// error. Allocation failures, config parse failures and RoleScoped ports
+// missing from the RoleInstanceSet are returned (joined across components) so
+// callers can fail the creation and surface the root cause; the annotations
+// that could be allocated are still set. Within a component only the first
+// PodScoped allocation failure is kept, since callers abort on it and the
+// remaining pods would usually fail the same way.
 func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) error {
 	if instance.Annotations == nil {
 		instance.Annotations = make(map[string]string)
@@ -397,16 +400,21 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 		roleScopedPorts := make(map[int32]struct{})
 		for _, alloc := range config.GetRoleScopedAllocations() {
 			key := FormatRoleScopedPortKey(component.Name, alloc.Name)
-			if port, exists := instanceSet.Annotations[key]; exists {
-				instance.Annotations[key] = port
-				value, err := parsePortValue(port)
-				if err != nil {
-					errs = append(errs, fmt.Errorf("component %s: role-scoped port %s: %w", component.Name, key, err))
-					continue
-				}
-				if _, shared := podScopedProtocols[normalizeProtocol(alloc.Protocol)]; shared {
-					roleScopedPorts[int32(value)] = struct{}{}
-				}
+			port, exists := instanceSet.Annotations[key]
+			if !exists {
+				// RoleScoped ports are allocated only when the RoleInstanceSet is
+				// created, so one declared later has no annotation to copy.
+				errs = append(errs, fmt.Errorf("component %s: role-scoped port %s: %w", component.Name, key, ErrRoleScopedPortNotFound))
+				continue
+			}
+			instance.Annotations[key] = port
+			value, err := parsePortValue(port)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("component %s: role-scoped port %s: %w", component.Name, key, err))
+				continue
+			}
+			if _, shared := podScopedProtocols[normalizeProtocol(alloc.Protocol)]; shared {
+				roleScopedPorts[int32(value)] = struct{}{}
 			}
 		}
 
@@ -418,7 +426,7 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 			podAnnotations, err := allocatePodScopedPorts(config, podName, roleScopedPorts)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("pod %s: %w", podName, err))
-				continue
+				break
 			}
 			for k, v := range podAnnotations {
 				instance.Annotations[k] = v

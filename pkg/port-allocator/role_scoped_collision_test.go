@@ -18,6 +18,7 @@ package port_allocator
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -288,4 +289,47 @@ func TestAllocatePortsForInstanceReturnsConfigParseError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "component worker")
 	assert.Contains(t, err.Error(), "failed to parse port allocator config")
+}
+
+func TestAllocatePortsForInstanceReturnsMissingRoleScopedPortError(t *testing.T) {
+	// A RoleScoped allocation declared after the RoleInstanceSet was created has
+	// no port in its annotations; creation must fail with that root cause rather
+	// than persist an instance whose Pods later fail with "port not found".
+	random, err := newRandomAllocator(30000, 100)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 100}
+
+	instance, _ := mixedScopeInstance(t, 1)
+	key := FormatRoleScopedPortKey("worker", "dist-port")
+
+	err = AllocatePortsForInstance(instance, &workloadsv1alpha2.RoleInstanceSet{})
+
+	require.ErrorIs(t, err, ErrRoleScopedPortNotFound)
+	assert.Contains(t, err.Error(), key)
+	assert.Contains(t, err.Error(), "component worker")
+	assert.NotContains(t, instance.Annotations, key)
+}
+
+func TestAllocatePortsForInstanceKeepsFirstPodScopedErrorPerComponent(t *testing.T) {
+	// Range exhaustion fails every pod of the component the same way; only the
+	// first failure is returned so the message does not grow with its size.
+	random, err := newRandomAllocator(30000, 1)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 1}
+
+	instance, config := mixedScopeInstance(t, 3)
+	roleScoped, err := AllocateRoleScopedPorts(config, "worker")
+	require.NoError(t, err)
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
+
+	err = AllocatePortsForInstance(instance, set)
+
+	require.Error(t, err)
+	firstPod := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", 0, instance.GetRoleTemplateType())
+	assert.Contains(t, err.Error(), firstPod)
+	for id := int32(1); id < 3; id++ {
+		podName := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", id, instance.GetRoleTemplateType())
+		assert.NotContains(t, err.Error(), podName)
+	}
+	assert.Equal(t, 1, strings.Count(err.Error(), "failed to allocate pod-scoped ports"))
 }

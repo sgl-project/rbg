@@ -30,6 +30,11 @@ type AllocateStrategy string
 // Callers can use errors.Is() to check for this specific condition.
 var ErrPortAllocatorDisabled = errors.New("port allocator is not enabled")
 
+// ErrRoleScopedPortNotFound is returned when a RoleScoped allocation has no
+// port in the RoleInstanceSet annotations, for example because it was added
+// after the set was created.
+var ErrRoleScopedPortNotFound = errors.New("role-scoped port not found in RoleInstanceSet annotations")
+
 // Singleton pattern, always initialized to ensure IsEnabled() can be queried safely.
 var portAllocator = &PortAllocator{
 	enabled: false,
