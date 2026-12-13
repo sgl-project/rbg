@@ -272,6 +272,8 @@ func TestAllocatePortsForInstanceReturnsRoleScopedParseError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), key)
 	assert.Contains(t, err.Error(), "component worker")
+	// Like a missing key, the unparsable value is not copied to the instance.
+	assert.NotContains(t, instance.Annotations, key)
 }
 
 func TestAllocatePortsForInstanceReturnsConfigParseError(t *testing.T) {

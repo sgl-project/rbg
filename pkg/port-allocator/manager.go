@@ -409,12 +409,12 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 				errs = append(errs, fmt.Errorf("component %s: role-scoped port %s: %w", component.Name, key, ErrRoleScopedPortNotFound))
 				continue
 			}
-			instance.Annotations[key] = port
 			value, err := parsePortValue(port)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("component %s: role-scoped port %s: %w", component.Name, key, err))
 				continue
 			}
+			instance.Annotations[key] = port
 			if _, shared := podScopedProtocols[normalizeProtocol(alloc.Protocol)]; shared {
 				roleScopedPorts[int32(value)] = struct{}{}
 			}

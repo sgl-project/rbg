@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 )
@@ -148,6 +149,78 @@ func TestUpdateStatefulInstanceSetDeletesCondemnedWhenFillFails(t *testing.T) {
 	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
 	require.Empty(t, h.objects.created)
 	require.Equal(t, []string{condemned.Name}, h.objects.deleted)
+}
+
+// The deletion of condemned instances under a fill error keeps OrderedReady's
+// gating: healthy condemned instances are deleted highest ordinal first, and an
+// unhealthy one that is not the first unhealthy instance blocks the rest.
+func TestUpdateStatefulInstanceSetOrderedReadyCondemnedWhenFillFails(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	for _, tc := range []struct {
+		name    string
+		ready   bool
+		deleted []string
+	}{
+		{name: "healthy condemned are deleted", ready: true, deleted: []string{"ordered-condemned-4", "ordered-condemned-3"}},
+		{name: "unhealthy condemned wait", ready: false, deleted: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRollbackTestHarness(t, "ordered-condemned", 2, 0, 0)
+			h.set.Spec.PodManagementPolicy = constants.OrderedReadyPodManagement
+			withPodScopedPort(t, h.set)
+			current, err := newRevision(h.set, 1, ptr.To[int32](0))
+			require.NoError(t, err)
+			h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+			kept := buildInst(h.set.Name, 0, current.Name, true, true)
+			condemned3 := buildInst(h.set.Name, 3, current.Name, tc.ready, true)
+			condemned4 := buildInst(h.set.Name, 4, current.Name, tc.ready, true)
+
+			_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+				[]*workloadsv1alpha2.RoleInstance{kept, condemned3, condemned4}, []*apps.ControllerRevision{current})
+
+			require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+			require.Empty(t, h.objects.created)
+			require.Equal(t, tc.deleted, h.objects.deleted)
+		})
+	}
+}
+
+// A fill error only leaves the failing slot empty. Here the update revision
+// declares a RoleScoped port the set never allocated, so the slot at or above
+// partition fails, while the slots below partition use the port-free current
+// revision and are still created. Status counts only instances that exist.
+func TestUpdateStatefulInstanceSetCreatesFilledSlotsWhenFillFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		policy  constants.PodManagementPolicyType
+		created []string
+	}{
+		{name: "parallel creates every filled slot", policy: constants.ParallelPodManagement,
+			created: []string{"partial-fill-0", "partial-fill-1"}},
+		{name: "ordered ready creates the next filled slot", policy: constants.OrderedReadyPodManagement,
+			created: []string{"partial-fill-0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRollbackTestHarness(t, "partial-fill", 3, 2, 0)
+			h.set.Spec.PodManagementPolicy = tc.policy
+			current, err := newRevision(h.set, 1, ptr.To[int32](0))
+			require.NoError(t, err)
+			withPortConfig(t, h.set, portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped})
+			update, err := newRevision(h.set, 2, ptr.To[int32](0))
+			require.NoError(t, err)
+			require.NotEqual(t, current.Name, update.Name)
+			h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, update.Name
+
+			status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, current, update, 0,
+				nil, []*apps.ControllerRevision{current, update})
+
+			require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+			require.Contains(t, err.Error(), "partial-fill-2")
+			require.Equal(t, tc.created, h.objects.created)
+			require.Equal(t, int32(len(tc.created)), status.Replicas)
+			require.Equal(t, int32(len(tc.created)), status.CurrentReplicas)
+		})
+	}
 }
 
 // The allocation failure reaches operators through performUpdate: the status

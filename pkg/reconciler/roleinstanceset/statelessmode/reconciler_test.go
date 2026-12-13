@@ -18,6 +18,7 @@ package statelessmode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -29,6 +30,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -36,6 +40,10 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	revisioncontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/revision"
+	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/sync"
+	statelessutils "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
 )
 
 func TestReconcileListFailureReportsDegraded(t *testing.T) {
@@ -167,4 +175,68 @@ func (f *fakeStatelessHistory) AdoptControllerRevision(metav1.Object, schema.Gro
 
 func (f *fakeStatelessHistory) ReleaseControllerRevision(metav1.Object, *apps.ControllerRevision) (*apps.ControllerRevision, error) {
 	return nil, nil
+}
+
+// A port allocation failure during a stateless scale-up must reach operators
+// like any other scale error: syncInstanceSet returns it, sets a Progressing
+// condition carrying the cause, and emits a Warning event; nothing is created.
+func TestSyncInstanceSetSurfacesPortAllocationFailure(t *testing.T) {
+	raw, err := json.Marshal(&portallocator.PortAllocatorConfig{Allocations: []portallocator.PortAllocation{
+		{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped},
+	}})
+	require.NoError(t, err)
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "ris-ports", Namespace: "default", UID: "ris-ports-uid", Generation: 1},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Replicas: ptr.To[int32](1),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "ris-ports"}},
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Components: []workloadsv1alpha2.RoleInstanceComponent{{
+						Name: "worker",
+						Template: v1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+								portallocator.PortAllocatorAnnotationKey: string(raw),
+							}},
+							Spec: v1.PodSpec{Containers: []v1.Container{{Name: "app", Image: "nginx:1.0"}}},
+						},
+					}},
+				},
+			},
+		},
+	}
+	// The revision codec encodes the set through client-go's scheme.
+	require.NoError(t, workloadsv1alpha2.AddToScheme(clientgoscheme.Scheme))
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).Build()
+	recorder := record.NewFakeRecorder(16)
+	r := &ReconcileInstanceSet{
+		Client: c, scheme: scheme, recorder: recorder,
+		revisionControl: revisioncontrol.NewRevisionControl(),
+		syncControl:     synccontrol.New(c, recorder),
+	}
+	t.Cleanup(func() { statelessutils.ScaleExpectations.DeleteExpectations(statelessutils.GetControllerKey(set)) })
+	var collisionCount int32
+	revision, err := r.revisionControl.NewRevision(set, 1, &collisionCount)
+	require.NoError(t, err)
+	newStatus := &workloadsv1alpha2.RoleInstanceSetStatus{}
+
+	err = r.syncInstanceSet(set, newStatus, revision, revision, []*apps.ControllerRevision{revision}, nil)
+
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	var progressing *workloadsv1alpha2.RoleInstanceSetCondition
+	for i := range newStatus.Conditions {
+		if newStatus.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+			progressing = &newStatus.Conditions[i]
+		}
+	}
+	require.NotNil(t, progressing)
+	require.Equal(t, v1.ConditionTrue, progressing.Status)
+	require.Contains(t, progressing.Message, portallocator.ErrRoleScopedPortNotFound.Error())
+	require.NotEmpty(t, recorder.Events)
+	require.Contains(t, <-recorder.Events, v1.EventTypeWarning)
+	list := &workloadsv1alpha2.RoleInstanceList{}
+	require.NoError(t, c.List(context.Background(), list))
+	require.Empty(t, list.Items)
 }

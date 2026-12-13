@@ -66,7 +66,9 @@ func TestNewVersionedInstancesWithoutPortConfig(t *testing.T) {
 }
 
 // A PodScoped port allocation failure must come back to createInstances, which
-// then creates nothing; an instance created without its ports never gets them.
+// does not create the failed instance; an instance created without its ports
+// never gets them. createInstances is covered in sync/scale_test.go and the
+// surfaced condition and event in statelessmode/reconciler_test.go.
 func TestNewVersionedInstancesReturnsPortAllocationError(t *testing.T) {
 	require.False(t, portallocator.IsEnabled())
 	set := newPortTestSet(t, true)
@@ -91,9 +93,10 @@ func TestNewVersionedInstancesReturnsPortAllocationError(t *testing.T) {
 }
 
 // With a port-free current revision and a port-enabled update revision, the
-// current-revision instances are built and the update-revision allocation is
-// the one that fails; its error must still reach the caller.
-func TestNewVersionedInstancesReturnsUpdateRevisionPortAllocationError(t *testing.T) {
+// current-revision instance is built and the update-revision allocation is the
+// one that fails: the current-revision instance is still returned for creation,
+// with the update revision's error.
+func TestNewVersionedInstancesKeepsCurrentRevisionOnUpdateRevisionPortAllocationError(t *testing.T) {
 	require.False(t, portallocator.IsEnabled())
 	currentSet := newPortTestSet(t, false)
 	updateSet := newPortTestSet(t, true)
@@ -104,7 +107,8 @@ func TestNewVersionedInstancesReturnsUpdateRevisionPortAllocationError(t *testin
 	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
 	require.Contains(t, err.Error(), "test-set-b")
 	require.NotContains(t, err.Error(), "test-set-a")
-	require.Nil(t, instances)
+	require.Len(t, instances, 1)
+	require.Equal(t, "test-set-a", instances[0].Name)
 }
 
 // A RoleScoped allocation missing from the set annotations (declared after the

@@ -18,6 +18,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 
@@ -78,6 +79,13 @@ func (c *commonControl) IsReadyToScale() bool {
 	return true
 }
 
+// NewVersionedInstances builds the instances to create: expectedCurrentCreations
+// of the current revision, then the rest of the update revision. A port
+// allocation failure stops only the revision it happens in (the rest of that
+// revision shares its template and would fail the same way), so a broken
+// update revision does not hold back a scale-up of the current revision. The
+// instances that were built are returned with the joined errors; the caller
+// creates them and surfaces the errors.
 func (c *commonControl) NewVersionedInstances(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet,
 	currentRevision, updateRevision string,
 	expectedCreations, expectedCurrentCreations int,
@@ -86,17 +94,14 @@ func (c *commonControl) NewVersionedInstances(currentSet, updateSet *workloadsv1
 	if expectedCreations <= expectedCurrentCreations {
 		return c.newVersionedInstances(currentSet, currentRevision, expectedCreations, &availableIDs)
 	}
-	newInstances, err := c.newVersionedInstances(currentSet, currentRevision, expectedCurrentCreations, &availableIDs)
-	if err != nil {
-		return nil, err
-	}
-	updateInstances, err := c.newVersionedInstances(updateSet, updateRevision, expectedCreations-expectedCurrentCreations, &availableIDs)
-	if err != nil {
-		return nil, err
-	}
-	return append(newInstances, updateInstances...), nil
+	newInstances, currentErr := c.newVersionedInstances(currentSet, currentRevision, expectedCurrentCreations, &availableIDs)
+	updateInstances, updateErr := c.newVersionedInstances(updateSet, updateRevision, expectedCreations-expectedCurrentCreations, &availableIDs)
+	return append(newInstances, updateInstances...), errors.Join(currentErr, updateErr)
 }
 
+// newVersionedInstances builds up to replicas instances of one revision. It
+// stops at the first port allocation failure and returns the instances built
+// before it along with the error.
 func (c *commonControl) newVersionedInstances(set *workloadsv1alpha2.RoleInstanceSet, revision string, replicas int, availableIDs *[]string) ([]*workloadsv1alpha2.RoleInstance, error) {
 	var newInstances []*workloadsv1alpha2.RoleInstance
 	for i := 0; i < replicas; i++ {
@@ -108,7 +113,7 @@ func (c *commonControl) newVersionedInstances(set *workloadsv1alpha2.RoleInstanc
 
 		instance, _ := GenInstanceFromTemplate(&set.Spec.RoleInstanceTemplate, set, metav1.NewControllerRef(set, utils.ControllerKind))
 		if err := c.injectNewVersionedInstances(instance, set, revision, id); err != nil {
-			return nil, err
+			return newInstances, err
 		}
 		newInstances = append(newInstances, instance)
 	}

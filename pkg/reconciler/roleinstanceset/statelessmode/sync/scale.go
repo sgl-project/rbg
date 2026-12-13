@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -201,10 +202,12 @@ func (rc *realControl) createInstances(
 ) (bool, error) {
 	// new all instance need to create
 	coreControl := core.New(updateSet)
-	newInstances, err := coreControl.NewVersionedInstances(currentSet, updateSet, currentRevision, updateRevision,
+	// A port allocation error still returns the instances that could be built;
+	// they are created and the error is returned with any creation error.
+	newInstances, allocErr := coreControl.NewVersionedInstances(currentSet, updateSet, currentRevision, updateRevision,
 		expectedCreations, expectedCurrentCreations, availableIDs)
-	if err != nil {
-		return false, err
+	if len(newInstances) == 0 {
+		return false, allocErr
 	}
 
 	instancesCreationChan := make(chan *workloadsv1alpha2.RoleInstance, len(newInstances))
@@ -215,7 +218,7 @@ func (rc *realControl) createInstances(
 
 	var created int64
 	successInstanceNames := sync.Map{}
-	_, err = utils.DoItSlowly(len(newInstances), initialBatchSize, func() error {
+	_, err := utils.DoItSlowly(len(newInstances), initialBatchSize, func() error {
 		instance := <-instancesCreationChan
 
 		gs := updateSet
@@ -242,6 +245,7 @@ func (rc *realControl) createInstances(
 		}
 	}
 
+	err = errors.Join(allocErr, err)
 	if created == 0 {
 		return false, err
 	}

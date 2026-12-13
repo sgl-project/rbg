@@ -439,12 +439,14 @@ func (ssc *defaultStatefulInstanceSetControl) getInstanceSetRevisions(
 // fillMissingReplicas fills the empty in-range slots of replicas. A slot whose
 // position (not its real ordinal, topo.ordinal(position)) is below partition
 // uses currentRev (per newVersionedInstance), the rest get updateRev, including
-// surge slots. A port allocation error from newVersionedInstance (a failed
-// PodScoped allocation, or a RoleScoped port that is missing or unparsable in
-// the set annotations) is returned so the caller does not create an instance
-// that would never get its ports.
+// surge slots. A slot whose port allocation fails (a failed PodScoped
+// allocation, or a RoleScoped port that is missing or unparsable in the set
+// annotations) is left nil, so no instance is created that would never get its
+// ports; the other slots are still filled and the per-slot errors are returned
+// joined.
 func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topology,
 	currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string) error {
+	var errs []error
 	for position := topo.startOrdinal; position < topo.endOrdinal; position++ {
 		idx := position - topo.startOrdinal
 		if replicas[idx] != nil {
@@ -452,11 +454,12 @@ func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topolo
 		}
 		instance, err := newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, topo.ordinal(position), position)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		replicas[idx] = instance
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // updateStatefulInstanceSet drives a single reconcile pass over the
@@ -550,15 +553,13 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 		return ssc.processCondemned(ctx, set, firstUnhealthyInstance, monotonic, condemned, i)
 	}
 	if fillErr != nil {
-		// Nothing is created for the failed slots, but deleting condemned
-		// out-of-range and surge instances needs no ports, so run it before
-		// surfacing the error: a persistent allocation failure must not also
-		// wedge scale-down. processCondemned keeps the OrderedReady gating.
-		if _, err := runForAll(condemned, processCondemnedFn, monotonic); err != nil {
-			fillErr = errors.Join(fillErr, err)
-		}
-		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
-		return &status, fillErr
+		// Only the slots whose allocation failed stay empty. The rest of Phase B
+		// needs no new ports, so it still runs before the error is surfaced: a
+		// persistent allocation failure must not also block restoring retained
+		// instances, creating the slots that did fill, or deleting condemned
+		// instances. Phase C waits for a pass without the error.
+		return &status, ssc.reconcileAfterFillError(ctx, set, updateSet, &status, replicas, condemned,
+			topo, updateRevision.Name, monotonic, processCondemnedFn, fillErr)
 	}
 
 	if err := ssc.persistTerminatingRolloutReplacement(ctx, set, &status, instances, topo, currentRevision.Name, updateRevision.Name); err != nil {
@@ -1295,6 +1296,57 @@ func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 
 	// Only a pending hook holds the next ordinal. Once deletion starts, rollout can proceed.
 	return monotonic && !deleting, nil
+}
+
+// reconcileAfterFillError runs the port-free part of Phase B when
+// fillMissingReplicas left some slots empty, and returns fillErr joined with
+// any error it hits. Filled slots are created as usual: OrderedReady stops at
+// the first empty slot, as it does at an unready instance, and Parallel skips
+// it. Condemned instances are deleted with the usual OrderedReady gating.
+// status keeps Phase A's counts of existing instances plus processReplica's
+// creations; recounting replicas would include slots that were never created.
+func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
+	ctx context.Context,
+	set, updateSet *workloadsv1alpha2.RoleInstanceSet,
+	status *workloadsv1alpha2.RoleInstanceSetStatus,
+	replicas, condemned []*workloadsv1alpha2.RoleInstance,
+	topo topology,
+	updateRevision string,
+	monotonic bool,
+	processCondemnedFn func(int) (bool, error),
+	fillErr error,
+) error {
+	errs := []error{fillErr}
+	if err := ssc.restoreRetainedInstances(replicas, topo, updateRevision); err != nil {
+		errs = append(errs, err)
+	}
+	for i := range replicas {
+		if replicas[i] == nil || !isCreated(replicas[i]) {
+			continue
+		}
+		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision); err != nil {
+			errs = append(errs, err)
+		} else if duration > 0 {
+			durationStore.Push(getInstanceSetKey(set), duration)
+		}
+	}
+	scaleMaxUnavailable, err := getScaleMaxUnavailable(set)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	processFilledReplicaFn := func(i int) (bool, bool, error) {
+		if replicas[i] == nil {
+			return true, false, nil
+		}
+		return ssc.processReplica(ctx, set, updateSet, monotonic, replicas, i, status, scaleMaxUnavailable)
+	}
+	if _, err := runForAllWithBreak(replicas, processFilledReplicaFn, monotonic); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := runForAll(condemned, processCondemnedFn, monotonic); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // restoreRetainedInstances cancels a drain when the desired topology again
