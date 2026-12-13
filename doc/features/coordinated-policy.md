@@ -48,10 +48,11 @@ Controls how far apart the coordinated roles' update progress may get:
 
 - `"1%"`: a share of each role's own desired replicas
 - `"10%"`: allows more divergence for faster updates
-- `1`: a pod count
+- `1`: a replica count
 
-A percentage scales with the size of the roles. An absolute number does not: it is a pod
-count, so `5` means five pods on a role with ten replicas and on a role with a thousand.
+A percentage scales with the size of the roles. An absolute number does not: it is a
+replica count, so `5` means five replicas on a role with ten replicas and on a role with a
+thousand, and it equals a pod count only when each replica owns one Pod.
 Rolling update progress therefore uses ratios for percentages and counts for integers. The
 scaling path is separate and still rejects a non-percentage `maxSkew`, so the two do not
 share one reading of the field.

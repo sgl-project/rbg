@@ -288,15 +288,16 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// Step 5: Calculate coordination strategies for scaling and rolling update
 	// Coordination configuration is now fetched from CoordinatedPolicy CR with the same name/namespace.
-	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
+	// The gang strategy is resolved first: raising the scaling targets to the gang minimum
+	// has to happen before the rolling update strategies are computed, because a role is
+	// rendered with its scaling target rather than its spec replicas.
+	ctx, gangStrategy, gangErr := gangcommon.ResolveGangStrategy(ctx, r.client, rbg)
+	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, gangStrategy)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	// Step 6: Reconcile PodGroup for gang scheduling.
-	// The strategy is resolved once here and carried on ctx so that the PodGroup
-	// spec and every role's pod template built in Step 7 agree on one value.
-	ctx, gangStrategy, gangErr := gangcommon.ResolveGangStrategy(ctx, r.client, rbg)
 	if gangErr == nil {
 		gangErr = r.reconcilePodGroup(ctx, rbg, gangStrategy)
 	}
@@ -309,10 +310,6 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	if gangErr != nil {
 		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlocker, gangErr)
-	}
-
-	if raised := raiseScalingTargetsToGangMinimum(scalingTargets, rbg, gangStrategy); len(raised) > 0 {
-		logger.V(1).Info("Raised coordinated scaling targets to the gang minimum", "roles", raised)
 	}
 
 	// Step 7: Reconcile roles. Even a failed role must not prevent cleanup of
@@ -1882,6 +1879,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
+	gangStrategy *gangcommon.GangStrategy,
 ) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
@@ -1904,12 +1902,19 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 		return nil, nil, err
 	}
 
+	// Raise the scaling targets to the gang minimum before the rolling update strategies
+	// are computed: reconcileRoles renders each role with its scaling target, so a held
+	// partition has to be derived from that count, not from the spec replicas.
+	if raised := raiseScalingTargetsToGangMinimum(scalingTargets, rbg, gangStrategy); len(raised) > 0 {
+		ctrl.LoggerFrom(ctx).V(1).Info("Raised coordinated scaling targets to the gang minimum", "roles", raised)
+	}
+
 	// Calculate the rolling update strategy for all coordination specifications. A rule
 	// whose maxSkew cannot be read comes back with its own roles pinned, so the strategies
 	// are still usable: emit a warning naming the policy and keep reconciling rather than
 	// aborting the whole RBG, which would also stop role rendering, gang scheduling and
 	// cleanup for roles the policy does not cover.
-	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
+	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses, scalingTargets)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedCalculateRollingUpdate,
@@ -2055,6 +2060,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policy *workloadsv1alpha2.CoordinatedPolicy,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
+	scalingTargets map[string]int32,
 ) (map[string]workloadsv1alpha2.RollingUpdate, error) {
 	if policy == nil {
 		return nil, nil
@@ -2070,13 +2076,13 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 		// drop their partitions: the caller keeps the strategies and emits a warning, so
 		// returning nothing would render every role with no coordination partition and let
 		// the rollout run unbounded on each role's own limiter.
-		return heldStrategiesForAllRules(rbg, policy.Spec.Policies, roleStatuses), err
+		return heldStrategiesForAllRules(rbg, policy.Spec.Policies, roleStatuses, scalingTargets), err
 	}
 
 	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
 	var ruleErrors []error
 	for _, policyRule := range policy.Spec.Policies {
-		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, roleStatuses, effectivePartitions)
+		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, roleStatuses, effectivePartitions, scalingTargets)
 		if err != nil {
 			// The failing rule's roles come back pinned, so the rollout for that rule
 			// holds while the rest of the RBG keeps reconciling.
@@ -2088,6 +2094,18 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 		return strategyRollingUpdate, fmt.Errorf("%d coordinated policy rule(s) could not be applied: %v", len(ruleErrors), ruleErrors)
 	}
 	return strategyRollingUpdate, nil
+}
+
+// renderedReplicas returns the replica count a role will actually be rendered with. The
+// reconciler substitutes the coordinated scaling target for the spec replicas, and the gang
+// minimum can raise that target further, so a held partition has to be derived from this
+// count: using the spec replicas while the workload renders at the target lets extra
+// replicas roll, or rolls an updated one back.
+func renderedReplicas(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string, scalingTargets map[string]int32) int32 {
+	if replicas, ok := scalingTargets[roleName]; ok {
+		return replicas
+	}
+	return utils.GetRoleReplicasV2(rbg, roleName)
 }
 
 // holdPartition returns the partition that freezes a role where it is. Pinning a role at
@@ -2108,6 +2126,7 @@ func heldStrategiesForAllRules(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
+	scalingTargets map[string]int32,
 ) map[string]workloadsv1alpha2.RollingUpdate {
 	updatedReplicas := make(map[string]int32, len(roleStatuses))
 	for _, status := range roleStatuses {
@@ -2121,7 +2140,7 @@ func heldStrategiesForAllRules(
 			continue
 		}
 		for _, roleName := range rule.Roles {
-			replicas := utils.GetRoleReplicasV2(rbg, roleName)
+			replicas := renderedReplicas(rbg, roleName, scalingTargets)
 			if replicas <= 0 {
 				continue
 			}
@@ -2198,6 +2217,7 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	effectivePartitions map[string]int32,
+	scalingTargets map[string]int32,
 ) (map[string]workloadsv1alpha2.RollingUpdate, error) {
 	if policyRule == nil ||
 		policyRule.Strategy.RollingUpdate == nil ||
@@ -2271,7 +2291,7 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		heldStrategies := make(map[string]workloadsv1alpha2.RollingUpdate, len(coordinationRoles))
 		for roleName := range coordinationRoles {
 			strategy := strategyRollingUpdate[roleName]
-			if replicas := utils.GetRoleReplicasV2(rbg, roleName); replicas > 0 {
+			if replicas := renderedReplicas(rbg, roleName, scalingTargets); replicas > 0 {
 				strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas[roleName])))
 			}
 			heldStrategies[roleName] = strategy
@@ -2365,8 +2385,8 @@ func calculateNextRollingTarget(
 	}
 
 	// maxSkew arrives as the API type, so the helpers below take it as it is: an
-	// absolute value stays a pod count and a percentage stays a percentage. A quoted
-	// number is a pod count too, and anything unparseable stops the round rather than
+	// absolute value stays a replica count and a percentage stays a percentage. A quoted
+	// number is a replica count too, and anything unparseable stops the round rather than
 	// resolving to zero.
 	maxSkewValue, err := canonicalMaxSkew(*maxSkew)
 	if err != nil {
@@ -2403,7 +2423,7 @@ func calculateNextRollingTarget(
 	// The next rolling target = current rolling target + next rolling step.
 	// `upperBound + 1` is used for limiting the maximum rolling steps in some corner cases,
 	// and covers the rounding the percentage form does to whole replicas. An integer
-	// maxSkew is an exact pod count, so it gets no extra replica.
+	// maxSkew is an exact replica count, so it gets no extra replica.
 	upperLimit := upperBound + 1
 	if maxSkewValue.Type == intstr.Int {
 		upperLimit = upperBound
@@ -2576,11 +2596,11 @@ func canonicalMaxSkew(maxSkew intstr.IntOrString) (intstr.IntOrString, error) {
 		}
 		return intstr.FromString(raw), nil
 	}
-	return maxSkew, fmt.Errorf("maxSkew %q is neither a pod count nor a percentage", maxSkew.StrVal)
+	return maxSkew, fmt.Errorf("maxSkew %q is neither a replica count nor a percentage", maxSkew.StrVal)
 }
 
 // calculateCoordinationUpdatedReplicasBound calculate the updated replicas bound for the request role based on the reference role.
-// An absolute maxSkew is a pod count, so it bounds the difference in updated replicas
+// An absolute maxSkew is a replica count, so it bounds the difference in updated replicas
 // directly. A percentage is relative to each role's own desired replicas, and for that
 // form the bound is derived as follows:
 // Explanation:
@@ -2605,7 +2625,9 @@ func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUp
 	if maxSkew.Type == intstr.Int {
 		skew := int64(max(maxSkew.IntVal, 0))
 		lower := max(int64(refUpdated)-skew, 0)
-		upper := int64(refUpdated) + skew
+		// Clamp before the cast: a maxSkew near math.MaxInt32 would wrap to a negative
+		// int32 and silently stop followers advancing on a band that should be unbounded.
+		upper := min(int64(refUpdated)+skew, math.MaxInt32)
 		return int32(lower), int32(upper), nil
 	}
 
