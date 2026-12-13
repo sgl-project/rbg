@@ -51,11 +51,19 @@ Controls how far apart the coordinated roles' update progress may get:
 - `1`: a pod count
 
 A percentage scales with the size of the roles. An absolute number does not: it is a pod
-count, so the roles' updated replica counts may differ by at most that many pods whatever
-their replica counts are, and `5` means five pods on a role with ten replicas and on a
-role with a thousand. Rolling update progress therefore uses ratios for percentages and
-counts for integers. The scaling path is separate and still rejects a non-percentage
-`maxSkew`, so the two do not share one reading of the field.
+count, so `5` means five pods on a role with ten replicas and on a role with a thousand.
+Rolling update progress therefore uses ratios for percentages and counts for integers. The
+scaling path is separate and still rejects a non-percentage `maxSkew`, so the two do not
+share one reading of the field.
+
+An integer `maxSkew` is an allowance relative to the slowest role's observed progress, not
+a global cap on how far apart the roles' updated counts may be. Each role's next target is
+bounded against the slowest role's observed count, and the roles ahead of it advance in the
+same round, so the spread between two roles can exceed `maxSkew`. With roles at 1000, 1 and
+100 desired replicas, observed at 50, 1 and 45, and a skew of 50 pods, the next targets are
+51, 1 and 100, and the spread between the widest pair goes from 49 pods to 99. That is a
+consequence of advancing the roles in parallel, so it applies to the percentage form too;
+it is not something the integer reading introduced.
 
 The skew is enforced by computing each role's next target from the reference role's
 observed progress, in whole replicas, so the enforced bound carries up to one replica of
@@ -65,10 +73,14 @@ with `1%` the allowance is 3,434 basis points, one replica of the 3 replica role
 100, and the implementation reaches 2,858 in the worst round. The allowance is what the
 test pins; it is not a guarantee of the API.
 
-A count band can be unreachable from a state that is already outside it, for example a
-1000 replica role at 100 updated against a 10 replica role at 9 with a skew of 50 pods.
-The controller never moves a target backwards: it lets the trailing role reach its desired
-count, then releases the hold so the rollout finishes.
+A count band can be unreachable from the current state, for example a 1000 replica role
+against a 10 replica role with a skew of 50 pods: once the 10 replica role is at its
+desired count, the larger role can only finish by running past the band. The controller
+never moves a target backwards, and once every other coordinated role has reached its
+desired replicas it releases the hold so the rollout finishes. Release can take a target
+past the band from inside it as well: from zero, the same pair goes to 60 and 10 and then
+to 85 and 10, and the spread grows from 50 pods to 75. Release is what keeps such a
+rollout converging, so the band is not enforced once the other roles are done.
 
 ### Example: Coordinated Rolling Update
 
@@ -126,7 +138,7 @@ spec:
 
 When the RoleBasedGroup is updated, the CoordinatedPolicy ensures:
 - Prefill and decode roles update in lockstep
-- Each role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding
+- Each role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding. The bound applies per role and is not a cap on the spread between roles: roles ahead of the slowest advance in the same round, so the spread can exceed `maxSkew`, and it can exceed it further once the other roles are done and the release lets the last role finish
 - At most `maxUnavailable` pods per coordinated role can be unavailable during update. `maxUnavailable` applies to each role separately and the coordinated roles roll in parallel, so the aggregate that can be unavailable at once is the sum of each role's resolved `maxUnavailable`, not one budget for the coordination: roles with 100, 10 and 1 replicas at `10%` resolve to 10, 1 and 1 pods, so up to 12 pods can be unavailable together
 
 Because more roles now roll in the same round, the total disruption during an update can
