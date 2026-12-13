@@ -26,8 +26,6 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -2183,12 +2181,11 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 		updatedReplicas[status.Name] = status.UpdatedReplicas
 	}
 
-	maxSkewStr := policyRule.Strategy.RollingUpdate.MaxSkew.String()
-	return calculateNextRollingTarget(&maxSkewStr, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas)
+	return calculateNextRollingTarget(policyRule.Strategy.RollingUpdate.MaxSkew, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas)
 }
 
 func calculateNextRollingTarget(
-	maxSkewPercent *string,
+	maxSkew *intstr.IntOrString,
 	coordinationRoles sets.Set[string],
 	desiredReplicas, updatedReplicas, readyReplicas map[string]int32,
 ) map[string]int32 {
@@ -2205,15 +2202,12 @@ func calculateNextRollingTarget(
 		rollingTarget[role] = updatedReplicas[role]
 	}
 
-	// MaxSkew is an IntOrString and this function receives its string form, so turn it
-	// back into the value the helpers below expect once, here. Handing them the raw
-	// string made an absolute maxSkew a non-percentage String, which
-	// GetScaledValueFromIntOrPercent rejects, so it silently resolved to zero and the
-	// documented absolute form lost both its step and its skew band.
-	maxSkewValue := normalizeMaxSkew(*maxSkewPercent)
+	// maxSkew arrives as the API type, so the helpers below take it as it is: an
+	// absolute value stays a pod count and a percentage stays a percentage.
+	maxSkewValue := *maxSkew
 
 	// Get the max skew with absolute value, we assume the maxSkew must >= 1 so that cannot block the entire upgrade.
-	maxSkew, _ := utils.ParseIntStrAsNonZero(maxSkewValue, desiredReplicas[slowestRole])
+	maxSkewReplicas, _ := utils.ParseIntStrAsNonZero(maxSkewValue, desiredReplicas[slowestRole])
 
 	// The following codes calculate the next rolling target step for the slowest role under the constraint of maxSkew condition.
 	// We choose the fastest role as the reference, so we can get the balance threshold between the fastest and the slowest.
@@ -2223,7 +2217,7 @@ func calculateNextRollingTarget(
 
 	// Due to the synchronization between rbg and workloads, the rbg may not get the least updatedReplicas correctly here.
 	// We add maxSkew/2 to the next rolling step to make sure the skew is not too large.
-	nextRollingStep := max(distance2Balance, maxSkew>>1)
+	nextRollingStep := max(distance2Balance, maxSkewReplicas>>1)
 	if nextRollingStep == 0 && updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
 		nextRollingStep = 1
 	}
@@ -2359,20 +2353,6 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 		merged[role] = strategyA
 	}
 	return merged
-}
-
-// normalizeMaxSkew turns the string form of a maxSkew back into the IntOrString the
-// scaling helpers take: a percentage keeps its percentage form, and an absolute count
-// becomes an Int so it is read as a replica count instead of being rejected as a
-// malformed percentage.
-func normalizeMaxSkew(maxSkew string) intstr.IntOrString {
-	if strings.HasSuffix(maxSkew, "%") {
-		return intstr.FromString(maxSkew)
-	}
-	if value, err := strconv.ParseInt(strings.TrimSpace(maxSkew), 10, 32); err == nil {
-		return intstr.FromInt32(int32(value))
-	}
-	return intstr.FromString(maxSkew)
 }
 
 // calculateCoordinationUpdatedReplicasBound calculate the updated replicas bound for the request role based on the reference role.
