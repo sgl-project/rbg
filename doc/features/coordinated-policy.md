@@ -76,8 +76,12 @@ test pins; it is not a guarantee of the API.
 A count band can be unreachable from the current state, for example a 1000 replica role
 against a 10 replica role with a skew of 50 pods: once the 10 replica role is at its
 desired count, the larger role can only finish by running past the band. The controller
-never moves a target backwards, and once every other coordinated role has reached its
-desired replicas it releases the hold so the rollout finishes. Release can take a target
+never moves a target backwards, and it releases the hold once no other coordinated role
+advances in that round, which counts a role already at its desired replicas and a role held
+by its own ceiling as not advancing. With three roles that distinction matters: prefill at
+100 of 1000, encoder at 200 of 400 and decode at 9 of 10 leaves prefill held by its band
+from decode and encoder held by its ceiling from prefill's observed count, and once decode
+finishes neither of them can move. Release can take a target
 past the band from inside it as well: from zero, the same pair goes to 60 and 10 and then
 to 85 and 10, and the spread grows from 50 pods to 75. Release is what keeps such a
 rollout converging, so the band is not enforced once the other roles are done.

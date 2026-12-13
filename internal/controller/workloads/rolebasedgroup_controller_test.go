@@ -3797,6 +3797,48 @@ func Test_CalculateNextRollingTarget_ReleaseCrossesBandOnlyAfterOtherRolesFinish
 		"the release should let the last role continue past the band")
 }
 
+// Test_CalculateNextRollingTarget_ThreeRoleCountBandReleasesWhenNoRoleAdvances covers a
+// deadlock the two-role shapes cannot show, using the numbers from review: integer maxSkew
+// 50, prefill at 100 of 1000 updated and slowest by ratio, encoder at 200 of 400, decode at
+// 9 of 10. Prefill is held at 100 by its band from decode, and encoder is held at 200 by
+// its ceiling from prefill's observed count. Once decode reaches 10 neither of them can
+// move, because each ceiling is measured from the other's observed count, so releasing
+// only when every other role is at its desired replicas leaves both waiting for good. The
+// release fires when no other role advances in the round, and the rollout then finishes.
+func Test_CalculateNextRollingTarget_ThreeRoleCountBandReleasesWhenNoRoleAdvances(t *testing.T) {
+	maxSkew := "50"
+	roles := sets.New[string]("prefill", "encoder", "decode")
+	desiredReplicas := map[string]int32{"prefill": 1000, "encoder": 400, "decode": 10}
+	updatedReplicas := map[string]int32{"prefill": 100, "encoder": 200, "decode": 9}
+
+	// Decode reaches its desired replicas while the other two roles are both held.
+	target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, desiredReplicas)
+	require.Equal(t, map[string]int32{"prefill": 100, "encoder": 200, "decode": 10}, target)
+	for role := range roles {
+		updatedReplicas[role] = target[role]
+	}
+
+	for round := 2; ; round++ {
+		if round > 60 {
+			t.Fatalf("still rolling after %d rounds: updated=%v", round, updatedReplicas)
+		}
+		target = calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, desiredReplicas)
+		done := true
+		for role := range roles {
+			if target[role] < updatedReplicas[role] {
+				t.Fatalf("round %d moves %s backwards: updated=%d target=%d", round, role, updatedReplicas[role], target[role])
+			}
+			updatedReplicas[role] = target[role]
+			if target[role] < desiredReplicas[role] {
+				done = false
+			}
+		}
+		if done {
+			return
+		}
+	}
+}
+
 // Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound pins the
 // behaviour change the two-role shapes cannot show: with three roles at a maxSkew
 // that leaves room, more than one role ahead of the slowest moves in the first

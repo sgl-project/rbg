@@ -143,8 +143,8 @@ type RollingUpdateCoordinationStrategy struct {
 	// observed progress, not a global cap on the spread between roles: roles ahead of the
 	// slowest advance in the same round, so the spread between two roles can exceed
 	// maxSkew. A rollout whose remaining skew cannot be reached from the current state is
-	// released once every other coordinated role has reached its desired replicas, and that
-	// release can take a target past the bound.
+	// released once no other coordinated role advances in the same round, and that release
+	// can take a target past the bound.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
 	MaxSkew *intstr.IntOrString `json:"maxSkew,omitempty"`

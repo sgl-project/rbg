@@ -2248,25 +2248,6 @@ func calculateNextRollingTarget(
 	// then hold every other role at its current count. Never move a target backwards.
 	rollingTarget[slowestRole] = max(min(updatedReplicas[slowestRole]+nextRollingStep, upperLimit), updatedReplicas[slowestRole])
 
-	// A count band can be unreachable from a state that already sits outside it: with 50
-	// pods of skew, a 1000 replica role at 100 is 90 pods ahead of a 10 replica role at
-	// 9, and the trailing role can only reach 10, so waiting can never close the gap.
-	// Once every other coordinated role has reached its desired replicas, holding the
-	// slowest role back would stall the rollout for good, so let it continue.
-	if rollingTarget[slowestRole] == updatedReplicas[slowestRole] &&
-		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
-		othersCanAdvance := false
-		for role := range coordinationRoles {
-			if role != slowestRole && updatedReplicas[role] < desiredReplicas[role] {
-				othersCanAdvance = true
-				break
-			}
-		}
-		if !othersCanAdvance {
-			rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, desiredReplicas[slowestRole])
-		}
-	}
-
 	// Advance every other role to the highest replica count the skew still allows
 	// against the slowest role's observed progress. Advancing only the slowest
 	// role costs up to one reconcile per replica in the coordination, since a
@@ -2296,6 +2277,29 @@ func calculateNextRollingTarget(
 				rollingTarget[role] = min(roleUpper, desiredReplicas[role])
 			}
 		}
+	}
+
+	// A count band can be unreachable from the current state: with 50 pods of skew, a
+	// 1000 replica role at 100 is 90 pods ahead of a 10 replica role at 9, and the
+	// trailing role can only reach 10, so waiting can never close the gap. Release the
+	// slowest role once no other role advances this round, which counts both a role
+	// already at its desired replicas and a role held by its own ceiling as not
+	// advancing. Waiting only for "every other role is at desired" is not enough with
+	// three roles: prefill at 100 of 1000, encoder at 200 of 400 and decode at 9 of 10
+	// leaves prefill held at 100 by its band from decode and encoder held at 200 by its
+	// ceiling from prefill's observed count, and once decode reaches 10 neither of them
+	// can move, because each ceiling is measured from the other's observed count.
+	anyOtherRoleAdvanced := false
+	for role := range coordinationRoles {
+		if role != slowestRole && rollingTarget[role] > updatedReplicas[role] {
+			anyOtherRoleAdvanced = true
+			break
+		}
+	}
+	if !anyOtherRoleAdvanced &&
+		rollingTarget[slowestRole] == updatedReplicas[slowestRole] &&
+		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
+		rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, desiredReplicas[slowestRole])
 	}
 	return rollingTarget
 }
