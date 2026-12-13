@@ -204,10 +204,14 @@ func (rc *realControl) createInstances(
 	coreControl := core.New(updateSet)
 	// A port allocation error still returns the instances that could be built;
 	// they are created and the error is returned with any creation error.
+	// A scale-out that hit an allocation error reports modified even when
+	// nothing was created, so the reconciler skips the update pass: otherwise
+	// Update could specified-delete a ready old-revision instance whose
+	// update-revision replacement cannot be built yet.
 	newInstances, allocErr := coreControl.NewVersionedInstances(currentSet, updateSet, currentRevision, updateRevision,
 		expectedCreations, expectedCurrentCreations, availableIDs)
 	if len(newInstances) == 0 {
-		return false, allocErr
+		return allocErr != nil, allocErr
 	}
 
 	instancesCreationChan := make(chan *workloadsv1alpha2.RoleInstance, len(newInstances))
@@ -246,7 +250,7 @@ func (rc *realControl) createInstances(
 	}
 
 	err = errors.Join(allocErr, err)
-	if created == 0 {
+	if created == 0 && allocErr == nil {
 		return false, err
 	}
 	return true, err

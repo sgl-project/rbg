@@ -1321,9 +1321,9 @@ func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 // it. Condemned instances are deleted with the usual OrderedReady gating, and
 // only when the replica loop did not stop before reaching an empty slot.
 // Rollout replacement intent is persisted first and fails closed, and a
-// restore or refresh failure stops the pass, as on the normal path. status is recounted over the observed instances plus the ones
-// created in this pass; recounting replicas would include slots that were
-// never created.
+// restore or refresh failure stops the pass, as on the normal path. status is
+// recounted over the observed instances plus the ones created in this pass;
+// recounting replicas would include slots that were never created.
 func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 	ctx context.Context,
 	set, updateSet *workloadsv1alpha2.RoleInstanceSet,

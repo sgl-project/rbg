@@ -84,7 +84,9 @@ func TestCreateInstancesCreatesBuiltInstancesOnPortAllocationError(t *testing.T)
 	require.Equal(t, "test-set-a", list.Items[0].Name)
 }
 
-// When nothing can be built, nothing is created and the error comes back unmodified.
+// When nothing can be built, nothing is created and the error is returned. The
+// failed scale-out still reports modified so the reconciler skips the update
+// pass for this reconcile.
 func TestCreateInstancesCreatesNothingWhenEveryAllocationFails(t *testing.T) {
 	set := newScaleTestSet(t, &portallocator.PortAllocation{
 		Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped,
@@ -97,7 +99,7 @@ func TestCreateInstancesCreatesNothingWhenEveryAllocationFails(t *testing.T) {
 
 	modified, err := rc.createInstances(2, 2, set, set, "rev", "rev", []string{"a", "b"})
 
-	require.False(t, modified)
+	require.True(t, modified)
 	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
 	list := &workloadsv1alpha2.RoleInstanceList{}
 	require.NoError(t, c.List(context.Background(), list))

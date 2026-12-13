@@ -291,3 +291,42 @@ func TestSyncInstanceSetPortAllocationFailureMessageIsStableAcrossRetries(t *tes
 		})
 	}
 }
+
+// updateRecordingSync delegates to the real sync control and records whether
+// the update pass ran.
+type updateRecordingSync struct {
+	synccontrol.Interface
+	updates int
+}
+
+func (s *updateRecordingSync) Update(set *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision *apps.ControllerRevision,
+	revisions []*apps.ControllerRevision, instances []*workloadsv1alpha2.RoleInstance) error {
+	s.updates++
+	return s.Interface.Update(set, currentRevision, updateRevision, revisions, instances)
+}
+
+// A scale-out whose every candidate fails port allocation must not fall
+// through to the update pass in the same reconcile: with an old-revision
+// instance waiting for update, Update could specified-delete it while its
+// update-revision replacement cannot be built.
+func TestSyncInstanceSetSkipsUpdateWhenScaleOutAllocationFails(t *testing.T) {
+	r, set, revision, _, _ := newPortFailureReconciler(t,
+		portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped})
+	set.Spec.Replicas = ptr.To[int32](2)
+	recording := &updateRecordingSync{Interface: r.syncControl}
+	r.syncControl = recording
+	old := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+		Name: "ris-ports-old", Namespace: set.Namespace, Labels: map[string]string{"app": "ris-ports"},
+	}}
+	statelessutils.WriteRevisionHash(old, "old-rev")
+	currentRevision := revision.DeepCopy()
+	currentRevision.Name = "old-rev"
+	newStatus := &workloadsv1alpha2.RoleInstanceSetStatus{}
+
+	err := r.syncInstanceSet(set, newStatus, currentRevision, revision,
+		[]*apps.ControllerRevision{currentRevision, revision}, []*workloadsv1alpha2.RoleInstance{old})
+
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	require.Zero(t, recording.updates)
+	require.NotNil(t, progressingCondition(newStatus))
+}
