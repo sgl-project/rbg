@@ -78,8 +78,10 @@ func AllocatePodScopedPorts(config *PortAllocatorConfig, podName string) (map[st
 // so a PodScoped port can come back equal to a RoleScoped port of the same Pod.
 // Both are injected into that Pod, and when they share a protocol a server that
 // listens on both fails to bind (the same number under another protocol does
-// not conflict, so callers only reserve same-protocol ports). The ports are stored on the RoleInstance, so a recreated Pod gets the
-// same pair again. One batch of len(PodScoped)+len(reserved) distinct ports
+// not conflict, so callers only reserve same-protocol ports). The ports are
+// stored on the RoleInstance, so a recreated Pod gets the same pair again; an
+// instance created before this check can therefore keep a colliding pair, and
+// deleting that RoleInstance is what reallocates its ports. One batch of len(PodScoped)+len(reserved) distinct ports
 // always holds len(PodScoped) ports outside reserved; they are taken in order.
 func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserved map[int32]struct{}) (map[string]string, error) {
 	if config == nil {

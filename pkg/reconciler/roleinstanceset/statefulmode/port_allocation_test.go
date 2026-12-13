@@ -23,7 +23,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
@@ -126,4 +128,52 @@ func TestUpdateStatefulInstanceSetSkipsFillForTerminatingSet(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Empty(t, h.objects.created)
+}
+
+// A failed fill stops creation only: condemned out-of-range instances need no
+// ports, so they are still deleted before the allocation error is returned.
+func TestUpdateStatefulInstanceSetDeletesCondemnedWhenFillFails(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	h := newRollbackTestHarness(t, "port-alloc-condemned", 2, 0, 0)
+	withPodScopedPort(t, h.set)
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+	kept := buildInst(h.set.Name, 0, current.Name, true, true)
+	condemned := buildInst(h.set.Name, 3, current.Name, true, true)
+
+	_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+		[]*workloadsv1alpha2.RoleInstance{kept, condemned}, []*apps.ControllerRevision{current})
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Empty(t, h.objects.created)
+	require.Equal(t, []string{condemned.Name}, h.objects.deleted)
+}
+
+// The allocation failure reaches operators through performUpdate: the status
+// write carries a Progressing condition with the cause, and a Warning event fires.
+func TestPerformUpdateSurfacesPortAllocationFailure(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	h := newRollbackTestHarness(t, "port-alloc-surface", 1, 0, 0)
+	withPodScopedPort(t, h.set)
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+
+	_, _, err = h.control.performUpdate(context.Background(), h.set, nil, []*apps.ControllerRevision{current})
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Empty(t, h.objects.created)
+	var progressing *workloadsv1alpha2.RoleInstanceSetCondition
+	for i := range h.set.Status.Conditions {
+		if h.set.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+			progressing = &h.set.Status.Conditions[i]
+		}
+	}
+	require.NotNil(t, progressing)
+	require.Equal(t, corev1.ConditionTrue, progressing.Status)
+	require.Contains(t, progressing.Message, portallocator.ErrPortAllocatorDisabled.Error())
+	recorder := h.control.recorder.(*record.FakeRecorder)
+	require.NotEmpty(t, recorder.Events)
+	require.Contains(t, <-recorder.Events, corev1.EventTypeWarning)
 }

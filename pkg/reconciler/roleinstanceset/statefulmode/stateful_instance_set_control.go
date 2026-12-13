@@ -543,11 +543,23 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 	if set.DeletionTimestamp != nil {
 		return &status, nil
 	}
-	if err := fillMissingReplicas(replicas, topo, currentSet, updateSet, currentRevision.Name, updateRevision.Name); err != nil {
-		return &status, err
-	}
+	fillErr := fillMissingReplicas(replicas, topo, currentSet, updateSet, currentRevision.Name, updateRevision.Name)
 	sort.Sort(descendingOrdinal(condemned))
 	_, firstUnhealthyInstance := countUnhealthy(replicas, condemned)
+	processCondemnedFn := func(i int) (bool, error) {
+		return ssc.processCondemned(ctx, set, firstUnhealthyInstance, monotonic, condemned, i)
+	}
+	if fillErr != nil {
+		// Nothing is created for the failed slots, but deleting condemned
+		// out-of-range and surge instances needs no ports, so run it before
+		// surfacing the error: a persistent allocation failure must not also
+		// wedge scale-down. processCondemned keeps the OrderedReady gating.
+		if _, err := runForAll(condemned, processCondemnedFn, monotonic); err != nil {
+			fillErr = errors.Join(fillErr, err)
+		}
+		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+		return &status, fillErr
+	}
 
 	if err := ssc.persistTerminatingRolloutReplacement(ctx, set, &status, instances, topo, currentRevision.Name, updateRevision.Name); err != nil {
 		return &status, err
@@ -594,9 +606,6 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 		}
 		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
 		return &status, err
-	}
-	processCondemnedFn := func(i int) (bool, error) {
-		return ssc.processCondemned(ctx, set, firstUnhealthyInstance, monotonic, condemned, i)
 	}
 	if shouldExit, err := runForAll(condemned, processCondemnedFn, monotonic); shouldExit || err != nil {
 		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
