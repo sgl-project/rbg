@@ -3535,11 +3535,14 @@ func Test_CalculateNextRollingTarget_ParallelRespectsStalledSlowestRole(t *testi
 	readyReplicas := map[string]int32{"prefill": 0, "decode": 0}
 
 	maxSkewValue, _ := utils.ParseIntStrAsNonZero(intstr.FromString(maxSkew), 10000)
-	// The allowance comes from the role that advances, not the stalled one: prefill
-	// moves in whole replicas of 10 desired, so one replica is 1000 basis points.
 	// The implementation holds prefill at exactly one replica while decode is
-	// stalled, which is 1000 basis points of observed skew.
-	bias := int(math.Ceil(10000.0 / float64(desiredReplicas["prefill"])))
+	// stalled, which is 1000 basis points of observed skew. The only slack the
+	// bound can add is the half replica calculateCoordinationUpdatedReplicasBound
+	// rounds to nearest: prefill moves in whole replicas of 10 desired, so half a
+	// replica is 500 basis points. Allowing a whole replica here instead would let
+	// a regression that advances prefill to 2 pass, at 2000 basis points of skew.
+	roundingAllowance := int(math.Ceil(5000.0 / float64(desiredReplicas["prefill"])))
+	allowedSkew := int(maxSkewValue) + roundingAllowance
 
 	for round := 1; round <= 10; round++ {
 		target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
@@ -3549,9 +3552,9 @@ func Test_CalculateNextRollingTarget_ParallelRespectsStalledSlowestRole(t *testi
 
 		skew := int(math.Ceil(10000.0 * (float64(updatedReplicas["prefill"])/float64(desiredReplicas["prefill"]) -
 			float64(updatedReplicas["decode"])/float64(desiredReplicas["decode"]))))
-		if skew > bias+int(maxSkewValue) {
+		if skew > allowedSkew {
 			t.Fatalf("round %d lets observed skew reach %d against an allowed %d while decode is stalled: prefill=%d decode=%d",
-				round, skew, bias+int(maxSkewValue), updatedReplicas["prefill"], updatedReplicas["decode"])
+				round, skew, allowedSkew, updatedReplicas["prefill"], updatedReplicas["decode"])
 		}
 	}
 }
