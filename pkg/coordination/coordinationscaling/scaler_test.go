@@ -18,6 +18,7 @@ package coordinationscaling
 
 import (
 	"math/big"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -714,6 +715,22 @@ func TestParsePercentage(t *testing.T) {
 		{
 			name:       "over 100%",
 			percentStr: "150%",
+			wantErr:    true,
+		},
+		{
+			name:       "fraction syntax rejected",
+			percentStr: "50/100%",
+			wantErr:    true,
+		},
+		{
+			name:       "number at the length limit",
+			percentStr: "12.5" + strings.Repeat("0", maxPercentageNumberLen-4) + "%",
+			want:       big.NewRat(1, 8),
+			wantErr:    false,
+		},
+		{
+			name:       "number over the length limit",
+			percentStr: "1." + strings.Repeat("1", 200000) + "%",
 			wantErr:    true,
 		},
 	}

@@ -291,6 +291,10 @@ func ceilReplicas(progress *big.Rat, desired int32) int64 {
 	return q.Int64()
 }
 
+// maxPercentageNumberLen bounds the number part of a percentage string; a few
+// dozen characters is far more precision than a percentage needs.
+const maxPercentageNumberLen = 32
+
 // parsePercentage parses a percentage string (e.g., "5%") to an exact fraction (e.g., 1/20).
 func parsePercentage(percentStr string) (*big.Rat, error) {
 	percentStr = strings.TrimSpace(percentStr)
@@ -299,6 +303,13 @@ func parsePercentage(percentStr string) (*big.Rat, error) {
 	}
 
 	numStr := strings.TrimSuffix(percentStr, "%")
+	// MaxSkew is user-controlled and the scaler is rebuilt on every reconcile;
+	// bound the length before big.Rat does work proportional to the digits.
+	if len(numStr) > maxPercentageNumberLen {
+		return nil, fmt.Errorf("percentage number is longer than %d characters", maxPercentageNumberLen)
+	}
+	// Keep the ParseFloat gate: it limits the grammar to decimal numbers.
+	// big.Rat.SetString alone would also accept fractions such as "50/100".
 	if _, err := strconv.ParseFloat(numStr, 64); err != nil {
 		return nil, fmt.Errorf("failed to parse percentage number: %w", err)
 	}
