@@ -3750,26 +3750,47 @@ func widestSpread(replicas map[string]int32) int32 {
 }
 
 // Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedProgress
-// pins the promise the documentation makes for an integer maxSkew: each role's target is
-// bounded against the slowest role's observed count, and that bound is per role, not a cap
-// on the spread between roles. Roles at 1000, 1 and 100 desired replicas, observed at 50,
-// 1 and 45, with a skew of 50 pods: encoder is bounded against prefill's observed 50 and
-// reaches its desired 100, while prefill moves by one replica. The spread between the
-// widest pair goes from 49 pods to 99, which is what doc/features/coordinated-policy.md
-// states, so this test pins the accepted behaviour rather than a bound the code enforces.
+// pins two things about an integer maxSkew: every role's target is bounded against the
+// slowest role's observed count rather than that role's planned target for the round, and
+// the bound is per role, not a cap on the spread between roles.
+//
+// The first case is built so the follower's desired replicas cannot mask the difference:
+// with prefill at 100 of 1000 and encoder at 100 of 400 at a skew of 50 pods, prefill is
+// slowest by ratio and moves to 125, and encoder's ceiling is 150 from prefill's observed
+// 100. Bounding encoder against the planned 125 instead would put its ceiling at 175, and
+// the test would fail, so the cap at the follower's desired count cannot hide a wrong
+// reference here.
+//
+// The second case is the documented allowance: roles at 1000, 1 and 100 desired replicas,
+// observed at 50, 1 and 45, with a skew of 50 pods, give 51, 1 and 100. The widest spread
+// goes from 49 pods to 99, which is what doc/features/coordinated-policy.md states, so
+// that half pins the accepted behaviour rather than a bound the code enforces.
 func Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedProgress(t *testing.T) {
 	maxSkew := "50"
-	roles := sets.New[string]("prefill", "decode", "encoder")
-	desiredReplicas := map[string]int32{"prefill": 1000, "decode": 1, "encoder": 100}
-	updatedReplicas := map[string]int32{"prefill": 50, "decode": 1, "encoder": 45}
 
-	target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, desiredReplicas)
+	t.Run("the follower is bounded by the observed count, not the planned target", func(t *testing.T) {
+		roles := sets.New[string]("prefill", "encoder")
+		desiredReplicas := map[string]int32{"prefill": 1000, "encoder": 400}
+		updatedReplicas := map[string]int32{"prefill": 100, "encoder": 100}
 
-	require.Equal(t, map[string]int32{"prefill": 51, "decode": 1, "encoder": 100}, target)
+		target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, desiredReplicas)
 
-	// The widest pair moves from prefill against decode to encoder against decode.
-	require.Equal(t, int32(49), widestSpread(updatedReplicas))
-	require.Equal(t, int32(99), widestSpread(target))
+		require.Equal(t, map[string]int32{"prefill": 125, "encoder": 150}, target)
+	})
+
+	t.Run("the bound is per role, not a cap on the spread", func(t *testing.T) {
+		roles := sets.New[string]("prefill", "decode", "encoder")
+		desiredReplicas := map[string]int32{"prefill": 1000, "decode": 1, "encoder": 100}
+		updatedReplicas := map[string]int32{"prefill": 50, "decode": 1, "encoder": 45}
+
+		target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, desiredReplicas)
+
+		require.Equal(t, map[string]int32{"prefill": 51, "decode": 1, "encoder": 100}, target)
+
+		// The widest pair moves from prefill against decode to encoder against decode.
+		require.Equal(t, int32(49), widestSpread(updatedReplicas))
+		require.Equal(t, int32(99), widestSpread(target))
+	})
 }
 
 // Test_CalculateNextRollingTarget_ReleaseCrossesBandOnlyAfterOtherRolesFinish covers the
