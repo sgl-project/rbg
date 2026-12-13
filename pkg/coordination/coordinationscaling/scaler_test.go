@@ -17,6 +17,7 @@ limitations under the License.
 package coordinationscaling
 
 import (
+	"math/big"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -208,7 +209,7 @@ func TestCalculateTargetReplicas(t *testing.T) {
 				},
 			},
 			wantTargets: map[string]int32{
-				"prefill": 286, // 285 + 1 (ensure progress since target would be ceil(0.95*300)=285)
+				"prefill": 285, // Keep current (already at 90% + 5% = 95%)
 				"decode":  95,  // 100 * 95% = 95
 			},
 			wantErr: false,
@@ -407,8 +408,8 @@ func TestCalculateTargetReplicas(t *testing.T) {
 			},
 			wantTargets: map[string]int32{
 				// Min progress is 5% (medium), maxAllowedProgress = 5% + 10% = 15%
-				"large":  151, // 1000 * 15% = 150, but ensure progress so 151
-				"medium": 16,  // 100 * 15% = 15, but ensure progress so 16
+				"large":  150, // 1000 * 15% = 150
+				"medium": 15,  // 100 * 15% = 15
 				"small":  2,   // 10 * 15% = 1.5, rounded up to 2
 			},
 			wantErr: false,
@@ -436,7 +437,7 @@ func TestCalculateTargetReplicas(t *testing.T) {
 			},
 			wantTargets: map[string]int32{
 				"prefill": 0,  // Already at zero, stay at zero
-				"decode":  56, // decode at 50%, can scale to 50% + 5% = 55%, ceil(55% * 100) = 56
+				"decode":  55, // decode at 50%, can scale to 50% + 5% = 55%, ceil(55% * 100) = 55
 			},
 			wantErr: false,
 		},
@@ -537,6 +538,62 @@ func TestCalculateTargetReplicas(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			// 5/100 + 1% is exactly 6/100. Float rounding made the bound
+			// 0.060000000000000005, so ceil gave 7 replicas, one past maxSkew.
+			name:    "exact maxSkew bound - no extra replica from float rounding",
+			maxSkew: "1%",
+			roleStates: map[string]RoleScalingState{
+				"prefill": {
+					RoleName:        "prefill",
+					DesiredReplicas: 100,
+					CurrentReplicas: 5,
+					ExpectedPods:    5,
+					ScheduledPods:   5,
+					ReadyReplicas:   5,
+				},
+				"decode": {
+					RoleName:        "decode",
+					DesiredReplicas: 100,
+					CurrentReplicas: 5,
+					ExpectedPods:    5,
+					ScheduledPods:   5,
+					ReadyReplicas:   5,
+				},
+			},
+			wantTargets: map[string]int32{
+				"prefill": 6,
+				"decode":  6,
+			},
+		},
+		{
+			// prefill already sits at exactly min progress + maxSkew, so it
+			// must hold while decode catches up.
+			name:    "exact maxSkew bound - role at the bound holds",
+			maxSkew: "1%",
+			roleStates: map[string]RoleScalingState{
+				"prefill": {
+					RoleName:        "prefill",
+					DesiredReplicas: 100,
+					CurrentReplicas: 6,
+					ExpectedPods:    6,
+					ScheduledPods:   6,
+					ReadyReplicas:   6,
+				},
+				"decode": {
+					RoleName:        "decode",
+					DesiredReplicas: 100,
+					CurrentReplicas: 5,
+					ExpectedPods:    5,
+					ScheduledPods:   5,
+					ReadyReplicas:   5,
+				},
+			},
+			wantTargets: map[string]int32{
+				"prefill": 6,
+				"decode":  6,
+			},
+		},
+		{
 			name:       "error - empty role states",
 			maxSkew:    "5%",
 			roleStates: map[string]RoleScalingState{},
@@ -594,43 +651,49 @@ func TestParsePercentage(t *testing.T) {
 	tests := []struct {
 		name       string
 		percentStr string
-		want       float64
+		want       *big.Rat
 		wantErr    bool
 	}{
 		{
 			name:       "valid 5%",
 			percentStr: "5%",
-			want:       0.05,
+			want:       big.NewRat(1, 20),
 			wantErr:    false,
 		},
 		{
 			name:       "valid 10%",
 			percentStr: "10%",
-			want:       0.10,
+			want:       big.NewRat(1, 10),
 			wantErr:    false,
 		},
 		{
 			name:       "valid 100%",
 			percentStr: "100%",
-			want:       1.0,
+			want:       big.NewRat(1, 1),
 			wantErr:    false,
 		},
 		{
 			name:       "valid 0%",
 			percentStr: "0%",
-			want:       0.0,
+			want:       new(big.Rat),
 			wantErr:    false,
 		},
 		{
 			name:       "with spaces",
 			percentStr: " 5% ",
-			want:       0.05,
+			want:       big.NewRat(1, 20),
 			wantErr:    false,
 		},
 		{
 			name:       "decimal percentage",
 			percentStr: "5.5%",
-			want:       0.055,
+			want:       big.NewRat(11, 200),
+			wantErr:    false,
+		},
+		{
+			name:       "exact 1%",
+			percentStr: "1%",
+			want:       big.NewRat(1, 100),
 			wantErr:    false,
 		},
 		{
@@ -662,7 +725,7 @@ func TestParsePercentage(t *testing.T) {
 				t.Errorf("parsePercentage() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
-			if !tt.wantErr && got != tt.want {
+			if !tt.wantErr && got.Cmp(tt.want) != 0 {
 				t.Errorf("parsePercentage() = %v, want %v", got, tt.want)
 			}
 		})

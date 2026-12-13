@@ -18,7 +18,7 @@ package coordinationscaling
 
 import (
 	"fmt"
-	"math"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,7 +28,9 @@ import (
 
 // CoordinationScaler calculates the target replicas for each role based on coordination scaling strategy.
 type CoordinationScaler struct {
-	maxSkew    float64
+	// maxSkew is kept as an exact fraction: progress bounds such as
+	// 5/100 + 1% must land on whole replicas without float rounding.
+	maxSkew    *big.Rat
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule
 }
 
@@ -110,17 +112,17 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 		state := roleStates[roleName]
 
 		// Calculate progress, handling zero desired replicas (scale down to zero)
-		var progress float64
+		var progress *big.Rat
 		if state.DesiredReplicas == 0 {
 			// When scaling down to zero, progress is 1.0 if already at zero,
 			// otherwise 0.0 indicating scale-down has not completed
 			if state.CurrentReplicas == 0 {
-				progress = 1.0
+				progress = big.NewRat(1, 1)
 			} else {
-				progress = 0.0
+				progress = new(big.Rat)
 			}
 		} else {
-			progress = float64(state.CurrentReplicas) / float64(state.DesiredReplicas)
+			progress = big.NewRat(int64(state.CurrentReplicas), int64(state.DesiredReplicas))
 		}
 
 		roleProgresses = append(roleProgresses, roleProgress{
@@ -133,7 +135,7 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 
 	// Sort by progress (ascending) to find the role with minimum progress
 	sort.Slice(roleProgresses, func(i, j int) bool {
-		return roleProgresses[i].progress < roleProgresses[j].progress
+		return roleProgresses[i].progress.Cmp(roleProgresses[j].progress) < 0
 	})
 
 	// Find minimum progress among roles that haven't reached desired replicas
@@ -146,7 +148,7 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 		}
 	}
 
-	maxAllowedProgress := minProgress + s.maxSkew
+	maxAllowedProgress := new(big.Rat).Add(minProgress, s.maxSkew)
 
 	// Calculate target replicas for each role
 	result := make(map[string]int32)
@@ -159,17 +161,15 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 		}
 
 		// If already at or beyond max allowed progress, keep current
-		if rp.progress >= maxAllowedProgress {
+		if rp.progress.Cmp(maxAllowedProgress) >= 0 {
 			result[rp.roleName] = rp.currentReplicas
 			continue
 		}
 
-		// Calculate target replicas based on max allowed progress
-		targetReplicas := int32(math.Ceil(maxAllowedProgress * float64(rp.desiredReplicas)))
-
-		// Ensure we don't exceed desired replicas
-		if targetReplicas > rp.desiredReplicas {
-			targetReplicas = rp.desiredReplicas
+		// Target ceil(maxAllowedProgress * desired), capped at desired replicas
+		targetReplicas := rp.desiredReplicas
+		if ceil := ceilReplicas(maxAllowedProgress, rp.desiredReplicas); ceil < int64(targetReplicas) {
+			targetReplicas = int32(ceil)
 		}
 
 		// Ensure we make progress (at least current + 1, unless already at desired)
@@ -193,7 +193,7 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 	// different desired counts.
 	if !progressed {
 		for _, rp := range roleProgresses {
-			if rp.currentReplicas >= rp.desiredReplicas || rp.progress > minProgress {
+			if rp.currentReplicas >= rp.desiredReplicas || rp.progress.Cmp(minProgress) > 0 {
 				continue
 			}
 			result[rp.roleName] = rp.currentReplicas + 1
@@ -278,25 +278,39 @@ type roleProgress struct {
 	roleName        string
 	desiredReplicas int32
 	currentReplicas int32
-	progress        float64
+	progress        *big.Rat
 }
 
-// parsePercentage parses a percentage string (e.g., "5%") to a float64 (e.g., 0.05).
-func parsePercentage(percentStr string) (float64, error) {
+// ceilReplicas returns ceil(progress * desired) computed exactly.
+func ceilReplicas(progress *big.Rat, desired int32) int64 {
+	scaled := new(big.Rat).Mul(progress, big.NewRat(int64(desired), 1))
+	q, r := new(big.Int).QuoRem(scaled.Num(), scaled.Denom(), new(big.Int))
+	if r.Sign() > 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	return q.Int64()
+}
+
+// parsePercentage parses a percentage string (e.g., "5%") to an exact fraction (e.g., 1/20).
+func parsePercentage(percentStr string) (*big.Rat, error) {
 	percentStr = strings.TrimSpace(percentStr)
 	if !strings.HasSuffix(percentStr, "%") {
-		return 0, fmt.Errorf("percentage string must end with '%%'")
+		return nil, fmt.Errorf("percentage string must end with '%%'")
 	}
 
 	numStr := strings.TrimSuffix(percentStr, "%")
-	num, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse percentage number: %w", err)
+	if _, err := strconv.ParseFloat(numStr, 64); err != nil {
+		return nil, fmt.Errorf("failed to parse percentage number: %w", err)
+	}
+	// Parse the decimal text exactly; 0.01 has no exact float64 form.
+	num, ok := new(big.Rat).SetString(numStr)
+	if !ok {
+		return nil, fmt.Errorf("failed to parse percentage number %q", numStr)
 	}
 
-	if num < 0 || num > 100 {
-		return 0, fmt.Errorf("percentage must be between 0 and 100, got %f", num)
+	if num.Sign() < 0 || num.Cmp(big.NewRat(100, 1)) > 0 {
+		return nil, fmt.Errorf("percentage must be between 0 and 100, got %s", numStr)
 	}
 
-	return num / 100.0, nil
+	return num.Quo(num, big.NewRat(100, 1)), nil
 }
