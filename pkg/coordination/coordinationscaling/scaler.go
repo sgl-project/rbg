@@ -321,9 +321,10 @@ func parsePercentage(percentStr string) (*big.Rat, error) {
 
 	numStr := strings.TrimSuffix(percentStr, "%")
 	// ParseFloat stays the compatibility gate: it accepts what main accepted
-	// (including hex floats and Inf, which exactDecimal leaves to the float64
-	// path) and rejects forms big.Rat.SetString alone would take, such as
-	// "50/100".
+	// (including hex floats, which exactDecimal leaves to the float64 path,
+	// and Go-style digit separators such as "0_0.2") and rejects forms
+	// big.Rat.SetString alone would take, such as "50/100". Inf and NaN pass
+	// ParseFloat but are rejected by the range check below.
 	f, err := strconv.ParseFloat(numStr, 64)
 	if err != nil {
 		// A *strconv.NumError quotes the whole input; wrap only its
@@ -342,7 +343,9 @@ func parsePercentage(percentStr string) (*big.Rat, error) {
 
 	// Parse the decimal text exactly when that is cheap; 0.01 has no exact
 	// float64 form.
-	num := exactDecimal(numStr)
+	// ParseFloat has already validated where any '_' separators sit, so
+	// dropping them leaves the same number in plain decimal form.
+	num := exactDecimal(strings.ReplaceAll(numStr, "_", ""))
 	if num == nil {
 		num = new(big.Rat).SetFloat64(f)
 	}

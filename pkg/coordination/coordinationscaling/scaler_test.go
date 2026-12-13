@@ -749,6 +749,30 @@ func TestParsePercentage(t *testing.T) {
 			wantErr:    false,
 		},
 		{
+			// ParseFloat accepts Go digit separators; they must not push
+			// the value onto the float64 path.
+			name:       "digit separators stay exact",
+			percentStr: "0_0.2%",
+			want:       big.NewRat(1, 500),
+			wantErr:    false,
+		},
+		{
+			name:       "digit separators in integer, fraction and exponent",
+			percentStr: "1_0.1_5e0_0%",
+			want:       big.NewRat(203, 2000),
+			wantErr:    false,
+		},
+		{
+			name:       "misplaced digit separator rejected",
+			percentStr: "1__0%",
+			wantErr:    true,
+		},
+		{
+			name:       "trailing digit separator rejected",
+			percentStr: "10_%",
+			wantErr:    true,
+		},
+		{
 			// 34 characters but one significant digit: accepted before the
 			// parser became exact, so it must keep parsing (and exactly).
 			name:       "long value with leading zeros stays exact",
@@ -893,13 +917,23 @@ func TestParsePercentageErrorIsBounded(t *testing.T) {
 
 // With the float64 value of 0.2% the bound for desired=1000 at 50 replicas is
 // 52.000000000000005 and rounds up to 53; the exact fraction gives 52, even
-// when the stored value carries more trailing zeros than the digit bound.
+// when the stored value carries more trailing zeros than the digit bound or
+// uses Go digit separators.
 func TestCalculateTargetReplicasTrailingZerosExact(t *testing.T) {
+	for _, maxSkew := range []string{"0.2" + strings.Repeat("0", 40) + "%", "0_0.2%"} {
+		t.Run(maxSkew, func(t *testing.T) {
+			testCalculateTargetReplicasExactPointTwoPercent(t, maxSkew)
+		})
+	}
+}
+
+func testCalculateTargetReplicasExactPointTwoPercent(t *testing.T, maxSkew string) {
+	t.Helper()
 	coordination := &workloadsv1alpha2.CoordinatedPolicyRule{
 		Roles: []string{"prefill", "decode"},
 		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
 			Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{
-				MaxSkew:     ptr.To(intstr.FromString("0.2" + strings.Repeat("0", 40) + "%")),
+				MaxSkew:     ptr.To(intstr.FromString(maxSkew)),
 				Progression: workloadsv1alpha2.OrderScheduledProgression,
 			},
 		},
