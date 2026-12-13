@@ -3793,14 +3793,14 @@ func Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedP
 	})
 }
 
-// Test_CalculateNextRollingTarget_ReleaseCrossesBandOnlyAfterOtherRolesFinish covers the
-// release path for an unreachable integer band. While another coordinated role still has
-// replicas to update, the held role keeps its count: at 60 and 5 updated of 1000 and 10
-// with a skew of 50 pods, prefill stays at 60 and decode moves to its desired 10. Once
-// every other role is at its desired replicas the hold is released so the rollout can
-// finish, and that release crosses the band from inside it: prefill goes to 85, a spread
-// of 75 pods. Both halves are documented in doc/features/coordinated-policy.md.
-func Test_CalculateNextRollingTarget_ReleaseCrossesBandOnlyAfterOtherRolesFinish(t *testing.T) {
+// Test_CalculateNextRollingTarget_ReleaseCrossesBandWhenNoFollowerAdvances covers the
+// release path for an unreachable integer band. While a follower can still advance, the
+// held role keeps its count: at 60 and 5 updated of 1000 and 10 with a skew of 50 pods,
+// prefill stays at 60 and decode moves to its desired 10. Once no follower advances in the
+// round, the hold is released so the rollout can finish, and that release crosses the band
+// from inside it: prefill goes to 85, a spread of 75 pods. Both halves are documented in
+// doc/features/coordinated-policy.md.
+func Test_CalculateNextRollingTarget_ReleaseCrossesBandWhenNoFollowerAdvances(t *testing.T) {
 	maxSkew := "50"
 	roles := sets.New[string]("prefill", "decode")
 	desiredReplicas := map[string]int32{"prefill": 1000, "decode": 10}

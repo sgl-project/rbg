@@ -57,21 +57,25 @@ scaling path is separate and still rejects a non-percentage `maxSkew`, so the tw
 share one reading of the field.
 
 An integer `maxSkew` is an allowance relative to the slowest role's observed progress, not
-a global cap on how far apart the roles' updated counts may be. Each role's next target is
-bounded against the slowest role's observed count, and the roles ahead of it advance in the
-same round, so the spread between two roles can exceed `maxSkew`. With roles at 1000, 1 and
-100 desired replicas, observed at 50, 1 and 45, and a skew of 50 pods, the next targets are
-51, 1 and 100, and the spread between the widest pair goes from 49 pods to 99. That is a
-consequence of advancing the roles in parallel, so it applies to the percentage form too;
-it is not something the integer reading introduced.
+a global cap on how far apart the roles' updated counts may be, and the two sides of the
+coordination are bounded differently. A follower role's next target is bounded against the
+slowest role's observed count. The slowest role's own step is bounded against the fastest
+role instead, and it never moves that role's target below what it already reached. Because
+the followers advance in the same round, the spread between two roles can exceed `maxSkew`.
+With roles at 1000, 1 and 100 desired replicas, observed at 50, 1 and 45, and a skew of 50
+pods, the next targets are 51, 1 and 100, and the spread between the widest pair goes from
+49 pods to 99. That is a consequence of advancing the roles in parallel, so it applies to
+the percentage form too; it is not something the integer reading introduced.
 
-The skew is enforced by computing each role's next target from the reference role's
-observed progress, in whole replicas, so the enforced bound carries up to one replica of
-the role's own desired count as rounding: one replica is 10,000/N basis points for a role
-with N replicas, and the test allowance is that plus the skew itself. At 7/5/3 replicas
-with `1%` the allowance is 3,434 basis points, one replica of the 3 replica role plus
-100, and the implementation reaches 2,858 in the worst round. The allowance is what the
-test pins; it is not a guarantee of the API.
+The skew is enforced in whole replicas, and the two readings carry different allowances.
+For a percentage, the slowest role's own target takes one replica beyond its computed upper
+bound and the bound is a share of that role's own desired count, so the enforced bound
+carries up to one replica of rounding: one replica is 10,000/N basis points for a role with
+N replicas, and the test allowance is that plus the skew itself. At 7/5/3 replicas with
+`1%` the allowance is 3,434 basis points, one replica of the 3 replica role plus 100, and
+the implementation reaches 2,858 in the worst round. An integer `maxSkew` is an exact pod
+count, so the slowest role takes no extra replica and no rounding allowance. The percentage
+allowance is what the test pins; it is not a guarantee of the API.
 
 A count band can be unreachable from the current state, for example a 1000 replica role
 against a 10 replica role with a skew of 50 pods: once the 10 replica role is at its
@@ -81,9 +85,9 @@ advances in that round, which counts a role already at its desired replicas and 
 by its own ceiling as not advancing. With three roles that distinction matters: prefill at
 100 of 1000, encoder at 200 of 400 and decode at 9 of 10 leaves prefill held by its band
 from decode and encoder held by its ceiling from prefill's observed count, and once decode
-finishes neither of them can move. Release can take a target
-past the band from inside it as well: from zero, the same pair goes to 60 and 10 and then
-to 85 and 10, and the spread grows from 50 pods to 75. Release is what keeps such a
+finishes neither of them can move. Release can take a target past the band from inside it
+as well: from zero, the same pair goes to 60 and 10 and then to 85 and 10, and the spread
+grows from 50 pods to 75. Release is what keeps such a
 rollout converging, so the band is not enforced once no other role can advance in a round.
 
 ### Example: Coordinated Rolling Update
@@ -141,8 +145,8 @@ spec:
 ```
 
 When the RoleBasedGroup is updated, the CoordinatedPolicy ensures:
-- Prefill and decode roles update in lockstep
-- Each role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding. The bound applies per role and is not a cap on the spread between roles: roles ahead of the slowest advance in the same round, so the spread can exceed `maxSkew`, and it can exceed it further once no other role can advance in a round and the release lets the last role finish
+- Prefill and decode roles can advance in the same round
+- A follower role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding; the slowest role's own step is bounded against the fastest role and never moves below what that role already reached. The bound applies per role and is not a cap on the spread between roles: followers advance in the same round as the slowest role holds, so the spread can exceed `maxSkew`, and it can exceed it further once no other role can advance in a round and the release lets the last role finish
 - At most `maxUnavailable` pods per coordinated role can be unavailable during update. `maxUnavailable` applies to each role separately and the coordinated roles roll in parallel, so the aggregate that can be unavailable at once is the sum of each role's resolved `maxUnavailable`, not one budget for the coordination: roles with 100, 10 and 1 replicas at `10%` resolve to 10, 1 and 1 pods, so up to 12 pods can be unavailable together
 
 Because more roles now roll in the same round, the total disruption during an update can

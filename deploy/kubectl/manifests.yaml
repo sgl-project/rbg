@@ -8999,9 +8999,9 @@ spec:
                               - type: integer
                               - type: string
                               description: |-
-                                MaxSkew bounds how far a role's update progress may run ahead of the slowest
-                                coordinated role's observed progress. Can be an absolute number (e.g., 5) or a
-                                percentage (e.g., "10%").
+                                MaxSkew bounds a follower's progress against the slowest role's observed count, and
+                                the slowest role's own step against the fastest. Can be an absolute number (e.g., 5)
+                                or a percentage (e.g., "10%").
                               x-kubernetes-int-or-string: true
                             maxUnavailable:
                               anyOf:

@@ -134,17 +134,17 @@ type GangSchedulingStrategy struct {
 
 // RollingUpdateCoordinationStrategy defines the coordination parameters for rolling updates.
 type RollingUpdateCoordinationStrategy struct {
-	// MaxSkew bounds how far a role's update progress may run ahead of the slowest
-	// coordinated role's observed progress. Can be an absolute number (e.g., 5) or a
-	// percentage (e.g., "10%").
+	// MaxSkew bounds a follower's progress against the slowest role's observed count, and
+	// the slowest role's own step against the fastest. Can be an absolute number (e.g., 5)
+	// or a percentage (e.g., "10%").
 	//
 	// A percentage is a share of the role's own desired replicas; an absolute number is a
 	// pod count. The bound is per role and is an allowance relative to the slowest role's
-	// observed progress, not a global cap on the spread between roles: roles ahead of the
-	// slowest advance in the same round, so the spread between two roles can exceed
-	// maxSkew. A rollout whose remaining skew cannot be reached from the current state is
-	// released once no other coordinated role advances in the same round, and that release
-	// can take a target past the bound.
+	// observed progress, not a global cap on the spread between roles: followers advance in
+	// the same round, so the spread between two roles can exceed maxSkew. A rollout whose
+	// remaining skew cannot be reached from the current state is released once no other
+	// coordinated role advances in the same round, and that release can take a target past
+	// the bound.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
 	MaxSkew *intstr.IntOrString `json:"maxSkew,omitempty"`
