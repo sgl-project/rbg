@@ -568,27 +568,41 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 	processCondemnedFn := func(i int) (bool, error) {
 		return ssc.processCondemned(ctx, set, firstUnhealthyInstance, monotonic, condemned, i)
 	}
-	if fillErr != nil {
-		// Only the slots whose allocation failed stay empty. The rest of Phase B
-		// needs no new ports, so it still runs before the error is surfaced: a
-		// persistent allocation failure must not also block recording rollout
-		// replacement intent, restoring retained instances, creating the slots
-		// that did fill, or deleting condemned instances. Phase C waits for a
-		// pass without the error. That is an availability trade-off: while the
-		// error persists, in-place recovery of an unhealthy target and rollout
-		// progress (progressOrderedReadyUnhealthyTarget and the update loop)
-		// stall too, even though they need no new ports, so the error is
-		// surfaced on the set's Progressing condition and as a Warning event.
-		return &status, ssc.reconcileAfterFillError(ctx, set, updateSet, &status, instances, observedReplicas, replicas, condemned,
-			topo, currentRevision, updateRevision, minReadySeconds, monotonic, processCondemnedFn, fillErr)
+	// A fill error leaves only the slots whose allocation failed empty. The
+	// rest of Phase B needs no new ports, so it runs on the same path below
+	// before the error is surfaced: a persistent allocation failure must not
+	// also block recording rollout replacement intent, restoring retained
+	// instances, creating the slots that did fill, or deleting condemned
+	// instances. Every return joins fillErr with the error hit there, on one
+	// line like the fill error itself. Phase C waits for a pass without the
+	// error. That is an availability trade-off: while the error persists,
+	// in-place recovery of an unhealthy target and rollout progress
+	// (progressOrderedReadyUnhealthyTarget and the update loop) stall too,
+	// even though they need no new ports, so the error is surfaced on the
+	// set's Progressing condition and as a Warning event.
+	withFillErr := func(err error) error {
+		return utils.JoinErrorsOneLine(fillErr, err)
+	}
+	// created collects the instances this pass creates. Without a fill error
+	// status is recounted over replicas and condemned. With one, replicas
+	// holds filled slots that may never have been created, so status is
+	// recounted over the slots observed before filling (observedReplicas),
+	// condemned, and created.
+	var created []*workloadsv1alpha2.RoleInstance
+	recountStatus := func() {
+		if fillErr != nil {
+			updateStatus(&status, minReadySeconds, currentRevision, updateRevision, observedReplicas, condemned, created)
+			return
+		}
+		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
 	}
 
 	if err := ssc.persistTerminatingRolloutReplacement(ctx, set, &status, instances, topo, currentRevision.Name, updateRevision.Name); err != nil {
-		return &status, err
+		return &status, withFillErr(err)
 	}
 
 	if err := ssc.restoreRetainedInstances(replicas, topo, updateRevision.Name); err != nil {
-		return &status, err
+		return &status, withFillErr(err)
 	}
 
 	// Refresh in-place readiness condition for all created instances. Without
@@ -600,7 +614,7 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 			continue
 		}
 		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision.Name); err != nil {
-			return &status, err
+			return &status, withFillErr(err)
 		} else if duration > 0 {
 			durationStore.Push(getInstanceSetKey(set), duration)
 		}
@@ -608,30 +622,45 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 
 	scaleMaxUnavailable, err := getScaleMaxUnavailable(set)
 	if err != nil {
-		return &status, err
+		return &status, withFillErr(err)
 	}
+	// A slot left empty by a fill error stops OrderedReady, as an unready
+	// instance does, and Parallel skips it.
+	stoppedAtEmptySlot := false
 	processReplicaFn := func(i int) (bool, bool, error) {
-		return ssc.processReplica(ctx, set, updateSet, monotonic, replicas, i, &status, scaleMaxUnavailable)
+		if replicas[i] == nil {
+			stoppedAtEmptySlot = monotonic
+			return true, false, nil
+		}
+		pending := !isCreated(replicas[i])
+		shouldExit, modified, err := ssc.processReplica(ctx, set, updateSet, monotonic, replicas, i, &status, scaleMaxUnavailable)
+		if pending && err == nil {
+			created = append(created, replicas[i])
+		}
+		return shouldExit, modified, err
 	}
-	if shouldExit, err := runForAllWithBreak(replicas, processReplicaFn, monotonic); shouldExit || err != nil {
+	// An OrderedReady stop at an instance (unready, or just created) skips the
+	// condemned pass. A stop at a slot that failed allocation does not: that
+	// slot will not fill until the error clears.
+	if shouldExit, err := runForAllWithBreak(replicas, processReplicaFn, monotonic); err != nil || (shouldExit && !stoppedAtEmptySlot) {
 		// OrderedReady normally stops before Phase C when an instance is not
 		// ready. If that first blocker is itself a stably-unhealthy update
 		// target, run a restricted update for only that ordinal. This keeps
 		// OrderedReady ordering for other replicas while allowing the rollout
 		// to recover after the unhealthy window instead of waiting forever.
-		if err == nil && monotonic {
+		if err == nil && monotonic && fillErr == nil {
 			if updateErr := ssc.progressOrderedReadyUnhealthyTarget(ctx, set, &status,
 				currentRevision, updateRevision, revisions, instances, replicas,
 				minReadySeconds, topo); updateErr != nil {
 				return &status, updateErr
 			}
 		}
-		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
-		return &status, err
+		recountStatus()
+		return &status, withFillErr(err)
 	}
-	if shouldExit, err := runForAll(condemned, processCondemnedFn, monotonic); shouldExit || err != nil {
-		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
-		return &status, err
+	if shouldExit, err := runForAll(condemned, processCondemnedFn, monotonic); shouldExit || err != nil || fillErr != nil {
+		recountStatus()
+		return &status, withFillErr(err)
 	}
 
 	// ===============  Phase C — progress rolling update  ===========
@@ -1317,89 +1346,6 @@ func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 
 	// Only a pending hook holds the next ordinal. Once deletion starts, rollout can proceed.
 	return monotonic && !deleting, nil
-}
-
-// reconcileAfterFillError runs the port-free part of Phase B when
-// fillMissingReplicas left some slots empty, and returns fillErr joined with
-// any error it hits, on one line like the fill error itself. Filled slots are
-// created as usual: OrderedReady stops at the first empty slot, as it does at
-// an unready instance, and Parallel skips it. Condemned instances are deleted
-// with the usual OrderedReady gating, and only when the replica loop did not
-// stop before reaching an empty slot. Rollout replacement intent is persisted
-// first and fails closed, and a restore or refresh failure stops the pass, as
-// on the normal path. status is recounted like the normal path, over the slots
-// observed before filling (observedReplicas) and condemned, plus the instances
-// created in this pass; recounting replicas would include slots that were
-// never created.
-func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
-	ctx context.Context,
-	set, updateSet *workloadsv1alpha2.RoleInstanceSet,
-	status *workloadsv1alpha2.RoleInstanceSetStatus,
-	instances, observedReplicas, replicas, condemned []*workloadsv1alpha2.RoleInstance,
-	topo topology,
-	currentRevision, updateRevisionObj *apps.ControllerRevision,
-	minReadySeconds int32,
-	monotonic bool,
-	processCondemnedFn func(int) (bool, error),
-	fillErr error,
-) error {
-	updateRevision := updateRevisionObj.Name
-	if err := ssc.persistTerminatingRolloutReplacement(ctx, set, status, instances, topo, currentRevision.Name, updateRevision); err != nil {
-		return utils.JoinErrorsOneLine(fillErr, err)
-	}
-	errs := []error{fillErr}
-	var created []*workloadsv1alpha2.RoleInstance
-	defer func() {
-		updateStatus(status, minReadySeconds, currentRevision, updateRevisionObj, observedReplicas, condemned, created)
-	}()
-	// As on the normal path, a restore failure stops the pass before any
-	// replica is created or deleted.
-	if err := ssc.restoreRetainedInstances(replicas, topo, updateRevision); err != nil {
-		return utils.JoinErrorsOneLine(fillErr, err)
-	}
-	for i := range replicas {
-		if replicas[i] == nil || !isCreated(replicas[i]) {
-			continue
-		}
-		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision); err != nil {
-			// As on the normal path, a refresh failure stops the pass before
-			// any replica is created or deleted.
-			return utils.JoinErrorsOneLine(fillErr, err)
-		} else if duration > 0 {
-			durationStore.Push(getInstanceSetKey(set), duration)
-		}
-	}
-	scaleMaxUnavailable, err := getScaleMaxUnavailable(set)
-	if err != nil {
-		return utils.JoinErrorsOneLine(append(errs, err)...)
-	}
-	stoppedAtEmptySlot := false
-	processFilledReplicaFn := func(i int) (bool, bool, error) {
-		if replicas[i] == nil {
-			stoppedAtEmptySlot = monotonic
-			return true, false, nil
-		}
-		pending := !isCreated(replicas[i])
-		shouldExit, shouldContinue, err := ssc.processReplica(ctx, set, updateSet, monotonic, replicas, i, status, scaleMaxUnavailable)
-		if pending && err == nil {
-			created = append(created, replicas[i])
-		}
-		return shouldExit, shouldContinue, err
-	}
-	shouldExit, err := runForAllWithBreak(replicas, processFilledReplicaFn, monotonic)
-	if err != nil {
-		return utils.JoinErrorsOneLine(append(errs, err)...)
-	}
-	// As on the normal path, an OrderedReady stop at an instance (unready, or
-	// just created) skips the condemned pass. Only a stop at a slot that failed
-	// allocation lets it run: that slot will not fill until the error clears.
-	if shouldExit && !stoppedAtEmptySlot {
-		return utils.JoinErrorsOneLine(errs...)
-	}
-	if _, err := runForAll(condemned, processCondemnedFn, monotonic); err != nil {
-		errs = append(errs, err)
-	}
-	return utils.JoinErrorsOneLine(errs...)
 }
 
 // restoreRetainedInstances cancels a drain when the desired topology again

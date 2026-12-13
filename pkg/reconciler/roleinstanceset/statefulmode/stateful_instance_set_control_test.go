@@ -521,10 +521,16 @@ func TestComputeTopology(t *testing.T) {
 type fakeInstanceObjectManager struct {
 	created      []string
 	deleted      []string
+	beforeCreate func(*workloadsv1alpha2.RoleInstance) error
 	beforeDelete func(*workloadsv1alpha2.RoleInstance) error
 }
 
 func (f *fakeInstanceObjectManager) CreateInstance(_ context.Context, instance *workloadsv1alpha2.RoleInstance) error {
+	if f.beforeCreate != nil {
+		if err := f.beforeCreate(instance); err != nil {
+			return err
+		}
+	}
 	f.created = append(f.created, instance.Name)
 	return nil
 }

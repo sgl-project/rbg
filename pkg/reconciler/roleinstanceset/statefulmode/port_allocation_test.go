@@ -27,6 +27,7 @@ import (
 	apps "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -406,4 +407,79 @@ func TestUpdateStatefulInstanceSetRecountSkipsUnparsableOrdinalWhenFillFails(t *
 	require.Empty(t, h.objects.created)
 	require.Equal(t, int32(2), status.Replicas)
 	require.Equal(t, int32(2), status.ReadyReplicas)
+}
+
+// A fill error is joined with every other error the port-free part of Phase B
+// hits, on one line, so the allocation root cause stays in the Progressing
+// message. A Create failure for a filled slot stops the replica loop as on the
+// normal path and leaves that slot uncounted.
+func TestUpdateStatefulInstanceSetJoinsPhaseBErrorsWhenFillFails(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	createErr := errors.New("instance create failed")
+	deleteErr := errors.New("instance delete failed")
+	for _, tc := range []struct {
+		name    string
+		setup   func(*rollbackTestHarness)
+		wantErr error
+		wantMsg string
+		created []string
+		deleted []string
+	}{
+		{
+			name: "create failure of a filled slot",
+			setup: func(h *rollbackTestHarness) {
+				h.objects.beforeCreate = func(instance *workloadsv1alpha2.RoleInstance) error {
+					if instance.Name == h.set.Name+"-1" {
+						return createErr
+					}
+					return nil
+				}
+			},
+			wantErr: createErr,
+			created: []string{"join-errors-0"},
+		},
+		{
+			name: "invalid scale maxUnavailable",
+			setup: func(h *rollbackTestHarness) {
+				h.set.Spec.ScaleStrategy.MaxUnavailable = ptr.To(intstr.FromString("bogus"))
+			},
+			wantMsg: "bogus",
+		},
+		{
+			name: "condemned deletion failure",
+			setup: func(h *rollbackTestHarness) {
+				h.objects.beforeDelete = func(*workloadsv1alpha2.RoleInstance) error { return deleteErr }
+			},
+			wantErr: deleteErr,
+			created: []string{"join-errors-0", "join-errors-1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRollbackTestHarness(t, "join-errors", 3, 2, 0)
+			current, err := newRevision(h.set, 1, ptr.To[int32](0))
+			require.NoError(t, err)
+			withPortConfig(t, h.set, portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped})
+			update, err := newRevision(h.set, 2, ptr.To[int32](0))
+			require.NoError(t, err)
+			h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, update.Name
+			condemned := buildInst(h.set.Name, 5, current.Name, true, true)
+			tc.setup(h)
+
+			status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, current, update, 0,
+				[]*workloadsv1alpha2.RoleInstance{condemned}, []*apps.ControllerRevision{current, update})
+
+			require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+			require.Contains(t, err.Error(), "join-errors-2")
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			require.Contains(t, err.Error(), tc.wantMsg)
+			require.NotContains(t, err.Error(), "\n")
+			require.Equal(t, tc.created, h.objects.created)
+			require.Equal(t, tc.deleted, h.objects.deleted)
+			// The condemned instance is still observed; only slots actually
+			// created in this pass are added to it.
+			require.Equal(t, int32(1+len(tc.created)), status.Replicas)
+		})
+	}
 }

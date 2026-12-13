@@ -195,9 +195,35 @@ func TestAllocatePodScopedPortsIgnoresReservedPortsOutsideTheRange(t *testing.T)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"pod-0.a": "30000"}, annotations)
 
-	// A reserved port inside the range still keeps the batch off it.
-	_, err = allocatePodScopedPorts(config, "pod-0", tcpReserved(30000))
+	// A reserved port inside the range still keeps the batch off it, and only
+	// that one is counted in the error, not the ones outside the range.
+	_, err = allocatePodScopedPorts(config, "pod-0", tcpReserved(29999, 30000, 30001))
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "from 1 candidates avoids the reserved ports of their protocol (TCP: 1)")
+}
+
+func TestAllocatePodScopedPortsErrorReportsPerProtocolReservedCounts(t *testing.T) {
+	random, err := newRandomAllocator(30000, 1)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 1}
+
+	reserved := map[corev1.Protocol]map[int32]struct{}{
+		corev1.ProtocolTCP: {30000: {}},
+		corev1.ProtocolUDP: {30000: {}},
+	}
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{{Name: "a", Env: "A", Scope: PodScoped}},
+	}
+	_, err = allocatePodScopedPorts(config, "pod-0", reserved)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "(TCP: 1, UDP: 1)")
+
+	// More PodScoped ports than the range holds is reported as such, not as
+	// a reserved-port conflict.
+	config.Allocations = append(config.Allocations, PortAllocation{Name: "b", Env: "B", Scope: PodScoped})
+	_, err = allocatePodScopedPorts(config, "pod-0", reserved)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2 ports needed but only 1 candidates in the range")
 }
 
 func TestAllocatePortsForInstanceAllowsSamePortUnderAnotherProtocol(t *testing.T) {

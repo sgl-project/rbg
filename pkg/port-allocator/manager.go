@@ -18,7 +18,9 @@ package port_allocator
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -96,9 +98,11 @@ func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserve
 		return nil, nil
 	}
 
-	// Only reserved ports the allocator can draw can collide; counting the
-	// others (say a stale annotation left after the range was narrowed) would
-	// enlarge the batch for nothing and can fail a nearly full range.
+	// Only reserved ports the allocator can draw can collide. The others (say
+	// a stale annotation left after the range was narrowed) are left out so
+	// they neither enlarge the batch for nothing nor inflate the reserved
+	// counts in the error below; a nearly full range succeeds either way,
+	// since the batch is capped at the range.
 	drawable := make(map[corev1.Protocol]map[int32]struct{}, len(reserved))
 	maxReserved := 0
 	for protocol, ports := range reserved {
@@ -128,12 +132,12 @@ func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserve
 
 	ports, ok := assignPodScopedPorts(podScopedAllocs, candidates, drawable)
 	if !ok {
-		reservedCount := 0
-		for _, ports := range drawable {
-			reservedCount += len(ports)
+		if len(candidates) < len(podScopedAllocs) {
+			return nil, fmt.Errorf("failed to allocate pod-scoped ports: %d ports needed but only %d candidates in the range",
+				len(podScopedAllocs), len(candidates))
 		}
-		return nil, fmt.Errorf("failed to allocate pod-scoped ports: no assignment of %d ports from %d candidates avoids the %d reserved ports of the same protocol",
-			len(podScopedAllocs), len(candidates), reservedCount)
+		return nil, fmt.Errorf("failed to allocate pod-scoped ports: no assignment of %d ports from %d candidates avoids the reserved ports of their protocol (%s)",
+			len(podScopedAllocs), len(candidates), formatReservedCounts(drawable))
 	}
 
 	result := make(map[string]string, len(podScopedAllocs))
@@ -142,6 +146,21 @@ func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserve
 		result[key] = strconv.Itoa(int(ports[i]))
 	}
 	return result, nil
+}
+
+// formatReservedCounts lists the reserved port count of each protocol, sorted
+// by protocol, such as "TCP: 2, UDP: 1".
+func formatReservedCounts(reserved map[corev1.Protocol]map[int32]struct{}) string {
+	protocols := make([]string, 0, len(reserved))
+	for protocol := range reserved {
+		protocols = append(protocols, string(protocol))
+	}
+	sort.Strings(protocols)
+	parts := make([]string, 0, len(protocols))
+	for _, protocol := range protocols {
+		parts = append(parts, fmt.Sprintf("%s: %d", protocol, len(reserved[corev1.Protocol(protocol)])))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // assignPodScopedPorts gives every allocation a distinct candidate that is not
