@@ -120,9 +120,12 @@ func getInstanceRevision(instance *workloadsv1alpha2.RoleInstance) string {
 }
 
 // newVersionedInstance creates a new Instance for set with specific revision.
-// It returns an error when the instance's PodScoped ports cannot be allocated:
-// allocation only happens here, so an instance created without them would never
-// get them, and failing lets the next reconcile retry the empty slot.
+// It returns every port allocation error for the instance: PodScoped ports that
+// cannot be allocated, an unparsable port allocator config, and RoleScoped
+// ports that are missing from the set or invalid. Allocation only happens here,
+// so an instance created without its ports would never get them, and failing
+// lets the next reconcile retry the empty slot; none of these is safe to treat
+// as non-fatal.
 func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string, ordinal, position int) (*workloadsv1alpha2.RoleInstance, error) {
 
 	// Determine which set to use based on ordinal and update strategy

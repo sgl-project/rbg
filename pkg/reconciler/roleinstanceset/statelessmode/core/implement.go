@@ -125,8 +125,11 @@ func (c *commonControl) newVersionedInstances(set *workloadsv1alpha2.RoleInstanc
 }
 
 // injectNewVersionedInstances fills in the instance's identity and allocates its
-// PodScoped ports. Allocation only happens at creation, so a failure is returned
-// rather than creating an instance that would never get its ports.
+// ports. Every allocation error is returned: PodScoped ports that cannot be
+// allocated, an unparsable port allocator config, and RoleScoped ports that are
+// missing from the set or invalid. Allocation only happens at creation, so a
+// failure is returned rather than creating an instance that would never get
+// its ports; none of these is safe to treat as non-fatal.
 func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet, revision string, id string) error {
 	// inject metadata
 	instance.Name = generateInstanceName(set.Name, id)

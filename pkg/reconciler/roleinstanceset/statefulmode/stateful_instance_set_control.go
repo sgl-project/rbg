@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -552,6 +553,10 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 			condemned = append(condemned, instances[i])
 		}
 	}
+	// Snapshot the observed slots before filling, so a fill error recounts
+	// status from the same partition as the normal path (replicas and
+	// condemned); an instance whose ordinal cannot be parsed is in neither.
+	observedReplicas := slices.Clone(replicas)
 	// A terminating set creates nothing, so return before filling: a failing
 	// allocation would otherwise error on every reconcile until it is gone.
 	if set.DeletionTimestamp != nil {
@@ -574,7 +579,7 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 		// progress (progressOrderedReadyUnhealthyTarget and the update loop)
 		// stall too, even though they need no new ports, so the error is
 		// surfaced on the set's Progressing condition and as a Warning event.
-		return &status, ssc.reconcileAfterFillError(ctx, set, updateSet, &status, instances, replicas, condemned,
+		return &status, ssc.reconcileAfterFillError(ctx, set, updateSet, &status, instances, observedReplicas, replicas, condemned,
 			topo, currentRevision, updateRevision, minReadySeconds, monotonic, processCondemnedFn, fillErr)
 	}
 
@@ -1322,14 +1327,15 @@ func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 // with the usual OrderedReady gating, and only when the replica loop did not
 // stop before reaching an empty slot. Rollout replacement intent is persisted
 // first and fails closed, and a restore or refresh failure stops the pass, as
-// on the normal path. status is recounted over the observed instances plus the
-// ones created in this pass; recounting replicas would include slots that were
+// on the normal path. status is recounted like the normal path, over the slots
+// observed before filling (observedReplicas) and condemned, plus the instances
+// created in this pass; recounting replicas would include slots that were
 // never created.
 func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 	ctx context.Context,
 	set, updateSet *workloadsv1alpha2.RoleInstanceSet,
 	status *workloadsv1alpha2.RoleInstanceSetStatus,
-	instances, replicas, condemned []*workloadsv1alpha2.RoleInstance,
+	instances, observedReplicas, replicas, condemned []*workloadsv1alpha2.RoleInstance,
 	topo topology,
 	currentRevision, updateRevisionObj *apps.ControllerRevision,
 	minReadySeconds int32,
@@ -1344,7 +1350,7 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 	errs := []error{fillErr}
 	var created []*workloadsv1alpha2.RoleInstance
 	defer func() {
-		updateStatus(status, minReadySeconds, currentRevision, updateRevisionObj, instances, created)
+		updateStatus(status, minReadySeconds, currentRevision, updateRevisionObj, observedReplicas, condemned, created)
 	}()
 	// As on the normal path, a restore failure stops the pass before any
 	// replica is created or deleted.

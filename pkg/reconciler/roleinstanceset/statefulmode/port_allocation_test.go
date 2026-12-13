@@ -381,3 +381,29 @@ func TestPerformUpdateSurfacesPortAllocationFailure(t *testing.T) {
 	require.NotEmpty(t, recorder.Events)
 	require.Contains(t, <-recorder.Events, corev1.EventTypeWarning)
 }
+
+// Under a fill error status is recounted from the same partition as the normal
+// path: an instance whose ordinal cannot be parsed is neither in a slot nor
+// condemned, so it is not counted.
+func TestUpdateStatefulInstanceSetRecountSkipsUnparsableOrdinalWhenFillFails(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	h := newRollbackTestHarness(t, "port-alloc-unparsable", 2, 0, 0)
+	withPodScopedPort(t, h.set)
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+	kept := buildInst(h.set.Name, 0, current.Name, true, true)
+	condemned := buildInst(h.set.Name, 3, current.Name, true, true)
+	unparsable := buildInst(h.set.Name, 1, current.Name, true, true)
+	// The ordinal overflows int32, so getOrdinal reports -1.
+	unparsable.Name = h.set.Name + "-99999999999"
+	require.Equal(t, -1, getOrdinal(unparsable))
+
+	status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+		[]*workloadsv1alpha2.RoleInstance{kept, unparsable, condemned}, []*apps.ControllerRevision{current})
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Empty(t, h.objects.created)
+	require.Equal(t, int32(2), status.Replicas)
+	require.Equal(t, int32(2), status.ReadyReplicas)
+}

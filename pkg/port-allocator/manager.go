@@ -70,19 +70,26 @@ func AllocatePodScopedPorts(config *PortAllocatorConfig, podName string) (map[st
 	return allocatePodScopedPorts(config, podName, nil)
 }
 
-// allocatePodScopedPorts allocates PodScoped ports that are not in reserved.
+// allocatePodScopedPorts allocates PodScoped ports that are not in reserved
+// under their own protocol.
 //
 // The PodScoped and RoleScoped ports of a component are drawn in separate
 // AllocateBatch calls, and an allocator only keeps the ports of one call apart,
 // so a PodScoped port can come back equal to a RoleScoped port of the same Pod.
 // Both are injected into that Pod, and when they share a protocol a server that
-// listens on both fails to bind (the same number under another protocol does
-// not conflict, so callers only reserve same-protocol ports). The ports are
-// stored on the RoleInstance, so a recreated Pod gets the same pair again; an
-// instance created before this check can therefore keep a colliding pair, and
-// deleting that RoleInstance is what reallocates its ports. One batch of len(PodScoped)+len(reserved) distinct ports
-// always holds len(PodScoped) ports outside reserved; they are taken in order.
-func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserved map[int32]struct{}) (map[string]string, error) {
+// listens on both fails to bind; the same number under another protocol does
+// not conflict, so reserved is keyed by protocol and a PodScoped port only
+// avoids the reserved ports of its own protocol. The ports are stored on the
+// RoleInstance, so a recreated Pod gets the same pair again; an instance
+// created before this check can therefore keep a colliding pair, and deleting
+// that RoleInstance is what reallocates its ports.
+//
+// One batch of len(PodScoped) plus the largest per-protocol reserved count of
+// distinct ports always holds a valid assignment. When that exceeds a known
+// range the whole range is drawn instead, so a nearly full range still
+// succeeds whenever any valid assignment exists (for example a UDP PodScoped
+// port taking the number of a TCP RoleScoped one).
+func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserved map[corev1.Protocol]map[int32]struct{}) (map[string]string, error) {
 	if config == nil {
 		return nil, nil
 	}
@@ -95,32 +102,41 @@ func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserve
 	// Only reserved ports the allocator can draw can collide; counting the
 	// others (say a stale annotation left after the range was narrowed) would
 	// enlarge the batch for nothing and can fail a nearly full range.
-	drawable := make(map[int32]struct{}, len(reserved))
-	for port := range reserved {
-		if inAllocatorRange(port) {
-			drawable[port] = struct{}{}
+	drawable := make(map[corev1.Protocol]map[int32]struct{}, len(reserved))
+	maxReserved := 0
+	for protocol, ports := range reserved {
+		protocol = normalizeProtocol(protocol)
+		for port := range ports {
+			if !inAllocatorRange(port) {
+				continue
+			}
+			if drawable[protocol] == nil {
+				drawable[protocol] = make(map[int32]struct{})
+			}
+			drawable[protocol][port] = struct{}{}
+		}
+		if n := len(drawable[protocol]); n > maxReserved {
+			maxReserved = n
 		}
 	}
-	reserved = drawable
 
-	candidates, err := AllocateBatch(int32(len(podScopedAllocs) + len(reserved)))
+	batch := int32(len(podScopedAllocs) + maxReserved)
+	if maxReserved > 0 && portAllocator != nil && portAllocator.portRange > 0 && batch > portAllocator.portRange {
+		batch = portAllocator.portRange
+	}
+	candidates, err := AllocateBatch(batch)
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate pod-scoped ports: %w", err)
 	}
 
-	ports := make([]int32, 0, len(podScopedAllocs))
-	for _, port := range candidates {
-		if _, taken := reserved[port]; taken {
-			continue
+	ports, ok := assignPodScopedPorts(podScopedAllocs, candidates, drawable)
+	if !ok {
+		reservedCount := 0
+		for _, ports := range drawable {
+			reservedCount += len(ports)
 		}
-		ports = append(ports, port)
-		if len(ports) == len(podScopedAllocs) {
-			break
-		}
-	}
-	if len(ports) < len(podScopedAllocs) {
-		return nil, fmt.Errorf("failed to allocate pod-scoped ports: got %d ports outside the %d reserved ports, need %d",
-			len(ports), len(reserved), len(podScopedAllocs))
+		return nil, fmt.Errorf("failed to allocate pod-scoped ports: no assignment of %d ports from %d candidates avoids the %d reserved ports of the same protocol",
+			len(podScopedAllocs), len(candidates), reservedCount)
 	}
 
 	result := make(map[string]string, len(podScopedAllocs))
@@ -129,6 +145,57 @@ func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserve
 		result[key] = strconv.Itoa(int(ports[i]))
 	}
 	return result, nil
+}
+
+// assignPodScopedPorts gives every allocation a distinct candidate that is not
+// reserved under the allocation's protocol, or reports false when no such
+// assignment exists. It is a bipartite matching (augmenting paths) over a
+// handful of allocations that prefers free candidates in order, so without
+// reserved ports allocation i simply gets candidate i. AllocateBatch returns
+// distinct ports, so distinct candidates give distinct PodScoped ports.
+func assignPodScopedPorts(allocs []PortAllocation, candidates []int32, reserved map[corev1.Protocol]map[int32]struct{}) ([]int32, bool) {
+	owner := make([]int, len(candidates))
+	for i := range owner {
+		owner[i] = -1
+	}
+	allowed := func(alloc, candidate int) bool {
+		_, taken := reserved[normalizeProtocol(allocs[alloc].Protocol)][candidates[candidate]]
+		return !taken
+	}
+	var augment func(alloc int, seen []bool) bool
+	augment = func(alloc int, seen []bool) bool {
+		// Take a free candidate first, so assignments made earlier only move
+		// when there is no other way to place this allocation.
+		for c := range candidates {
+			if owner[c] < 0 && allowed(alloc, c) {
+				owner[c] = alloc
+				return true
+			}
+		}
+		for c := range candidates {
+			if seen[c] || !allowed(alloc, c) {
+				continue
+			}
+			seen[c] = true
+			if augment(owner[c], seen) {
+				owner[c] = alloc
+				return true
+			}
+		}
+		return false
+	}
+	for alloc := range allocs {
+		if !augment(alloc, make([]bool, len(candidates))) {
+			return nil, false
+		}
+	}
+	ports := make([]int32, len(allocs))
+	for c, alloc := range owner {
+		if alloc >= 0 {
+			ports[alloc] = candidates[c]
+		}
+	}
+	return ports, true
 }
 
 // InjectPortsIntoPod injects allocated ports into the pod spec as environment variables and annotations
@@ -400,7 +467,7 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 		for _, alloc := range config.GetPodScopedAllocations() {
 			podScopedProtocols[normalizeProtocol(alloc.Protocol)] = struct{}{}
 		}
-		roleScopedPorts := make(map[int32]struct{})
+		roleScopedPorts := make(map[corev1.Protocol]map[int32]struct{})
 		for _, alloc := range config.GetRoleScopedAllocations() {
 			key := FormatRoleScopedPortKey(component.Name, alloc.Name)
 			port, exists := instanceSet.Annotations[key]
@@ -421,8 +488,12 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 				continue
 			}
 			instance.Annotations[key] = port
-			if _, shared := podScopedProtocols[normalizeProtocol(alloc.Protocol)]; shared {
-				roleScopedPorts[int32(value)] = struct{}{}
+			protocol := normalizeProtocol(alloc.Protocol)
+			if _, shared := podScopedProtocols[protocol]; shared {
+				if roleScopedPorts[protocol] == nil {
+					roleScopedPorts[protocol] = make(map[int32]struct{})
+				}
+				roleScopedPorts[protocol][int32(value)] = struct{}{}
 			}
 		}
 
@@ -447,10 +518,11 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 	return summarizeAllocationErrors(errs)
 }
 
-// summarizeAllocationErrors keeps the first error and counts the rest, like
-// the per-slot summary in the stateful reconciler, so the message stays one
-// line when several components or ports fail; it feeds the set's Progressing
-// condition and Warning event.
+// summarizeAllocationErrors keeps the first error's message and counts the
+// rest, like the per-slot summary in the stateful reconciler, so the message
+// stays one line when several components or ports fail; it feeds the set's
+// Progressing condition and Warning event. Every error stays matchable with
+// errors.Is and errors.As, not only the first.
 func summarizeAllocationErrors(errs []error) error {
 	switch len(errs) {
 	case 0:
@@ -458,5 +530,17 @@ func summarizeAllocationErrors(errs []error) error {
 	case 1:
 		return errs[0]
 	}
-	return fmt.Errorf("%w (and %d more port allocation errors)", errs[0], len(errs)-1)
+	return &allocationErrors{errs: errs}
+}
+
+type allocationErrors struct {
+	errs []error
+}
+
+func (e *allocationErrors) Error() string {
+	return fmt.Sprintf("%v (and %d more port allocation errors)", e.errs[0], len(e.errs)-1)
+}
+
+func (e *allocationErrors) Unwrap() []error {
+	return e.errs
 }

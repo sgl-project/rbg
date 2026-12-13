@@ -18,6 +18,8 @@ package port_allocator
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -153,8 +155,16 @@ func TestAllocatePodScopedPortsFailsWhenBatchCannotAvoidReservedPorts(t *testing
 	config := &PortAllocatorConfig{
 		Allocations: []PortAllocation{{Name: "a", Env: "A", Scope: PodScoped}},
 	}
-	_, err := allocatePodScopedPorts(config, "pod-0", map[int32]struct{}{30000: {}})
+	_, err := allocatePodScopedPorts(config, "pod-0", tcpReserved(30000))
 	require.Error(t, err)
+}
+
+func tcpReserved(ports ...int32) map[corev1.Protocol]map[int32]struct{} {
+	reserved := make(map[int32]struct{}, len(ports))
+	for _, port := range ports {
+		reserved[port] = struct{}{}
+	}
+	return map[corev1.Protocol]map[int32]struct{}{corev1.ProtocolTCP: reserved}
 }
 
 type repeatAllocator struct{ port int32 }
@@ -181,12 +191,12 @@ func TestAllocatePodScopedPortsIgnoresReservedPortsOutsideTheRange(t *testing.T)
 	config := &PortAllocatorConfig{
 		Allocations: []PortAllocation{{Name: "a", Env: "A", Scope: PodScoped}},
 	}
-	annotations, err := allocatePodScopedPorts(config, "pod-0", map[int32]struct{}{29999: {}, 30001: {}})
+	annotations, err := allocatePodScopedPorts(config, "pod-0", tcpReserved(29999, 30001))
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"pod-0.a": "30000"}, annotations)
 
 	// A reserved port inside the range still keeps the batch off it.
-	_, err = allocatePodScopedPorts(config, "pod-0", map[int32]struct{}{30000: {}})
+	_, err = allocatePodScopedPorts(config, "pod-0", tcpReserved(30000))
 	require.Error(t, err)
 }
 
@@ -353,4 +363,77 @@ func TestAllocatePortsForInstanceKeepsMultiComponentErrorOnOneLine(t *testing.T)
 	assert.NotContains(t, err.Error(), "\n")
 	assert.Contains(t, err.Error(), "component worker")
 	assert.Contains(t, err.Error(), "and 1 more port allocation errors")
+}
+
+func TestAllocatePortsForInstanceReservesRoleScopedPortsPerProtocol(t *testing.T) {
+	// A two-port range with one TCP role-scoped port and TCP plus UDP
+	// pod-scoped ports: the UDP pod-scoped port may reuse the TCP role-scoped
+	// number, so allocation must succeed every time; a protocol-blind
+	// reservation would ask for three ports and exhaust the range.
+	random, err := newRandomAllocator(30000, 2)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 2}
+
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{
+			{Name: "dist-port", Env: "DIST_PORT", Scope: RoleScoped},
+			{Name: "http-port", Env: "HTTP_PORT", Scope: PodScoped},
+			{Name: "stats-port", Env: "STATS_PORT", Scope: PodScoped, Protocol: corev1.ProtocolUDP},
+		},
+	}
+	raw, err := json.Marshal(config)
+	require.NoError(t, err)
+
+	for round := 0; round < 64; round++ {
+		instance, _ := mixedScopeInstance(t, 1)
+		instance.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] = string(raw)
+		roleScoped, err := AllocateRoleScopedPorts(config, "worker")
+		require.NoError(t, err)
+		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
+
+		require.NoError(t, AllocatePortsForInstance(instance, set))
+
+		podName := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", 0, instance.GetRoleTemplateType())
+		rolePort := instance.Annotations[FormatRoleScopedPortKey("worker", "dist-port")]
+		httpPort := instance.Annotations[FormatPodScopedPortKey(podName, "http-port")]
+		statsPort := instance.Annotations[FormatPodScopedPortKey(podName, "stats-port")]
+		require.NotEmpty(t, httpPort)
+		require.NotEmpty(t, statsPort)
+		assert.NotEqual(t, rolePort, httpPort, "tcp pod-scoped port reused the tcp role-scoped port")
+		assert.NotEqual(t, httpPort, statsPort)
+		assert.Equal(t, rolePort, statsPort, "in a two-port range the udp port must take the role-scoped number")
+	}
+}
+
+func TestAssignPodScopedPortsMovesAnEarlierAssignment(t *testing.T) {
+	// The UDP allocation comes first and would take 30000 greedily, leaving
+	// nothing for TCP; the matching moves it to 30000 so TCP can take 30001.
+	allocs := []PortAllocation{
+		{Name: "stats", Protocol: corev1.ProtocolUDP},
+		{Name: "http"},
+	}
+	ports, ok := assignPodScopedPorts(allocs, []int32{30001, 30000}, tcpReserved(30000))
+	require.True(t, ok)
+	assert.Equal(t, []int32{30000, 30001}, ports)
+
+	// Without reserved ports allocation i keeps candidate i.
+	ports, ok = assignPodScopedPorts(allocs, []int32{30001, 30000}, nil)
+	require.True(t, ok)
+	assert.Equal(t, []int32{30001, 30000}, ports)
+
+	// Both allocations TCP: one candidate is reserved, so no assignment exists.
+	_, ok = assignPodScopedPorts([]PortAllocation{{Name: "a"}, {Name: "b"}}, []int32{30001, 30000}, tcpReserved(30000))
+	assert.False(t, ok)
+}
+
+func TestSummarizeAllocationErrorsKeepsEveryCauseMatchable(t *testing.T) {
+	parseErr := errors.New("invalid port allocator config")
+	err := summarizeAllocationErrors([]error{
+		fmt.Errorf("component leader: %w", parseErr),
+		fmt.Errorf("component worker: role-scoped port worker.dist-port: %w", ErrRoleScopedPortNotFound),
+	})
+
+	require.ErrorIs(t, err, parseErr)
+	require.ErrorIs(t, err, ErrRoleScopedPortNotFound)
+	assert.Equal(t, "component leader: invalid port allocator config (and 1 more port allocation errors)", err.Error())
 }
