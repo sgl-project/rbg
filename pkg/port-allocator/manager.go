@@ -17,7 +17,6 @@ limitations under the License.
 package port_allocator
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 
@@ -407,7 +406,12 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 			port, exists := instanceSet.Annotations[key]
 			if !exists {
 				// RoleScoped ports are allocated only when the RoleInstanceSet is
-				// created, so one declared later has no annotation to copy.
+				// created, so one declared later has no annotation to copy, and
+				// updates only carry existing keys over. Allocating it on update
+				// is out of scope here; until then the set stays in this error.
+				// To recover, add the <component>.<port-name> annotation with a
+				// free port to the RoleInstanceSet (updates keep it), or recreate
+				// the set so every RoleScoped port is allocated.
 				errs = append(errs, fmt.Errorf("component %s: role-scoped port %s: %w", component.Name, key, ErrRoleScopedPortNotFound))
 				continue
 			}
@@ -440,5 +444,19 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 			}
 		}
 	}
-	return errors.Join(errs...)
+	return summarizeAllocationErrors(errs)
+}
+
+// summarizeAllocationErrors keeps the first error and counts the rest, like
+// the per-slot summary in the stateful reconciler, so the message stays one
+// line when several components or ports fail; it feeds the set's Progressing
+// condition and Warning event.
+func summarizeAllocationErrors(errs []error) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	}
+	return fmt.Errorf("%w (and %d more port allocation errors)", errs[0], len(errs)-1)
 }

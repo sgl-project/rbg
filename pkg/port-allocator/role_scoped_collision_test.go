@@ -333,3 +333,24 @@ func TestAllocatePortsForInstanceKeepsFirstPodScopedErrorPerComponent(t *testing
 	assert.NotContains(t, err.Error(), "pod 2")
 	assert.Equal(t, 1, strings.Count(err.Error(), "failed to allocate pod-scoped ports"))
 }
+
+func TestAllocatePortsForInstanceKeepsMultiComponentErrorOnOneLine(t *testing.T) {
+	// Two components each missing their RoleScoped port fail separately; the
+	// error keeps the first one and counts the other instead of growing one
+	// line per component, so the set's Progressing message stays one line.
+	random, err := newRandomAllocator(30000, 100)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 100}
+
+	instance, _ := mixedScopeInstance(t, 1)
+	second := *instance.Spec.Components[0].DeepCopy()
+	second.Name = "leader"
+	instance.Spec.Components = append(instance.Spec.Components, second)
+
+	err = AllocatePortsForInstance(instance, &workloadsv1alpha2.RoleInstanceSet{})
+
+	require.ErrorIs(t, err, ErrRoleScopedPortNotFound)
+	assert.NotContains(t, err.Error(), "\n")
+	assert.Contains(t, err.Error(), "component worker")
+	assert.Contains(t, err.Error(), "and 1 more port allocation errors")
+}

@@ -569,7 +569,11 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 		// persistent allocation failure must not also block recording rollout
 		// replacement intent, restoring retained instances, creating the slots
 		// that did fill, or deleting condemned instances. Phase C waits for a
-		// pass without the error.
+		// pass without the error. That is an availability trade-off: while the
+		// error persists, in-place recovery of an unhealthy target and rollout
+		// progress (progressOrderedReadyUnhealthyTarget and the update loop)
+		// stall too, even though they need no new ports, so the error is
+		// surfaced on the set's Progressing condition and as a Warning event.
 		return &status, ssc.reconcileAfterFillError(ctx, set, updateSet, &status, instances, replicas, condemned,
 			topo, currentRevision, updateRevision, minReadySeconds, monotonic, processCondemnedFn, fillErr)
 	}
@@ -1341,8 +1345,10 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 	defer func() {
 		updateStatus(status, minReadySeconds, currentRevision, updateRevisionObj, instances, created)
 	}()
+	// As on the normal path, a restore failure stops the pass before any
+	// replica is created or deleted.
 	if err := ssc.restoreRetainedInstances(replicas, topo, updateRevision); err != nil {
-		errs = append(errs, err)
+		return errors.Join(fillErr, err)
 	}
 	for i := range replicas {
 		if replicas[i] == nil || !isCreated(replicas[i]) {
