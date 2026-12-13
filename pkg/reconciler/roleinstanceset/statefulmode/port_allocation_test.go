@@ -19,6 +19,7 @@ package statefulmode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -220,6 +221,78 @@ func TestUpdateStatefulInstanceSetCreatesFilledSlotsWhenFillFails(t *testing.T) 
 			require.Equal(t, tc.created, h.objects.created)
 			require.Equal(t, int32(len(tc.created)), status.Replicas)
 			require.Equal(t, int32(len(tc.created)), status.CurrentReplicas)
+		})
+	}
+}
+
+// The status written on a fill error recounts the observed instances plus the
+// ones created in this pass. Here the current revision declares a RoleScoped
+// port the set never allocated and the update revision is port-free, so only
+// the update-revision slot above partition is created; it must be counted in
+// UpdatedReplicas, not in CurrentReplicas, on the same pass.
+func TestUpdateStatefulInstanceSetRecountsStatusWhenFillFails(t *testing.T) {
+	h := newRollbackTestHarness(t, "partial-recount", 3, 2, 0)
+	withPortConfig(t, h.set, portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped})
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = nil
+	update, err := newRevision(h.set, 2, ptr.To[int32](0))
+	require.NoError(t, err)
+	require.NotEqual(t, current.Name, update.Name)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, update.Name
+
+	status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, current, update, 0,
+		nil, []*apps.ControllerRevision{current, update})
+
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	require.Equal(t, []string{"partial-recount-2"}, h.objects.created)
+	require.Equal(t, int32(1), status.Replicas)
+	require.Equal(t, int32(1), status.UpdatedReplicas)
+	require.Equal(t, int32(0), status.CurrentReplicas)
+}
+
+// A fill error must not skip recording rollout replacement intent, which needs
+// no ports: during a surge rollback, an old-revision base that is already
+// terminating has its replacement recorded even while another empty slot fails
+// allocation, and a failed intent write still fails closed before any deletion.
+func TestUpdateStatefulInstanceSetPersistsReplacementWhenFillFails(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	writeErr := errors.New("status write failed")
+	for _, tc := range []struct {
+		name       string
+		persistErr error
+	}{
+		{name: "intent is recorded"},
+		{name: "failed intent write fails closed", persistErr: writeErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRollbackTestHarness(t, "fill-replacement", 2, 0, 1)
+			withPodScopedPort(t, h.set)
+			current, err := newRevision(h.set, 1, ptr.To[int32](0))
+			require.NoError(t, err)
+			h.current = current
+			h.set.Status.CurrentRevision = current.Name
+			h.updater.persistErr = tc.persistErr
+			base0 := withTerminating(h.instance(0, h.intermediate.Name, true))
+			condemned := h.instance(5, current.Name, true)
+
+			status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+				[]*workloadsv1alpha2.RoleInstance{base0, condemned}, []*apps.ControllerRevision{current, h.intermediate})
+
+			require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+			require.Contains(t, err.Error(), "fill-replacement-1")
+			require.Empty(t, h.objects.created)
+			require.Equal(t, 1, h.updater.persistCalls)
+			if tc.persistErr != nil {
+				require.ErrorIs(t, err, writeErr)
+				require.Empty(t, h.objects.deleted)
+				require.Nil(t, h.set.Status.RolloutReplacementState)
+				return
+			}
+			require.Equal(t, &workloadsv1alpha2.RolloutReplacementState{
+				UpdateRevision: current.Name, Replicas: 2, Partition: 0,
+			}, h.set.Status.RolloutReplacementState)
+			require.Equal(t, h.set.Status.RolloutReplacementState, status.RolloutReplacementState)
 		})
 	}
 }

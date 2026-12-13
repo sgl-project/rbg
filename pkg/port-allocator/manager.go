@@ -371,9 +371,11 @@ func CollectAllPortsForInstance(instanceSetAnnotations map[string]string, compon
 // error. Allocation failures, config parse failures and RoleScoped ports
 // missing from the RoleInstanceSet are returned (joined across components) so
 // callers can fail the creation and surface the root cause; the annotations
-// that could be allocated are still set. Within a component only the first
-// PodScoped allocation failure is kept, since callers abort on it and the
-// remaining pods would usually fail the same way.
+// that could be allocated are still set. Within a component the PodScoped
+// loop stops at the first allocation failure and records only that error,
+// since the remaining pods would usually fail the same way. Callers do not
+// create this instance on error, but may still create the other slots or
+// instances whose allocation succeeded.
 func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) error {
 	if instance.Annotations == nil {
 		instance.Annotations = make(map[string]string)
