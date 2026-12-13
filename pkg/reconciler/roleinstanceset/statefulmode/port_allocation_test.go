@@ -19,6 +19,7 @@ package statefulmode
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -221,6 +222,27 @@ func TestUpdateStatefulInstanceSetCreatesFilledSlotsWhenFillFails(t *testing.T) 
 			require.Equal(t, int32(len(tc.created)), status.CurrentReplicas)
 		})
 	}
+}
+
+// A set-wide allocation failure fails every empty slot the same way. The error
+// keeps the first failure and counts the rest instead of growing one line per
+// slot, so the Progressing message and Warning event stay bounded on scale-up.
+func TestUpdateStatefulInstanceSetSummarizesSetWideFillFailure(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	h := newRollbackTestHarness(t, "port-alloc-many", 50, 0, 0)
+	withPodScopedPort(t, h.set)
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+
+	_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+		nil, []*apps.ControllerRevision{current})
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Empty(t, h.objects.created)
+	require.Equal(t, 1, strings.Count(err.Error(), portallocator.ErrPortAllocatorDisabled.Error()))
+	require.Contains(t, err.Error(), "and 49 more empty slots failed port allocation")
+	require.NotContains(t, err.Error(), "\n")
 }
 
 // The allocation failure reaches operators through performUpdate: the status

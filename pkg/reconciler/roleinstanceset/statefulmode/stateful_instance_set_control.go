@@ -21,6 +21,7 @@ package statefulmode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -442,11 +443,15 @@ func (ssc *defaultStatefulInstanceSetControl) getInstanceSetRevisions(
 // surge slots. A slot whose port allocation fails (a failed PodScoped
 // allocation, or a RoleScoped port that is missing or unparsable in the set
 // annotations) is left nil, so no instance is created that would never get its
-// ports; the other slots are still filled and the per-slot errors are returned
-// joined.
+// ports; the other slots are still filled. Only the first failure is returned,
+// with the number of other failing slots appended when there are any: a
+// set-wide cause such as a missing RoleScoped annotation fails every empty
+// slot the same way, and one line per slot would grow the error, the
+// Progressing condition message and the Warning event with the slot count.
 func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topology,
 	currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string) error {
-	var errs []error
+	var firstErr error
+	failed := 0
 	for position := topo.startOrdinal; position < topo.endOrdinal; position++ {
 		idx := position - topo.startOrdinal
 		if replicas[idx] != nil {
@@ -454,12 +459,18 @@ func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topolo
 		}
 		instance, err := newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, topo.ordinal(position), position)
 		if err != nil {
-			errs = append(errs, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			failed++
 			continue
 		}
 		replicas[idx] = instance
 	}
-	return errors.Join(errs...)
+	if failed > 1 {
+		return fmt.Errorf("%w (and %d more empty slots failed port allocation)", firstErr, failed-1)
+	}
+	return firstErr
 }
 
 // updateStatefulInstanceSet drives a single reconcile pass over the
