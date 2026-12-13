@@ -84,8 +84,9 @@ func (c *commonControl) IsReadyToScale() bool {
 // allocation failure stops only the revision it happens in (the rest of that
 // revision shares its template and would fail the same way), so a broken
 // update revision does not hold back a scale-up of the current revision. The
-// instances that were built are returned with the joined errors; the caller
-// creates them and surfaces the errors.
+// instances that were built are returned with the error; when both revisions
+// fail, the current revision's error is kept and the other is counted. The
+// caller creates the instances and surfaces the error.
 func (c *commonControl) NewVersionedInstances(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet,
 	currentRevision, updateRevision string,
 	expectedCreations, expectedCurrentCreations int,
@@ -96,7 +97,13 @@ func (c *commonControl) NewVersionedInstances(currentSet, updateSet *workloadsv1
 	}
 	newInstances, currentErr := c.newVersionedInstances(currentSet, currentRevision, expectedCurrentCreations, &availableIDs)
 	updateInstances, updateErr := c.newVersionedInstances(updateSet, updateRevision, expectedCreations-expectedCurrentCreations, &availableIDs)
-	return append(newInstances, updateInstances...), errors.Join(currentErr, updateErr)
+	newInstances = append(newInstances, updateInstances...)
+	if currentErr != nil && updateErr != nil {
+		// Keep the first error and count the other, as AllocatePortsForInstance
+		// does, so the Progressing condition and Warning event stay one line.
+		return newInstances, fmt.Errorf("%w (and 1 more port allocation error in revision %s)", currentErr, updateRevision)
+	}
+	return newInstances, errors.Join(currentErr, updateErr)
 }
 
 // newVersionedInstances builds up to replicas instances of one revision. It

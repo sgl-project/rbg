@@ -1320,8 +1320,8 @@ func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 // the first empty slot, as it does at an unready instance, and Parallel skips
 // it. Condemned instances are deleted with the usual OrderedReady gating, and
 // only when the replica loop did not stop before reaching an empty slot.
-// Rollout replacement intent is persisted first and fails closed, as on the
-// normal path. status is recounted over the observed instances plus the ones
+// Rollout replacement intent is persisted first and fails closed, and a
+// restore or refresh failure stops the pass, as on the normal path. status is recounted over the observed instances plus the ones
 // created in this pass; recounting replicas would include slots that were
 // never created.
 func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
@@ -1355,7 +1355,9 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 			continue
 		}
 		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision); err != nil {
-			errs = append(errs, err)
+			// As on the normal path, a refresh failure stops the pass before
+			// any replica is created or deleted.
+			return errors.Join(fillErr, err)
 		} else if duration > 0 {
 			durationStore.Push(getInstanceSetKey(set), duration)
 		}

@@ -570,6 +570,7 @@ type fakeInplaceControl struct {
 	updateCalls      int
 	canUpdateInPlace bool
 	beforeUpdate     func()
+	refreshErr       error
 }
 
 func (f *fakeInplaceControl) CanUpdateInPlace(_, _ *apps.ControllerRevision, _ *instanceinplace.UpdateOptions) bool {
@@ -584,7 +585,7 @@ func (f *fakeInplaceControl) Update(_ *workloadsv1alpha2.RoleInstance, _, _ *app
 	return instanceinplace.UpdateResult{InPlaceUpdate: f.canUpdateInPlace}
 }
 func (f *fakeInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance, _ *instanceinplace.UpdateOptions) instanceinplace.RefreshResult {
-	return instanceinplace.RefreshResult{}
+	return instanceinplace.RefreshResult{RefreshErr: f.refreshErr}
 }
 
 func TestApplyTargetUpdateRecreatePodSkipsInPlace(t *testing.T) {

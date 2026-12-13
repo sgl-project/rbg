@@ -18,6 +18,7 @@ package core
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -88,6 +89,8 @@ func TestNewVersionedInstancesReturnsPortAllocationError(t *testing.T) {
 			require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
 			require.NotContains(t, err.Error(), "test-set-a")
 			require.Nil(t, instances)
+			// Both revisions fail in the mixed case; the message stays one line.
+			require.NotContains(t, err.Error(), "\n")
 		})
 	}
 }
@@ -130,5 +133,22 @@ func TestNewVersionedInstancesReturnsMissingRoleScopedPortError(t *testing.T) {
 
 	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
 	require.Contains(t, err.Error(), portallocator.FormatRoleScopedPortKey("worker", "dist-port"))
+	require.Nil(t, instances)
+}
+
+// When both revisions fail allocation, the current revision's error is kept and
+// the update revision's is counted, so the message stays on one line.
+func TestNewVersionedInstancesSummarizesBothRevisionErrors(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	set := newPortTestSet(t, true)
+
+	instances, err := New(set).NewVersionedInstances(set, set, "current-rev", "update-rev",
+		2, 1, []string{"a", "b"})
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.NotContains(t, err.Error(), "\n")
+	require.Contains(t, err.Error(), "revision current-rev")
+	require.Contains(t, err.Error(), "and 1 more port allocation error in revision update-rev")
+	require.Equal(t, 1, strings.Count(err.Error(), "failed to allocate ports"))
 	require.Nil(t, instances)
 }
