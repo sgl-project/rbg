@@ -44,16 +44,31 @@ spec:
 
 ### maxSkew
 
-Controls the maximum allowed difference in update progress between coordinated roles:
+Controls how far apart the coordinated roles' update progress may get:
 
-- `"1%"`: At most 1% difference in progress, relative to each role's desired replicas
-- `"10%"`: Allows more divergence for faster updates
-- `1`: At most one pod difference between the roles' updated replica counts
+- `"1%"`: a share of each role's own desired replicas
+- `"10%"`: allows more divergence for faster updates
+- `1`: a pod count
 
 A percentage scales with the size of the roles. An absolute number does not: it is a pod
 count, so the roles' updated replica counts may differ by at most that many pods whatever
 their replica counts are, and `5` means five pods on a role with ten replicas and on a
-role with a thousand.
+role with a thousand. Rolling update progress therefore uses ratios for percentages and
+counts for integers. The scaling path is separate and still rejects a non-percentage
+`maxSkew`, so the two do not share one reading of the field.
+
+The skew is enforced by computing each role's next target from the reference role's
+observed progress, in whole replicas, so the enforced bound carries up to one replica of
+the role's own desired count as rounding: one replica is 10,000/N basis points for a role
+with N replicas, and the test allowance is that plus the skew itself. At 7/5/3 replicas
+with `1%` the allowance is 3,434 basis points, one replica of the 3 replica role plus
+100, and the implementation reaches 2,858 in the worst round. The allowance is what the
+test pins; it is not a guarantee of the API.
+
+A count band can be unreachable from a state that is already outside it, for example a
+1000 replica role at 100 updated against a 10 replica role at 9 with a skew of 50 pods.
+The controller never moves a target backwards: it lets the trailing role reach its desired
+count, then releases the hold so the rollout finishes.
 
 ### Example: Coordinated Rolling Update
 
@@ -111,8 +126,13 @@ spec:
 
 When the RoleBasedGroup is updated, the CoordinatedPolicy ensures:
 - Prefill and decode roles update in lockstep
-- The update progress difference stays within `maxSkew` bounds
+- Each role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding
 - At most `maxUnavailable` pods per coordinated role can be unavailable during update. `maxUnavailable` applies to each role separately and the coordinated roles roll in parallel, so the aggregate that can be unavailable at once is the sum of each role's resolved `maxUnavailable`, not one budget for the coordination: roles with 100, 10 and 1 replicas at `10%` resolve to 10, 1 and 1 pods, so up to 12 pods can be unavailable together
+
+Because more roles now roll in the same round, the total disruption during an update can
+rise even though each role's own limiter is unchanged. The numbers above are the update
+allowances the controller computes; peak unavailability across the coordination was not
+measured. Whether that needs a cap or an opt-out is a maintainer decision.
 
 ## Coordinated Scaling
 

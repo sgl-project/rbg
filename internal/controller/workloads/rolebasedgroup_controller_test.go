@@ -3666,6 +3666,72 @@ func Test_CalculateNextRollingTarget_ParallelAdvancesWithAbsoluteMaxSkew(t *test
 	}
 }
 
+// Test_CalculateNextRollingTarget_IntegerSkewNeverMovesBackwards covers role sizes far
+// apart under an integer maxSkew. The slowest role is the one behind by progress ratio,
+// so it can be ahead by count: 1000 and 10 desired replicas with 100 and 9 updated puts
+// prefill at 10% while it is 91 pods ahead of decode at 90%. The count bound measured
+// from the fastest role then sits below what prefill already reached, and an earlier
+// version returned 60 for it, rolling the role backwards and holding decode at 9 for
+// good. Every target has to stay at or above what the role already has, and the rollout
+// has to finish.
+func Test_CalculateNextRollingTarget_IntegerSkewNeverMovesBackwards(t *testing.T) {
+	testCases := []struct {
+		name        string
+		maxSkew     string
+		desired     map[string]int32
+		updated     map[string]int32
+		roundBudget int
+	}{
+		{
+			name:        "1000/10 from 100 and 9 at integer skew 50",
+			maxSkew:     "50",
+			desired:     map[string]int32{"prefill": 1000, "decode": 10},
+			updated:     map[string]int32{"prefill": 100, "decode": 9},
+			roundBudget: 60,
+		},
+		{
+			name:        "100/50 from 75 and 25 at integer skew 50",
+			maxSkew:     "50",
+			desired:     map[string]int32{"prefill": 100, "decode": 50},
+			updated:     map[string]int32{"prefill": 75, "decode": 25},
+			roundBudget: 20,
+		},
+	}
+
+	for _, ts := range testCases {
+		t.Run(ts.name, func(t *testing.T) {
+			roles := sets.New[string]()
+			for role := range ts.desired {
+				roles.Insert(role)
+			}
+			updated := make(map[string]int32, len(ts.updated))
+			for role, replicas := range ts.updated {
+				updated[role] = replicas
+			}
+
+			for round := 1; ; round++ {
+				if round > ts.roundBudget {
+					t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", round, ts.roundBudget, updated)
+				}
+				target := calculateNextRollingTarget(&ts.maxSkew, roles, ts.desired, updated, ts.desired)
+				done := true
+				for role := range roles {
+					if target[role] < updated[role] {
+						t.Fatalf("round %d moves %s backwards: updated=%d target=%d", round, role, updated[role], target[role])
+					}
+					updated[role] = target[role]
+					if target[role] < ts.desired[role] {
+						done = false
+					}
+				}
+				if done {
+					break
+				}
+			}
+		})
+	}
+}
+
 // Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound pins the
 // behaviour change the two-role shapes cannot show: with three roles at a maxSkew
 // that leaves room, more than one role ahead of the slowest moves in the first

@@ -2234,8 +2234,38 @@ func calculateNextRollingTarget(
 	}
 
 	// The next rolling target = current rolling target + next rolling step.
-	// `upperBound + 1` is used for limiting the maximum rolling steps in some corner cases.
-	rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, upperBound+1)
+	// `upperBound + 1` is used for limiting the maximum rolling steps in some corner cases,
+	// and covers the rounding the percentage form does to whole replicas. An integer
+	// maxSkew is an exact pod count, so it gets no extra replica.
+	upperLimit := upperBound + 1
+	if maxSkewValue.Type == intstr.Int {
+		upperLimit = upperBound
+	}
+	// The slowest role is the one behind by progress ratio, which can still be ahead by
+	// count: with 1000 and 10 desired replicas, 100 updated is 10% and 9 updated is 90%.
+	// The bound is measured from the fastest role, so it can sit below what the slowest
+	// role already reached, and a target below that would roll the role backwards and
+	// then hold every other role at its current count. Never move a target backwards.
+	rollingTarget[slowestRole] = max(min(updatedReplicas[slowestRole]+nextRollingStep, upperLimit), updatedReplicas[slowestRole])
+
+	// A count band can be unreachable from a state that already sits outside it: with 50
+	// pods of skew, a 1000 replica role at 100 is 90 pods ahead of a 10 replica role at
+	// 9, and the trailing role can only reach 10, so waiting can never close the gap.
+	// Once every other coordinated role has reached its desired replicas, holding the
+	// slowest role back would stall the rollout for good, so let it continue.
+	if rollingTarget[slowestRole] == updatedReplicas[slowestRole] &&
+		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
+		othersCanAdvance := false
+		for role := range coordinationRoles {
+			if role != slowestRole && updatedReplicas[role] < desiredReplicas[role] {
+				othersCanAdvance = true
+				break
+			}
+		}
+		if !othersCanAdvance {
+			rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, desiredReplicas[slowestRole])
+		}
+	}
 
 	// Advance every other role to the highest replica count the skew still allows
 	// against the slowest role's observed progress. Advancing only the slowest
@@ -2251,7 +2281,10 @@ func calculateNextRollingTarget(
 	// maxUnavailable applies concurrently: the aggregate that can be unavailable at
 	// once is the sum of each role's resolved maxUnavailable, not a single budget for
 	// the coordination. doc/features/coordinated-policy.md states that for operators.
-	if rollingTarget[slowestRole] > updatedReplicas[slowestRole] {
+	// The loop runs even when the slowest role itself cannot move: its bound is measured
+	// from that role's observed count, so a role that is behind by count can catch up
+	// without taking the others past the skew.
+	{
 		for role := range coordinationRoles {
 			if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
 				continue
