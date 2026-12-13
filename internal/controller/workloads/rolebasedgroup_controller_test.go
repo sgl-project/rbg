@@ -4108,6 +4108,66 @@ func Test_CalculateRollingUpdateForAllCoordination_HoldUsesTheRenderedReplicas(t
 		"b keeps its spec count and holds at 4 of 4")
 }
 
+// Test_CalculateRollingUpdateForAllCoordination_ScalingTargetBelowSpecUsesTheRenderedCount
+// covers the release ceiling and the step partition when a role renders with fewer replicas
+// than its spec. The ceiling is the replica count minus the user's partition, and the step
+// partition is the count minus the planned target, so both have to be measured against what
+// the role renders. Against spec replicas the ceiling waits for progress a two-replica
+// workload cannot make, and the step partition lands at or above the rendered count, which
+// pins the whole role and reverses a partially updated rollout. Here both roles have 4 spec
+// replicas and a scaling target of 2, role a carries a 50% partition, and maxSkew is 100%:
+// a holds at 1 of its 2 rendered replicas and b, unpinned, at 0.
+func Test_CalculateRollingUpdateForAllCoordination_ScalingTargetBelowSpecUsesTheRenderedCount(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkew := intstr.FromString("100%")
+	partition50 := intstr.FromString("50%")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "a",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &partition50},
+					},
+				},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkew},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 2, UpdatedReplicas: 0, ReadyReplicas: 2},
+		{Name: "b", Replicas: 2, UpdatedReplicas: 0, ReadyReplicas: 2},
+	}
+	// Coordinated scaling renders both roles at 2 replicas while their spec still says 4.
+	scalingTargets := map[string]int32{"a": 2, "b": 2}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, scalingTargets)
+	require.NoError(t, err)
+
+	require.NotNil(t, strategies["a"].Partition)
+	require.Equal(t, int32(1), strategies["a"].Partition.IntVal,
+		"a 50% partition of the 2 rendered replicas leaves one upgradable")
+	require.NotNil(t, strategies["b"].Partition)
+	require.Equal(t, int32(0), strategies["b"].Partition.IntVal,
+		"b is unpinned, so its whole rendered role advances")
+}
+
 // Test_CalculateRollingUpdateForPolicyRule_PercentagePartitionMatchesCalculatePartitionReplicas
 // pins the partition a percentage resolves to. Base used the raw
 // GetScaledValueFromIntOrPercent, so "90%" at 4 replicas rendered 4, a full hold; this path

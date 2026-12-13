@@ -155,6 +155,26 @@ rise even though each role's own limiter is unchanged. The numbers above are the
 allowances the controller computes; peak unavailability across the coordination was not
 measured. Whether that needs a cap or an opt-out is a maintainer decision.
 
+### Upgrade Notes
+
+Two values an existing `CoordinatedPolicy` may already carry resolve differently on this
+controller. Neither needs an edit to the object, and both change the pacing of a rollout
+that is in flight when the controller is upgraded.
+
+- A numeric `maxSkew`, written `maxSkew: 2` or `maxSkew: "2"`, is a band of two replicas
+  around the slowest role's observed count. Earlier releases passed the value to the
+  percentage parser and dropped the parse error, so the band was zero width and every
+  follower was held to the slowest role's count exactly. A rollout holding such a value can
+  move more replicas per round after the upgrade.
+- A role's own percentage `partition`, such as `rollingUpdate.partition: "90%"` on a role
+  that a coordinated rule also covers, resolves through the same helper as the
+  policy-level partition. At 4 replicas `"90%"` is 3 rather than 4, so one replica stays
+  upgradable where earlier releases held the whole role. `"100%"` is unchanged.
+
+A role that renders with a different replica count than its spec, because coordinated
+scaling moved it, resolves both its partition and the update ceiling from the count it
+actually renders with.
+
 ## Coordinated Scaling
 
 Coordinated scaling ensures roles scale together during scale-out operations.

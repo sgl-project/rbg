@@ -2070,7 +2070,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	// larger of two partitions, so the release decision inside one rule has to see the
 	// ceiling the other rules impose. Without this, a rule can plan an advance that the
 	// merge then takes away, and the state repeats for ever.
-	effectivePartitions, err := effectiveRolePartitions(rbg, policy.Spec.Policies)
+	effectivePartitions, err := effectiveRolePartitions(rbg, policy.Spec.Policies, scalingTargets)
 	if err != nil {
 		// A partition we cannot read must hold the coordinated roles where they are, not
 		// drop their partitions: the caller keeps the strategies and emits a warning, so
@@ -2162,10 +2162,13 @@ func heldStrategiesForAllRules(
 }
 
 // effectiveRolePartitions returns the partition that applies to each coordinated role once
-// every rule is merged, which is the largest partition any rule sets for that role.
+// every rule is merged, which is the largest partition any rule sets for that role. A
+// percentage resolves against the replica count the role will render with, so the partition
+// and the ceiling the release decision derives from it share one replica basis.
 func effectiveRolePartitions(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	scalingTargets map[string]int32,
 ) (map[string]int32, error) {
 	rollingRoles := sets.New[string]()
 	for i := range policies {
@@ -2181,7 +2184,8 @@ func effectiveRolePartitions(
 		}
 		if role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil &&
 			role.RolloutStrategy.RollingUpdate.Partition != nil {
-			partition, err := utils.CalculatePartitionReplicas(role.RolloutStrategy.RollingUpdate.Partition, role.Replicas)
+			rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+			partition, err := utils.CalculatePartitionReplicas(role.RolloutStrategy.RollingUpdate.Partition, &rendered)
 			if err != nil {
 				return nil, fmt.Errorf("role %q: %w", role.Name, err)
 			}
@@ -2196,7 +2200,7 @@ func effectiveRolePartitions(
 			continue
 		}
 		for _, roleName := range rule.Roles {
-			replicas := utils.GetRoleReplicasV2(rbg, roleName)
+			replicas := renderedReplicas(rbg, roleName, scalingTargets)
 			if replicas <= 0 {
 				continue
 			}
@@ -2241,18 +2245,23 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	maxUpdatedFromPartition := make(map[string]int32, len(coordinationRoles))
 
 	if effectivePartitions == nil {
-		partitions, err := effectiveRolePartitions(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule})
+		partitions, err := effectiveRolePartitions(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, scalingTargets)
 		if err != nil {
 			return nil, err
 		}
 		effectivePartitions = partitions
 	}
 	for roleName := range coordinationRoles {
+		// The role renders at the coordinated scaling target, so the ceiling the release
+		// decision uses is derived from that count: spec replicas minus the partition lets
+		// the release wait for progress the rendered workload cannot make.
+		rendered := renderedReplicas(rbg, roleName, scalingTargets)
 		partition := effectivePartitions[roleName]
-		finalPartitions[roleName] = partition
-		if replicas := utils.GetRoleReplicasV2(rbg, roleName); replicas > 0 {
-			maxUpdatedFromPartition[roleName] = max(replicas-partition, 0)
+		if rendered > 0 {
+			partition = min(partition, rendered)
+			maxUpdatedFromPartition[roleName] = max(rendered-partition, 0)
 		}
+		finalPartitions[roleName] = partition
 	}
 
 	// Initialize the maxUnavailable and partition.
@@ -2269,7 +2278,8 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 			strategy.MaxUnavailable = policyRule.Strategy.RollingUpdate.MaxUnavailable
 		}
 		if policyRule.Strategy.RollingUpdate.Partition != nil {
-			partition, err := utils.CalculatePartitionReplicas(policyRule.Strategy.RollingUpdate.Partition, role.Replicas)
+			rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+			partition, err := utils.CalculatePartitionReplicas(policyRule.Strategy.RollingUpdate.Partition, &rendered)
 			if err != nil {
 				return nil, err
 			}
@@ -2313,17 +2323,16 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		// finalPartition is the user-settings target partition that should be respected by any coordination.
 		finalPartition := finalPartitions[role.Name]
 
-		// stepPartition is the calculated partition based on the maxSkew.
-		if role.Replicas == nil {
+		// stepPartition is the calculated partition based on the maxSkew. It is measured
+		// against the replica count the role will render with, so a scaling target below the
+		// spec count does not pin the whole role: a partition at or above the rendered count
+		// reverses a partially updated rollout instead of pausing it.
+		rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+		if rendered <= 0 {
 			continue
 		}
-		stepPartition := max(*role.Replicas-updatedTarget, 0)
-
-		if stepPartition > finalPartition {
-			strategy.Partition = ptr.To(intstr.FromInt32(stepPartition))
-		} else {
-			strategy.Partition = ptr.To(intstr.FromInt32(finalPartition))
-		}
+		stepPartition := max(rendered-updatedTarget, 0)
+		strategy.Partition = ptr.To(intstr.FromInt32(min(max(stepPartition, finalPartition), rendered)))
 		strategyRollingUpdate[role.Name] = strategy
 	}
 	return strategyRollingUpdate, nil
