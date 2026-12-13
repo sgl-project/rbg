@@ -26,6 +26,8 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -2085,6 +2087,13 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		}
 	}
 
+	// finalPartitions holds the user-set partition per role, and maxUpdatedFromPartition
+	// how far that partition lets each role be updated. The release decision inside
+	// calculateNextRollingTarget needs the second map: a follower pinned by a partition
+	// keeps a planned target above its observed count without ever reaching it.
+	finalPartitions := make(map[string]int32, len(coordinationRoles))
+	maxUpdatedFromPartition := make(map[string]int32, len(coordinationRoles))
+
 	// Initialize the maxUnavailable and partition.
 	strategyRollingUpdate := make(map[string]workloadsv1alpha2.RollingUpdate, len(rbg.Spec.Roles))
 	for _, role := range rbg.Spec.Roles {
@@ -2105,11 +2114,19 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 			}
 			strategy.Partition = ptr.To(intstr.FromInt32(int32(partition)))
 		}
+		if strategy.Partition != nil && role.Replicas != nil && coordinationRoles.Has(role.Name) {
+			partition, err := intstr.GetScaledValueFromIntOrPercent(strategy.Partition, int(*role.Replicas), true)
+			if err != nil {
+				return nil, err
+			}
+			finalPartitions[role.Name] = int32(partition)
+			maxUpdatedFromPartition[role.Name] = max(*role.Replicas-int32(partition), 0)
+		}
 		strategyRollingUpdate[role.Name] = strategy
 	}
 
 	// Calculate the next rolling target based on maxSkew.
-	nextRollingTarget := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, coordinationRoles)
+	nextRollingTarget := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, coordinationRoles, maxUpdatedFromPartition)
 
 	// Calculate the partition based one the next rolling target.
 	for _, role := range rbg.Spec.Roles {
@@ -2123,14 +2140,7 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		strategy := strategyRollingUpdate[role.Name]
 
 		// finalPartition is the user-settings target partition that should be respected by any coordination.
-		finalPartition := int32(0)
-		if strategy.Partition != nil && role.Replicas != nil {
-			finalPartitionInt, err := intstr.GetScaledValueFromIntOrPercent(strategy.Partition, int(*role.Replicas), true)
-			if err != nil {
-				return nil, err
-			}
-			finalPartition = int32(finalPartitionInt)
-		}
+		finalPartition := finalPartitions[role.Name]
 
 		// stepPartition is the calculated partition based on the maxSkew.
 		if role.Replicas == nil {
@@ -2152,6 +2162,7 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	coordinationRoles sets.Set[string],
+	maxUpdated map[string]int32,
 ) map[string]int32 {
 	// single role no need coordination for skew, just return
 	if policyRule.Strategy.RollingUpdate == nil ||
@@ -2181,13 +2192,13 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 		updatedReplicas[status.Name] = status.UpdatedReplicas
 	}
 
-	return calculateNextRollingTarget(policyRule.Strategy.RollingUpdate.MaxSkew, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas)
+	return calculateNextRollingTarget(policyRule.Strategy.RollingUpdate.MaxSkew, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated)
 }
 
 func calculateNextRollingTarget(
 	maxSkew *intstr.IntOrString,
 	coordinationRoles sets.Set[string],
-	desiredReplicas, updatedReplicas, readyReplicas map[string]int32,
+	desiredReplicas, updatedReplicas, readyReplicas, maxUpdated map[string]int32,
 ) map[string]int32 {
 
 	// Get the fastest and slowest role in this coordination roles, to ensure the skew between them is not larger than maxSkew.
@@ -2203,15 +2214,29 @@ func calculateNextRollingTarget(
 	}
 
 	// maxSkew arrives as the API type, so the helpers below take it as it is: an
-	// absolute value stays a pod count and a percentage stays a percentage.
-	maxSkewValue := *maxSkew
+	// absolute value stays a pod count and a percentage stays a percentage. A quoted
+	// number is a pod count too, and anything unparseable stops the round rather than
+	// resolving to zero.
+	maxSkewValue, err := canonicalMaxSkew(*maxSkew)
+	if err != nil {
+		ctrl.Log.Error(err, "Skipping coordinated rolling update", "maxSkew", maxSkew.String())
+		return nil
+	}
 
 	// Get the max skew with absolute value, we assume the maxSkew must >= 1 so that cannot block the entire upgrade.
-	maxSkewReplicas, _ := utils.ParseIntStrAsNonZero(maxSkewValue, desiredReplicas[slowestRole])
+	maxSkewReplicas, err := utils.ParseIntStrAsNonZero(maxSkewValue, desiredReplicas[slowestRole])
+	if err != nil {
+		ctrl.Log.Error(err, "Skipping coordinated rolling update", "maxSkew", maxSkewValue.String())
+		return nil
+	}
 
 	// The following codes calculate the next rolling target step for the slowest role under the constraint of maxSkew condition.
 	// We choose the fastest role as the reference, so we can get the balance threshold between the fastest and the slowest.
-	lowerBound, upperBound := calculateCoordinationUpdatedReplicasBound(maxSkewValue, updatedReplicas[fastestRole], desiredReplicas[fastestRole], desiredReplicas[slowestRole])
+	lowerBound, upperBound, err := calculateCoordinationUpdatedReplicasBound(maxSkewValue, updatedReplicas[fastestRole], desiredReplicas[fastestRole], desiredReplicas[slowestRole])
+	if err != nil {
+		ctrl.Log.Error(err, "Skipping coordinated rolling update", "maxSkew", maxSkewValue.String())
+		return nil
+	}
 	balanceThreshold := (lowerBound + upperBound + 1) >> 1
 	distance2Balance := max(balanceThreshold-updatedReplicas[slowestRole], 0)
 
@@ -2241,6 +2266,7 @@ func calculateNextRollingTarget(
 	// role already reached, and a target below that would roll the role backwards and
 	// then hold every other role at its current count. Never move a target backwards.
 	rollingTarget[slowestRole] = max(min(updatedReplicas[slowestRole]+nextRollingStep, upperLimit), updatedReplicas[slowestRole])
+	rollingTarget[slowestRole] = capByPartition(rollingTarget[slowestRole], maxUpdated, slowestRole)
 
 	// Advance every other role to the highest replica count the skew still allows
 	// against the slowest role's observed progress. Advancing only the slowest
@@ -2264,9 +2290,14 @@ func calculateNextRollingTarget(
 			if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
 				continue
 			}
-			_, roleUpper := calculateCoordinationUpdatedReplicasBound(
+			_, roleUpper, err := calculateCoordinationUpdatedReplicasBound(
 				maxSkewValue, updatedReplicas[slowestRole],
 				desiredReplicas[slowestRole], desiredReplicas[role])
+			if err != nil {
+				ctrl.Log.Error(err, "Skipping coordinated rolling update", "maxSkew", maxSkewValue.String())
+				return nil
+			}
+			roleUpper = capByPartition(roleUpper, maxUpdated, role)
 			if roleUpper > rollingTarget[role] {
 				rollingTarget[role] = min(roleUpper, desiredReplicas[role])
 			}
@@ -2294,6 +2325,7 @@ func calculateNextRollingTarget(
 		rollingTarget[slowestRole] == updatedReplicas[slowestRole] &&
 		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
 		rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, desiredReplicas[slowestRole])
+		rollingTarget[slowestRole] = capByPartition(rollingTarget[slowestRole], maxUpdated, slowestRole)
 	}
 	return rollingTarget
 }
@@ -2355,6 +2387,38 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 	return merged
 }
 
+// capByPartition limits a target to what the role's user-set partition actually lets it
+// reach. The caller keeps the larger of the computed step partition and the user's
+// partition, so a role pinned by the user never gets past desired minus that partition;
+// planning past it would keep the release decision waiting on progress that can never
+// happen. A nil map means no partition is set for any role.
+func capByPartition(target int32, maxUpdated map[string]int32, role string) int32 {
+	ceiling, ok := maxUpdated[role]
+	if !ok {
+		return target
+	}
+	return min(target, ceiling)
+}
+
+// canonicalMaxSkew turns the quoted numeric form of maxSkew into the count form the
+// helpers below understand. The CRD accepts maxSkew: "5" as an IntOrString string, and
+// the percentage path rejects a string without a percent sign, so without this the value
+// silently resolved to zero and the band collapsed. A quoted percentage stays a
+// percentage, and anything else is an error rather than a silent zero.
+func canonicalMaxSkew(maxSkew intstr.IntOrString) (intstr.IntOrString, error) {
+	if maxSkew.Type != intstr.String {
+		return maxSkew, nil
+	}
+	raw := strings.TrimSpace(maxSkew.StrVal)
+	if value, err := strconv.ParseInt(raw, 10, 32); err == nil {
+		return intstr.FromInt32(int32(value)), nil
+	}
+	if strings.HasSuffix(raw, "%") {
+		return intstr.FromString(raw), nil
+	}
+	return maxSkew, fmt.Errorf("maxSkew %q is neither a pod count nor a percentage", maxSkew.StrVal)
+}
+
 // calculateCoordinationUpdatedReplicasBound calculate the updated replicas bound for the request role based on the reference role.
 // An absolute maxSkew is a pod count, so it bounds the difference in updated replicas
 // directly. A percentage is relative to each role's own desired replicas, and for that
@@ -2370,9 +2434,9 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 // a/b - x/d <= s/100
 // x/d - a/b <= s/100
 // => (100*a*d - s*b*d) / (100*b) <= x <= (100*a*d + s*b*d) / (100*b)
-func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUpdated, refDesired, requestDesired int32) (int32, int32) {
+func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUpdated, refDesired, requestDesired int32) (int32, int32, error) {
 	if refDesired == 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
 
 	// An absolute maxSkew is a count of pods, not a share of the desired replicas: the
@@ -2382,11 +2446,14 @@ func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUp
 		skew := int64(max(maxSkew.IntVal, 0))
 		lower := max(int64(refUpdated)-skew, 0)
 		upper := int64(refUpdated) + skew
-		return int32(lower), int32(upper)
+		return int32(lower), int32(upper), nil
 	}
 
 	// We present maxSkew as a percentage using fraction, e.g., 10/100 for 10%.
-	maxSkewPercent, _ := intstr.GetScaledValueFromIntOrPercent(&maxSkew, 100, true)
+	maxSkewPercent, err := intstr.GetScaledValueFromIntOrPercent(&maxSkew, 100, true)
+	if err != nil {
+		return 0, 0, fmt.Errorf("resolve maxSkew %q: %w", maxSkew.String(), err)
+	}
 
 	// using int64 to avoid overflow and to maintain precision
 	a := int64(refUpdated)
@@ -2397,7 +2464,7 @@ func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUp
 	// handle the case where `A % B != 0`, we use rounding to the nearest integer to get the result.
 	lower := math.Round(float64(max(100*a*d-s*b*d, 0)) / float64(100*b))
 	upper := math.Round(float64(max(s*b*d+100*a*d, 0)) / float64(100*b))
-	return int32(lower), int32(upper)
+	return int32(lower), int32(upper), nil
 }
 
 // DiscoveryConfigMapPredicate enqueues only ConfigMap deletion. Creation and
