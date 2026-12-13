@@ -3732,6 +3732,71 @@ func Test_CalculateNextRollingTarget_IntegerSkewNeverMovesBackwards(t *testing.T
 	}
 }
 
+// widestSpread returns the difference between the highest and lowest replica count in a
+// target map, which is the spread between the two roles furthest apart.
+func widestSpread(replicas map[string]int32) int32 {
+	first := true
+	var lowest, highest int32
+	for _, count := range replicas {
+		if first {
+			lowest, highest = count, count
+			first = false
+			continue
+		}
+		lowest = min(lowest, count)
+		highest = max(highest, count)
+	}
+	return highest - lowest
+}
+
+// Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedProgress
+// pins the promise the documentation makes for an integer maxSkew: each role's target is
+// bounded against the slowest role's observed count, and that bound is per role, not a cap
+// on the spread between roles. Roles at 1000, 1 and 100 desired replicas, observed at 50,
+// 1 and 45, with a skew of 50 pods: encoder is bounded against prefill's observed 50 and
+// reaches its desired 100, while prefill moves by one replica. The spread between the
+// widest pair goes from 49 pods to 99, which is what doc/features/coordinated-policy.md
+// states, so this test pins the accepted behaviour rather than a bound the code enforces.
+func Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedProgress(t *testing.T) {
+	maxSkew := "50"
+	roles := sets.New[string]("prefill", "decode", "encoder")
+	desiredReplicas := map[string]int32{"prefill": 1000, "decode": 1, "encoder": 100}
+	updatedReplicas := map[string]int32{"prefill": 50, "decode": 1, "encoder": 45}
+
+	target := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, desiredReplicas)
+
+	require.Equal(t, map[string]int32{"prefill": 51, "decode": 1, "encoder": 100}, target)
+
+	// The widest pair moves from prefill against decode to encoder against decode.
+	require.Equal(t, int32(49), widestSpread(updatedReplicas))
+	require.Equal(t, int32(99), widestSpread(target))
+}
+
+// Test_CalculateNextRollingTarget_ReleaseCrossesBandOnlyAfterOtherRolesFinish covers the
+// release path for an unreachable integer band. While another coordinated role still has
+// replicas to update, the held role keeps its count: at 60 and 5 updated of 1000 and 10
+// with a skew of 50 pods, prefill stays at 60 and decode moves to its desired 10. Once
+// every other role is at its desired replicas the hold is released so the rollout can
+// finish, and that release crosses the band from inside it: prefill goes to 85, a spread
+// of 75 pods. Both halves are documented in doc/features/coordinated-policy.md.
+func Test_CalculateNextRollingTarget_ReleaseCrossesBandOnlyAfterOtherRolesFinish(t *testing.T) {
+	maxSkew := "50"
+	roles := sets.New[string]("prefill", "decode")
+	desiredReplicas := map[string]int32{"prefill": 1000, "decode": 10}
+
+	held := map[string]int32{"prefill": 60, "decode": 5}
+	require.Equal(t,
+		map[string]int32{"prefill": 60, "decode": 10},
+		calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, held, desiredReplicas),
+		"the held role must not move while another role is still updating")
+
+	released := map[string]int32{"prefill": 60, "decode": 10}
+	require.Equal(t,
+		map[string]int32{"prefill": 85, "decode": 10},
+		calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, released, desiredReplicas),
+		"the release should let the last role continue past the band")
+}
+
 // Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound pins the
 // behaviour change the two-role shapes cannot show: with three roles at a maxSkew
 // that leaves room, more than one role ahead of the slowest moves in the first
