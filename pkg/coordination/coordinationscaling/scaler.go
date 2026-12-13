@@ -18,6 +18,7 @@ package coordinationscaling
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"sort"
 	"strconv"
@@ -167,10 +168,7 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 		}
 
 		// Target ceil(maxAllowedProgress * desired), capped at desired replicas
-		targetReplicas := rp.desiredReplicas
-		if ceil := ceilReplicas(maxAllowedProgress, rp.desiredReplicas); ceil < int64(targetReplicas) {
-			targetReplicas = int32(ceil)
-		}
+		targetReplicas := int32(min(ceilReplicas(maxAllowedProgress, rp.desiredReplicas), int64(rp.desiredReplicas)))
 
 		// Ensure we make progress (at least current + 1, unless already at desired)
 		if targetReplicas <= rp.currentReplicas && rp.currentReplicas < rp.desiredReplicas {
@@ -291,11 +289,20 @@ func ceilReplicas(progress *big.Rat, desired int32) int64 {
 	return q.Int64()
 }
 
-// maxPercentageNumberLen bounds the number part of a percentage string; a few
-// dozen characters is far more precision than a percentage needs.
-const maxPercentageNumberLen = 32
+// maxExactSignificantDigits and maxExactExponent bound the decimal values
+// parsePercentage converts exactly. MaxSkew is user-controlled and the scaler
+// is rebuilt on every reconcile, so big.Rat must not do work proportional to an
+// arbitrary digit count or exponent. Values beyond these bounds still parse;
+// they use their float64 value, as the parser did before it became exact.
+const (
+	maxExactSignificantDigits = 32
+	maxExactExponent          = 400
+)
 
 // parsePercentage parses a percentage string (e.g., "5%") to an exact fraction (e.g., 1/20).
+//
+// strconv.ParseFloat decides the grammar and the 0-100 range just as before
+// the parser became exact, so every stored value accepted before still parses.
 func parsePercentage(percentStr string) (*big.Rat, error) {
 	percentStr = strings.TrimSpace(percentStr)
 	if !strings.HasSuffix(percentStr, "%") {
@@ -303,25 +310,58 @@ func parsePercentage(percentStr string) (*big.Rat, error) {
 	}
 
 	numStr := strings.TrimSuffix(percentStr, "%")
-	// MaxSkew is user-controlled and the scaler is rebuilt on every reconcile;
-	// bound the length before big.Rat does work proportional to the digits.
-	if len(numStr) > maxPercentageNumberLen {
-		return nil, fmt.Errorf("percentage number is longer than %d characters", maxPercentageNumberLen)
-	}
-	// Keep the ParseFloat gate: it limits the grammar to decimal numbers.
-	// big.Rat.SetString alone would also accept fractions such as "50/100".
-	if _, err := strconv.ParseFloat(numStr, 64); err != nil {
+	// ParseFloat limits the grammar to decimal numbers; big.Rat.SetString
+	// alone would also accept fractions such as "50/100".
+	f, err := strconv.ParseFloat(numStr, 64)
+	if err != nil {
 		return nil, fmt.Errorf("failed to parse percentage number: %w", err)
 	}
-	// Parse the decimal text exactly; 0.01 has no exact float64 form.
-	num, ok := new(big.Rat).SetString(numStr)
-	if !ok {
-		return nil, fmt.Errorf("failed to parse percentage number %q", numStr)
-	}
-
-	if num.Sign() < 0 || num.Cmp(big.NewRat(100, 1)) > 0 {
+	if math.IsNaN(f) || f < 0 || f > 100 {
 		return nil, fmt.Errorf("percentage must be between 0 and 100, got %s", numStr)
 	}
 
-	return num.Quo(num, big.NewRat(100, 1)), nil
+	// Parse the decimal text exactly when that is cheap; 0.01 has no exact
+	// float64 form.
+	num := exactDecimal(numStr)
+	if num == nil {
+		num = new(big.Rat).SetFloat64(f)
+	}
+	// A value within float64 rounding of a bound, such as
+	// "100.00000000000000001", passed the range check as the bound itself.
+	hundred := big.NewRat(100, 1)
+	if num.Sign() < 0 {
+		num.SetInt64(0)
+	} else if num.Cmp(hundred) > 0 {
+		num.Set(hundred)
+	}
+
+	return num.Quo(num, hundred), nil
+}
+
+// exactDecimal parses s exactly when it is a plain decimal (optional sign,
+// digits with an optional '.', optional e/E exponent) with at most
+// maxExactSignificantDigits digits after leading zeros and an exponent within
+// maxExactExponent. It returns nil for any other input.
+func exactDecimal(s string) *big.Rat {
+	mantissa := s
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		exp, err := strconv.Atoi(s[i+1:])
+		if err != nil || exp > maxExactExponent || exp < -maxExactExponent {
+			return nil
+		}
+		mantissa = s[:i]
+	}
+	mantissa = strings.TrimPrefix(strings.TrimPrefix(mantissa, "+"), "-")
+	digits := strings.Replace(mantissa, ".", "", 1)
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return nil
+	}
+	if len(strings.TrimLeft(digits, "0")) > maxExactSignificantDigits {
+		return nil
+	}
+	num, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return nil
+	}
+	return num
 }

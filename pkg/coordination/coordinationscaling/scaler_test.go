@@ -648,6 +648,14 @@ func TestCalculateTargetReplicas(t *testing.T) {
 	}
 }
 
+func mustRat(s string) *big.Rat {
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		panic("invalid rational " + s)
+	}
+	return r
+}
+
 func TestParsePercentage(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -723,14 +731,64 @@ func TestParsePercentage(t *testing.T) {
 			wantErr:    true,
 		},
 		{
-			name:       "number at the length limit",
-			percentStr: "12.5" + strings.Repeat("0", maxPercentageNumberLen-4) + "%",
+			name:       "NaN rejected",
+			percentStr: "NaN%",
+			wantErr:    true,
+		},
+		{
+			name:       "infinity rejected",
+			percentStr: "Inf%",
+			wantErr:    true,
+		},
+		{
+			name:       "exponent form",
+			percentStr: "1.25e1%",
 			want:       big.NewRat(1, 8),
 			wantErr:    false,
 		},
 		{
-			name:       "number over the length limit",
+			// 34 characters but one significant digit: accepted before the
+			// parser became exact, so it must keep parsing (and exactly).
+			name:       "long value with leading zeros stays exact",
+			percentStr: "0.0000000000000000000000000000001%",
+			want:       mustRat("1e-33"),
+			wantErr:    false,
+		},
+		{
+			name:       "trailing zeros past the exact digit bound",
+			percentStr: "12.5" + strings.Repeat("0", maxExactSignificantDigits) + "%",
+			want:       big.NewRat(1, 8),
+			wantErr:    false,
+		},
+		{
+			// Too many significant digits to parse exactly at a bounded
+			// cost: falls back to the float64 value instead of failing.
+			name:       "many significant digits use the float64 value",
 			percentStr: "1." + strings.Repeat("1", 200000) + "%",
+			want:       new(big.Rat).Quo(new(big.Rat).SetFloat64(1.1111111111111112), big.NewRat(100, 1)),
+			wantErr:    false,
+		},
+		{
+			name:       "huge negative exponent uses the float64 value",
+			percentStr: "5e-1000000%",
+			want:       new(big.Rat),
+			wantErr:    false,
+		},
+		{
+			name:       "just over 100 within float64 rounding clamps to 100",
+			percentStr: "100.00000000000000001%",
+			want:       big.NewRat(1, 1),
+			wantErr:    false,
+		},
+		{
+			name:       "tiny negative within float64 rounding clamps to 0",
+			percentStr: "-1e-400%",
+			want:       new(big.Rat),
+			wantErr:    false,
+		},
+		{
+			name:       "beyond float64 range rejected",
+			percentStr: "1e400%",
 			wantErr:    true,
 		},
 	}
