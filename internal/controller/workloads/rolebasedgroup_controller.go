@@ -2070,7 +2070,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 		// drop their partitions: the caller keeps the strategies and emits a warning, so
 		// returning nothing would render every role with no coordination partition and let
 		// the rollout run unbounded on each role's own limiter.
-		return heldStrategiesForAllRules(rbg, policy.Spec.Policies), err
+		return heldStrategiesForAllRules(rbg, policy.Spec.Policies, roleStatuses), err
 	}
 
 	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
@@ -2090,16 +2090,36 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	return strategyRollingUpdate, nil
 }
 
-// heldStrategiesForAllRules pins every coordinated role at its desired replicas, so a rule
+// holdPartition returns the partition that freezes a role where it is. Pinning a role at
+// its full replica count does not pause a partially updated rollout, it reverses it: the
+// stateless RoleInstanceSet sync compares the old and new revision counts against
+// partition and replicas-partition, so 4 replicas with 3 old and 1 updated at partition 4
+// gives an update diff of -1 and targets the current revision, replacing the instance that
+// was already updated. Partitioning at replicas minus the observed updated count leaves
+// both diffs at zero, so nothing moves.
+func holdPartition(replicas, updatedReplicas int32) int32 {
+	return max(replicas-updatedReplicas, 0)
+}
+
+// heldStrategiesForAllRules freezes every coordinated role at its observed mix, so a rule
 // whose configuration cannot be read holds its rollout instead of rendering an unpartitioned
 // one. The role's own rolling update settings are kept, only the partition is forced.
 func heldStrategiesForAllRules(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	roleStatuses []workloadsv1alpha2.RoleStatus,
 ) map[string]workloadsv1alpha2.RollingUpdate {
+	updatedReplicas := make(map[string]int32, len(roleStatuses))
+	for _, status := range roleStatuses {
+		updatedReplicas[status.Name] = status.UpdatedReplicas
+	}
+
 	held := make(map[string]workloadsv1alpha2.RollingUpdate)
 	for i := range policies {
 		rule := &policies[i]
+		if rule.Strategy.RollingUpdate == nil {
+			continue
+		}
 		for _, roleName := range rule.Roles {
 			replicas := utils.GetRoleReplicasV2(rbg, roleName)
 			if replicas <= 0 {
@@ -2115,7 +2135,7 @@ func heldStrategiesForAllRules(
 			if rule.Strategy.RollingUpdate != nil && rule.Strategy.RollingUpdate.MaxUnavailable != nil {
 				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
 			}
-			strategy.Partition = ptr.To(intstr.FromInt32(replicas))
+			strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas[roleName])))
 			held[roleName] = strategy
 		}
 	}
@@ -2128,9 +2148,16 @@ func effectiveRolePartitions(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
 ) (map[string]int32, error) {
+	rollingRoles := sets.New[string]()
+	for i := range policies {
+		if policies[i].Strategy.RollingUpdate != nil {
+			rollingRoles.Insert(policies[i].Roles...)
+		}
+	}
+
 	partitions := make(map[string]int32)
 	for _, role := range rbg.Spec.Roles {
-		if role.Replicas == nil {
+		if role.Replicas == nil || !rollingRoles.Has(role.Name) {
 			continue
 		}
 		if role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil &&
@@ -2237,11 +2264,15 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		// Hold this rule's roles where they are rather than letting them render with no
 		// partition, which would roll them in parallel with no skew bound at all. The
 		// other rules and the rest of the reconcile carry on.
+		updatedReplicas := make(map[string]int32, len(roleStatuses))
+		for _, status := range roleStatuses {
+			updatedReplicas[status.Name] = status.UpdatedReplicas
+		}
 		heldStrategies := make(map[string]workloadsv1alpha2.RollingUpdate, len(coordinationRoles))
 		for roleName := range coordinationRoles {
 			strategy := strategyRollingUpdate[roleName]
 			if replicas := utils.GetRoleReplicasV2(rbg, roleName); replicas > 0 {
-				strategy.Partition = ptr.To(intstr.FromInt32(replicas))
+				strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas[roleName])))
 			}
 			heldStrategies[roleName] = strategy
 		}

@@ -3707,10 +3707,10 @@ func Test_CalculateRollingUpdateForPolicyRule_InvalidMaxSkewFailsTheRound(t *tes
 		strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil)
 		require.Error(t, err, "maxSkew %q must fail the round", invalidValue)
 		require.Len(t, strategies, 2, "maxSkew %q must still hold the coordinated roles", invalidValue)
-		for role, desired := range map[string]int32{"prefill": 7, "decode": 5} {
+		for role, hold := range map[string]int32{"prefill": 4, "decode": 4} {
 			require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
-			require.Equal(t, desired, strategies[role].Partition.IntVal,
-				"role %s must be held at its desired replicas when maxSkew %q cannot be read", role, invalidValue)
+			require.Equal(t, hold, strategies[role].Partition.IntVal,
+				"role %s must be frozen at its observed mix when maxSkew %q cannot be read", role, invalidValue)
 		}
 	}
 }
@@ -3840,8 +3840,8 @@ func Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling(t *testing.T)
 
 	for _, role := range []string{"a", "b"} {
 		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
-		require.Equal(t, int32(4), strategies[role].Partition.IntVal,
-			"role %s from the broken rule must be held at its desired replicas", role)
+		require.Equal(t, int32(3), strategies[role].Partition.IntVal,
+			"role %s from the broken rule must be frozen at its observed mix", role)
 	}
 	for _, role := range []string{"c", "d"} {
 		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
@@ -3914,8 +3914,8 @@ func Test_handleCoordinationStrategies_UnreadablePartitionHoldsTheRoles(t *testi
 	require.NotNil(t, strategies)
 	for _, role := range []string{"a", "b"} {
 		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
-		require.Equal(t, int32(4), strategies[role].Partition.IntVal,
-			"role %s must be held at its desired replicas", role)
+		require.Equal(t, int32(3), strategies[role].Partition.IntVal,
+			"role %s must be frozen at its observed mix", role)
 	}
 
 	select {
@@ -3924,6 +3924,121 @@ func Test_handleCoordinationStrategies_UnreadablePartitionHoldsTheRoles(t *testi
 			"the warning must carry the rolling update reason so alerting stays meaningful")
 	default:
 		t.Fatal("an unreadable partition must emit a warning event")
+	}
+}
+
+// Test_CalculateRollingUpdateForAllCoordination_HoldFreezesAPartiallyUpdatedRollout pins the
+// hold value against the RoleInstanceSet sync arithmetic. Pinning a role at its full replica
+// count does not pause a partially updated rollout, it reverses it: with 4 replicas, 3 on the
+// current revision and 1 already updated, partition 4 gives updateOldDiff -1 and
+// updateNewDiff 1, so the sync picks the current revision and replaces the updated instance.
+// Holding at replicas minus the observed updated count, 3 here, leaves updateOldDiff and
+// updateNewDiff at zero, so nothing moves in either direction.
+func Test_CalculateRollingUpdateForAllCoordination_HoldFreezesAPartiallyUpdatedRollout(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	invalid := intstr.FromString("ten")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &invalid},
+					},
+				},
+			},
+		},
+	}
+	// a is one instance into its rollout, b has not started.
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses)
+	require.Error(t, err, "the unreadable maxSkew must still be reported")
+
+	require.NotNil(t, strategies["a"].Partition)
+	require.Equal(t, int32(3), strategies["a"].Partition.IntVal,
+		"a partially updated role must be frozen at 3 of 4, not pushed back to the current revision")
+	require.NotNil(t, strategies["b"].Partition)
+	require.Equal(t, int32(4), strategies["b"].Partition.IntVal,
+		"a role that has not started must stay at 4 of 4")
+
+	// The numbers the RoleInstanceSet sync derives from those partitions: both diffs zero.
+	for role, hold := range map[string]int32{"a": 3, "b": 4} {
+		oldActive := int32(4) - 1
+		newActive := int32(1)
+		if role == "b" {
+			oldActive = 4
+			newActive = 0
+		}
+		require.Equal(t, int32(0), oldActive-hold, "role %s must have no old-revision update diff", role)
+		require.Equal(t, int32(0), newActive-(4-hold), "role %s must have no new-revision update diff", role)
+	}
+}
+
+// Test_CalculateRollingUpdateForAllCoordination_UnrelatedInvalidPartitionIsIgnored covers
+// the scope of the partition parse. On main the role-level partition was only parsed for
+// coordinated roles, so an unreadable partition on a role no rolling-update rule names must
+// not fail the coordination that does not involve it.
+func Test_CalculateRollingUpdateForAllCoordination_UnrelatedInvalidPartitionIsIgnored(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+	brokenPartition := intstr.FromString("abc")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+				{
+					Name:     "unrelated",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &brokenPartition},
+					},
+				},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "unrelated", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses)
+	require.NoError(t, err, "a partition on a role outside the coordination must not fail it")
+	for _, role := range []string{"a", "b"} {
+		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+		require.Less(t, strategies[role].Partition.IntVal, int32(4),
+			"role %s must keep its computed partition", role)
 	}
 }
 
@@ -3974,8 +4089,8 @@ func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRo
 	require.NotNil(t, strategies, "an unreadable partition must still hold the coordinated roles")
 	for _, role := range []string{"a", "b"} {
 		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
-		require.Equal(t, int32(4), strategies[role].Partition.IntVal,
-			"role %s must be held at its desired replicas when its partition cannot be read", role)
+		require.Equal(t, int32(3), strategies[role].Partition.IntVal,
+			"role %s must be frozen at its observed mix when its partition cannot be read", role)
 	}
 }
 
@@ -4032,8 +4147,8 @@ func Test_CalculateRollingUpdateForAllCoordination_InvalidRuleDoesNotStopTheRest
 
 	for _, role := range []string{"a", "b"} {
 		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
-		require.Equal(t, int32(4), strategies[role].Partition.IntVal,
-			"role %s from the broken rule must be held at its desired replicas", role)
+		require.Equal(t, int32(3), strategies[role].Partition.IntVal,
+			"role %s from the broken rule must be frozen at its observed mix", role)
 	}
 	for _, role := range []string{"c", "d"} {
 		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)

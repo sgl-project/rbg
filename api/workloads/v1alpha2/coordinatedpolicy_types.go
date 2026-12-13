@@ -135,13 +135,14 @@ type GangSchedulingStrategy struct {
 // RollingUpdateCoordinationStrategy defines the coordination parameters for rolling updates.
 type RollingUpdateCoordinationStrategy struct {
 	// MaxSkew bounds a follower's progress against the slowest role's observed count. An
-	// absolute number is a pod count, a percentage a share of each role's own replicas,
-	// and release can exceed it.
+	// absolute number is a replica count, a percentage a share of each role's own replicas;
+	// release can exceed it.
 	//
-	// A percentage is a share of the role's own desired replicas; an absolute number is a
-	// pod count. The bound is per role and is an allowance relative to the slowest role's
-	// observed progress, not a global cap on the spread between roles: followers advance in
-	// the same round, so the spread between two roles can exceed maxSkew. A rollout whose
+	// A replica is a RoleInstance, so an absolute value equals a pod count only when each
+	// replica owns one Pod.
+	// The bound is per role and is an allowance relative to the slowest role's observed
+	// progress, not a global cap on the spread between roles: followers advance in the same
+	// round, so the spread between two roles can exceed maxSkew. A rollout whose
 	// remaining skew cannot be reached from the current state is released once no other
 	// coordinated role advances in the same round, and that release can take a target past
 	// the bound.
