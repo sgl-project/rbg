@@ -3775,6 +3775,135 @@ func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStill
 		"b must be allowed to advance rather than waiting on a pinned follower for ever")
 }
 
+// Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling covers the wiring the
+// per-rule hold depends on. CalculateRollingUpdateForAllCoordination can return usable
+// strategies alongside an error for a rule whose maxSkew cannot be read, and
+// handleCoordinationStrategies has to keep them: returning nil strategies aborts the
+// reconcile before role rendering, gang scheduling and cleanup, which is the whole-RBG
+// failure the per-rule hold exists to avoid. The warning event has to name the policy so
+// the held rollout is visible.
+func Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	invalid := intstr.FromString("ten")
+	maxSkewTen := intstr.FromString("10%")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+				{Name: "c", Replicas: replicas(4)},
+				{Name: "d", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "broken",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &invalid},
+					},
+				},
+				{
+					Name:  "healthy",
+					Roles: []string{"c", "d"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "c", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "d", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	recorder := record.NewFakeRecorder(10)
+	r := &RoleBasedGroupReconciler{
+		client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build(),
+		recorder: recorder,
+	}
+
+	_, strategies, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses)
+	require.NoError(t, err, "a rule with an unreadable maxSkew must not abort the reconcile")
+	require.NotNil(t, strategies, "the strategies must be applied so the rest of the reconcile continues")
+
+	for _, role := range []string{"a", "b"} {
+		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+		require.Equal(t, int32(4), strategies[role].Partition.IntVal,
+			"role %s from the broken rule must be held at its desired replicas", role)
+	}
+	for _, role := range []string{"c", "d"} {
+		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+		require.Less(t, strategies[role].Partition.IntVal, int32(4),
+			"role %s from the healthy rule must keep its computed partition", role)
+	}
+
+	select {
+	case event := <-recorder.Events:
+		require.Contains(t, event, "broken", "the warning event must name the rule that could not be applied")
+	default:
+		t.Fatal("a rule that could not be applied must emit a warning event")
+	}
+}
+
+// Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRound covers
+// the partition parse error. A role-level partition like "abc" cannot be resolved, and
+// dropping it would let the skew-derived partition replace the user's pin, so the round has
+// to fail the way main does on that input rather than silently ignoring the field.
+func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRound(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+	brokenPartition := intstr.FromString("abc")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "a",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &brokenPartition},
+					},
+				},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses)
+	require.Error(t, err, "an unreadable partition must fail the round")
+	require.Nil(t, strategies, "an unreadable partition must not produce partitions that replace the user's pin")
+}
+
 // Test_CalculateRollingUpdateForAllCoordination_InvalidRuleDoesNotStopTheRest covers the
 // blast radius of an unreadable maxSkew. The failing rule's own roles are held at their
 // desired replicas, and the other rule's roles keep their computed partitions, so an

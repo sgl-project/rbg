@@ -1904,14 +1904,17 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 		return nil, nil, err
 	}
 
-	// Calculate the rolling update strategy for all coordination specifications.
+	// Calculate the rolling update strategy for all coordination specifications. A rule
+	// whose maxSkew cannot be read comes back with its own roles pinned, so the strategies
+	// are still usable: emit a warning naming the policy and keep reconciling rather than
+	// aborting the whole RBG, which would also stop role rendering, gang scheduling and
+	// cleanup for roles the policy does not cover.
 	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
-			"Failed to update status for %s: %v", rbg.Name, err,
+			"Failed to apply coordinated rolling update for %s: %v", rbg.Name, err,
 		)
-		return nil, nil, err
 	}
 
 	return scalingTargets, rollingUpdateStrategies, nil
@@ -2061,7 +2064,10 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	// larger of two partitions, so the release decision inside one rule has to see the
 	// ceiling the other rules impose. Without this, a rule can plan an advance that the
 	// merge then takes away, and the state repeats for ever.
-	effectivePartitions := effectiveRolePartitions(rbg, policy.Spec.Policies)
+	effectivePartitions, err := effectiveRolePartitions(rbg, policy.Spec.Policies)
+	if err != nil {
+		return nil, err
+	}
 
 	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
 	var ruleErrors []error
@@ -2085,7 +2091,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 func effectiveRolePartitions(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
-) map[string]int32 {
+) (map[string]int32, error) {
 	partitions := make(map[string]int32)
 	for _, role := range rbg.Spec.Roles {
 		if role.Replicas == nil {
@@ -2094,7 +2100,10 @@ func effectiveRolePartitions(
 		if role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil &&
 			role.RolloutStrategy.RollingUpdate.Partition != nil {
 			partition, err := utils.CalculatePartitionReplicas(role.RolloutStrategy.RollingUpdate.Partition, role.Replicas)
-			if err == nil && int32(partition) > partitions[role.Name] {
+			if err != nil {
+				return nil, fmt.Errorf("role %q: %w", role.Name, err)
+			}
+			if int32(partition) > partitions[role.Name] {
 				partitions[role.Name] = int32(partition)
 			}
 		}
@@ -2110,12 +2119,15 @@ func effectiveRolePartitions(
 				continue
 			}
 			partition, err := utils.CalculatePartitionReplicas(rule.Strategy.RollingUpdate.Partition, &replicas)
-			if err == nil && int32(partition) > partitions[roleName] {
+			if err != nil {
+				return nil, fmt.Errorf("coordinated policy %q: %w", rule.Name, err)
+			}
+			if int32(partition) > partitions[roleName] {
 				partitions[roleName] = int32(partition)
 			}
 		}
 	}
-	return partitions
+	return partitions, nil
 }
 
 func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
@@ -2146,7 +2158,11 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	maxUpdatedFromPartition := make(map[string]int32, len(coordinationRoles))
 
 	if effectivePartitions == nil {
-		effectivePartitions = effectiveRolePartitions(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule})
+		partitions, err := effectiveRolePartitions(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule})
+		if err != nil {
+			return nil, err
+		}
+		effectivePartitions = partitions
 	}
 	for roleName := range coordinationRoles {
 		partition := effectivePartitions[roleName]
