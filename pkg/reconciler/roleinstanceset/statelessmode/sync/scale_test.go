@@ -76,7 +76,8 @@ func TestCreateInstancesCreatesBuiltInstancesOnPortAllocationError(t *testing.T)
 
 	require.True(t, modified)
 	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
-	require.Contains(t, err.Error(), "test-set-b")
+	require.Contains(t, err.Error(), "revision update-rev")
+	require.NotContains(t, err.Error(), "test-set-b")
 	list := &workloadsv1alpha2.RoleInstanceList{}
 	require.NoError(t, c.List(context.Background(), list))
 	require.Len(t, list.Items, 1)

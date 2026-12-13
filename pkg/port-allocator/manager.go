@@ -429,7 +429,10 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 			podName := roleinstanceutil.FormatComponentPodName(instance.Name, component.Name, id, roleTemplateType)
 			podAnnotations, err := allocatePodScopedPorts(config, podName, roleScopedPorts)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("pod %s: %w", podName, err))
+				// Name the pod by component and index, not podName: a stateless
+				// instance that failed allocation is never created, so its random
+				// name would change the message on every retry.
+				errs = append(errs, fmt.Errorf("component %s pod %d: %w", component.Name, id, err))
 				break
 			}
 			for k, v := range podAnnotations {

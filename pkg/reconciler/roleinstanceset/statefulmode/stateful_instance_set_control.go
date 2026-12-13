@@ -1314,7 +1314,8 @@ func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 // fillMissingReplicas left some slots empty, and returns fillErr joined with
 // any error it hits. Filled slots are created as usual: OrderedReady stops at
 // the first empty slot, as it does at an unready instance, and Parallel skips
-// it. Condemned instances are deleted with the usual OrderedReady gating.
+// it. Condemned instances are deleted with the usual OrderedReady gating, and
+// only when the replica loop did not stop before reaching an empty slot.
 // Rollout replacement intent is persisted first and fails closed, as on the
 // normal path. status is recounted over the observed instances plus the ones
 // created in this pass; recounting replicas would include slots that were
@@ -1357,8 +1358,10 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
+	stoppedAtEmptySlot := false
 	processFilledReplicaFn := func(i int) (bool, bool, error) {
 		if replicas[i] == nil {
+			stoppedAtEmptySlot = monotonic
 			return true, false, nil
 		}
 		pending := !isCreated(replicas[i])
@@ -1368,8 +1371,15 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 		}
 		return shouldExit, shouldContinue, err
 	}
-	if _, err := runForAllWithBreak(replicas, processFilledReplicaFn, monotonic); err != nil {
-		errs = append(errs, err)
+	shouldExit, err := runForAllWithBreak(replicas, processFilledReplicaFn, monotonic)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	// As on the normal path, an OrderedReady stop at an instance (unready, or
+	// just created) skips the condemned pass. Only a stop at a slot that failed
+	// allocation lets it run: that slot will not fill until the error clears.
+	if shouldExit && !stoppedAtEmptySlot {
+		return errors.Join(errs...)
 	}
 	if _, err := runForAll(condemned, processCondemnedFn, monotonic); err != nil {
 		errs = append(errs, err)

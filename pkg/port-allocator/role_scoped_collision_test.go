@@ -248,7 +248,8 @@ func TestAllocatePortsForInstanceReturnsRangeExhaustionError(t *testing.T) {
 
 	podName := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", 0, instance.GetRoleTemplateType())
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), podName)
+	assert.Contains(t, err.Error(), "component worker pod 0")
+	assert.NotContains(t, err.Error(), instance.Name)
 	assert.Contains(t, err.Error(), "failed to allocate pod-scoped ports")
 	// The role-scoped port is still copied; the pod-scoped one is missing.
 	assert.Equal(t, roleScoped[FormatRoleScopedPortKey("worker", "dist-port")],
@@ -327,11 +328,8 @@ func TestAllocatePortsForInstanceKeepsFirstPodScopedErrorPerComponent(t *testing
 	err = AllocatePortsForInstance(instance, set)
 
 	require.Error(t, err)
-	firstPod := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", 0, instance.GetRoleTemplateType())
-	assert.Contains(t, err.Error(), firstPod)
-	for id := int32(1); id < 3; id++ {
-		podName := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", id, instance.GetRoleTemplateType())
-		assert.NotContains(t, err.Error(), podName)
-	}
+	assert.Contains(t, err.Error(), "component worker pod 0")
+	assert.NotContains(t, err.Error(), "pod 1")
+	assert.NotContains(t, err.Error(), "pod 2")
 	assert.Equal(t, 1, strings.Count(err.Error(), "failed to allocate pod-scoped ports"))
 }

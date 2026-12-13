@@ -137,8 +137,11 @@ func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.
 	// inject spec
 	inplaceupdate.InjectVersionedRoleInstanceSpec(instance)
 
+	// The candidate's name is not in the error: its ID is regenerated on every
+	// retry because it is never created, which would change the Progressing
+	// message and defeat the Warning event dedup on a persistent failure.
 	if err := portallocator.AllocatePortsForInstance(instance, set); err != nil {
-		return fmt.Errorf("failed to allocate ports for RoleInstance %s: %w", instance.Name, err)
+		return fmt.Errorf("failed to allocate ports for a new RoleInstance of revision %s: %w", revision, err)
 	}
 	return nil
 }

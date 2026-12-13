@@ -177,13 +177,14 @@ func (f *fakeStatelessHistory) ReleaseControllerRevision(metav1.Object, *apps.Co
 	return nil, nil
 }
 
-// A port allocation failure during a stateless scale-up must reach operators
-// like any other scale error: syncInstanceSet returns it, sets a Progressing
-// condition carrying the cause, and emits a Warning event; nothing is created.
-func TestSyncInstanceSetSurfacesPortAllocationFailure(t *testing.T) {
-	raw, err := json.Marshal(&portallocator.PortAllocatorConfig{Allocations: []portallocator.PortAllocation{
-		{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped},
-	}})
+// newPortFailureReconciler returns a one-replica set whose only component
+// declares alloc, with a reconciler and revision for it. Port allocation is
+// disabled in unit tests, so a PodScoped alloc always fails, and a RoleScoped
+// one fails because the set annotations never got its port.
+func newPortFailureReconciler(t *testing.T, alloc portallocator.PortAllocation) (
+	*ReconcileInstanceSet, *workloadsv1alpha2.RoleInstanceSet, *apps.ControllerRevision, *record.FakeRecorder, client.Client) {
+	t.Helper()
+	raw, err := json.Marshal(&portallocator.PortAllocatorConfig{Allocations: []portallocator.PortAllocation{alloc}})
 	require.NoError(t, err)
 	set := &workloadsv1alpha2.RoleInstanceSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "ris-ports", Namespace: "default", UID: "ris-ports-uid", Generation: 1},
@@ -220,17 +221,31 @@ func TestSyncInstanceSetSurfacesPortAllocationFailure(t *testing.T) {
 	var collisionCount int32
 	revision, err := r.revisionControl.NewRevision(set, 1, &collisionCount)
 	require.NoError(t, err)
-	newStatus := &workloadsv1alpha2.RoleInstanceSetStatus{}
+	return r, set, revision, recorder, c
+}
 
-	err = r.syncInstanceSet(set, newStatus, revision, revision, []*apps.ControllerRevision{revision}, nil)
-
-	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+func progressingCondition(status *workloadsv1alpha2.RoleInstanceSetStatus) *workloadsv1alpha2.RoleInstanceSetCondition {
 	var progressing *workloadsv1alpha2.RoleInstanceSetCondition
-	for i := range newStatus.Conditions {
-		if newStatus.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
-			progressing = &newStatus.Conditions[i]
+	for i := range status.Conditions {
+		if status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+			progressing = &status.Conditions[i]
 		}
 	}
+	return progressing
+}
+
+// A port allocation failure during a stateless scale-up must reach operators
+// like any other scale error: syncInstanceSet returns it, sets a Progressing
+// condition carrying the cause, and emits a Warning event; nothing is created.
+func TestSyncInstanceSetSurfacesPortAllocationFailure(t *testing.T) {
+	r, set, revision, recorder, c := newPortFailureReconciler(t,
+		portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped})
+	newStatus := &workloadsv1alpha2.RoleInstanceSetStatus{}
+
+	err := r.syncInstanceSet(set, newStatus, revision, revision, []*apps.ControllerRevision{revision}, nil)
+
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	progressing := progressingCondition(newStatus)
 	require.NotNil(t, progressing)
 	require.Equal(t, v1.ConditionTrue, progressing.Status)
 	require.Contains(t, progressing.Message, portallocator.ErrRoleScopedPortNotFound.Error())
@@ -239,4 +254,40 @@ func TestSyncInstanceSetSurfacesPortAllocationFailure(t *testing.T) {
 	list := &workloadsv1alpha2.RoleInstanceList{}
 	require.NoError(t, c.List(context.Background(), list))
 	require.Empty(t, list.Items)
+}
+
+// The candidate that failed allocation is never created, so its random ID is
+// regenerated on every retry. A persistent failure must still give the same
+// Progressing message on each reconcile, so the Warning event fires once.
+func TestSyncInstanceSetPortAllocationFailureMessageIsStableAcrossRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alloc portallocator.PortAllocation
+		cause error
+	}{
+		{name: "missing role-scoped port", cause: portallocator.ErrRoleScopedPortNotFound,
+			alloc: portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped}},
+		{name: "pod-scoped allocator disabled", cause: portallocator.ErrPortAllocatorDisabled,
+			alloc: portallocator.PortAllocation{Name: "http-port", Env: "HTTP_PORT", Scope: portallocator.PodScoped}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, portallocator.IsEnabled())
+			r, set, revision, recorder, _ := newPortFailureReconciler(t, tc.alloc)
+			var messages []string
+			for pass := 0; pass < 2; pass++ {
+				newStatus := &workloadsv1alpha2.RoleInstanceSetStatus{}
+				err := r.syncInstanceSet(set, newStatus, revision, revision, []*apps.ControllerRevision{revision}, nil)
+				require.ErrorIs(t, err, tc.cause)
+				progressing := progressingCondition(newStatus)
+				require.NotNil(t, progressing)
+				messages = append(messages, progressing.Message)
+				// The next reconcile sees the status this one wrote.
+				set.Status.Conditions = newStatus.Conditions
+			}
+
+			require.Equal(t, messages[0], messages[1])
+			require.Contains(t, messages[0], "revision "+revision.Name)
+			require.Len(t, recorder.Events, 1)
+		})
+	}
 }

@@ -187,6 +187,40 @@ func TestUpdateStatefulInstanceSetOrderedReadyCondemnedWhenFillFails(t *testing.
 	}
 }
 
+// Under a fill error, OrderedReady still skips the condemned pass when the
+// replica loop stops at an unhealthy in-range instance, as the normal path does:
+// a healthy condemned instance is not deleted while the slot that would replace
+// it cannot be created. A stop at the empty slot itself still lets it run.
+func TestUpdateStatefulInstanceSetOrderedReadyUnhealthyReplicaBlocksCondemnedWhenFillFails(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	for _, tc := range []struct {
+		name    string
+		ready   bool
+		deleted []string
+	}{
+		{name: "unhealthy in-range replica blocks deletion", ready: false, deleted: nil},
+		{name: "stop at the empty slot deletes", ready: true, deleted: []string{"ordered-blocked-4"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRollbackTestHarness(t, "ordered-blocked", 2, 0, 0)
+			h.set.Spec.PodManagementPolicy = constants.OrderedReadyPodManagement
+			withPodScopedPort(t, h.set)
+			current, err := newRevision(h.set, 1, ptr.To[int32](0))
+			require.NoError(t, err)
+			h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+			kept := buildInst(h.set.Name, 0, current.Name, tc.ready, true)
+			condemned := buildInst(h.set.Name, 4, current.Name, true, true)
+
+			_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+				[]*workloadsv1alpha2.RoleInstance{kept, condemned}, []*apps.ControllerRevision{current})
+
+			require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+			require.Empty(t, h.objects.created)
+			require.Equal(t, tc.deleted, h.objects.deleted)
+		})
+	}
+}
+
 // A fill error only leaves the failing slot empty. Here the update revision
 // declares a RoleScoped port the set never allocated, so the slot at or above
 // partition fails, while the slots below partition use the port-free current

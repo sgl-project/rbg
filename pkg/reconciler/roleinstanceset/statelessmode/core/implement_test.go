@@ -86,7 +86,7 @@ func TestNewVersionedInstancesReturnsPortAllocationError(t *testing.T) {
 				tc.creations, tc.currentCreats, []string{"a", "b"})
 
 			require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
-			require.Contains(t, err.Error(), "test-set-a")
+			require.NotContains(t, err.Error(), "test-set-a")
 			require.Nil(t, instances)
 		})
 	}
@@ -105,8 +105,9 @@ func TestNewVersionedInstancesKeepsCurrentRevisionOnUpdateRevisionPortAllocation
 		2, 1, []string{"a", "b"})
 
 	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
-	require.Contains(t, err.Error(), "test-set-b")
-	require.NotContains(t, err.Error(), "test-set-a")
+	require.Contains(t, err.Error(), "revision update-rev")
+	require.NotContains(t, err.Error(), "current-rev")
+	require.NotContains(t, err.Error(), "test-set-b")
 	require.Len(t, instances, 1)
 	require.Equal(t, "test-set-a", instances[0].Name)
 }
