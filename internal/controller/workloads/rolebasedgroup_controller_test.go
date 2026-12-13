@@ -3657,7 +3657,7 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerStillReleas
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses)
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil)
 	require.NoError(t, err)
 
 	prefill, ok := strategies["prefill"]
@@ -3704,9 +3704,137 @@ func Test_CalculateRollingUpdateForPolicyRule_InvalidMaxSkewFailsTheRound(t *tes
 		}
 
 		r := &RoleBasedGroupReconciler{}
-		strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses)
+		strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil)
 		require.Error(t, err, "maxSkew %q must fail the round", invalidValue)
-		require.Nil(t, strategies, "maxSkew %q must not render partitions", invalidValue)
+		require.Len(t, strategies, 2, "maxSkew %q must still hold the coordinated roles", invalidValue)
+		for role, desired := range map[string]int32{"prefill": 7, "decode": 5} {
+			require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+			require.Equal(t, desired, strategies[role].Partition.IntVal,
+				"role %s must be held at its desired replicas when maxSkew %q cannot be read", role, invalidValue)
+		}
+	}
+}
+
+// Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStillReleases
+// covers a deadlock across two rules that share a role. Rule 1 coordinates A and B at
+// integer skew 1 with A at 1 of 2 and B at 2 of 5; rule 2 coordinates A and C with a
+// partition of 1 on A. Inside rule 1, A's planned target moves to 2, so B looks like it has
+// a follower advancing and is held at 2. The merge then keeps rule 2's larger partition and
+// pins A at 1, so the advance never lands and the state repeats for ever. The release
+// decision has to see the merged ceiling, which is what effectiveRolePartitions supplies.
+func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStillReleases(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewOne := intstr.FromInt32(1)
+	partitionOne := intstr.FromInt32(1)
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(2)},
+				{Name: "b", Replicas: replicas(5)},
+				{Name: "c", Replicas: replicas(2)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewOne},
+					},
+				},
+				{
+					Name:  "a-c",
+					Roles: []string{"a", "c"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{Partition: &partitionOne},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 2, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 5, UpdatedReplicas: 2, ReadyReplicas: 2},
+		{Name: "c", Replicas: 2, UpdatedReplicas: 0, ReadyReplicas: 0},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses)
+	require.NoError(t, err)
+
+	// A is pinned by rule 2 at one updated replica, so rule 1 must not count it as a
+	// follower that advances, and B has to be allowed past its two updated replicas.
+	b, ok := strategies["b"]
+	require.True(t, ok, "b has no rolling update strategy")
+	require.NotNil(t, b.Partition, "b has no partition")
+	require.Less(t, b.Partition.IntVal, int32(3),
+		"b must be allowed to advance rather than waiting on a pinned follower for ever")
+}
+
+// Test_CalculateRollingUpdateForAllCoordination_InvalidRuleDoesNotStopTheRest covers the
+// blast radius of an unreadable maxSkew. The failing rule's own roles are held at their
+// desired replicas, and the other rule's roles keep their computed partitions, so an
+// unrelated coordination and the rest of the reconcile are unaffected.
+func Test_CalculateRollingUpdateForAllCoordination_InvalidRuleDoesNotStopTheRest(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	invalid := intstr.FromString("ten")
+	maxSkewTen := intstr.FromString("10%")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+				{Name: "c", Replicas: replicas(4)},
+				{Name: "d", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "broken",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &invalid},
+					},
+				},
+				{
+					Name:  "healthy",
+					Roles: []string{"c", "d"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "c", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "d", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses)
+	require.Error(t, err, "the broken rule must be reported")
+	require.Contains(t, err.Error(), "broken", "the error must name the rule that could not be applied")
+
+	for _, role := range []string{"a", "b"} {
+		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+		require.Equal(t, int32(4), strategies[role].Partition.IntVal,
+			"role %s from the broken rule must be held at its desired replicas", role)
+	}
+	for _, role := range []string{"c", "d"} {
+		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+		require.Less(t, strategies[role].Partition.IntVal, int32(4),
+			"role %s from the healthy rule must keep its computed partition", role)
 	}
 }
 
@@ -3746,7 +3874,7 @@ func Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp(t *testing.T)
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses)
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil)
 	require.NoError(t, err)
 
 	for _, role := range policyRule.Roles {

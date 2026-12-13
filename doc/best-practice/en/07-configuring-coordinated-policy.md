@@ -272,7 +272,7 @@ spec:
 Assume Prefill has 7 instances and Decode has 3 instances, with `maxSkew: "10%"`:
 
 1. **Calculate update progress**: Each role's update progress = updated instances / total instances
-2. **Bound each role's step**: every follower role's target is bounded against the slowest role's observed progress, and the slowest role's own step against the fastest. The bound applies per role: followers can advance in the same round, so the spread between two roles can exceed `maxSkew`, and it can exceed it further once the other roles are done and the release lets the last role finish. See [Coordinated Policy](../../features/coordinated-policy.md) for the exact guarantee
+2. **Bound each role's step**: every follower role's target is bounded against the slowest role's observed progress, and the slowest role's own step against the fastest. The bound applies per role: followers can advance in the same round, so the spread between two roles can exceed `maxSkew`, and it can exceed it further in a round where no other role advances, when the release lets the slowest role finish. See [Coordinated Policy](../../features/coordinated-policy.md) for the exact guarantee
 3. **Coordinate update order**: If Prefill updates too fast, the Controller temporarily holds Prefill's update and waits for Decode to catch up
 
 #### Coordinated Upgrade Process (maxSkew: 10%)
