@@ -142,7 +142,7 @@ func TestAllocatePodScopedPortsWithoutReservedPortsAllocatesOneBatch(t *testing.
 			{Name: "b", Env: "B", Scope: PodScoped},
 		},
 	}
-	annotations, err := AllocatePodScopedPorts(config, "pod-0")
+	annotations, err := allocatePodScopedPorts(config, "pod-0", nil)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"pod-0.a": "31000", "pod-0.b": "31001"}, annotations)
 	assert.Equal(t, 1, allocator.calls)

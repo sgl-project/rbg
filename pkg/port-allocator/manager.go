@@ -64,14 +64,11 @@ func AllocateRoleScopedPorts(config *PortAllocatorConfig, componentName string) 
 	return result, nil
 }
 
-// AllocatePodScopedPorts allocates PodScoped ports and returns a map for annotation
-// The returned map uses format: <pod-name>.<port-name> -> port value (string)
-func AllocatePodScopedPorts(config *PortAllocatorConfig, podName string) (map[string]string, error) {
-	return allocatePodScopedPorts(config, podName, nil)
-}
-
 // allocatePodScopedPorts allocates PodScoped ports that are not in reserved
-// under their own protocol.
+// under their own protocol and returns them for the Pod annotation, keyed
+// <pod-name>.<port-name> -> port value (string). It is unexported because a nil
+// reserved map gives no RoleScoped collision avoidance at all; callers go
+// through the reconcile path, which always passes the RoleScoped ports.
 //
 // The PodScoped and RoleScoped ports of a component are drawn in separate
 // AllocateBatch calls, and an allocator only keeps the ports of one call apart,
