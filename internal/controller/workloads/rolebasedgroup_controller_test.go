@@ -3559,12 +3559,75 @@ func Test_CalculateNextRollingTarget_ParallelRespectsStalledSlowestRole(t *testi
 	}
 }
 
+// Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp pins the upgrade
+// no-op property for a coordination that has already finished rolling: when every
+// coordinated role reports updated == desired, the policy must not re-render the
+// workloads. The parallel advance leans on two details for this, the per-role skip
+// at updatedReplicas[role] >= desiredReplicas[role] and the max(replicas-target, 0)
+// clamp below it, and an edit to either would silently restart settled workloads on
+// a controller upgrade.
+func Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp(t *testing.T) {
+	maxSkew := intstr.FromString("10%")
+	maxUnavailable := intstr.FromString("10%")
+	replicas := func(n int32) *int32 { return &n }
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: replicas(7)},
+				{Name: "decode", Replicas: replicas(5)},
+			},
+		},
+	}
+	policyRule := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "prefill-decode-rollout",
+		Roles: []string{"prefill", "decode"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+				MaxSkew:        &maxSkew,
+				MaxUnavailable: &maxUnavailable,
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 7, UpdatedReplicas: 7, ReadyReplicas: 7},
+		{Name: "decode", Replicas: 5, UpdatedReplicas: 5, ReadyReplicas: 5},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses)
+	require.NoError(t, err)
+
+	for _, role := range policyRule.Roles {
+		strategy, ok := strategies[role]
+		require.True(t, ok, "role %s has no rolling update strategy", role)
+		require.NotNil(t, strategy.Partition, "role %s has no partition", role)
+		require.Equal(t, int32(0), strategy.Partition.IntVal,
+			"settled role %s must keep partition 0, so no pod is re-rendered on upgrade", role)
+	}
+
+	// The rendered partitions above only stay at zero because the targets never drop
+	// below the settled counts. Pin that half too, so a target that falls behind the
+	// desired replicas cannot hide behind the clamp.
+	settledMaxSkew := "10%"
+	target := calculateNextRollingTarget(&settledMaxSkew, sets.New[string]("prefill", "decode"),
+		map[string]int32{"prefill": 7, "decode": 5},
+		map[string]int32{"prefill": 7, "decode": 5},
+		map[string]int32{"prefill": 7, "decode": 5})
+	for role, desired := range map[string]int32{"prefill": 7, "decode": 5} {
+		require.GreaterOrEqual(t, target[role], desired,
+			"settled role %s must not be asked to roll back below its desired replicas", role)
+	}
+}
+
 // Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound pins the
 // behaviour change the two-role shapes cannot show: with three roles at a maxSkew
 // that leaves room, more than one role ahead of the slowest moves in the first
-// round. At 7/5/3 and 10% the slowest role is encoder, and round 1 asks for decode
-// 1, encoder 0, prefill 1, so prefill and decode both advance. Advancing only the
-// slowest role asks for decode 0, encoder 0, prefill 1.
+// round. At 7/5/3 and 10% every role starts at zero progress, and
+// getFastestAndSlowestRole breaks that tie by larger desired replicas, so the
+// slowest role is prefill. Round 1 asks for decode 1, encoder 0, prefill 1, so
+// prefill and decode both advance. Advancing only the slowest role asks for
+// decode 0, encoder 0, prefill 1.
 //
 // The targets here are read exactly as calculateNextRollingTarget returns them, with
 // no capping or adjustment.

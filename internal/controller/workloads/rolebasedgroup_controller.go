@@ -2237,6 +2237,11 @@ func calculateNextRollingTarget(
 	// The bound uses the slowest role's updatedReplicas, not its target for this
 	// round, so a slowest role whose workload has not progressed still holds the
 	// others back: maxSkew has to constrain observed progress, not the plan.
+	//
+	// Because every coordinated role advances in the same round, each role's own
+	// maxUnavailable applies concurrently: a coordination of N roles can have up to
+	// N times maxUnavailable pods unavailable at once. doc/features/coordinated-policy.md
+	// states that qualifier for operators.
 	if rollingTarget[slowestRole] > updatedReplicas[slowestRole] {
 		for role := range coordinationRoles {
 			if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
