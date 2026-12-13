@@ -84,7 +84,7 @@ from decode and encoder held by its ceiling from prefill's observed count, and o
 finishes neither of them can move. Release can take a target
 past the band from inside it as well: from zero, the same pair goes to 60 and 10 and then
 to 85 and 10, and the spread grows from 50 pods to 75. Release is what keeps such a
-rollout converging, so the band is not enforced once the other roles are done.
+rollout converging, so the band is not enforced once no other role can advance in a round.
 
 ### Example: Coordinated Rolling Update
 
@@ -142,7 +142,7 @@ spec:
 
 When the RoleBasedGroup is updated, the CoordinatedPolicy ensures:
 - Prefill and decode roles update in lockstep
-- Each role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding. The bound applies per role and is not a cap on the spread between roles: roles ahead of the slowest advance in the same round, so the spread can exceed `maxSkew`, and it can exceed it further once the other roles are done and the release lets the last role finish
+- Each role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding. The bound applies per role and is not a cap on the spread between roles: roles ahead of the slowest advance in the same round, so the spread can exceed `maxSkew`, and it can exceed it further once no other role can advance in a round and the release lets the last role finish
 - At most `maxUnavailable` pods per coordinated role can be unavailable during update. `maxUnavailable` applies to each role separately and the coordinated roles roll in parallel, so the aggregate that can be unavailable at once is the sum of each role's resolved `maxUnavailable`, not one budget for the coordination: roles with 100, 10 and 1 replicas at `10%` resolve to 10, 1 and 1 pods, so up to 12 pods can be unavailable together
 
 Because more roles now roll in the same round, the total disruption during an update can
