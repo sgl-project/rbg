@@ -2020,6 +2020,24 @@ func Test_calculateCoordinationUpdatedReplicasBound(t *testing.T) {
 			expectedUpper:  110, // (10*100*100 + 100*100*100) / (100*100) = 110
 		},
 		{
+			name:           "absolute maxSkew is a pod count",
+			maxSkew:        ptrToIntStr(intstr.FromInt32(5)),
+			refUpdated:     500,
+			refDesired:     1000,
+			requestDesired: 1000,
+			expectedLower:  495, // five pods behind the reference role, not 5% of 1000
+			expectedUpper:  505, // five pods ahead, whatever the desired counts are
+		},
+		{
+			name:           "absolute maxSkew does not scale with the request role",
+			maxSkew:        ptrToIntStr(intstr.FromInt32(5)),
+			refUpdated:     5,
+			refDesired:     1000,
+			requestDesired: 100,
+			expectedLower:  0,  // five pods behind the reference role is below zero, so floor at 0
+			expectedUpper:  10, // five pods ahead of the reference role, independent of the 100 desired
+		},
+		{
 			name:           "zero refUpdated",
 			maxSkew:        ptrToIntStr(intstr.FromString("10%")),
 			refUpdated:     0,
@@ -3625,8 +3643,12 @@ func Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp(t *testing.T)
 // intstr.FromInt32. calculateNextRollingTarget receives the string form, and passing
 // that string straight to the bound helper made an absolute maxSkew a non-percentage
 // String: GetScaledValueFromIntOrPercent rejects it, the band resolved to zero and
-// only the slowest role advanced. Absolute 10 has to advance decode in the first
-// round just as 10% does.
+// only the slowest role advanced.
+//
+// The integer form is a pod count, so at 10/5 with nothing updated yet both roles move:
+// prefill by the step floor of five replicas and decode all the way to its five desired
+// replicas, since the counts then differ by zero pods and the band is ten. Read as
+// percentage points the same input would have moved prefill one and decode none.
 func Test_CalculateNextRollingTarget_ParallelAdvancesWithAbsoluteMaxSkew(t *testing.T) {
 	absolute := "10"
 	roles := sets.New[string]("prefill", "decode")
@@ -3635,7 +3657,7 @@ func Test_CalculateNextRollingTarget_ParallelAdvancesWithAbsoluteMaxSkew(t *test
 	readyReplicas := map[string]int32{"prefill": 0, "decode": 0}
 
 	target := calculateNextRollingTarget(&absolute, roles, desiredReplicas, updatedReplicas, readyReplicas)
-	require.Equal(t, map[string]int32{"prefill": 2, "decode": 1}, target)
+	require.Equal(t, map[string]int32{"prefill": 5, "decode": 5}, target)
 
 	for _, role := range roles.UnsortedList() {
 		if target[role] <= updatedReplicas[role] {

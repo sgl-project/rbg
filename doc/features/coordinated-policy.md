@@ -46,9 +46,14 @@ spec:
 
 Controls the maximum allowed difference in update progress between coordinated roles:
 
-- `"1%"`: At most 1% difference in progress
+- `"1%"`: At most 1% difference in progress, relative to each role's desired replicas
 - `"10%"`: Allows more divergence for faster updates
-- `1`: Absolute number of pods difference
+- `1`: At most one pod difference between the roles' updated replica counts
+
+A percentage scales with the size of the roles. An absolute number does not: it is a pod
+count, so the roles' updated replica counts may differ by at most that many pods whatever
+their replica counts are, and `5` means five pods on a role with ten replicas and on a
+role with a thousand.
 
 ### Example: Coordinated Rolling Update
 

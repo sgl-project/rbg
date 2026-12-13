@@ -2324,18 +2324,6 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 	return merged
 }
 
-// calculateCoordinationUpdatedReplicasBound calculate the updated replicas bound for the request role based on the reference role.
-// Explanation:
-// a = updated replicas of the given reference role
-// x = updated replicas of the role we want to calculate
-// b = desired replicas of the given reference role
-// d = desired replicas of the role we want to calculate
-// s = allowed percentage max-skew
-//
-// So we should have the following condition and result:
-// a/b - x/d <= s/100
-// x/d - a/b <= s/100
-// => (100*a*d - s*b*d) / (100*b) <= x <= (100*a*d + s*b*d) / (100*b)
 // normalizeMaxSkew turns the string form of a maxSkew back into the IntOrString the
 // scaling helpers take: a percentage keeps its percentage form, and an absolute count
 // becomes an Int so it is read as a replica count instead of being rejected as a
@@ -2350,10 +2338,36 @@ func normalizeMaxSkew(maxSkew string) intstr.IntOrString {
 	return intstr.FromString(maxSkew)
 }
 
+// calculateCoordinationUpdatedReplicasBound calculate the updated replicas bound for the request role based on the reference role.
+// An absolute maxSkew is a pod count, so it bounds the difference in updated replicas
+// directly. A percentage is relative to each role's own desired replicas, and for that
+// form the bound is derived as follows:
+// Explanation:
+// a = updated replicas of the given reference role
+// x = updated replicas of the role we want to calculate
+// b = desired replicas of the given reference role
+// d = desired replicas of the role we want to calculate
+// s = allowed percentage max-skew
+//
+// So we should have the following condition and result:
+// a/b - x/d <= s/100
+// x/d - a/b <= s/100
+// => (100*a*d - s*b*d) / (100*b) <= x <= (100*a*d + s*b*d) / (100*b)
 func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUpdated, refDesired, requestDesired int32) (int32, int32) {
 	if refDesired == 0 {
 		return 0, 0
 	}
+
+	// An absolute maxSkew is a count of pods, not a share of the desired replicas: the
+	// request role may sit at most that many updated replicas ahead of or behind the
+	// reference role, whatever the two roles' desired counts are.
+	if maxSkew.Type == intstr.Int {
+		skew := int64(max(maxSkew.IntVal, 0))
+		lower := max(int64(refUpdated)-skew, 0)
+		upper := int64(refUpdated) + skew
+		return int32(lower), int32(upper)
+	}
+
 	// We present maxSkew as a percentage using fraction, e.g., 10/100 for 10%.
 	maxSkewPercent, _ := intstr.GetScaledValueFromIntOrPercent(&maxSkew, 100, true)
 
