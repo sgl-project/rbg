@@ -18,6 +18,7 @@ package coordinationscaling
 
 import (
 	"math/big"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -775,6 +776,47 @@ func TestParsePercentage(t *testing.T) {
 			wantErr:    false,
 		},
 		{
+			// One significant digit but an effective exponent past the
+			// bound: the leading zeros must not reach big.Rat. The exact
+			// value would be nonzero; the float64 value underflows to 0.
+			name:       "long run of leading zeros uses the float64 value",
+			percentStr: "0." + strings.Repeat("0", maxExactExponent+1) + "1%",
+			want:       new(big.Rat),
+			wantErr:    false,
+		},
+		{
+			name:       "200k leading zeros use the float64 value",
+			percentStr: "0." + strings.Repeat("0", 200000) + "1%",
+			want:       new(big.Rat),
+			wantErr:    false,
+		},
+		{
+			name:       "leading zeros right at the exponent bound stay exact",
+			percentStr: "0." + strings.Repeat("0", maxExactExponent-1) + "1%",
+			want:       new(big.Rat).Quo(mustRat("1e-"+strconv.Itoa(maxExactExponent)), big.NewRat(100, 1)),
+			wantErr:    false,
+		},
+		{
+			// Trailing zeros are not significant: 0.2% stays exact instead
+			// of taking the float64 value (slightly above 2/1000).
+			name:       "trailing zeros past the digit bound stay exact",
+			percentStr: "0.2" + strings.Repeat("0", 40) + "%",
+			want:       big.NewRat(1, 500),
+			wantErr:    false,
+		},
+		{
+			name:       "integer trailing zeros offset by exponent stay exact",
+			percentStr: "1" + strings.Repeat("0", 40) + "e-40%",
+			want:       big.NewRat(1, 100),
+			wantErr:    false,
+		},
+		{
+			name:       "hex float keeps parsing through the float64 path",
+			percentStr: "0x1p-2%",
+			want:       big.NewRat(1, 400),
+			wantErr:    false,
+		},
+		{
 			name:       "just over 100 within float64 rounding clamps to 100",
 			percentStr: "100.00000000000000001%",
 			want:       big.NewRat(1, 1),
@@ -804,6 +846,57 @@ func TestParsePercentage(t *testing.T) {
 				t.Errorf("parsePercentage() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// The scaler is rebuilt on every reconcile and the error ends up in a Warning
+// event, so it must not echo arbitrarily long input.
+func TestParsePercentageErrorIsBounded(t *testing.T) {
+	_, err := parsePercentage("101." + strings.Repeat("0", 200000) + "%")
+	if err == nil {
+		t.Fatal("parsePercentage() expected an out-of-range error")
+	}
+	if len(err.Error()) > 100 {
+		t.Errorf("parsePercentage() error is %d bytes, want a bounded message", len(err.Error()))
+	}
+}
+
+// With the float64 value of 0.2% the bound for desired=1000 at 50 replicas is
+// 52.000000000000005 and rounds up to 53; the exact fraction gives 52, even
+// when the stored value carries more trailing zeros than the digit bound.
+func TestCalculateTargetReplicasTrailingZerosExact(t *testing.T) {
+	coordination := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Roles: []string{"prefill", "decode"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{
+				MaxSkew:     ptr.To(intstr.FromString("0.2" + strings.Repeat("0", 40) + "%")),
+				Progression: workloadsv1alpha2.OrderScheduledProgression,
+			},
+		},
+	}
+	scaler, err := NewCoordinationScalerFromPolicy(coordination)
+	if err != nil {
+		t.Fatalf("Failed to create scaler: %v", err)
+	}
+	roleStates := map[string]RoleScalingState{}
+	for _, roleName := range coordination.Roles {
+		roleStates[roleName] = RoleScalingState{
+			RoleName:        roleName,
+			DesiredReplicas: 1000,
+			CurrentReplicas: 50,
+			ExpectedPods:    50,
+			ScheduledPods:   50,
+			ReadyReplicas:   50,
+		}
+	}
+	got, err := scaler.CalculateTargetReplicas(roleStates)
+	if err != nil {
+		t.Fatalf("CalculateTargetReplicas() error = %v", err)
+	}
+	for _, roleName := range coordination.Roles {
+		if got[roleName] != 52 {
+			t.Errorf("CalculateTargetReplicas() role %s = %d, want 52", roleName, got[roleName])
+		}
 	}
 }
 
