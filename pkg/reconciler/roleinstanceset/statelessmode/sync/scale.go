@@ -18,7 +18,6 @@ package sync
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -36,6 +35,7 @@ import (
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
+	pkgutils "sigs.k8s.io/rbgs/pkg/utils"
 )
 
 const (
@@ -249,7 +249,8 @@ func (rc *realControl) createInstances(
 		}
 	}
 
-	err = errors.Join(allocErr, err)
+	// One line: the message goes into the Progressing condition and event.
+	err = pkgutils.JoinErrorsOneLine(allocErr, err)
 	if created == 0 && allocErr == nil {
 		return false, err
 	}

@@ -19,6 +19,7 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,7 +27,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
@@ -104,4 +107,31 @@ func TestCreateInstancesCreatesNothingWhenEveryAllocationFails(t *testing.T) {
 	list := &workloadsv1alpha2.RoleInstanceList{}
 	require.NoError(t, c.List(context.Background(), list))
 	require.Empty(t, list.Items)
+}
+
+// An allocation failure in one revision and a creation failure for an instance
+// that did build are both returned, matching errors.Is, on one line: the
+// message goes into the Progressing condition and the Warning event.
+func TestCreateInstancesKeepsAllocationAndCreateErrorsOnOneLine(t *testing.T) {
+	currentSet := newScaleTestSet(t, nil)
+	updateSet := newScaleTestSet(t, &portallocator.PortAllocation{
+		Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped,
+	})
+	createErr := errors.New("create rejected")
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return createErr
+		},
+	}).Build()
+	rc := New(c, record.NewFakeRecorder(16)).(*realControl)
+	t.Cleanup(func() { utils.ScaleExpectations.DeleteExpectations(utils.GetControllerKey(updateSet)) })
+
+	modified, err := rc.createInstances(2, 1, currentSet, updateSet, "current-rev", "update-rev", []string{"a", "b"})
+
+	require.True(t, modified)
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	require.ErrorIs(t, err, createErr)
+	require.NotContains(t, err.Error(), "\n")
 }

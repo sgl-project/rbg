@@ -136,19 +136,56 @@ func TestNewVersionedInstancesReturnsMissingRoleScopedPortError(t *testing.T) {
 	require.Nil(t, instances)
 }
 
-// When both revisions fail allocation, the current revision's error is kept and
-// the update revision's is counted, so the message stays on one line.
+// When both revisions fail allocation, both errors are kept, each naming its
+// revision and matching errors.Is, and the message stays on one line.
 func TestNewVersionedInstancesSummarizesBothRevisionErrors(t *testing.T) {
 	require.False(t, portallocator.IsEnabled())
-	set := newPortTestSet(t, true)
+	currentSet := newPortTestSet(t, true)
+	updateSet := newPortTestSet(t, false)
+	raw, err := json.Marshal(&portallocator.PortAllocatorConfig{
+		Allocations: []portallocator.PortAllocation{
+			{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped},
+		},
+	})
+	require.NoError(t, err)
+	updateSet.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		portallocator.PortAllocatorAnnotationKey: string(raw),
+	}
 
-	instances, err := New(set).NewVersionedInstances(set, set, "current-rev", "update-rev",
+	instances, err := New(updateSet).NewVersionedInstances(currentSet, updateSet, "current-rev", "update-rev",
 		2, 1, []string{"a", "b"})
 
 	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
 	require.NotContains(t, err.Error(), "\n")
 	require.Contains(t, err.Error(), "revision current-rev")
-	require.Contains(t, err.Error(), "and 1 more port allocation error in revision update-rev")
-	require.Equal(t, 1, strings.Count(err.Error(), "failed to allocate ports"))
+	require.Contains(t, err.Error(), "revision update-rev")
+	require.Equal(t, 2, strings.Count(err.Error(), "failed to allocate ports"))
 	require.Nil(t, instances)
+}
+
+// The mirror of the update-revision case: the current revision fails
+// allocation and the port-free update revision builds. The update-revision
+// instance is still returned for creation, with the current revision's error.
+func TestNewVersionedInstancesKeepsUpdateRevisionOnCurrentRevisionPortAllocationError(t *testing.T) {
+	currentSet := newPortTestSet(t, false)
+	raw, err := json.Marshal(&portallocator.PortAllocatorConfig{
+		Allocations: []portallocator.PortAllocation{
+			{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped},
+		},
+	})
+	require.NoError(t, err)
+	currentSet.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		portallocator.PortAllocatorAnnotationKey: string(raw),
+	}
+	updateSet := newPortTestSet(t, false)
+
+	instances, err := New(updateSet).NewVersionedInstances(currentSet, updateSet, "current-rev", "update-rev",
+		2, 1, []string{"a", "b"})
+
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	require.Contains(t, err.Error(), "revision current-rev")
+	require.NotContains(t, err.Error(), "update-rev")
+	require.Len(t, instances, 1)
+	require.Equal(t, "test-set-b", instances[0].Name)
 }

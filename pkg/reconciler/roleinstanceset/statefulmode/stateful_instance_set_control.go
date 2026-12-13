@@ -1316,7 +1316,7 @@ func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 
 // reconcileAfterFillError runs the port-free part of Phase B when
 // fillMissingReplicas left some slots empty, and returns fillErr joined with
-// any error it hits. Filled slots are created as usual: OrderedReady stops at
+// any error it hits, on one line like the fill error itself. Filled slots are created as usual: OrderedReady stops at
 // the first empty slot, as it does at an unready instance, and Parallel skips
 // it. Condemned instances are deleted with the usual OrderedReady gating, and
 // only when the replica loop did not stop before reaching an empty slot.
@@ -1338,7 +1338,7 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 ) error {
 	updateRevision := updateRevisionObj.Name
 	if err := ssc.persistTerminatingRolloutReplacement(ctx, set, status, instances, topo, currentRevision.Name, updateRevision); err != nil {
-		return errors.Join(fillErr, err)
+		return utils.JoinErrorsOneLine(fillErr, err)
 	}
 	errs := []error{fillErr}
 	var created []*workloadsv1alpha2.RoleInstance
@@ -1348,7 +1348,7 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 	// As on the normal path, a restore failure stops the pass before any
 	// replica is created or deleted.
 	if err := ssc.restoreRetainedInstances(replicas, topo, updateRevision); err != nil {
-		return errors.Join(fillErr, err)
+		return utils.JoinErrorsOneLine(fillErr, err)
 	}
 	for i := range replicas {
 		if replicas[i] == nil || !isCreated(replicas[i]) {
@@ -1357,14 +1357,14 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision); err != nil {
 			// As on the normal path, a refresh failure stops the pass before
 			// any replica is created or deleted.
-			return errors.Join(fillErr, err)
+			return utils.JoinErrorsOneLine(fillErr, err)
 		} else if duration > 0 {
 			durationStore.Push(getInstanceSetKey(set), duration)
 		}
 	}
 	scaleMaxUnavailable, err := getScaleMaxUnavailable(set)
 	if err != nil {
-		return errors.Join(append(errs, err)...)
+		return utils.JoinErrorsOneLine(append(errs, err)...)
 	}
 	stoppedAtEmptySlot := false
 	processFilledReplicaFn := func(i int) (bool, bool, error) {
@@ -1381,18 +1381,18 @@ func (ssc *defaultStatefulInstanceSetControl) reconcileAfterFillError(
 	}
 	shouldExit, err := runForAllWithBreak(replicas, processFilledReplicaFn, monotonic)
 	if err != nil {
-		return errors.Join(append(errs, err)...)
+		return utils.JoinErrorsOneLine(append(errs, err)...)
 	}
 	// As on the normal path, an OrderedReady stop at an instance (unready, or
 	// just created) skips the condemned pass. Only a stop at a slot that failed
 	// allocation lets it run: that slot will not fill until the error clears.
 	if shouldExit && !stoppedAtEmptySlot {
-		return errors.Join(errs...)
+		return utils.JoinErrorsOneLine(errs...)
 	}
 	if _, err := runForAll(condemned, processCondemnedFn, monotonic); err != nil {
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return utils.JoinErrorsOneLine(errs...)
 }
 
 // restoreRetainedInstances cancels a drain when the desired topology again

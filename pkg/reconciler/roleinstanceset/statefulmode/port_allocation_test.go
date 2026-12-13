@@ -319,6 +319,8 @@ func TestUpdateStatefulInstanceSetPersistsReplacementWhenFillFails(t *testing.T)
 			require.Equal(t, 1, h.updater.persistCalls)
 			if tc.persistErr != nil {
 				require.ErrorIs(t, err, writeErr)
+				// Both errors reach the Progressing condition and event on one line.
+				require.NotContains(t, err.Error(), "\n")
 				require.Empty(t, h.objects.deleted)
 				require.Nil(t, h.set.Status.RolloutReplacementState)
 				return
