@@ -3620,6 +3620,30 @@ func Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp(t *testing.T)
 	}
 }
 
+// Test_CalculateNextRollingTarget_ParallelAdvancesWithAbsoluteMaxSkew pins the
+// documented IntOrString form of maxSkew, which the e2e suite sets with
+// intstr.FromInt32. calculateNextRollingTarget receives the string form, and passing
+// that string straight to the bound helper made an absolute maxSkew a non-percentage
+// String: GetScaledValueFromIntOrPercent rejects it, the band resolved to zero and
+// only the slowest role advanced. Absolute 10 has to advance decode in the first
+// round just as 10% does.
+func Test_CalculateNextRollingTarget_ParallelAdvancesWithAbsoluteMaxSkew(t *testing.T) {
+	absolute := "10"
+	roles := sets.New[string]("prefill", "decode")
+	desiredReplicas := map[string]int32{"prefill": 10, "decode": 5}
+	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0}
+	readyReplicas := map[string]int32{"prefill": 0, "decode": 0}
+
+	target := calculateNextRollingTarget(&absolute, roles, desiredReplicas, updatedReplicas, readyReplicas)
+	require.Equal(t, map[string]int32{"prefill": 2, "decode": 1}, target)
+
+	for _, role := range roles.UnsortedList() {
+		if target[role] <= updatedReplicas[role] {
+			t.Fatalf("role %s did not advance in the first round with an absolute maxSkew: target=%v", role, target)
+		}
+	}
+}
+
 // Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound pins the
 // behaviour change the two-role shapes cannot show: with three roles at a maxSkew
 // that leaves room, more than one role ahead of the slowest moves in the first

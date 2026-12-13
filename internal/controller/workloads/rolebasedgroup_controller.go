@@ -26,6 +26,8 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -2203,12 +2205,19 @@ func calculateNextRollingTarget(
 		rollingTarget[role] = updatedReplicas[role]
 	}
 
+	// MaxSkew is an IntOrString and this function receives its string form, so turn it
+	// back into the value the helpers below expect once, here. Handing them the raw
+	// string made an absolute maxSkew a non-percentage String, which
+	// GetScaledValueFromIntOrPercent rejects, so it silently resolved to zero and the
+	// documented absolute form lost both its step and its skew band.
+	maxSkewValue := normalizeMaxSkew(*maxSkewPercent)
+
 	// Get the max skew with absolute value, we assume the maxSkew must >= 1 so that cannot block the entire upgrade.
-	maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(*maxSkewPercent), desiredReplicas[slowestRole])
+	maxSkew, _ := utils.ParseIntStrAsNonZero(maxSkewValue, desiredReplicas[slowestRole])
 
 	// The following codes calculate the next rolling target step for the slowest role under the constraint of maxSkew condition.
 	// We choose the fastest role as the reference, so we can get the balance threshold between the fastest and the slowest.
-	lowerBound, upperBound := calculateCoordinationUpdatedReplicasBound(intstr.FromString(*maxSkewPercent), updatedReplicas[fastestRole], desiredReplicas[fastestRole], desiredReplicas[slowestRole])
+	lowerBound, upperBound := calculateCoordinationUpdatedReplicasBound(maxSkewValue, updatedReplicas[fastestRole], desiredReplicas[fastestRole], desiredReplicas[slowestRole])
 	balanceThreshold := (lowerBound + upperBound + 1) >> 1
 	distance2Balance := max(balanceThreshold-updatedReplicas[slowestRole], 0)
 
@@ -2248,7 +2257,7 @@ func calculateNextRollingTarget(
 				continue
 			}
 			_, roleUpper := calculateCoordinationUpdatedReplicasBound(
-				intstr.FromString(*maxSkewPercent), updatedReplicas[slowestRole],
+				maxSkewValue, updatedReplicas[slowestRole],
 				desiredReplicas[slowestRole], desiredReplicas[role])
 			if roleUpper > rollingTarget[role] {
 				rollingTarget[role] = min(roleUpper, desiredReplicas[role])
@@ -2327,6 +2336,20 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 // a/b - x/d <= s/100
 // x/d - a/b <= s/100
 // => (100*a*d - s*b*d) / (100*b) <= x <= (100*a*d + s*b*d) / (100*b)
+// normalizeMaxSkew turns the string form of a maxSkew back into the IntOrString the
+// scaling helpers take: a percentage keeps its percentage form, and an absolute count
+// becomes an Int so it is read as a replica count instead of being rejected as a
+// malformed percentage.
+func normalizeMaxSkew(maxSkew string) intstr.IntOrString {
+	if strings.HasSuffix(maxSkew, "%") {
+		return intstr.FromString(maxSkew)
+	}
+	if value, err := strconv.ParseInt(strings.TrimSpace(maxSkew), 10, 32); err == nil {
+		return intstr.FromInt32(int32(value))
+	}
+	return intstr.FromString(maxSkew)
+}
+
 func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUpdated, refDesired, requestDesired int32) (int32, int32) {
 	if refDesired == 0 {
 		return 0, 0
