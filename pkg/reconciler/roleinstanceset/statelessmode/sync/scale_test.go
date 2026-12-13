@@ -109,6 +109,31 @@ func TestCreateInstancesCreatesNothingWhenEveryAllocationFails(t *testing.T) {
 	require.Empty(t, list.Items)
 }
 
+// When every Create fails and no allocation failed, the scale-out still
+// reports modified, so the reconciler skips the update pass instead of
+// specified-deleting old-revision instances whose replacements do not exist.
+func TestCreateInstancesReportsModifiedWhenEveryCreateFails(t *testing.T) {
+	set := newScaleTestSet(t, nil)
+	createErr := errors.New("create rejected")
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return createErr
+		},
+	}).Build()
+	rc := New(c, record.NewFakeRecorder(16)).(*realControl)
+	t.Cleanup(func() { utils.ScaleExpectations.DeleteExpectations(utils.GetControllerKey(set)) })
+
+	modified, err := rc.createInstances(2, 2, set, set, "rev", "rev", []string{"a", "b"})
+
+	require.True(t, modified)
+	require.ErrorIs(t, err, createErr)
+	list := &workloadsv1alpha2.RoleInstanceList{}
+	require.NoError(t, c.List(context.Background(), list))
+	require.Empty(t, list.Items)
+}
+
 // An allocation failure in one revision and a creation failure for an instance
 // that did build are both returned, matching errors.Is, on one line: the
 // message goes into the Progressing condition and the Warning event.

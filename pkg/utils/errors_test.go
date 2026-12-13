@@ -32,6 +32,13 @@ func TestJoinErrorsOneLine(t *testing.T) {
 	only := errors.New("only")
 	require.Same(t, only, JoinErrorsOneLine(nil, only, nil))
 
+	// A lone multi-line error (such as an errors.Join) is flattened too and
+	// still matches errors.Is.
+	loneA := errors.New("lone a")
+	lone := JoinErrorsOneLine(nil, errors.Join(loneA, errors.New("lone b")))
+	require.Equal(t, "lone a; lone b", lone.Error())
+	require.ErrorIs(t, lone, loneA)
+
 	first := fmt.Errorf("first: %w", fs.ErrNotExist)
 	pathErr := &fs.PathError{Op: "open", Path: "/x", Err: fs.ErrPermission}
 	nested := errors.Join(errors.New("nested a"), errors.New("nested b"))

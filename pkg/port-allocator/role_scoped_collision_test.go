@@ -406,8 +406,9 @@ func TestAllocatePortsForInstanceReservesRoleScopedPortsPerProtocol(t *testing.T
 }
 
 func TestAssignPodScopedPortsMovesAnEarlierAssignment(t *testing.T) {
-	// The UDP allocation comes first and would take 30000 greedily, leaving
-	// nothing for TCP; the matching moves it to 30000 so TCP can take 30001.
+	// The UDP allocation comes first and the greedy pass, scanning candidates
+	// in order, gives it 30001, leaving TCP only 30000, which is reserved for
+	// TCP. The augmenting path moves UDP to 30000 so TCP can take 30001.
 	allocs := []PortAllocation{
 		{Name: "stats", Protocol: corev1.ProtocolUDP},
 		{Name: "http"},

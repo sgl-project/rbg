@@ -22,7 +22,9 @@ import "strings"
 // and errors.As still match each of them, but renders them on one line,
 // separated by "; ". Use it where the error text ends up in a status condition
 // message or an event, which are expected to be a single line. It returns nil
-// when all errors are nil, and the error itself when only one is non-nil.
+// when all errors are nil. When only one is non-nil it returns that error
+// itself if its message is already one line, and otherwise wraps it so the
+// message is flattened the same way.
 func JoinErrorsOneLine(errs ...error) error {
 	var nonNil []error
 	for _, err := range errs {
@@ -34,7 +36,9 @@ func JoinErrorsOneLine(errs ...error) error {
 	case 0:
 		return nil
 	case 1:
-		return nonNil[0]
+		if !strings.Contains(nonNil[0].Error(), "\n") {
+			return nonNil[0]
+		}
 	}
 	return &oneLineJoinError{errs: nonNil}
 }
