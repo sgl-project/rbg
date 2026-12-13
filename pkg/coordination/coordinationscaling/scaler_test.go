@@ -17,6 +17,7 @@ limitations under the License.
 package coordinationscaling
 
 import (
+	"errors"
 	"math/big"
 	"strconv"
 	"strings"
@@ -756,6 +757,18 @@ func TestParsePercentage(t *testing.T) {
 			wantErr:    false,
 		},
 		{
+			name:       "exactly the significant digit bound stays exact",
+			percentStr: "1." + strings.Repeat("1", maxExactSignificantDigits-1) + "%",
+			want:       new(big.Rat).Quo(mustRat("1."+strings.Repeat("1", maxExactSignificantDigits-1)), big.NewRat(100, 1)),
+			wantErr:    false,
+		},
+		{
+			name:       "one past the significant digit bound uses the float64 value",
+			percentStr: "1." + strings.Repeat("1", maxExactSignificantDigits) + "%",
+			want:       new(big.Rat).Quo(new(big.Rat).SetFloat64(1.1111111111111112), big.NewRat(100, 1)),
+			wantErr:    false,
+		},
+		{
 			name:       "trailing zeros past the exact digit bound",
 			percentStr: "12.5" + strings.Repeat("0", maxExactSignificantDigits) + "%",
 			want:       big.NewRat(1, 8),
@@ -852,12 +865,29 @@ func TestParsePercentage(t *testing.T) {
 // The scaler is rebuilt on every reconcile and the error ends up in a Warning
 // event, so it must not echo arbitrarily long input.
 func TestParsePercentageErrorIsBounded(t *testing.T) {
-	_, err := parsePercentage("101." + strings.Repeat("0", 200000) + "%")
-	if err == nil {
-		t.Fatal("parsePercentage() expected an out-of-range error")
+	long := strings.Repeat("0", 200000)
+	tests := []struct {
+		name       string
+		percentStr string
+		wantIs     error
+	}{
+		{name: "out of 0-100 range", percentStr: "101." + long + "%"},
+		{name: "syntax error", percentStr: "1." + long + "x%", wantIs: strconv.ErrSyntax},
+		{name: "beyond float64 range", percentStr: "1" + long + "e400%", wantIs: strconv.ErrRange},
 	}
-	if len(err.Error()) > 100 {
-		t.Errorf("parsePercentage() error is %d bytes, want a bounded message", len(err.Error()))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parsePercentage(tt.percentStr)
+			if err == nil {
+				t.Fatal("parsePercentage() expected an error")
+			}
+			if len(err.Error()) > 100 {
+				t.Errorf("parsePercentage() error is %d bytes, want a bounded message", len(err.Error()))
+			}
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("parsePercentage() error = %v, want it to wrap %v", err, tt.wantIs)
+			}
+		})
 	}
 }
 

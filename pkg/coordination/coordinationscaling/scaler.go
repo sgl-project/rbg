@@ -17,6 +17,7 @@ limitations under the License.
 package coordinationscaling
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -325,6 +326,12 @@ func parsePercentage(percentStr string) (*big.Rat, error) {
 	// "50/100".
 	f, err := strconv.ParseFloat(numStr, 64)
 	if err != nil {
+		// A *strconv.NumError quotes the whole input; wrap only its
+		// ErrSyntax/ErrRange cause so the error stays short.
+		var numErr *strconv.NumError
+		if errors.As(err, &numErr) {
+			err = numErr.Err
+		}
 		return nil, fmt.Errorf("failed to parse percentage number: %w", err)
 	}
 	if math.IsNaN(f) || f < 0 || f > 100 {
