@@ -280,7 +280,7 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 		t.Run(ts.name, func(t *testing.T) {
 			skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
 			for {
-				nextRollingTarget := calculateNextRollingTarget(maxSkewArg(ts.maxSkew), ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas, nil)
+				nextRollingTarget := rollingTargetFor(t, maxSkewArg(ts.maxSkew), ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas, nil)
 				for role, newUpdated := range nextRollingTarget {
 					ts.updatedReplicas[role] = newUpdated
 				}
@@ -319,7 +319,7 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 			t.Run(ts.name, func(t *testing.T) {
 				skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
 				for {
-					nextRollingTarget := calculateNextRollingTarget(maxSkewArg(ts.maxSkew), ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas, nil)
+					nextRollingTarget := rollingTargetFor(t, maxSkewArg(ts.maxSkew), ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas, nil)
 					for role, newUpdated := range nextRollingTarget {
 						ts.updatedReplicas[role] = newUpdated
 					}
@@ -361,7 +361,7 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 					t.Run(ts.name, func(t *testing.T) {
 						skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
 						for {
-							nextRollingTarget := calculateNextRollingTarget(maxSkewArg(ts.maxSkew), ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas, nil)
+							nextRollingTarget := rollingTargetFor(t, maxSkewArg(ts.maxSkew), ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas, nil)
 							for role, newUpdated := range nextRollingTarget {
 								ts.updatedReplicas[role] = newUpdated
 							}
@@ -441,7 +441,7 @@ func Test_CalculateNextRollingTarget_MinProgressWhenNoRoleReady(t *testing.T) {
 		"decode":  0,
 	}
 
-	nextRollingTarget := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
+	nextRollingTarget := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
 
 	var progressed int32
 	for _, target := range nextRollingTarget {
@@ -3531,7 +3531,7 @@ func Test_CalculateNextRollingTarget_AdvancesRolesInParallel(t *testing.T) {
 	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0}
 	readyReplicas := map[string]int32{"prefill": 0, "decode": 0}
 
-	target := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
+	target := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
 
 	for _, role := range roles.UnsortedList() {
 		if target[role] <= updatedReplicas[role] {
@@ -3564,7 +3564,7 @@ func Test_CalculateNextRollingTarget_ParallelRespectsStalledSlowestRole(t *testi
 	allowedSkew := int(maxSkewValue) + roundingAllowance
 
 	for round := 1; round <= 10; round++ {
-		target := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
+		target := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
 		// decode's workload never makes progress; prefill follows its target.
 		updatedReplicas["decode"] = 0
 		updatedReplicas["prefill"] = target["prefill"]
@@ -3594,16 +3594,24 @@ func Test_CalculateNextRollingTarget_QuotedNumericMaxSkewUsesTheCountPath(t *tes
 	counted := intstr.FromInt32(10)
 	percentage := intstr.FromString("10%")
 
-	fromQuoted := calculateNextRollingTarget(&quoted, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
-	fromCounted := calculateNextRollingTarget(&counted, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
-	fromPercentage := calculateNextRollingTarget(&percentage, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+	fromQuoted := rollingTargetFor(t, &quoted, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+	fromCounted := rollingTargetFor(t, &counted, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+	fromPercentage := rollingTargetFor(t, &percentage, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
 
 	require.Equal(t, fromCounted, fromQuoted, "a quoted number must read as a pod count")
 	require.NotEqual(t, fromPercentage, fromQuoted, "a quoted number must not read as a percentage")
 
-	invalid := intstr.FromString("ten")
-	require.Nil(t, calculateNextRollingTarget(&invalid, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil),
-		"an unparseable maxSkew must skip the round rather than resolve to zero")
+	for _, invalidValue := range []string{"ten", "2.5", "", "-10%", "-5"} {
+		invalid := intstr.FromString(invalidValue)
+		target, err := calculateNextRollingTarget(&invalid, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+		require.Error(t, err, "maxSkew %q must be rejected rather than resolve to zero", invalidValue)
+		require.Nil(t, target, "maxSkew %q must not produce targets", invalidValue)
+	}
+
+	negativeCount := intstr.FromInt32(-5)
+	target, err := calculateNextRollingTarget(&negativeCount, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+	require.Error(t, err, "a negative pod count must be rejected")
+	require.Nil(t, target)
 }
 
 // Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerStillReleases covers the
@@ -3663,6 +3671,45 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerStillReleas
 	require.Equal(t, int32(5), decode.Partition.IntVal, "decode must keep the user's partition")
 }
 
+// Test_CalculateRollingUpdateForPolicyRule_InvalidMaxSkewFailsTheRound covers the error
+// path for a maxSkew the controller cannot read, for example "ten", "2.5", "" or "-10%".
+// The CRD accepts any string and there is no admission validation, so this input is
+// reachable. Logging and returning no targets would render every coordinated role with no
+// partition, which lets them roll in parallel with no skew bound at all, so the error has
+// to reach the reconciler, which emits a warning event and holds the rollout.
+func Test_CalculateRollingUpdateForPolicyRule_InvalidMaxSkewFailsTheRound(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: replicas(7)},
+				{Name: "decode", Replicas: replicas(5)},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 7, UpdatedReplicas: 3, ReadyReplicas: 3},
+		{Name: "decode", Replicas: 5, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	for _, invalidValue := range []string{"ten", "2.5", "", "-10%"} {
+		invalid := intstr.FromString(invalidValue)
+		policyRule := &workloadsv1alpha2.CoordinatedPolicyRule{
+			Name:  "prefill-decode-rollout",
+			Roles: []string{"prefill", "decode"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &invalid},
+			},
+		}
+
+		r := &RoleBasedGroupReconciler{}
+		strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses)
+		require.Error(t, err, "maxSkew %q must fail the round", invalidValue)
+		require.Nil(t, strategies, "maxSkew %q must not render partitions", invalidValue)
+	}
+}
+
 // Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp pins the upgrade
 // no-op property for a coordination that has already finished rolling: when every
 // coordinated role reports updated == desired, the policy must not re-render the
@@ -3714,7 +3761,7 @@ func Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp(t *testing.T)
 	// below the settled counts. Pin that half too, so a target that falls behind the
 	// desired replicas cannot hide behind the clamp.
 	settledMaxSkew := "10%"
-	target := calculateNextRollingTarget(maxSkewArg(settledMaxSkew), sets.New[string]("prefill", "decode"),
+	target := rollingTargetFor(t, maxSkewArg(settledMaxSkew), sets.New[string]("prefill", "decode"),
 		map[string]int32{"prefill": 7, "decode": 5},
 		map[string]int32{"prefill": 7, "decode": 5},
 		map[string]int32{"prefill": 7, "decode": 5}, nil)
@@ -3742,7 +3789,7 @@ func Test_CalculateNextRollingTarget_ParallelAdvancesWithAbsoluteMaxSkew(t *test
 	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0}
 	readyReplicas := map[string]int32{"prefill": 0, "decode": 0}
 
-	target := calculateNextRollingTarget(maxSkewArg(absolute), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
+	target := rollingTargetFor(t, maxSkewArg(absolute), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
 	require.Equal(t, map[string]int32{"prefill": 5, "decode": 5}, target)
 
 	for _, role := range roles.UnsortedList() {
@@ -3799,7 +3846,7 @@ func Test_CalculateNextRollingTarget_IntegerSkewNeverMovesBackwards(t *testing.T
 				if round > ts.roundBudget {
 					t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", round, ts.roundBudget, updated)
 				}
-				target := calculateNextRollingTarget(maxSkewArg(ts.maxSkew), roles, ts.desired, updated, ts.desired, nil)
+				target := rollingTargetFor(t, maxSkewArg(ts.maxSkew), roles, ts.desired, updated, ts.desired, nil)
 				done := true
 				for role := range roles {
 					if target[role] < updated[role] {
@@ -3816,6 +3863,16 @@ func Test_CalculateNextRollingTarget_IntegerSkewNeverMovesBackwards(t *testing.T
 			}
 		})
 	}
+}
+
+// rollingTargetFor calls calculateNextRollingTarget and fails the test on an error. The
+// tables below all expect a valid maxSkew, so the error return is only interesting in the
+// cases that build an invalid value on purpose.
+func rollingTargetFor(t *testing.T, maxSkew *intstr.IntOrString, roles sets.Set[string], desiredReplicas, updatedReplicas, readyReplicas, maxUpdated map[string]int32) map[string]int32 {
+	t.Helper()
+	target, err := calculateNextRollingTarget(maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated)
+	require.NoError(t, err)
+	return target
 }
 
 // maxSkewArg turns a maxSkew string from a test table into the IntOrString the
@@ -3866,7 +3923,7 @@ func Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedP
 		desiredReplicas := map[string]int32{"prefill": 1000, "encoder": 400}
 		updatedReplicas := map[string]int32{"prefill": 100, "encoder": 100}
 
-		target := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+		target := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
 
 		require.Equal(t, map[string]int32{"prefill": 125, "encoder": 150}, target)
 	})
@@ -3876,7 +3933,7 @@ func Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedP
 		desiredReplicas := map[string]int32{"prefill": 1000, "decode": 1, "encoder": 100}
 		updatedReplicas := map[string]int32{"prefill": 50, "decode": 1, "encoder": 45}
 
-		target := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+		target := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
 
 		require.Equal(t, map[string]int32{"prefill": 51, "decode": 1, "encoder": 100}, target)
 
@@ -3901,13 +3958,13 @@ func Test_CalculateNextRollingTarget_ReleaseCrossesBandWhenNoFollowerAdvances(t 
 	held := map[string]int32{"prefill": 60, "decode": 5}
 	require.Equal(t,
 		map[string]int32{"prefill": 60, "decode": 10},
-		calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, held, desiredReplicas, nil),
+		rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, held, desiredReplicas, nil),
 		"the held role must not move while another role is still updating")
 
 	released := map[string]int32{"prefill": 60, "decode": 10}
 	require.Equal(t,
 		map[string]int32{"prefill": 85, "decode": 10},
-		calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, released, desiredReplicas, nil),
+		rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, released, desiredReplicas, nil),
 		"the release should let the last role continue past the band")
 }
 
@@ -3926,7 +3983,7 @@ func Test_CalculateNextRollingTarget_ThreeRoleCountBandReleasesWhenNoRoleAdvance
 	updatedReplicas := map[string]int32{"prefill": 100, "encoder": 200, "decode": 9}
 
 	// Decode reaches its desired replicas while the other two roles are both held.
-	target := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+	target := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
 	require.Equal(t, map[string]int32{"prefill": 100, "encoder": 200, "decode": 10}, target)
 	for role := range roles {
 		updatedReplicas[role] = target[role]
@@ -3936,7 +3993,7 @@ func Test_CalculateNextRollingTarget_ThreeRoleCountBandReleasesWhenNoRoleAdvance
 		if round > 60 {
 			t.Fatalf("still rolling after %d rounds: updated=%v", round, updatedReplicas)
 		}
-		target = calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+		target = rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
 		done := true
 		for role := range roles {
 			if target[role] < updatedReplicas[role] {
@@ -3971,7 +4028,7 @@ func Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound(t *t
 	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0, "encoder": 0}
 	readyReplicas := map[string]int32{"prefill": 7, "decode": 5, "encoder": 3}
 
-	target := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
+	target := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
 
 	advanced := make([]string, 0, len(desiredReplicas))
 	for role, replicas := range target {
@@ -4007,7 +4064,7 @@ func Test_CalculateNextRollingTarget_ParallelAdvancesAllRolesAtEqualDesiredCount
 	updatedReplicas := map[string]int32{"prefill": 0, "decode": 0, "encoder": 0}
 	readyReplicas := map[string]int32{"prefill": 10, "decode": 10, "encoder": 10}
 
-	firstRound := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
+	firstRound := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
 	for role := range desiredReplicas {
 		if firstRound[role] < 1 {
 			t.Fatalf("round 1 leaves %s at %d, want at least 1: every role has the same desired count and the skew allows them to move together, target=%v",
@@ -4019,7 +4076,7 @@ func Test_CalculateNextRollingTarget_ParallelAdvancesAllRolesAtEqualDesiredCount
 		if round > roundBudget {
 			t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", round, roundBudget, updatedReplicas)
 		}
-		target := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
+		target := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
 		done := true
 		for role := range desiredReplicas {
 			if target[role] > desiredReplicas[role] {
@@ -4061,7 +4118,7 @@ func Test_CalculateNextRollingTarget_ParallelThreeRoleShapeAtWideSkew(t *testing
 		if round > roundBudget {
 			t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", round, roundBudget, updatedReplicas)
 		}
-		target := calculateNextRollingTarget(maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
+		target := rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, readyReplicas, nil)
 		done := true
 		for role := range desiredReplicas {
 			if target[role] > updatedReplicas[role] {
@@ -4132,7 +4189,7 @@ func Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew(t *testing.T) {
 				if rounds > ts.roundBudget {
 					t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", rounds, ts.roundBudget, updated)
 				}
-				target := calculateNextRollingTarget(maxSkewArg(ts.maxSkew), roles, ts.desired, updated, ts.desired, nil)
+				target := rollingTargetFor(t, maxSkewArg(ts.maxSkew), roles, ts.desired, updated, ts.desired, nil)
 				for role, newUpdated := range target {
 					if newUpdated > ts.desired[role] {
 						t.Fatalf("round %d pushes %s past its desired replicas: target=%v desired=%v", rounds, role, target, ts.desired)
