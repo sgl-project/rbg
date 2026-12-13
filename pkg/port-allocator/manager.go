@@ -26,6 +26,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	roleinstanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
+	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
 const (
@@ -540,23 +541,5 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 // Progressing condition and Warning event. Every error stays matchable with
 // errors.Is and errors.As, not only the first.
 func summarizeAllocationErrors(errs []error) error {
-	switch len(errs) {
-	case 0:
-		return nil
-	case 1:
-		return errs[0]
-	}
-	return &allocationErrors{errs: errs}
-}
-
-type allocationErrors struct {
-	errs []error
-}
-
-func (e *allocationErrors) Error() string {
-	return fmt.Sprintf("%v (and %d more port allocation errors)", e.errs[0], len(e.errs)-1)
-}
-
-func (e *allocationErrors) Unwrap() []error {
-	return e.errs
+	return utils.SummarizeErrorsOneLine(errs, "port allocation errors")
 }

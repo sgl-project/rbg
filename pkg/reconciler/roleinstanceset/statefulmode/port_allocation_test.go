@@ -409,6 +409,34 @@ func TestUpdateStatefulInstanceSetRecountSkipsUnparsableOrdinalWhenFillFails(t *
 	require.Equal(t, int32(2), status.ReadyReplicas)
 }
 
+// A second error before the replica loop returns from the same recount as the
+// later fill-error returns, so the unparsable ordinal is not counted there
+// either (the Phase A status counted every observed instance).
+func TestUpdateStatefulInstanceSetEarlyReturnRecountsWhenFillFails(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	h := newRollbackTestHarness(t, "port-alloc-early", 2, 0, 0)
+	withPodScopedPort(t, h.set)
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+	h.set.Spec.ScaleStrategy.MaxUnavailable = ptr.To(intstr.FromString("bogus"))
+	kept := buildInst(h.set.Name, 0, current.Name, true, true)
+	condemned := buildInst(h.set.Name, 3, current.Name, true, true)
+	unparsable := buildInst(h.set.Name, 1, current.Name, true, true)
+	unparsable.Name = h.set.Name + "-99999999999"
+	require.Equal(t, -1, getOrdinal(unparsable))
+
+	status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+		[]*workloadsv1alpha2.RoleInstance{kept, unparsable, condemned}, []*apps.ControllerRevision{current})
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Contains(t, err.Error(), "bogus")
+	require.NotContains(t, err.Error(), "\n")
+	require.Empty(t, h.objects.created)
+	require.Equal(t, int32(2), status.Replicas)
+	require.Equal(t, int32(2), status.ReadyReplicas)
+}
+
 // A fill error is joined with every other error the port-free part of Phase B
 // hits, on one line, so the allocation root cause stays in the Progressing
 // message. A Create failure for a filled slot stops the replica loop as on the

@@ -51,3 +51,25 @@ func TestJoinErrorsOneLine(t *testing.T) {
 	require.ErrorAs(t, err, &target)
 	require.Equal(t, "/x", target.Path)
 }
+
+func TestSummarizeErrorsOneLine(t *testing.T) {
+	require.NoError(t, SummarizeErrorsOneLine(nil, "failures"))
+	require.NoError(t, SummarizeErrorsOneLine([]error{nil}, "failures"))
+
+	only := errors.New("only")
+	require.Same(t, only, SummarizeErrorsOneLine([]error{nil, only}, "failures"))
+	lone := SummarizeErrorsOneLine([]error{errors.Join(errors.New("lone a"), errors.New("lone b"))}, "failures")
+	require.Equal(t, "lone a; lone b", lone.Error())
+
+	// A multi-line first error is flattened, and every error stays matchable.
+	nested := errors.Join(fmt.Errorf("nested a: %w", fs.ErrNotExist), errors.New("nested b"))
+	pathErr := &fs.PathError{Op: "open", Path: "/x", Err: fs.ErrPermission}
+	err := SummarizeErrorsOneLine([]error{nested, nil, pathErr, errors.New("third")}, "failures")
+
+	require.Equal(t, "nested a: file does not exist; nested b (and 2 more failures)", err.Error())
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.ErrorIs(t, err, fs.ErrPermission)
+	var target *fs.PathError
+	require.ErrorAs(t, err, &target)
+	require.Equal(t, "/x", target.Path)
+}
