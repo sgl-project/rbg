@@ -3857,6 +3857,76 @@ func Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling(t *testing.T)
 	}
 }
 
+// Test_handleCoordinationStrategies_UnreadablePartitionHoldsTheRoles covers the partition
+// error at the same level as the maxSkew one. The round fails, but the pinned strategies
+// still have to reach the renderer: dropping them would leave every coordinated role with
+// no partition and let the rollout run unbounded on each role's own limiter, which is what
+// the warning event is there to make visible.
+func Test_handleCoordinationStrategies_UnreadablePartitionHoldsTheRoles(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+	brokenPartition := intstr.FromString("abc")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "a",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &brokenPartition},
+					},
+				},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	recorder := record.NewFakeRecorder(10)
+	r := &RoleBasedGroupReconciler{
+		client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build(),
+		recorder: recorder,
+	}
+
+	_, strategies, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses)
+	require.NoError(t, err, "the reconcile must continue so the held strategies can be applied")
+	require.NotNil(t, strategies)
+	for _, role := range []string{"a", "b"} {
+		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+		require.Equal(t, int32(4), strategies[role].Partition.IntVal,
+			"role %s must be held at its desired replicas", role)
+	}
+
+	select {
+	case event := <-recorder.Events:
+		require.Contains(t, event, FailedCalculateRollingUpdate,
+			"the warning must carry the rolling update reason so alerting stays meaningful")
+	default:
+		t.Fatal("an unreadable partition must emit a warning event")
+	}
+}
+
 // Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRound covers
 // the partition parse error. A role-level partition like "abc" cannot be resolved, and
 // dropping it would let the skew-derived partition replace the user's pin, so the round has
@@ -3901,7 +3971,12 @@ func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRo
 	r := &RoleBasedGroupReconciler{}
 	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses)
 	require.Error(t, err, "an unreadable partition must fail the round")
-	require.Nil(t, strategies, "an unreadable partition must not produce partitions that replace the user's pin")
+	require.NotNil(t, strategies, "an unreadable partition must still hold the coordinated roles")
+	for _, role := range []string{"a", "b"} {
+		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+		require.Equal(t, int32(4), strategies[role].Partition.IntVal,
+			"role %s must be held at its desired replicas when its partition cannot be read", role)
+	}
 }
 
 // Test_CalculateRollingUpdateForAllCoordination_InvalidRuleDoesNotStopTheRest covers the

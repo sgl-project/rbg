@@ -1912,7 +1912,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
 	if err != nil {
 		r.recorder.Eventf(
-			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
+			rbg, corev1.EventTypeWarning, FailedCalculateRollingUpdate,
 			"Failed to apply coordinated rolling update for %s: %v", rbg.Name, err,
 		)
 	}
@@ -2066,7 +2066,11 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	// merge then takes away, and the state repeats for ever.
 	effectivePartitions, err := effectiveRolePartitions(rbg, policy.Spec.Policies)
 	if err != nil {
-		return nil, err
+		// A partition we cannot read must hold the coordinated roles where they are, not
+		// drop their partitions: the caller keeps the strategies and emits a warning, so
+		// returning nothing would render every role with no coordination partition and let
+		// the rollout run unbounded on each role's own limiter.
+		return heldStrategiesForAllRules(rbg, policy.Spec.Policies), err
 	}
 
 	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
@@ -2084,6 +2088,38 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 		return strategyRollingUpdate, fmt.Errorf("%d coordinated policy rule(s) could not be applied: %v", len(ruleErrors), ruleErrors)
 	}
 	return strategyRollingUpdate, nil
+}
+
+// heldStrategiesForAllRules pins every coordinated role at its desired replicas, so a rule
+// whose configuration cannot be read holds its rollout instead of rendering an unpartitioned
+// one. The role's own rolling update settings are kept, only the partition is forced.
+func heldStrategiesForAllRules(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+) map[string]workloadsv1alpha2.RollingUpdate {
+	held := make(map[string]workloadsv1alpha2.RollingUpdate)
+	for i := range policies {
+		rule := &policies[i]
+		for _, roleName := range rule.Roles {
+			replicas := utils.GetRoleReplicasV2(rbg, roleName)
+			if replicas <= 0 {
+				continue
+			}
+			strategy := workloadsv1alpha2.RollingUpdate{}
+			for _, role := range rbg.Spec.Roles {
+				if role.Name == roleName && role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
+					strategy = *(role.RolloutStrategy.RollingUpdate.DeepCopy())
+					break
+				}
+			}
+			if rule.Strategy.RollingUpdate != nil && rule.Strategy.RollingUpdate.MaxUnavailable != nil {
+				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
+			}
+			strategy.Partition = ptr.To(intstr.FromInt32(replicas))
+			held[roleName] = strategy
+		}
+	}
+	return held
 }
 
 // effectiveRolePartitions returns the partition that applies to each coordinated role once
