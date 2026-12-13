@@ -107,7 +107,7 @@ spec:
 When the RoleBasedGroup is updated, the CoordinatedPolicy ensures:
 - Prefill and decode roles update in lockstep
 - The update progress difference stays within `maxSkew` bounds
-- At most `maxUnavailable` pods per coordinated role can be unavailable during update. `maxUnavailable` applies to each role separately and the coordinated roles roll in parallel, so a coordination of N roles can have up to N times `maxUnavailable` pods unavailable at once; size the aggregate blast radius against the number of roles in the policy
+- At most `maxUnavailable` pods per coordinated role can be unavailable during update. `maxUnavailable` applies to each role separately and the coordinated roles roll in parallel, so the aggregate that can be unavailable at once is the sum of each role's resolved `maxUnavailable`, not one budget for the coordination: roles with 100, 10 and 1 replicas at `10%` resolve to 10, 1 and 1 pods, so up to 12 pods can be unavailable together
 
 ## Coordinated Scaling
 
