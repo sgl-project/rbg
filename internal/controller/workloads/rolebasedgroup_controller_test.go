@@ -4168,13 +4168,14 @@ func Test_CalculateRollingUpdateForAllCoordination_ScalingTargetBelowSpecUsesThe
 		"b is unpinned, so its whole rendered role advances")
 }
 
-// Test_CalculateRollingUpdateForPolicyRule_PercentagePartitionMatchesCalculatePartitionReplicas
-// pins the partition a percentage resolves to. Base used the raw
-// GetScaledValueFromIntOrPercent, so "90%" at 4 replicas rendered 4, a full hold; this path
-// resolves through utils.CalculatePartitionReplicas and renders 3, so one replica stays
-// upgradable. That is the intended fix for the rollback a full hold causes, and it is a
-// visible drift for objects that do not use the new maxSkew behaviour, so it is pinned here.
-func Test_CalculateRollingUpdateForPolicyRule_PercentagePartitionMatchesCalculatePartitionReplicas(t *testing.T) {
+// Test_EffectiveRolePartitions_PercentagePartitionMatchesCalculatePartitionReplicas pins the
+// partition a percentage resolves to. Earlier releases resolved a role's own percentage with
+// the raw GetScaledValueFromIntOrPercent, so "90%" at 4 replicas was 4 and the role had no
+// headroom at all; this path resolves through utils.CalculatePartitionReplicas and gives 3,
+// leaving one replica. That is a visible drift for objects that do not use the new maxSkew
+// behaviour, so it is pinned here. Both roles carry the pin so the assertion cannot depend on
+// which role the release decision picks as slowest.
+func Test_EffectiveRolePartitions_PercentagePartitionMatchesCalculatePartitionReplicas(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 	maxSkewTen := intstr.FromString("10%")
 	partition90 := intstr.FromString("90%")
@@ -4189,32 +4190,36 @@ func Test_CalculateRollingUpdateForPolicyRule_PercentagePartitionMatchesCalculat
 						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &partition90},
 					},
 				},
-				{Name: "b", Replicas: replicas(4)},
+				{
+					Name:     "b",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &partition90},
+					},
+				},
 			},
 		},
 	}
-	policyRule := &workloadsv1alpha2.CoordinatedPolicyRule{
-		Name:  "a-b",
-		Roles: []string{"a", "b"},
-		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+	policies := []workloadsv1alpha2.CoordinatedPolicyRule{
+		{
+			Name:  "a-b",
+			Roles: []string{"a", "b"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+			},
 		},
 	}
-	roleStatuses := []workloadsv1alpha2.RoleStatus{
-		{Name: "a", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
-		{Name: "b", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
-	}
-
-	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
-	require.NoError(t, err)
 
 	expected, err := utils.CalculatePartitionReplicas(&partition90, replicas(4))
 	require.NoError(t, err)
 	require.Equal(t, int32(3), int32(expected), "CalculatePartitionReplicas resolves 90% of 4 to 3")
-	require.NotNil(t, strategies["a"].Partition)
-	require.Equal(t, int32(3), strategies["a"].Partition.IntVal,
-		"the rendered partition must match CalculatePartitionReplicas rather than the raw percentage")
+
+	partitions, err := effectiveRolePartitions(rbg, policies, nil)
+	require.NoError(t, err)
+	for _, role := range []string{"a", "b"} {
+		require.Equal(t, int32(3), partitions[role],
+			"the partition of role %s must match CalculatePartitionReplicas rather than the raw percentage", role)
+	}
 }
 
 // Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRound covers
