@@ -1134,6 +1134,30 @@ func (r *RoleBasedGroupWarmupReconciler) listWarmupPods(ctx context.Context, war
 	return activePods, succeededPods, failedPods, nil
 }
 
+// warmupNodeAffinity pins a warmup Pod to the Node named nodeName.
+//
+// nodeName is a Node object name: either a target Pod's spec.nodeName or an entry of
+// spec.targetNodes. The kubernetes.io/hostname label carries the kubelet's hostname
+// instead, which differs from the Node name whenever the kubelet runs with
+// --hostname-override or the cloud provider names Nodes after something other than
+// the host. Selecting on that label would leave the Pod Pending until the warmup
+// times out, so match the Node by metadata.name, as the DaemonSet controller does.
+func warmupNodeAffinity(nodeName string) *corev1.Affinity {
+	return &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchFields: []corev1.NodeSelectorRequirement{{
+						Key:      metav1.ObjectNameField,
+						Operator: corev1.NodeSelectorOpIn,
+						Values:   []string{nodeName},
+					}},
+				}},
+			},
+		},
+	}
+}
+
 // buildWarmupPod constructs a Pod specification for warming up images on a specific node.
 // The Pod succeeds when all containers complete successfully.
 func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha2.RoleBasedGroupWarmup, nodeName string, actions []workloadsv1alpha2.WarmupActions) (*corev1.Pod, bool) {
@@ -1223,9 +1247,7 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 			RestartPolicy:         corev1.RestartPolicyNever,
 			Tolerations:           warmup.Spec.Tolerations,
 			ActiveDeadlineSeconds: minimumCustomizedActionTimeout(actions),
-			NodeSelector: map[string]string{
-				"kubernetes.io/hostname": nodeName,
-			},
+			Affinity:              warmupNodeAffinity(nodeName),
 		},
 	}
 	if len(customizedMappings) > 0 {

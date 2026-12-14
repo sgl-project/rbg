@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -81,6 +82,26 @@ func makeWarmupPod(name, namespace, warmupName, warmupUID, nodeName string, phas
 			Phase: phase,
 		},
 	}
+}
+
+func makeWarmupNode(name, hostname string) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: map[string]string{corev1.LabelHostname: hostname},
+		},
+	}
+}
+
+// warmupPodFitsNode reports whether the scheduler's node selector and required node
+// affinity checks let pod run on node.
+func warmupPodFitsNode(t *testing.T, pod *corev1.Pod, node *corev1.Node) bool {
+	t.Helper()
+	fits, err := nodeaffinity.GetRequiredNodeAffinity(pod).Match(node)
+	if err != nil {
+		t.Fatalf("match warmup Pod against Node %s: %v", node.Name, err)
+	}
+	return fits
 }
 
 // ==================== buildWarmupPod Tests ====================
@@ -136,9 +157,10 @@ func TestBuildWarmupPod_ImagePreload(t *testing.T) {
 	if len(pod.Spec.Tolerations) != 1 || pod.Spec.Tolerations[0].Key != "nvidia.com/gpu" {
 		t.Errorf("unexpected tolerations: %v", pod.Spec.Tolerations)
 	}
-	// Verify nodeSelector
-	if pod.Spec.NodeSelector["kubernetes.io/hostname"] != "node-1" {
-		t.Errorf("unexpected nodeSelector: %v", pod.Spec.NodeSelector)
+	// Verify the Pod is pinned to node-1
+	if !warmupPodFitsNode(t, pod, makeWarmupNode("node-1", "node-1")) {
+		t.Errorf("warmup Pod does not select node-1: nodeSelector %v, affinity %v",
+			pod.Spec.NodeSelector, pod.Spec.Affinity)
 	}
 	// Verify restartPolicy
 	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
@@ -2976,5 +2998,32 @@ func TestReconcile_TargetDeletedMidRunWithActivePodsFailsAfterGlobalTimeout(t *t
 	}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(stuck), &corev1.Pod{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("running Pod must be deleted when the timeout fails the job, got err=%v", err)
+	}
+}
+
+// A warmup Pod targets a Node by its object name, which is not always the value of the
+// Node's kubernetes.io/hostname label (kubelet --hostname-override, or cloud providers
+// that name Nodes after their private DNS name). The Pod must land on the Node it was
+// built for, and only on that Node.
+func TestBuildWarmupPod_PinsNodeByNameNotHostnameLabel(t *testing.T) {
+	r := newWarmupReconciler()
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-warmup", Namespace: "default", UID: "uid-123"},
+	}
+	actions := []workloadsv1alpha2.WarmupActions{
+		{ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"nginx:latest"}}},
+	}
+
+	target := makeWarmupNode("ip-10-0-0-7.ec2.internal", "ip-10-0-0-7")
+	// Another Node whose hostname label happens to equal the target's Node name.
+	impostor := makeWarmupNode("worker-2", "ip-10-0-0-7.ec2.internal")
+
+	pod, _ := r.buildWarmupPod(warmup, target.Name, actions)
+	if !warmupPodFitsNode(t, pod, target) {
+		t.Errorf("warmup Pod built for Node %q cannot schedule onto it: nodeSelector %v, affinity %v",
+			target.Name, pod.Spec.NodeSelector, pod.Spec.Affinity)
+	}
+	if warmupPodFitsNode(t, pod, impostor) {
+		t.Errorf("warmup Pod built for Node %q can schedule onto Node %q", target.Name, impostor.Name)
 	}
 }
