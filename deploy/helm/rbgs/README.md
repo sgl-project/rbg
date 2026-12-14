@@ -198,7 +198,8 @@ kubectl delete -f config/crd/bases/
 `rbgs-webhook-cert` carries `helm.sh/resource-policy: keep`, so the uninstall leaves it behind
 with the CA and the serving certificate, including the CA private key. That is what keeps a
 rollback or a downgrade to a chart that did not track the Secret working, but it means the
-Secret outlives the release. Delete it when the namespace is not going to be reused:
+Secret outlives the release. Delete it when the namespace stays in use, so a later install into
+that namespace does not inherit a stale CA:
 
 ```bash
 kubectl delete secret rbgs-webhook-cert -n rbgs-system

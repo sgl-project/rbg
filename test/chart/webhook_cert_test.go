@@ -58,6 +58,31 @@ func TestWebhookCertAdoptionHook(t *testing.T) {
 	require.Contains(t, script, `kubectl label secret "${SECRET_NAME}"`)
 	require.Contains(t, script, `kubectl annotate secret "${SECRET_NAME}"`)
 
+	// The supporting objects need their own hook annotations and weights: without them Helm
+	// installs them with the release, after the Job that needs them has already run.
+	for _, key := range []string{
+		"ServiceAccount/rbgs-webhook-cert-adopt",
+		"Role/rbgs-webhook-cert-adopt",
+		"RoleBinding/rbgs-webhook-cert-adopt",
+	} {
+		var meta struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(objs[key].raw), &meta))
+		require.Equal(t, "pre-install,pre-upgrade", meta.Metadata.Annotations["helm.sh/hook"],
+			"%s must be a hook, not a release resource", key)
+		require.NotEmpty(t, meta.Metadata.Annotations["helm.sh/hook-weight"], key)
+	}
+
+	var binding rbacv1.RoleBinding
+	require.NoError(t, yaml.Unmarshal([]byte(objs["RoleBinding/rbgs-webhook-cert-adopt"].raw), &binding))
+	require.Equal(t, "Role", binding.RoleRef.Kind)
+	require.Equal(t, "rbgs-webhook-cert-adopt", binding.RoleRef.Name)
+	require.Len(t, binding.Subjects, 1)
+	require.Equal(t, "rbgs-webhook-cert-adopt", binding.Subjects[0].Name)
+
 	var role rbacv1.Role
 	require.NoError(t, yaml.Unmarshal([]byte(objs["Role/rbgs-webhook-cert-adopt"].raw), &role))
 	require.Len(t, role.Rules, 1)
@@ -76,9 +101,17 @@ func TestWebhookCertAdoptionHook(t *testing.T) {
 // objects, which is what a cluster that disables the CRD upgrader and does not mirror its image
 // needs, while the Secret itself still ships.
 func TestWebhookCertAdoptionDisabled(t *testing.T) {
-	objs := splitObjects(t, renderChart(t, "--is-upgrade", "--set", "webhookCertAdoption.enabled=false"))
-	for key := range objs {
-		require.NotContains(t, key, "webhook-cert-adopt", "the disabled toggle must render no hook objects")
+	for name, flags := range map[string][]string{
+		"toggle off":       {"--set", "webhookCertAdoption.enabled=false"},
+		"crd upgrader off": {"--set", "crdUpgrade.enabled=false"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objs := splitObjects(t, renderChart(t, append([]string{"--is-upgrade"}, flags...)...))
+			for key := range objs {
+				require.NotContains(t, key, "webhook-cert-adopt",
+					"no hook objects may render: the hook runs from the CRD upgrader image")
+			}
+			require.Contains(t, objs, "Secret/rbgs-webhook-cert")
+		})
 	}
-	require.Contains(t, objs, "Secret/rbgs-webhook-cert")
 }

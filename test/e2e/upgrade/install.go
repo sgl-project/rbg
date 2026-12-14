@@ -400,7 +400,10 @@ Use a throwaway cluster: teardown deletes the %[5]s CRDs, which cascades to
 every object of those kinds. To clear an existing install:
 
   helm uninstall %[3]s --namespace %[4]s
+  kubectl delete secret %[10]s --namespace %[4]s --ignore-not-found
   for c in $(kubectl get crd -o name | grep %[5]s); do kubectl delete "$c"; done
+
+The Secret is deleted by hand because the chart keeps it on uninstall.
 
 The cluster also needs the LeaderWorkerSet CRDs and these four images reachable from it.
 The two being upgraded TO come from the chart's own default values, so they need no
@@ -430,5 +433,5 @@ RBGS_TO_TAG, RBGS_CRD_UPGRADE_REPO, RBGS_CRD_UPGRADE_TAG, RBGS_POD_CACHE_SCOPE,
 RBGS_WATCH_LIST_CLIENT, RBGS_POD_LABEL_MIGRATION.`,
 		reason, fromTag(), helmRelease(), controllerNamespace(),
 		strings.TrimPrefix(crdGroupSuffix, "."), fromRepo(), fromCRDUpgradeRepo(),
-		toRepo()+":"+toTag(), crdUpgradeRepo()+":"+crdUpgradeTag())
+		toRepo()+":"+toTag(), crdUpgradeRepo()+":"+crdUpgradeTag(), webhook.WebhookCertSecretName)
 }

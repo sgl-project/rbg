@@ -10,10 +10,19 @@ The template itself stays a plain Secret with no conditional rendering: a lookup
 `helm template` depend on a live cluster, which breaks GitOps pipelines that render offline.
 
 The hook does not run under `helm upgrade --no-hooks`, so that path needs the manual adoption
-step in doc/install.md. `helm template | kubectl apply` needs nothing: kubectl does not check
-Helm ownership.
+step in doc/install.md. For the kubectl-apply path, render with `--no-hooks` as the chart README
+already says: helm template renders hook resources as ordinary ones, and applying this Job that
+way would stamp ownership metadata for a release Helm never performed.
+
+It is on by default only when the CRD upgrader is on, because it runs from that image: a cluster
+that disabled the upgrader because the image is not mirrored must not get a Job that cannot pull.
 */ -}}
-{{- if .Values.webhookCertAdoption.enabled }}
+{{- $adoption := .Values.webhookCertAdoption | default dict }}
+{{- $adoptEnabled := .Values.crdUpgrade.enabled }}
+{{- if hasKey $adoption "enabled" }}
+{{- $adoptEnabled = $adoption.enabled }}
+{{- end }}
+{{- if $adoptEnabled }}
 {{- $secretName := "rbgs-webhook-cert" -}}
 apiVersion: batch/v1
 kind: Job

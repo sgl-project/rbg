@@ -55,8 +55,6 @@ startup, so a running controller will not notice a recreated Secret. Recreate it
 two ways, then restart, because an upgrade that changes nothing else does not roll the
 Deployment and would leave the new Secret empty:
 
-Use one of the two paths, then restart so the controller fills the Secret:
-
 ```bash
 # Path 1: let the chart recreate the empty Secret.
 helm upgrade rbgs deploy/helm/rbgs --namespace rbgs-system --reuse-values
