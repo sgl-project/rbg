@@ -3612,13 +3612,13 @@ func Test_CalculateNextRollingTarget_QuotedNumericMaxSkewUsesTheCountPath(t *tes
 
 	for _, invalidValue := range []string{"ten", "2.5", "", "-10%", "-5"} {
 		invalid := intstr.FromString(invalidValue)
-		target, err := calculateNextRollingTarget(&invalid, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+		target, err := calculateNextRollingTarget(&invalid, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil, true)
 		require.Error(t, err, "maxSkew %q must be rejected rather than resolve to zero", invalidValue)
 		require.Nil(t, target, "maxSkew %q must not produce targets", invalidValue)
 	}
 
 	negativeCount := intstr.FromInt32(-5)
-	target, err := calculateNextRollingTarget(&negativeCount, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+	target, err := calculateNextRollingTarget(&negativeCount, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil, true)
 	require.Error(t, err, "a negative pod count must be rejected")
 	require.Nil(t, target)
 }
@@ -4230,7 +4230,8 @@ func Test_CalculateRollingUpdateForAllCoordination_HoldUsesTheRenderedReplicas(t
 // workload cannot make, and the step partition lands at or above the rendered count, which
 // pins the whole role and reverses a partially updated rollout. Here both roles have 4 spec
 // replicas and a scaling target of 2, role a carries a 50% partition, and maxSkew is 100%:
-// a holds at 1 of its 2 rendered replicas and b, unpinned, at 0.
+// a holds at 1 of its 2 rendered replicas and b, unpinned, advances its whole rendered role.
+// The rule opts into parallelAdvance, which is what lets the follower move in the same round.
 func Test_CalculateRollingUpdateForAllCoordination_ScalingTargetBelowSpecUsesTheRenderedCount(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 	maxSkew := intstr.FromString("100%")
@@ -4257,7 +4258,10 @@ func Test_CalculateRollingUpdateForAllCoordination_ScalingTargetBelowSpecUsesThe
 					Name:  "a-b",
 					Roles: []string{"a", "b"},
 					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkew},
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew:         &maxSkew,
+							ParallelAdvance: true,
+						},
 					},
 				},
 			},
@@ -4341,7 +4345,8 @@ func Test_EffectiveRolePartitions_PercentagePartitionMatchesCalculatePartitionRe
 // resolving maxSkew against spec replicas gives the follower a bound of its whole rendered
 // count, so it rolls in full while the slowest role is still at zero: spec 4, rendered 2 and
 // maxSkew 50% resolve to a bound of 1 against the rendered count and 2 against the spec count.
-// Both roles hold at partition 1 here; against spec replicas the follower renders 0.
+// Both roles hold at partition 1 here; against spec replicas the follower renders 0. The rule
+// opts into parallelAdvance, which is what lets the follower move in the same round.
 func Test_CalculateRollingUpdateForAllCoordination_SkewBandUsesTheRenderedCount(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 	maxSkewFifty := intstr.FromString("50%")
@@ -4361,7 +4366,10 @@ func Test_CalculateRollingUpdateForAllCoordination_SkewBandUsesTheRenderedCount(
 					Name:  "a-b",
 					Roles: []string{"a", "b"},
 					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewFifty},
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew:         &maxSkewFifty,
+							ParallelAdvance: true,
+						},
 					},
 				},
 			},
@@ -4698,7 +4706,7 @@ func Test_CalculateNextRollingTarget_IntegerSkewNeverMovesBackwards(t *testing.T
 // cases that build an invalid value on purpose.
 func rollingTargetFor(t *testing.T, maxSkew *intstr.IntOrString, roles sets.Set[string], desiredReplicas, updatedReplicas, readyReplicas, maxUpdated map[string]int32) map[string]int32 {
 	t.Helper()
-	target, err := calculateNextRollingTarget(maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated)
+	target, err := calculateNextRollingTarget(maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated, true)
 	require.NoError(t, err)
 	return target
 }
@@ -5049,4 +5057,72 @@ func Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew(t *testing.T) {
 			t.Logf("converged in %d rounds, budget %d", rounds, ts.roundBudget)
 		})
 	}
+}
+
+// Test_CalculateNextRollingTarget_SequentialAdvanceMovesOnlyTheSlowestRole pins the default.
+// Without the parallelAdvance opt-in a round moves the slowest role and nothing else, which is
+// what every release before this one did, so an existing CoordinatedPolicy keeps its pacing
+// across an upgrade. The same state with the opt-in advances the follower in that round.
+func Test_CalculateNextRollingTarget_SequentialAdvanceMovesOnlyTheSlowestRole(t *testing.T) {
+	roles := sets.New[string]("a", "b")
+	desiredReplicas := map[string]int32{"a": 2, "b": 2}
+	updatedReplicas := map[string]int32{"a": 0, "b": 0}
+
+	sequential, err := calculateNextRollingTarget(maxSkewArg("100%"), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil, false)
+	require.NoError(t, err)
+	parallel, err := calculateNextRollingTarget(maxSkewArg("100%"), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil, true)
+	require.NoError(t, err)
+
+	slowest := "a"
+	if sequential["b"] > sequential["a"] {
+		slowest = "b"
+	}
+	follower := "b"
+	if slowest == "b" {
+		follower = "a"
+	}
+	require.Greater(t, sequential[slowest], updatedReplicas[slowest],
+		"the slowest role still advances when the rule does not opt in")
+	require.Equal(t, updatedReplicas[follower], sequential[follower],
+		"a follower must not advance in a round without the opt-in")
+	require.Greater(t, parallel[follower], updatedReplicas[follower],
+		"the opt-in is what lets a follower advance in the same round")
+}
+
+// Test_coordinationMaxUnavailablePods_SumsOnlyTheRulesThatOptIn pins the number the status
+// field reports: only rules that enable parallelAdvance roll their roles together, so only
+// they contribute, and 100, 10 and 1 replicas at 10% resolve to 10, 1 and 1 pods.
+func Test_coordinationMaxUnavailablePods_SumsOnlyTheRulesThatOptIn(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: ptr.To(int32(100))},
+				{Name: "decode", Replicas: ptr.To(int32(10))},
+				{Name: "router", Replicas: ptr.To(int32(1))},
+			},
+		},
+	}
+	tenPercent := intstr.FromString("10%")
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "pd",
+					Roles: []string{"prefill", "decode", "router"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxUnavailable: &tenPercent,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	require.Equal(t, int32(0), coordinationMaxUnavailablePods(rbg, policy, nil),
+		"a rule that keeps the default rolls one role at a time and contributes nothing")
+
+	policy.Spec.Policies[0].Strategy.RollingUpdate.ParallelAdvance = true
+	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, nil),
+		"100, 10 and 1 replicas at 10%% resolve to 10, 1 and 1 pods")
 }

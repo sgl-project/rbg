@@ -1508,7 +1508,8 @@ func toRBGApplyConfigurationForStatus(rbg *workloadsv1alpha2.RoleBasedGroup) *ap
 	status := applyconfiguration.RoleBasedGroupStatus().
 		WithObservedGeneration(rbg.Status.ObservedGeneration).
 		WithRoleStatuses(toRoleStatusApplyConfiguration(rbg.Status.RoleStatuses)...).
-		WithConditions(toConditionApplyConfigurations(rbg.Status.Conditions)...)
+		WithConditions(toConditionApplyConfigurations(rbg.Status.Conditions)...).
+		WithCoordinationMaxUnavailablePods(rbg.Status.CoordinationMaxUnavailablePods)
 	// Both status writers apply the whole status as one field manager, so omitting the
 	// acknowledgement from either would clear it.
 	if rbg.Status.ObservedRolloutRequest != "" {
@@ -1954,6 +1955,12 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses, scalingTargets)
 	r.recordCoordinationWarning(ctx, rbg, coordinatedPolicy, err)
 
+	// Parallel advance is opt-in per rule, so the aggregate a coordination can take down at
+	// once exists only for the rules that enable it. Record the resolved number in status so
+	// an operator can read what the policy allows instead of deriving it from percentages and
+	// replica counts. Rules that keep the default are not summed: they roll one role at a time.
+	rbg.Status.CoordinationMaxUnavailablePods = coordinationMaxUnavailablePods(rbg, coordinatedPolicy, scalingTargets)
+
 	return scalingTargets, rollingUpdateStrategies, nil
 }
 
@@ -2163,7 +2170,10 @@ func holdStrategy(strategy workloadsv1alpha2.RollingUpdate, replicas, updatedRep
 
 // heldStrategiesForAllRules freezes every coordinated role at its observed mix, so a rule
 // whose configuration cannot be read holds its rollout instead of rendering an unpartitioned
-// one. The role's own rolling update settings are kept, only the partition is forced.
+// one. The role's own rolling update settings are kept, with two fields replaced: the
+// partition is forced to the observed mix, and maxUnavailable is taken from the rule when the
+// rule sets one, matching the success path, so the held path's disruption budget is the same
+// budget the rule asked for.
 func heldStrategiesForAllRules(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
@@ -2429,13 +2439,14 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 		updatedReplicas[status.Name] = status.UpdatedReplicas
 	}
 
-	return calculateNextRollingTarget(policyRule.Strategy.RollingUpdate.MaxSkew, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated)
+	return calculateNextRollingTarget(policyRule.Strategy.RollingUpdate.MaxSkew, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated, policyRule.Strategy.RollingUpdate.ParallelAdvance)
 }
 
 func calculateNextRollingTarget(
 	maxSkew *intstr.IntOrString,
 	coordinationRoles sets.Set[string],
 	desiredReplicas, updatedReplicas, readyReplicas, maxUpdated map[string]int32,
+	parallelAdvance bool,
 ) (map[string]int32, error) {
 
 	// Get the fastest and slowest role in this coordination roles, to ensure the skew between them is not larger than maxSkew.
@@ -2498,7 +2509,10 @@ func calculateNextRollingTarget(
 	// count: with 1000 and 10 desired replicas, 100 updated is 10% and 9 updated is 90%.
 	// The bound is measured from the fastest role, so it can sit below what the slowest
 	// role already reached, and a target below that would roll the role backwards and
-	// then hold every other role at its current count. Never move a target backwards.
+	// then hold every other role at its current count. The skew bound never moves a target
+	// backwards; a partition the user raises mid-rollout still can, because capByPartition
+	// applies the new pin below the observed count and the role then rolls updated instances
+	// back to honor it.
 	rollingTarget[slowestRole] = max(min(updatedReplicas[slowestRole]+nextRollingStep, upperLimit), updatedReplicas[slowestRole])
 	rollingTarget[slowestRole] = capByPartition(rollingTarget[slowestRole], maxUpdated, slowestRole)
 
@@ -2519,7 +2533,12 @@ func calculateNextRollingTarget(
 	// The loop runs even when the slowest role itself cannot move: its bound is measured
 	// from that role's observed count, so a role that is behind by count can catch up
 	// without taking the others past the skew.
-	{
+	//
+	// It runs only when the rule opts into parallelAdvance. Without the opt-in a round
+	// moves the slowest role and nothing else, which is the behaviour every release before
+	// this one had, so an existing CoordinatedPolicy keeps its pacing across an upgrade and
+	// the aggregate disruption stays one role's maxUnavailable at a time.
+	if parallelAdvance {
 		for role := range coordinationRoles {
 			if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
 				continue
@@ -2580,6 +2599,53 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 		return desiredReplicas[roles[i]] > desiredReplicas[roles[j]]
 	})
 	return roles[coordinationRoles.Len()-1], roles[0]
+}
+
+// coordinationMaxUnavailablePods is the number of pods that can be unavailable at once for a
+// coordination whose rules enable parallelAdvance: the sum, over those rules, of each role's
+// resolved maxUnavailable. It is the number doc/features/coordinated-policy.md describes, and
+// it is only meaningful for the rules that actually roll their roles together, so a rule that
+// keeps the default contributes nothing. A role resolves against the count it renders with, and
+// an unreadable maxUnavailable is left out rather than counted as zero pods.
+func coordinationMaxUnavailablePods(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policy *workloadsv1alpha2.CoordinatedPolicy,
+	scalingTargets map[string]int32,
+) int32 {
+	if rbg == nil || policy == nil {
+		return 0
+	}
+	var total int32
+	for i := range policy.Spec.Policies {
+		rule := &policy.Spec.Policies[i]
+		// A rule with one role returns no strategy on the success path, so it has no
+		// coordination to sum.
+		if rule.Strategy.RollingUpdate == nil || !rule.Strategy.RollingUpdate.ParallelAdvance || len(rule.Roles) <= 1 {
+			continue
+		}
+		for _, roleName := range rule.Roles {
+			replicas := renderedReplicas(rbg, roleName, scalingTargets)
+			if replicas <= 0 {
+				continue
+			}
+			strategy := workloadsv1alpha2.RollingUpdate{}
+			for _, role := range rbg.Spec.Roles {
+				if role.Name == roleName && role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
+					strategy = *(role.RolloutStrategy.RollingUpdate.DeepCopy())
+					break
+				}
+			}
+			if rule.Strategy.RollingUpdate.MaxUnavailable != nil {
+				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
+			}
+			value, err := intstr.GetScaledValueFromIntOrPercent(strategy.MaxUnavailable, int(replicas), true)
+			if err != nil {
+				continue
+			}
+			total += int32(value)
+		}
+	}
+	return total
 }
 
 // mergeStrategyRollingUpdate merges the strategies of two coordination rules,

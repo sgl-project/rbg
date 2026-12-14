@@ -40868,6 +40868,13 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              coordinationMaxUnavailablePods:
+                description: |-
+                  CoordinationMaxUnavailablePods is the number of pods that can be unavailable at once
+                  across the roles coordinated by a rule that enables parallelAdvance: the sum of each
+                  role's resolved...
+                format: int32
+                type: integer
               observedGeneration:
                 description: The generation observed by the controller
                 format: int64

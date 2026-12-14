@@ -87,6 +87,11 @@ spec:
                                 MaxUnavailable is the maximum number of replicas that can be unavailable during the update.
                                 Can be an absolute number or a percentage.
                               x-kubernetes-int-or-string: true
+                            parallelAdvance:
+                              description: |-
+                                ParallelAdvance lets every coordinated role advance in the same round, up to the count
+                                maxSkew still allows.
+                              type: boolean
                             partition:
                               anyOf:
                               - type: integer
