@@ -1,0 +1,75 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: qwen4-35b-a3b-fp8
+spec:
+  roles:
+  - name: engine
+    replicas: 1
+    standalonePattern:
+      template:
+        spec:
+          containers:
+          - args:
+            - --model-path
+            - /models/Qwen/Qwen4-35B-A3B-FP8/main
+            - --host
+            - $(POD_IP)
+            - --port
+            - "8000"
+            - --tp-size
+            - "2"
+            - --served-model-name
+            - qwen4-35b-a3b-fp8
+            - --trust-remote-code
+            - --enable-metrics
+            - --context-length
+            - "32768"
+            - --mem-fraction-static
+            - "0.85"
+            - --reasoning-parser
+            - auto
+            - --tool-call-parser
+            - qwen
+            command:
+            - python3
+            - -m
+            - sglang.launch_server
+            env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            image: lmsysorg/sglang:qwen4
+            name: engine
+            ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: 8000
+              timeoutSeconds: 5
+            resources:
+              limits:
+                nvidia.com/gpu: 2
+              requests:
+                nvidia.com/gpu: 2
+            volumeMounts:
+            - mountPath: /dev/shm
+              name: dshm
+            - mountPath: /models
+              name: model
+              readOnly: true
+          volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 16Gi
+            name: dshm
+          - name: model
+            persistentVolumeClaim:
+              claimName: model-pvc
+              readOnly: true
