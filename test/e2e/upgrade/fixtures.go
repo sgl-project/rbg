@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -69,6 +70,11 @@ const (
 	// likely to arrive in.
 	fxPending = "up-pend"
 	fxMidRoll = "up-mid"
+	// fxCoordinated is a two-role group under a CoordinatedPolicy, half-rolled when the
+	// upgrade lands. fxMidRoll above is held by its own partition; this one is held by a
+	// coordinated rollout, which is the state a hop that changes how maxSkew and partitions
+	// are interpreted has to be exercised in.
+	fxCoordinated = "up-coord"
 	// fxV1alpha1Set is a RoleBasedGroupSet written through v1alpha1. Its conversion
 	// shares convertSpecV1alpha1ToV2 with RoleBasedGroup, so the shape the webhook
 	// writes is the same code and only the RoleBasedGroup half was covered.
@@ -88,6 +94,19 @@ const (
 	// midRollReplicas-midRollPartition and then halting is what holds the fixture
 	// half-rolled across the upgrade, however long helm takes.
 	midRollPartition = 2
+
+	// coordRoleA and coordRoleB are the roles of the fxCoordinated fixture, and
+	// coordPartition is how many of coordRoleA's instances the coordinated rollout pins at
+	// the old revision. The maxSkew is a percentage and the partition a whole number
+	// because both resolve the same way in every supported from-release, so the fixture's
+	// own hop carries none of the interpretation changes the profile records: what it tests
+	// is that a rollout the old controller started under a CoordinatedPolicy is neither
+	// moved nor restarted by the new one.
+	coordRoleA     = "pre"
+	coordRoleB     = "dec"
+	coordReplicas  = 2
+	coordPartition = 1
+	coordMaxSkew   = "50%"
 
 	// roleA and roleB are the two roles of the fxDeps fixture. Phase 4 mutates roleB
 	// and requires that only roleB's pods move.
@@ -139,6 +158,7 @@ func buildFixtures(ns string) []*workloadsv1alpha2.RoleBasedGroup {
 		buildScalingAdapterFixture(ns),
 		buildCustomComponentsFixture(ns),
 		buildMidRolloutFixture(ns),
+		buildCoordinatedFixture(ns),
 		buildLegacyStrategyFixture(ns),
 	}
 }
@@ -340,6 +360,52 @@ func buildMidRolloutFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 				WithTemplate(&template).
 				Obj(),
 		}).Obj()
+}
+
+// buildCoordinatedFixture is the group buildCoordinatedPolicy applies to. Both roles roll
+// one at a time without surge, so a coordinated rollout advances a single instance per round
+// and the halt is a real state rather than a sample taken between two instances.
+func buildCoordinatedFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
+	template := wrappersv2.BuildBasicPodTemplateSpec()
+
+	return wrappersv2.BuildBasicRoleBasedGroup(fxCoordinated, ns).
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole(coordRoleA).
+				WithReplicas(coordReplicas).
+				WithRollingUpdate(wrappersv2.BuildRollingUpdate(1, 0)).
+				WithTemplate(&template).
+				Obj(),
+			wrappersv2.BuildStandaloneRole(coordRoleB).
+				WithReplicas(coordReplicas).
+				WithRollingUpdate(wrappersv2.BuildRollingUpdate(1, 0)).
+				WithTemplate(&template).
+				Obj(),
+		}).Obj()
+}
+
+// buildCoordinatedPolicy is the policy bound to buildCoordinatedFixture. The binding is
+// same-name within the same namespace, so the policy carries the group's name. Only fields
+// every supported from-release has are set: a rule-level partition is newer than v0.7.0 and
+// would be pruned from the stored object, which would silently change what the fixture
+// asserts.
+func buildCoordinatedPolicy(ns string) *workloadsv1alpha2.CoordinatedPolicy {
+	return &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: fxCoordinated, Namespace: ns},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  coordRoleA + "-" + coordRoleB,
+					Roles: []string{coordRoleA, coordRoleB},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew:        ptr.To(intstr.FromString(coordMaxSkew)),
+							MaxUnavailable: ptr.To(intstr.FromString("25%")),
+						},
+					},
+				},
+			},
+		},
+	}
 }
 
 // legacyStrategyRole is the role of both legacy-strategy fixtures. It is shared so

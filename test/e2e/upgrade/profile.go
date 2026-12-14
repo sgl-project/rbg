@@ -181,6 +181,31 @@ func v080Profile() *releaseProfile {
 	}
 }
 
+// Coordinated rolling updates: recorded interpretation changes.
+//
+// A hop changes how an existing CoordinatedPolicy is read, for objects nobody edited:
+//
+//   - a numeric maxSkew ("2", or 2) was resolved as a percentage, so the band was zero
+//     width and only the slowest role ever moved; it is now a band of that many replicas;
+//   - a percentage partition is resolved with CalculatePartitionReplicas against the
+//     replica count the role renders with, so "90%" of four replicas pins three instances
+//     rather than four;
+//   - a partition or ceiling resolves against the rendered replica count, which includes
+//     the coordinated scaling target and the gang minimum, not spec.replicas.
+//
+// These are accepted as fixes that restore the documented semantics rather than as new
+// behavior: parallelAdvance is the only field the new pacing is gated behind, and it is
+// opt-in. Recording them here is golden rule 1's condition for letting an object that does
+// not use the new field change behavior at upgrade time.
+//
+// The fxCoordinated fixture is what the suite runs for this: a two-role group under a
+// CoordinatedPolicy, rolled to a halt at a role partition before helm runs, then required to
+// keep every pod it had and still finish its rollout afterwards. Its maxSkew is a percentage
+// and its partition a whole number, which resolve identically in both supported
+// from-releases, so the fixture's own hop carries none of the three changes above; it exists
+// to prove the new controller neither restarts nor rolls a coordinated rollout it inherits.
+// A fixture for the changed interpretations themselves would have to tolerate the churn they
+// cause, and the suite has no per-pod churn allowance to record that with.
 // strategyHealRewrites is what every supported hop has in common: neither v0.7.0
 // nor v0.8.0 normalized the legacy update strategy spellings, so both store them
 // verbatim and the upgraded controller heals them the same way.
