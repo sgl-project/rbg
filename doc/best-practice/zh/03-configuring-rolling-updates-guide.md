@@ -407,9 +407,9 @@ kubectl patch rbg pd-rollout-demo --type='json' \
 ### 预期行为（协作升级）
 
 - Prefill 和 Decode 同时开始更新
-- `maxSkew: "10%"` 约束两个角色的更新进度差异不超过 10%
-- 如果 Prefill 更新过快（进度差异 > 10%），Controller 暂停 Prefill，等待 Decode 跟上
-- 两个角色的更新进度始终保持接近
+- `maxSkew: "10%"` 以最慢角色的实际进度为参照，限制每个角色的下一步推进幅度。该限制按角色分别计算，并不限制两个角色之间进度差距的上限，差距可能超过 10%
+- 如果 Prefill 更新过快（进度差异 > 10%），Controller 暂停 Prefill，优先推进最慢的 Decode，推进幅度以 Prefill 的实际进度加 `maxSkew` 允许范围为上限
+- 当该上限允许时 Prefill 继续推进，两个角色一起向前，差距本身不以 10% 为上限
 - command 为非镜像字段，更新以 Pod 重建方式进行（Pod 逐个终止并按序号重建）
 
 ### 验证（协作升级）
@@ -490,7 +490,7 @@ kubectl get pods -l rbg.workloads.x-k8s.io/group-name=pd-rollout-demo -o jsonpat
 
 **预期输出：**
 
-- 更新过程中两个角色的进度差异始终 <= 10%
+- 更新过程中每个角色的下一步推进幅度以最慢角色的实际进度为参照受 `maxSkew` 限制，两个角色一起推进，差距可能超过 10%
 - 更新完成后所有 Pod 的 command 均为 `["sleep","7200"]`
 - CoordinatedPolicy 的 status 中显示协作状态
 
@@ -510,4 +510,4 @@ kubectl delete rbg pd-rollout-demo
 | 基础滚动更新 | maxUnavailable / maxSurge | 逐个替换，始终 3/4 可用 |
 | 金丝雀发布 | partition 分区控制 | 仅序号 >= partition 的实例更新 |
 | 暂停和恢复 | paused 暂停机制 | 暂停时不更新，恢复后继续 |
-| 协作升级 | CoordinatedPolicy maxSkew | 两个角色更新进度差异 <= 10% |
+| 协作升级 | CoordinatedPolicy maxSkew | 每个角色的下一步推进幅度以最慢角色的实际进度为参照受 maxSkew 限制，差距可能超过 10% |

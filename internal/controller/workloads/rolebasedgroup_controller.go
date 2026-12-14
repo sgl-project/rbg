@@ -87,11 +87,12 @@ import (
 // or a --scheduler-name switch. It is a slow backstop rather than a retry loop.
 const incompatibleGangConfigRequeue = 5 * time.Minute
 
-// coordinationStatusError is reconcileStatusError for callers that only carry an error: a status
-// conflict becomes nil, so the reconcile continues and the requeue records the value.
-func coordinationStatusError(ctx context.Context, err error) error {
-	_, classified := reconcileStatusError(ctx, err)
-	return classified
+// statusConflictRequeue reports whether a classified status result asks for a requeue. A
+// conflict-only status error is not fatal, but it is not nothing either: the value the write
+// carries is not persisted, and RBGPredicate only enqueues spec and annotation changes, so
+// nothing retries the write without this requeue.
+func statusConflictRequeue(result ctrl.Result) bool {
+	return result.Requeue //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
 }
 
 func reconcileStatusError(ctx context.Context, err error) (ctrl.Result, error) {
@@ -414,7 +415,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// has to happen before the rolling update strategies are computed, because a role is
 	// rendered with its scaling target rather than its spec replicas.
 	ctx, gangStrategy, gangErr := gangcommon.ResolveGangStrategy(ctx, r.client, rbg)
-	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, gangStrategy)
+	scalingTargets, rollingUpdateStrategies, coordinationRequeue, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, gangStrategy)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -449,7 +450,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 
 	// Step 8: Cleanup orphaned resources.
 	operationErr := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr)
-	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr)
+	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr, coordinationRequeue)
 }
 
 func (r *RoleBasedGroupReconciler) handleIncompatibleGangConfig(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, entryBlocker *metav1.Condition, cause error) (ctrl.Result, error) {
@@ -470,6 +471,7 @@ func (r *RoleBasedGroupReconciler) finishReconcile(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	expectedRolesRevisionHash map[string]string,
 	operationErr, statusErr error,
+	requeue bool,
 ) (ctrl.Result, error) {
 	if operationErr != nil {
 		return ctrl.Result{}, stderrors.Join(operationErr, statusErr)
@@ -487,6 +489,11 @@ func (r *RoleBasedGroupReconciler) finishReconcile(
 	request := rbg.Annotations[constants.RolloutRequestAnnotationKey]
 	if request != "" && request != rbg.Status.ObservedRolloutRequest {
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+	if requeue {
+		// A coordination status write conflicted earlier in this pass, so the value it carries is
+		// not persisted yet, and nothing else enqueues a status-only change.
+		return ctrl.Result{Requeue: true}, nil //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
 	}
 	return ctrl.Result{}, nil
 }
@@ -2074,7 +2081,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	gangStrategy *gangcommon.GangStrategy,
-) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, error) {
+) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, bool, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
 	err := r.client.Get(ctx, types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}, coordinatedPolicy)
@@ -2084,9 +2091,13 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			// its aggregate and its warning entry behind, so clear both here: nothing else on a
 			// healthy RBG writes that field, and a stale non-zero value would contradict the
 			// field's contract that it is zero when no policy applies.
-			return nil, nil, coordinationStatusError(ctx, r.clearCoordinationState(ctx, rbg))
+			clearResult, clearErr := reconcileStatusError(ctx, r.clearCoordinationState(ctx, rbg))
+			if clearErr != nil {
+				return nil, nil, false, clearErr
+			}
+			return nil, nil, statusConflictRequeue(clearResult), nil
 		}
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
 	// Calculate target replicas for coordination scaling
@@ -2101,9 +2112,12 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 		// Nothing else on a healthy RBG writes the field, so clear it rather than leave a number
 		// that no longer describes the policy.
 		if clearErr := r.recordCoordinationMaxUnavailablePods(ctx, rbg, 0); clearErr != nil {
-			return nil, nil, coordinationStatusError(ctx, clearErr)
+			// Report the scaling failure the caller acts on rather than the status write: the
+			// error return already requeues with backoff, and the next pass clears the field
+			// again, so a conflict here must not hide the original cause.
+			ctrl.LoggerFrom(ctx).V(1).Info("Could not clear the recorded coordination aggregate", "error", clearErr.Error())
 		}
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
 	// Raise the scaling targets to the gang minimum before the rolling update strategies
@@ -2128,15 +2142,15 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	//
 	// This runs after Step 3's status apply, and on a healthy RBG no later writer runs, so the
 	// value is persisted here rather than waiting for one that may never come.
-	aggregateErr := r.recordCoordinationMaxUnavailablePods(ctx, rbg, coordinationMaxUnavailablePods(rbg, coordinatedPolicy, scalingTargets))
+	aggregateResult, aggregateErr := reconcileStatusError(ctx, r.recordCoordinationMaxUnavailablePods(ctx, rbg, coordinationMaxUnavailablePods(rbg, coordinatedPolicy, scalingTargets)))
 	if aggregateErr != nil {
-		// A plain status conflict is not a reason to abort before role rendering, gang
-		// scheduling and cleanup: it requeues, and the next pass records the value. This is the
-		// classification every other status path uses.
-		return scalingTargets, rollingUpdateStrategies, coordinationStatusError(ctx, aggregateErr)
+		return scalingTargets, rollingUpdateStrategies, false, aggregateErr
 	}
 
-	return scalingTargets, rollingUpdateStrategies, nil
+	// A plain status conflict is not a reason to abort before role rendering, gang scheduling
+	// and cleanup, so the reconcile continues and carries the requeue to the caller. Without
+	// that requeue nothing retries the write and the recorded value stays stale.
+	return scalingTargets, rollingUpdateStrategies, statusConflictRequeue(aggregateResult), nil
 }
 
 // CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
@@ -2520,6 +2534,18 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		policyRule.Strategy.RollingUpdate == nil ||
 		len(policyRule.Roles) <= 1 {
 		return nil, nil
+	}
+
+	// A rule's maxUnavailable is the budget every role in it rolls with, and it also feeds the
+	// aggregate recorded in status. An unreadable or negative value has to fail the rule and hold
+	// its roles: the child ignores the resolution error and falls back to its own default, so the
+	// rollout would freeze with no warning while the aggregate skipped the role and reported a
+	// smaller blast radius than the child uses.
+	if maxUnavailable := policyRule.Strategy.RollingUpdate.MaxUnavailable; maxUnavailable != nil {
+		if _, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable"); err != nil {
+			return heldStrategiesForRules(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, nil, roleStatuses, scalingTargets),
+				fmt.Errorf("coordinated policy %q: %w", policyRule.Name, err)
+		}
 	}
 
 	// The roles that are under controlled by this coordination.
@@ -2956,8 +2982,8 @@ func coordinationMaxUnavailablePods(
 	return total
 }
 
-// roleRollingUpdate returns a copy of the role's own rolling update strategy, which is what
-// every rule starts from before it applies its own maxUnavailable.
+// podsPerReplica is how many Pods one replica of a role renders. A leader-worker or
+// custom-components replica renders several, so an instance count under-reports those roles.
 func podsPerReplica(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) int32 {
 	for i := range rbg.Spec.Roles {
 		if rbg.Spec.Roles[i].Name == roleName {
@@ -2970,6 +2996,8 @@ func podsPerReplica(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) int3
 	return 1
 }
 
+// roleRollingUpdate returns a copy of the role's own rolling update strategy, which is what
+// every rule starts from before it applies its own maxUnavailable.
 func roleRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) workloadsv1alpha2.RollingUpdate {
 	strategy := workloadsv1alpha2.RollingUpdate{}
 	for _, role := range rbg.Spec.Roles {
@@ -2984,7 +3012,9 @@ func roleRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) w
 // mergeStrategyRollingUpdate merges the strategies of two coordination rules,
 // keeping the smaller maxUnavailable and the larger partition for a role both
 // rules control. Values are scaled against the role's replicas, so an integer
-// and a percentage compare by the number of replicas they stand for.
+// and a percentage compare by the number of replicas they stand for. An unset
+// maxUnavailable is not "no limit": it compares as the RoleInstanceSet default
+// the child falls back to, so a rule that asks for less still wins the merge.
 func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 	strategiesA, strategiesB map[string]workloadsv1alpha2.RollingUpdate,
 	scalingTargets map[string]int32) map[string]workloadsv1alpha2.RollingUpdate {
@@ -3002,8 +3032,12 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 		// comparison between two of them has to use that same basis: against spec replicas a
 		// scaling target below spec can keep a partition the rendered count would not.
 		replicas := int(renderedReplicas(rbg, role, scalingTargets))
-		maxUnavailableA, _ := intstr.GetScaledValueFromIntOrPercent(strategyA.MaxUnavailable, replicas, true)
-		maxUnavailableB, _ := intstr.GetScaledValueFromIntOrPercent(strategyB.MaxUnavailable, replicas, true)
+		// GetScaledValueFromIntOrPercent reads nil as zero, so comparing the raw fields would
+		// let an unset side win and keep the default while a rule asked for less. Resolve both
+		// sides to the value the child rolls with before comparing.
+		resolvedA, resolvedB := resolvedMaxUnavailable(strategyA.MaxUnavailable), resolvedMaxUnavailable(strategyB.MaxUnavailable)
+		maxUnavailableA, _ := intstr.GetScaledValueFromIntOrPercent(&resolvedA, replicas, true)
+		maxUnavailableB, _ := intstr.GetScaledValueFromIntOrPercent(&resolvedB, replicas, true)
 		if maxUnavailableA > maxUnavailableB {
 			strategyA.MaxUnavailable = strategyB.MaxUnavailable
 		}
@@ -3036,36 +3070,53 @@ func capByPartition(target int32, maxUpdated map[string]int32, role string) int3
 	return min(target, ceiling)
 }
 
-// canonicalMaxSkew turns the quoted numeric form of maxSkew into the count form the
-// helpers below understand. The CRD accepts maxSkew: "5" as an IntOrString string, and
-// the percentage path rejects a string without a percent sign, so without this the value
-// silently resolved to zero and the band collapsed. A quoted percentage stays a
-// percentage, and anything else is an error rather than a silent zero.
-func canonicalMaxSkew(maxSkew intstr.IntOrString) (intstr.IntOrString, error) {
-	if maxSkew.Type != intstr.String {
-		if maxSkew.Type == intstr.Int && maxSkew.IntVal < 0 {
-			return maxSkew, fmt.Errorf("maxSkew %q must not be negative", maxSkew.String())
+// resolvedMaxUnavailable is the value the child rolls with: an unset maxUnavailable, and one
+// it cannot read, both fall back to the RoleInstanceSet default.
+func resolvedMaxUnavailable(maxUnavailable *intstr.IntOrString) intstr.IntOrString {
+	if maxUnavailable != nil {
+		if resolved, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable"); err == nil {
+			return resolved
 		}
-		return maxSkew, nil
 	}
-	raw := strings.TrimSpace(maxSkew.StrVal)
-	if value, err := strconv.ParseInt(raw, 10, 32); err == nil {
-		if value < 0 {
-			return maxSkew, fmt.Errorf("maxSkew %q must not be negative", maxSkew.StrVal)
+	return intstr.FromString(workloadsv1alpha2.DefaultRoleInstanceSetMaxUnavailable)
+}
+
+// canonicalMaxSkew turns the quoted numeric form of maxSkew into the count form the
+// helpers below understand.
+func canonicalMaxSkew(maxSkew intstr.IntOrString) (intstr.IntOrString, error) {
+	return canonicalCountOrPercent(maxSkew, "maxSkew")
+}
+
+// canonicalCountOrPercent turns the quoted numeric form of a coordination value into the form
+// the helpers below understand. The CRD accepts a count as an IntOrString string, and the
+// percentage path rejects a string without a percent sign, so without this the value silently
+// resolved to zero. A quoted percentage stays a percentage, and anything else, including a
+// negative count, is an error rather than a silent zero.
+func canonicalCountOrPercent(value intstr.IntOrString, field string) (intstr.IntOrString, error) {
+	if value.Type != intstr.String {
+		if value.Type == intstr.Int && value.IntVal < 0 {
+			return value, fmt.Errorf("%s %q must not be negative", field, value.String())
 		}
-		return intstr.FromInt32(int32(value)), nil
+		return value, nil
+	}
+	raw := strings.TrimSpace(value.StrVal)
+	if parsed, err := strconv.ParseInt(raw, 10, 32); err == nil {
+		if parsed < 0 {
+			return value, fmt.Errorf("%s %q must not be negative", field, value.StrVal)
+		}
+		return intstr.FromInt32(int32(parsed)), nil
 	}
 	if strings.HasSuffix(raw, "%") {
 		percent, err := strconv.ParseInt(strings.TrimSuffix(raw, "%"), 10, 32)
 		if err != nil {
-			return maxSkew, fmt.Errorf("maxSkew %q is not a percentage", maxSkew.StrVal)
+			return value, fmt.Errorf("%s %q is not a percentage", field, value.StrVal)
 		}
 		if percent < 0 {
-			return maxSkew, fmt.Errorf("maxSkew %q must not be negative", maxSkew.StrVal)
+			return value, fmt.Errorf("%s %q must not be negative", field, value.StrVal)
 		}
 		return intstr.FromString(raw), nil
 	}
-	return maxSkew, fmt.Errorf("maxSkew %q is neither a replica count nor a percentage", maxSkew.StrVal)
+	return value, fmt.Errorf("%s %q is neither a replica count nor a percentage", field, value.StrVal)
 }
 
 // calculateCoordinationUpdatedReplicasBound calculate the updated replicas bound for the request role based on the reference role.

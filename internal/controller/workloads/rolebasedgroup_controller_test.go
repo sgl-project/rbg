@@ -4231,7 +4231,7 @@ func Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling(t *testing.T)
 		recorder: recorder,
 	}
 
-	_, strategies, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+	_, strategies, _, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
 	require.NoError(t, err, "a rule with an unreadable maxSkew must not abort the reconcile")
 	require.NotNil(t, strategies, "the strategies must be applied so the rest of the reconcile continues")
 
@@ -4298,7 +4298,7 @@ func Test_handleCoordinationStrategies_WarnsOncePerDistinctFailure(t *testing.T)
 	r := &RoleBasedGroupReconciler{client: cl, recorder: recorder}
 
 	for i := 0; i < 2; i++ {
-		_, strategies, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+		_, strategies, _, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
 		require.NoError(t, err, "reconcile %d must still continue with the held strategies", i)
 		require.NotNil(t, strategies, "reconcile %d must return the pinned strategies", i)
 	}
@@ -4311,7 +4311,7 @@ func Test_handleCoordinationStrategies_WarnsOncePerDistinctFailure(t *testing.T)
 	stored.Generation = 2
 	require.NoError(t, cl.Update(context.Background(), stored))
 
-	_, _, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+	_, _, _, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
 	require.NoError(t, err)
 	require.Len(t, recorder.Events, 2,
 		"a policy generation change must emit a second warning")
@@ -4369,7 +4369,7 @@ func Test_handleCoordinationStrategies_UnreadablePartitionHoldsTheRoles(t *testi
 		recorder: recorder,
 	}
 
-	_, strategies, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+	_, strategies, _, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
 	require.NoError(t, err, "the reconcile must continue so the held strategies can be applied")
 	require.NotNil(t, strategies)
 	for _, role := range []string{"a", "b"} {
@@ -5515,7 +5515,7 @@ func Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate(t *testing.
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(10)}
 	stored := &workloadsv1alpha2.RoleBasedGroup{}
 
-	_, _, err := r.handleCoordinationStrategies(ctx, rbg, nil, nil)
+	_, _, _, err := r.handleCoordinationStrategies(ctx, rbg, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, int32(12), rbg.Status.CoordinationMaxUnavailablePods,
 		"100, 10 and 1 replicas at 10%% resolve to 12")
@@ -5526,7 +5526,7 @@ func Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate(t *testing.
 	require.NoError(t, c.Get(ctx, key, policy))
 	policy.Spec.Policies[0].Strategy.RollingUpdate.MaxUnavailable = &twentyPercent
 	require.NoError(t, c.Update(ctx, policy))
-	_, _, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
+	_, _, _, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, c.Get(ctx, key, stored))
 	require.Equal(t, int32(23), stored.Status.CoordinationMaxUnavailablePods,
@@ -5534,7 +5534,7 @@ func Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate(t *testing.
 
 	r.coordinationWarnings.Store(key, "pd/1/boom")
 	require.NoError(t, c.Delete(ctx, policy))
-	_, _, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
+	_, _, _, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, c.Get(ctx, key, stored))
 	require.Equal(t, int32(0), stored.Status.CoordinationMaxUnavailablePods,
@@ -5958,4 +5958,206 @@ func Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole(t
 	require.NoError(t, err)
 	require.Empty(t, targets,
 		"one rendered role leaves no band, which is the one-role case")
+}
+
+// Test_handleCoordinationStrategies_ConflictRequeues covers the requeue the aggregate write
+// needs. A status conflict is not fatal, but it is not nothing either: the value the write
+// carries is not persisted, and RBGPredicate only enqueues spec and annotation changes, so a
+// reconcile that swallowed the requeue would leave the recorded aggregate stale for ever.
+func Test_handleCoordinationStrategies_ConflictRequeues(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	ctx := context.Background()
+	tenPercent := intstr.FromString("10%")
+	maxSkewTen := intstr.FromString("10%")
+	key := types.NamespacedName{Name: "pd", Namespace: "default"}
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: replicas(10)},
+				{Name: "decode", Replicas: replicas(10)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "pd",
+					Roles: []string{"prefill", "decode"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew:         &maxSkewTen,
+							MaxUnavailable:  &tenPercent,
+							ParallelAdvance: true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	conflicts := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(rbg).
+		WithObjects(rbg, policy).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(
+				ctx context.Context, cl client.Client, subresource string,
+				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption,
+			) error {
+				if subresource == "status" && conflicts == 0 {
+					conflicts++
+					return apierrors.NewConflict(
+						schema.GroupResource{Group: workloadsv1alpha2.GroupVersion.Group, Resource: "rolebasedgroups"},
+						obj.GetName(), errors.New("simulated conflict"))
+				}
+				return cl.Status().Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(10)}
+
+	_, strategies, requeue, err := r.handleCoordinationStrategies(ctx, rbg, nil, nil)
+	require.NoError(t, err, "a conflict-only status error must not abort the reconcile")
+	require.NotNil(t, strategies, "the roles must still be rendered with the coordination applied")
+	require.True(t, requeue, "the conflicted aggregate write must ask for a requeue")
+
+	stored := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, c.Get(ctx, key, stored))
+	require.Equal(t, int32(0), stored.Status.CoordinationMaxUnavailablePods,
+		"the conflicted write must not have landed")
+
+	// The next pass reads the object again, so the in-memory value is the persisted one.
+	require.NoError(t, c.Get(ctx, key, rbg))
+	_, _, requeue, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
+	require.NoError(t, err)
+	require.False(t, requeue, "the retried write must not ask for another requeue")
+	require.NoError(t, c.Get(ctx, key, stored))
+	require.Equal(t, int32(2), stored.Status.CoordinationMaxUnavailablePods,
+		"the retry must record the aggregate the conflict dropped")
+}
+
+// Test_handleCoordinationStrategies_UnreadableMaxUnavailableHoldsTheRoles covers the third
+// unreadable coordination value. The child ignores the resolution error and falls back to its
+// own default, so a rule whose maxUnavailable cannot be read, or is negative, has to fail here,
+// hold its roles and warn, rather than freeze the rollout silently while the aggregate skips
+// the role and reports a smaller blast radius than the child uses.
+func Test_handleCoordinationStrategies_UnreadableMaxUnavailableHoldsTheRoles(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+
+	for _, tt := range []struct {
+		name           string
+		maxUnavailable intstr.IntOrString
+	}{
+		{name: "not a number", maxUnavailable: intstr.FromString("abc")},
+		{name: "negative count", maxUnavailable: intstr.FromInt32(-1)},
+		{name: "negative percentage", maxUnavailable: intstr.FromString("-10%")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			maxUnavailable := tt.maxUnavailable
+			rbg := &workloadsv1alpha2.RoleBasedGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+				Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+					Roles: []workloadsv1alpha2.RoleSpec{
+						{Name: "a", Replicas: replicas(4)},
+						{Name: "b", Replicas: replicas(4)},
+					},
+				},
+			}
+			policy := &workloadsv1alpha2.CoordinatedPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+				Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+					Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+						{
+							Name:  "a-b",
+							Roles: []string{"a", "b"},
+							Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+								RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+									MaxSkew:        &maxSkewTen,
+									MaxUnavailable: &maxUnavailable,
+								},
+							},
+						},
+					},
+				},
+			}
+			roleStatuses := []workloadsv1alpha2.RoleStatus{
+				{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+				{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+			}
+
+			scheme := runtime.NewScheme()
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			recorder := record.NewFakeRecorder(10)
+			r := &RoleBasedGroupReconciler{
+				client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build(),
+				recorder: recorder,
+			}
+
+			_, strategies, _, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+			require.NoError(t, err, "the reconcile must continue so the held strategies can be applied")
+			require.NotNil(t, strategies)
+			for _, role := range []string{"a", "b"} {
+				require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+				require.Equal(t, int32(3), strategies[role].Partition.IntVal,
+					"role %s must be frozen at its observed mix", role)
+			}
+
+			select {
+			case event := <-recorder.Events:
+				require.Contains(t, event, FailedCalculateRollingUpdate,
+					"the warning must carry the rolling update reason so alerting stays meaningful")
+			default:
+				t.Fatal("an unreadable maxUnavailable must emit a warning event")
+			}
+		})
+	}
+}
+
+// Test_mergeStrategyRollingUpdate_NilMaxUnavailableUsesTheChildDefault pins the merge comparison
+// against the value the child actually rolls with. GetScaledValueFromIntOrPercent reads nil as
+// zero, so comparing the raw fields let an unset side win and the merge kept the default while a
+// rule asked for less.
+func Test_mergeStrategyRollingUpdate_NilMaxUnavailableUsesTheChildDefault(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{{Name: "a", Replicas: replicas(100)}},
+		},
+	}
+	one := intstr.FromInt32(1)
+
+	for _, tt := range []struct {
+		name string
+		a, b *intstr.IntOrString
+		want *intstr.IntOrString
+	}{
+		{
+			name: "an unset side compares as the default and loses",
+			a:    &one,
+			b:    nil,
+			want: &one,
+		},
+		{
+			name: "an unset side compares as the default and wins",
+			a:    nil,
+			b:    &one,
+			want: &one,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			merged := mergeStrategyRollingUpdate(rbg,
+				map[string]workloadsv1alpha2.RollingUpdate{"a": {MaxUnavailable: tt.a}},
+				map[string]workloadsv1alpha2.RollingUpdate{"a": {MaxUnavailable: tt.b}},
+				nil)
+			require.NotNil(t, merged["a"].MaxUnavailable)
+			require.Equal(t, *tt.want, *merged["a"].MaxUnavailable,
+				"the merge must keep the smaller budget, with an unset side resolved to the 10%% default")
+		})
+	}
 }

@@ -408,8 +408,8 @@ kubectl patch rbg pd-rollout-demo --type='json' \
 
 - Prefill and Decode start updating simultaneously
 - `maxSkew: "10%"` bounds each role's next step against the slowest role's observed progress by 10%, so the two progress together; it is not a cap on the difference between them, which can exceed 10%
-- If Prefill updates too fast (progress difference > 10%), Controller pauses Prefill, waiting for Decode to catch up
-- Both roles' update progress remains close at all times
+- If Prefill updates too fast (progress difference > 10%), Controller holds Prefill and advances Decode, the slowest role, up to the bound `maxSkew` sets against Prefill's observed progress
+- Prefill resumes when that bound allows it, so the two progress together without the difference being capped at 10%
 - `command` is a non-image field, so the update proceeds via Pod rebuild (Pods terminate and are recreated with the same ordinals one by one)
 
 ### Verification (Coordinated Upgrade)
@@ -491,7 +491,7 @@ kubectl get pods -l rbg.workloads.x-k8s.io/group-name=pd-rollout-demo -o jsonpat
 
 **Expected output:**
 
-- During the update process, the progress difference between the two roles remains <= 10%
+- During the update process, each role's next step stays bounded by `maxSkew` against the slowest role's observed progress, so the two progress together and the difference can exceed 10%
 - After update completes, all Pods have command `["sleep","7200"]`
 - CoordinatedPolicy's status shows the coordination state
 

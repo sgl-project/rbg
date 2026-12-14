@@ -234,7 +234,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `spec.policies[].name` | string | 是 | - | 策略名称，在 CoordinatedPolicy 内唯一 |
 | `spec.policies[].roles` | []string | 是 | - | 需要协作的角色名称列表 |
-| `spec.policies[].strategy.rollingUpdate.maxSkew` | string | 否 | `"100%"` | 允许的最大进度偏差（百分比）。值越小，协作越紧密 |
+| `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | 否 | `"100%"` | 以最慢角色的实际进度为参照，允许跟随角色下一步推进的幅度（百分比）。值越小，协作越紧密 |
 | `spec.policies[].strategy.rollingUpdate.maxUnavailable` | string | 否 | - | 协作更新过程中允许不可用的最大实例比例 |
 
 ### 协作升级的工作原理
@@ -250,7 +250,7 @@ spec:
 + Prefill 更新了 4/7 = 57% 的实例
 + Decode 更新了 1/3 = 33% 的实例
 + 进度差异 = 57% - 33% = 24% > 10%（超出 maxSkew）
-+ Controller 会暂停 Prefill 的更新，优先更新 Decode，直到进度差异 <= 10%
++ Controller 会暂停 Prefill 的更新，优先推进最慢的 Decode，推进幅度以 Prefill 的实际进度加 `maxSkew` 允许范围为上限；当该上限允许时 Prefill 才继续推进，两个角色之间的差距本身不以 10% 为上限
 
 ### maxSkew 的选择
 

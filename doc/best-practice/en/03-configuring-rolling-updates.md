@@ -250,7 +250,7 @@ Assume Prefill has 7 instances, Decode has 3 instances, `maxSkew: "10%"`:
 + Prefill updated 4/7 = 57% of instances
 + Decode updated 1/3 = 33% of instances
 + Progress difference = 57% - 33% = 24% > 10% (exceeds maxSkew)
-+ Controller pauses Prefill's update, prioritizes updating Decode, until progress difference <= 10%
++ The Controller holds Prefill and advances Decode, the slowest role, up to the bound `maxSkew` sets against Prefill's observed progress. Prefill resumes once that bound allows it, so the difference between the two is not capped at 10%
 
 ### Choosing maxSkew
 
