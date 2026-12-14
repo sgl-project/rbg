@@ -120,13 +120,21 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 		// finds no certificate and regenerates one. Take what the other replica wrote instead
 		// of overwriting it. Two replicas that each keep their own certificate leave the
 		// webhook serving a certificate the caBundle does not trust.
+		// Every reason adoption can fail is logged before the conflict is returned: the process
+		// exits on it, so the log is the only account of why the other replica's certificate
+		// could not be used.
 		current, readErr := GetSecret(s.Client, s.Secret.Name, s.Secret.Namespace)
-		if readErr == nil {
-			if currentCerts := secretToCerts(current); validCert(currentCerts, s.dnsName) {
-				log.Info("Cert writer lost the race to another replica, adopting its certificate",
-					"secret", secret.Name, "resourceVersion", current.ResourceVersion)
-				return currentCerts, nil
-			}
+		if readErr != nil {
+			log.Error(readErr, "Cert writer lost the update race and could not re-read the secret",
+				"secret", secret.Name)
+		} else if currentCerts := secretToCerts(current); validCert(currentCerts, s.dnsName) {
+			log.Info("Cert writer lost the race to another replica, adopting its certificate",
+				"secret", secret.Name, "resourceVersion", current.ResourceVersion)
+			return currentCerts, nil
+		} else {
+			log.Info("Cert writer lost the race and the certificate the other replica wrote is "+
+				"not usable for this webhook", "secret", secret.Name,
+				"dnsName", s.dnsName, "resourceVersion", current.ResourceVersion)
 		}
 	}
 	if err != nil {

@@ -75,9 +75,15 @@ func TestEnsureCertFillsAPreCreatedSecretWithoutCreate(t *testing.T) {
 
 	var written corev1.Secret
 	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: name, Namespace: namespace}, &written))
-	require.NotEmpty(t, written.Data[ServerCertName], "tls.crt must be written")
-	require.NotEmpty(t, written.Data[ServerKeyName], "tls.key must be written")
-	require.NotEmpty(t, written.Data[CACertName], "ca.crt must be written")
+	require.NotEmpty(t, written.Data[ServerCertName], "the serving certificate must be written")
+	require.NotEmpty(t, written.Data[ServerKeyName], "the serving key must be written")
+	require.NotEmpty(t, written.Data[CACertName], "the CA certificate must be written")
+	// Both key sets have to be there: the PEM entries are what the cert writer reads back, and
+	// the tls.crt/tls.key aliases are what the installed Secret's consumers read.
+	require.Equal(t, written.Data[ServerCertName], written.Data[ServerCertName2],
+		"tls.crt must carry the same certificate as the PEM entry")
+	require.Equal(t, written.Data[ServerKeyName], written.Data[ServerKeyName2],
+		"tls.key must carry the same key as the PEM entry")
 }
 
 // TestOverwriteAdoptsAnotherReplicasCertificateOnConflict covers the install that creates the
