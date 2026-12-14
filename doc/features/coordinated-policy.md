@@ -157,19 +157,24 @@ measured. Whether that needs a cap or an opt-out is a maintainer decision.
 
 ### Upgrade Notes
 
-Two values an existing `CoordinatedPolicy` may already carry resolve differently on this
-controller. Neither needs an edit to the object, and both change the pacing of a rollout
+Three things an existing `CoordinatedPolicy` may already do resolve differently on this
+controller. None needs an edit to the object, and all three change the pacing of a rollout
 that is in flight when the controller is upgraded.
 
 - A numeric `maxSkew`, written `maxSkew: 2` or `maxSkew: "2"`, is a band of two replicas
   around the slowest role's observed count. Earlier releases passed the value to the
-  percentage parser and dropped the parse error, so the band was zero width and every
-  follower was held to the slowest role's count exactly. A rollout holding such a value can
-  move more replicas per round after the upgrade.
+  percentage parser and dropped the parse error, so the band was zero width: only the slowest
+  role's step was capped against the fastest role, and every follower stayed at its own
+  observed count. A rollout holding such a value can move more replicas per round after the
+  upgrade.
 - A role's own percentage `partition`, such as `rollingUpdate.partition: "90%"` on a role
   that a coordinated rule also covers, resolves through the same helper as the
   policy-level partition. At 4 replicas `"90%"` is 3 rather than 4, so the pin leaves one
   replica of headroom where earlier releases held the whole role. `"100%"` is unchanged.
+- Followers now advance in the same round as the slowest role instead of one role at a time,
+  so the aggregate that can be unavailable at once is the sum of each role's resolved
+  `maxUnavailable`. A percentage `maxSkew` rollout that used to move a single role per round
+  can now move all of them, which raises the peak disruption of a rollout already in flight.
 
 A role that renders with a different replica count than its spec, because coordinated
 scaling moved it, resolves both its partition and the update ceiling from the count it
