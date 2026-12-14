@@ -51,19 +51,37 @@ the certificate data alone.
 
 Because the controller no longer holds `create`, a `rbgs-webhook-cert` deleted by hand is not
 recreated by the controller, and nothing watches the Secret: the fill happens at controller
-startup, so a running controller will not notice a recreated Secret. To recover, run
-`helm upgrade` again for the same release, or recreate the empty Secret and restart the
-controller so it fills it:
+startup, so a running controller will not notice a recreated Secret. Both recovery paths below
+end with a restart for that reason:
 
 ```bash
+# Either let the chart recreate the empty Secret, ...
+helm upgrade rbgs deploy/helm/rbgs --namespace rbgs-system --reuse-values
+# ... or create it yourself, then restart so the controller fills it.
 kubectl create secret generic rbgs-webhook-cert -n rbgs-system
 kubectl rollout restart deployment/rbgs-controller-manager -n rbgs-system
+```
+
+The Secret carries `helm.sh/resource-policy: keep`, so it survives a `helm rollback` or a
+downgrade to a chart that did not track it, which would otherwise delete the CA and the serving
+certificate. The same policy means `helm uninstall` leaves the Secret behind: delete it by hand
+if the namespace is reused.
+
+The chart adopts a Secret an earlier release left untracked through a pre-upgrade hook that adds
+the Helm ownership metadata. `helm upgrade --no-hooks` skips that hook, and the upgrade then
+fails on the existing Secret; adopt it by hand first:
+
+```bash
+kubectl label secret rbgs-webhook-cert -n rbgs-system app.kubernetes.io/managed-by=Helm --overwrite
+kubectl annotate secret rbgs-webhook-cert -n rbgs-system \
+  meta.helm.sh/release-name=rbgs meta.helm.sh/release-namespace=rbgs-system --overwrite
 ```
 
 #### CRD Upgrader Configuration
 
 | Parameter | Description | Default |
 |-----------|-------------|------|
+| `webhookCertAdoption.enabled` | Enable the pre-upgrade hook that adopts a Secret left by an earlier release | `true` |
 | `crdUpgrade.enabled` | Enable CRD Upgrader Job | `true` |
 | `crdUpgrade.image.repository` | CRD Upgrader image repository | `rolebasedgroup/rbgs-upgrade-crd` |
 | `crdUpgrade.image.tag` | CRD Upgrader image tag | Same as `controller.image.tag` |
@@ -95,7 +113,8 @@ helm upgrade --install rbgs deploy/helm/rbgs \
 
 The kubectl install creates the same empty `rbgs-webhook-cert` Secret, and the controller's
 Role grants `get` and `update` on it only. A deleted Secret is recovered the same way as the
-Helm path above: recreate it, or re-apply the manifests.
+Helm path above: recreate it and restart the controller, or re-apply the manifests and restart
+it, since the fill only happens at controller startup.
 
 ### Uninstall
 

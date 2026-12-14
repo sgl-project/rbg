@@ -141,11 +141,11 @@ func TestOverwriteAdoptsAnotherReplicasCertificateOnConflict(t *testing.T) {
 	require.Equal(t, other.CACert, certs.CACert)
 }
 
-// TestOverwriteReturnsTheConflictWhenAdoptionIsImpossible covers the two branches where the
-// loser of the update race cannot adopt what the other replica wrote: a re-read that fails,
-// and a certificate the webhook cannot use. Both have to return the original conflict, and
-// neither may adopt a certificate that does not belong to this webhook.
-func TestOverwriteReturnsTheConflictWhenAdoptionIsImpossible(t *testing.T) {
+// TestOverwriteFailsWhenItCannotKeepOrAdopt covers the paths where the loser of the update race
+// cannot finish safely. A failed metadata read has to fail the write rather than strip the
+// release's ownership record, a failed adoption re-read has to return the original conflict, and
+// a certificate issued for another webhook must never be adopted.
+func TestOverwriteFailsWhenItCannotKeepOrAdopt(t *testing.T) {
 	const (
 		namespace = "rbgs-system"
 		name      = "rbgs-webhook-cert"
@@ -172,18 +172,41 @@ func TestOverwriteReturnsTheConflictWhenAdoptionIsImpossible(t *testing.T) {
 			errors.New("the object has been modified"))
 	}
 
-	t.Run("the re-read fails", func(t *testing.T) {
+	t.Run("the metadata read fails", func(t *testing.T) {
+		updates := 0
 		cl := fake.NewClientBuilder().WithObjects(foreignSecret).WithInterceptorFuncs(interceptor.Funcs{
-			Update: conflictUpdate,
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updates++
+				return conflictUpdate(ctx, c, obj, opts...)
+			},
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				return errors.New("apiserver unavailable")
 			},
 		}).Build()
 
 		_, err := newWriter(cl).overwrite(foreignSecret.ResourceVersion)
+		require.Error(t, err, "a failed metadata read must fail the write")
+		require.Equal(t, 0, updates,
+			"the write must not go out without the metadata it could not read")
+	})
+
+	t.Run("the adoption re-read fails", func(t *testing.T) {
+		gets := 0
+		cl := fake.NewClientBuilder().WithObjects(foreignSecret).WithInterceptorFuncs(interceptor.Funcs{
+			Update: conflictUpdate,
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				gets++
+				if gets > 1 {
+					return errors.New("apiserver unavailable")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+		_, err := newWriter(cl).overwrite(foreignSecret.ResourceVersion)
 		require.Error(t, err)
 		require.True(t, apierrors.IsConflict(err),
-			"the original conflict must be returned when the re-read fails, not swallowed")
+			"the original conflict must be returned when the adoption re-read fails")
 	})
 
 	t.Run("the competing certificate is for another webhook", func(t *testing.T) {

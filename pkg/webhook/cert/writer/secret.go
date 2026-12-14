@@ -120,10 +120,16 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 	// install put on the Secret. They are the release's record that it manages this object, and
 	// dropping them on the first fill would leave the next upgrade looking at an unmanaged
 	// Secret it cannot adopt.
-	if current, readErr := GetSecret(s.Client, s.Secret.Name, s.Secret.Namespace); readErr == nil {
-		secret.Labels = current.Labels
-		secret.Annotations = current.Annotations
+	current, readErr := GetSecret(s.Client, s.Secret.Name, s.Secret.Namespace)
+	if readErr != nil {
+		// Writing without the metadata would strip the release's ownership record and leave the
+		// next helm upgrade failing on an object it no longer recognises, long after this process
+		// reported a clean start. Fail instead and let the next start retry.
+		log.Error(readErr, "Cert writer could not read the secret to keep its metadata", "secret", secret.Name)
+		return certs, readErr
 	}
+	secret.Labels = current.Labels
+	secret.Annotations = current.Annotations
 	secret.ResourceVersion = resourceVersion
 	err = UpdateSecret(s.Client, secret)
 	if apierrors.IsConflict(err) {
@@ -234,5 +240,10 @@ func certRejectionReason(certs *generator.Artifacts, dnsName string) string {
 	if time.Now().After(cert.NotAfter) {
 		return "the stored certificate expired at " + cert.NotAfter.Format(time.RFC3339)
 	}
-	return "the stored certificate is not signed by the stored CA"
+	// validCert also requires the certificate to outlive the renewal window, so one that is
+	// still valid but due for renewal is a rejection reason of its own.
+	if cert.NotAfter.Before(time.Now().AddDate(0, 6, 0)) {
+		return "the stored certificate expires within the renewal window"
+	}
+	return "the stored certificate did not pass validation for an unlisted reason"
 }

@@ -116,6 +116,14 @@ podLabelMigration:
   activeDeadlineSeconds: 300
   ttlSecondsAfterFinished: 259200
 
+# Webhook certificate Secret adoption. The pre-upgrade hook adds the Helm ownership metadata to
+# an rbgs-webhook-cert that an earlier release's controller created, so the upgrade can take the
+# Secret over instead of failing on it. It runs from the crdUpgrade image and pod settings below,
+# so a cluster that disables the CRD upgrader and does not mirror that image needs this off too,
+# with the manual adoption step in doc/install.md.
+webhookCertAdoption:
+  enabled: true
+
 crdUpgrade:
   # Whether to enable CRD Upgrader Job (runs before install/upgrade)
   enabled: true

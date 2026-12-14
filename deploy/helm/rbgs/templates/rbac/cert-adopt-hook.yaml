@@ -8,7 +8,12 @@ of failing on it.
 
 The template itself stays a plain Secret with no conditional rendering: a lookup would make
 `helm template` depend on a live cluster, which breaks GitOps pipelines that render offline.
+
+The hook does not run under `helm upgrade --no-hooks`, so that path needs the manual adoption
+step in doc/install.md. `helm template | kubectl apply` needs nothing: kubectl does not check
+Helm ownership.
 */ -}}
+{{- if .Values.webhookCertAdoption.enabled }}
 {{- $secretName := "rbgs-webhook-cert" -}}
 apiVersion: batch/v1
 kind: Job
@@ -102,7 +107,8 @@ rules:
   # Named access only: this hook may read and re-label that one Secret and nothing else.
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get", "patch", "update"]
+    # get and patch only: the hook reads the Secret, and label/annotate are PATCHes.
+    verbs: ["get", "patch"]
     resourceNames:
       - {{ $secretName | quote }}
 ---
@@ -126,3 +132,4 @@ subjects:
   - kind: ServiceAccount
     name: rbgs-webhook-cert-adopt
     namespace: {{ .Release.Namespace }}
+{{- end }}
