@@ -138,8 +138,9 @@ type RollingUpdateCoordinationStrategy struct {
 	// is a replica count, a percentage a share of a role's replicas; the bound is per role, not
 	// a cap on the spread.
 	//
-	// Followers advance in the same round as the slowest role, so the spread between two roles
-	// can exceed maxSkew. A replica is a RoleInstance, so an absolute value equals a pod count
+	// By default only the slowest role advances in a round, which is the pacing every earlier
+	// release had. With ParallelAdvance set, followers advance in the same round as the slowest
+	// role, so the spread between two roles can exceed maxSkew. A replica is a RoleInstance, so an absolute value equals a pod count
 	// only when each replica owns one Pod. A rollout whose remaining skew cannot be reached
 	// from the current state is released once no other coordinated role advances in the same
 	// round, and that release can take a target past the bound.
@@ -173,8 +174,9 @@ type RollingUpdateCoordinationStrategy struct {
 
 // ScalingCoordinationStrategy defines the coordination parameters for scaling.
 type ScalingCoordinationStrategy struct {
-	// MaxSkew is the maximum allowed skew between the scaling progress of different roles.
-	// Can be an absolute number (e.g., 5) or a percentage (e.g., "10%").
+	// MaxSkew is the maximum skew allowed between roles' scaling progress. A
+	// percentage like "10%" (0-100%) parsed by strconv.ParseFloat, hex included.
+	// Rejected on write; stored values stay updatable.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
 	MaxSkew *intstr.IntOrString `json:"maxSkew,omitempty"`

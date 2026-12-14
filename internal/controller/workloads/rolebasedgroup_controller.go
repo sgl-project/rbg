@@ -102,6 +102,20 @@ func reconcileStatusError(ctx context.Context, err error) (ctrl.Result, error) {
 	return ctrl.Result{}, err
 }
 
+// scalingAdapterLabelBackfillFailureLimit is how many times the scaling adapter
+// label patch may fail on one object before a warning event is emitted.
+const scalingAdapterLabelBackfillFailureLimit = 3
+
+// scalingAdapterLabelBackfillFailureState counts the failed label patches of one
+// RoleBasedGroup. A key is reconciled by one goroutine at a time, so it needs no
+// lock of its own.
+type scalingAdapterLabelBackfillFailureState struct {
+	uid        types.UID
+	generation int64
+	attempts   int
+	warned     bool
+}
+
 // errInvalidRoleSpec marks local role-spec validation failures (dependency
 // cycles, invalid excluded ordinals) discovered by the controller when the
 // admission webhook was bypassed. KEP-502 reports them through the
@@ -150,7 +164,11 @@ type RoleBasedGroupReconciler struct {
 	enableDeprecatedWorkloadTypes bool
 	// revisionEqualityCache caches semantic revision equality results to avoid
 	// expensive ApplyRevision + getRBGPatch reconstruction on every reconcile.
-	revisionEqualityCache *lru.Cache
+	revisionEqualityCache             *lru.Cache
+	warnedScalingAdapterLabelBackfill sync.Map
+	// scalingAdapterLabelBackfillFailures holds *scalingAdapterLabelBackfillFailureState
+	// per object while its label patch keeps failing.
+	scalingAdapterLabelBackfillFailures sync.Map
 	// coordinationWarnings records the last FailedCalculateRollingUpdate emitted for each RBG,
 	// keyed by the object's namespaced name. A policy that stays invalid would otherwise warn
 	// on every reconcile, because the error is swallowed and the reconcile succeeds; the entry
@@ -205,13 +223,74 @@ func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.Sched
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 // +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
 
-func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *RoleBasedGroupReconciler) reconcileScalingAdapterLabel(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
+	key := client.ObjectKeyFromObject(rbg)
+	enabled := rbg.HasEnabledScalingAdapter()
+	value, present := rbg.Labels[constants.HasScalingAdapterLabelKey]
+	if present == enabled && (!enabled || value == constants.HasScalingAdapterLabelValue) {
+		r.forgetScalingAdapterLabelBackfill(key)
+		return nil
+	}
+	candidate := rbg.DeepCopy()
+	workloadsv1alpha2.SetHasScalingAdapterLabel(candidate)
+	if metadataBackfillWouldChangeSpec(ctx, rbg) {
+		if previous, warned := r.warnedScalingAdapterLabelBackfill.Swap(key, rbg.UID); !warned || previous != rbg.UID {
+			if r.recorder != nil {
+				r.recorder.Event(rbg, corev1.EventTypeWarning, "ScalingAdapterLabelBackfillSkipped",
+					"scaling adapter label repair skipped because the mutating webhook would normalize the stored spec; the label stays missing or stale, so label-filtered discovery can miss or wrongly select this object; explicitly migrate the spec before enabling label-filtered discovery")
+			}
+		}
+		r.scalingAdapterLabelBackfillFailures.Delete(key)
+		return nil
+	}
+	if err := r.client.Patch(ctx, candidate, client.MergeFromWithOptions(rbg, client.MergeFromWithOptimisticLock{})); err != nil {
+		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			r.warnScalingAdapterLabelBackfillFailure(rbg, err)
+		}
+		return fmt.Errorf("repair scaling adapter label: %w", err)
+	}
+	*rbg = *candidate
+	r.forgetScalingAdapterLabelBackfill(key)
+	return nil
+}
+
+func (r *RoleBasedGroupReconciler) forgetScalingAdapterLabelBackfill(key types.NamespacedName) {
+	r.warnedScalingAdapterLabelBackfill.Delete(key)
+	r.scalingAdapterLabelBackfillFailures.Delete(key)
+}
+
+// warnScalingAdapterLabelBackfillFailure emits one warning per object and
+// failure streak, once the patch has failed scalingAdapterLabelBackfillFailureLimit
+// times. Conflicts are not failures: the conflict requeues the object and the
+// patch is retried on the next reconcile. A spec edit starts a new streak.
+func (r *RoleBasedGroupReconciler) warnScalingAdapterLabelBackfillFailure(
+	rbg *workloadsv1alpha2.RoleBasedGroup, err error,
+) {
+	key := client.ObjectKeyFromObject(rbg)
+	value, _ := r.scalingAdapterLabelBackfillFailures.LoadOrStore(key, &scalingAdapterLabelBackfillFailureState{})
+	state := value.(*scalingAdapterLabelBackfillFailureState)
+	if state.uid != rbg.UID || state.generation != rbg.Generation {
+		*state = scalingAdapterLabelBackfillFailureState{uid: rbg.UID, generation: rbg.Generation}
+	}
+	state.attempts++
+	if state.attempts < scalingAdapterLabelBackfillFailureLimit || state.warned {
+		return
+	}
+	state.warned = true
+	if r.recorder != nil {
+		r.recorder.Event(rbg, corev1.EventTypeWarning, "ScalingAdapterLabelBackfillFailed",
+			fmt.Sprintf("the scaling adapter label repair failed %d times: %v; the object stays unlabeled or stale and label-filtered discovery misses it while workload reconciliation continues; retries continue", state.attempts, err))
+	}
+}
+
+func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, reconcileErr error) {
 	logger := log.FromContext(ctx)
 
 	// Fetch the RoleBasedGroup instance
 	rbg := &workloadsv1alpha2.RoleBasedGroup{}
 	if err := r.client.Get(ctx, types.NamespacedName{Name: req.Name, Namespace: req.Namespace}, rbg); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.forgetScalingAdapterLabelBackfill(req.NamespacedName)
 			// Object not found, might be deleted after reconcile request.
 			logger.Info("RoleBasedGroup resource not found. Ignoring since object must be deleted",
 				"name", req.Name,
@@ -225,6 +304,7 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if !rbg.DeletionTimestamp.IsZero() {
+		r.forgetScalingAdapterLabelBackfill(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -236,6 +316,36 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		logger.Info("Finished reconciling", "duration", time.Since(start))
 	}()
 
+	// Patch before in-memory replica overrides. Other errors do not gate workloads.
+	// A conflict means the object changed since it was read, so this reconcile is
+	// requeued instead of continuing with a stale spec.
+	labelErr := r.reconcileScalingAdapterLabel(ctx, rbg)
+	switch {
+	case apierrors.IsConflict(labelErr):
+		logger.V(1).Info("Scaling adapter label patch conflicted with a newer resourceVersion, requeueing")
+		return ctrl.Result{Requeue: true}, nil //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+	case apierrors.IsNotFound(labelErr):
+		return ctrl.Result{}, client.IgnoreNotFound(labelErr)
+	}
+
+	result, reconcileErr = r.reconcile(ctx, rbg)
+	if labelErr == nil {
+		return result, reconcileErr
+	}
+	// Returning the label error would drop a workload requeue delay and put the object
+	// on the error backoff instead, so it is reported only when the workload schedules
+	// no retry. A workload Requeue already uses that backoff.
+	if reconcileErr != nil || (result.RequeueAfter == 0 && !result.Requeue) { //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+		reconcileErr = stderrors.Join(reconcileErr, labelErr)
+		return result, reconcileErr
+	}
+	logger.Error(labelErr, "Scaling adapter label patch failed; it is retried with the workload requeue",
+		"requeueAfter", result.RequeueAfter)
+	return result, nil
+}
+
+func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
 	if err := r.applyRBGSAReplicasOverride(ctx, rbg); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1975,7 +2085,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			// its aggregate and its warning entry behind, so clear both here: nothing else on a
 			// healthy RBG writes that field, and a stale non-zero value would contradict the
 			// field's contract that it is zero when no policy applies.
-			return nil, nil, r.clearCoordinationState(ctx, rbg)
+			return nil, nil, coordinationStatusError(ctx, r.clearCoordinationState(ctx, rbg))
 		}
 		return nil, nil, err
 	}
@@ -2709,12 +2819,21 @@ func calculateNextRollingTarget(
 	// leaves prefill held at 100 by its band from decode and encoder held at 200 by its
 	// ceiling from prefill's observed count, and once decode reaches 10 neither of them
 	// can move, because each ceiling is measured from the other's observed count.
-	anyOtherRoleAdvanced := false
+	// The check asks whether another role CAN advance, not whether this round moved it. In
+	// default mode no follower moves in a round, so a this-round comparison is structurally
+	// false and the release would fire while a follower still had unblocked progress of its
+	// own, growing the spread the band exists to bound. A role that is neither at its desired
+	// replicas nor held by its own partition ceiling can still advance.
+	anotherRoleCanAdvance := false
 	for role := range coordinationRoles {
-		if role != slowestRole && rollingTarget[role] > updatedReplicas[role] {
-			anyOtherRoleAdvanced = true
-			break
+		if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
+			continue
 		}
+		if ceiling, ok := maxUpdated[role]; ok && updatedReplicas[role] >= ceiling {
+			continue
+		}
+		anotherRoleCanAdvance = true
+		break
 	}
 	// The release is not gated on parallelAdvance: a role pinned by its own partition can never
 	// advance, in either mode, so the slowest role has to be let through or the rollout stops
@@ -2722,7 +2841,7 @@ func calculateNextRollingTarget(
 	// test/e2e/upgrade/profile.go records as an accepted interpretation change, with
 	// Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards pinning the floor that goes
 	// with it.
-	if !anyOtherRoleAdvanced &&
+	if !anotherRoleCanAdvance &&
 		rollingTarget[slowestRole] == updatedReplicas[slowestRole] &&
 		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
 		rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, desiredReplicas[slowestRole])

@@ -35,6 +35,33 @@ func GenerateScalingAdapterName(rbgName, roleName string) string {
 	return rbgName + "-" + roleName
 }
 
+// HasEnabledScalingAdapter reports whether any role of the RoleBasedGroup enables
+// its scaling adapter, which is the spec state the has-scaling-adapter label mirrors.
+func (rbg *RoleBasedGroup) HasEnabledScalingAdapter() bool {
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		if role.ScalingAdapter != nil && role.ScalingAdapter.Enable {
+			return true
+		}
+	}
+	return false
+}
+
+// SetHasScalingAdapterLabel sets the has-scaling-adapter label when any role of the
+// RoleBasedGroup enables its scaling adapter, and removes it otherwise. The label is
+// derived from the spec alone and ignores its current value, so repeated calls are
+// idempotent.
+func SetHasScalingAdapterLabel(rbg *RoleBasedGroup) {
+	if rbg.HasEnabledScalingAdapter() {
+		if rbg.Labels == nil {
+			rbg.Labels = make(map[string]string)
+		}
+		rbg.Labels[constants.HasScalingAdapterLabelKey] = constants.HasScalingAdapterLabelValue
+		return
+	}
+	delete(rbg.Labels, constants.HasScalingAdapterLabelKey)
+}
+
 // GetCommonLabelsFromRole returns common labels for a role.
 func (rbg *RoleBasedGroup) GetCommonLabelsFromRole(role *RoleSpec) map[string]string {
 	// Be careful to change these labels.
