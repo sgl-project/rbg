@@ -55,11 +55,17 @@ startup, so a running controller will not notice a recreated Secret. Recreate it
 two ways, then restart, because an upgrade that changes nothing else does not roll the
 Deployment and would leave the new Secret empty:
 
+Use one of the two paths, then restart so the controller fills the Secret:
+
 ```bash
-# Either let the chart recreate the empty Secret, or create it yourself.
+# Path 1: let the chart recreate the empty Secret.
 helm upgrade rbgs deploy/helm/rbgs --namespace rbgs-system --reuse-values
+kubectl rollout restart deployment/rbgs-controller-manager -n rbgs-system
+```
+
+```bash
+# Path 2: create the Secret yourself.
 kubectl create secret generic rbgs-webhook-cert -n rbgs-system
-# Then restart so the controller fills it.
 kubectl rollout restart deployment/rbgs-controller-manager -n rbgs-system
 ```
 
