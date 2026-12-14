@@ -201,6 +201,7 @@ func strategyHealRewrites() recordedRewrites {
 			fxScaling:          true,
 			fxEngineRuntimeSet: true,
 		},
+		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
 		specRewrites: map[string]func(map[string]any) error{
 			// The legacy-strategy fixture stores the v1alpha1 spelling "Recreate"
 			// of the update strategy type, which the old release copied verbatim
