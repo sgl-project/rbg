@@ -110,6 +110,11 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 		exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
 		exclusiveBefore exclusiveTopologySnapshot
+
+		// webhookCertSerialBeforeUpgrade is the serial of the certificate the from-release's
+		// controller left in the Secret. The upgrade puts that Secret into the release manifest
+		// for the first time, so the adoption hook has to take it over without regenerating it.
+		webhookCertSerialBeforeUpgrade string
 	)
 
 	ginkgo.BeforeAll(
@@ -258,6 +263,19 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		},
 	)
 
+	ginkgo.It("[phase 1] records the webhook certificate the from-release left untracked", func() {
+		// Every release before this one let the controller create the Secret through the API, so
+		// the cluster the upgrade starts from holds a certificate and no Helm ownership metadata.
+		// Asserting both here is what keeps the adoption claim in phase 2 from passing on a
+		// Secret the release already owned, where adopting it would be a no-op.
+		secret := readWebhookCertSecret(f)
+		gomega.Expect(secret.Annotations).ToNot(gomega.HaveKey("meta.helm.sh/release-name"),
+			"the from-release already tracked the webhook certificate Secret in the release")
+		gomega.Expect(secret.Labels).ToNot(gomega.HaveKeyWithValue("app.kubernetes.io/managed-by", "Helm"),
+			"the from-release already labelled the webhook certificate Secret as Helm-managed")
+		webhookCertSerialBeforeUpgrade = certSerial(secret)
+	})
+
 	ginkgo.It("[phase 1] records a running group using the legacy exclusive topology selector", func() {
 		legacyLabel := fromProfile().exclusiveTopologyFromLabel
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -358,6 +376,18 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// The conversion round-trip gate needs an object that already exists and
 			// is reachable through both API versions; the v1alpha1 fixture is it.
 			waitForUpgradeReady(f, fxV1alpha1)
+
+			// This is the hop that puts the Secret into the release manifest for the first time.
+			// The adoption hook has to take the existing object over, and the certificate has to
+			// survive it: a regenerated certificate here leaves every pod holding a caBundle that
+			// no longer matches what the webhook serves, and phase 3's quiet-pod assertions would
+			// not notice, because the pods themselves are fine.
+			adopted := readWebhookCertSecret(f)
+			gomega.Expect(certSerial(adopted)).To(gomega.Equal(webhookCertSerialBeforeUpgrade),
+				"the upgrade regenerated the webhook certificate")
+			gomega.Expect(adopted.Annotations).To(
+				gomega.HaveKeyWithValue("meta.helm.sh/release-name", helmRelease()),
+				"the upgrade did not adopt the webhook certificate Secret into the release")
 		},
 	)
 
@@ -1155,12 +1185,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	)
 
 	ginkgo.It("[phase 5] keeps the webhook certificate across a second upgrade", func() {
-		// The install creates the webhook certificate Secret empty and the controller
-		// fills it, so the data was never part of the release's stored manifest and an
-		// upgrade has nothing to remove. Upgrading a second time, which re-applies the
-		// release's own values the way --reuse-values does, must leave the same
-		// certificate in place: regenerating it would leave every already-running pod
-		// holding a caBundle that no longer matches what the webhook serves.
+		// The install creates the webhook certificate Secret empty and the controller fills
+		// it, so the data is not part of the release's stored manifest and an upgrade has
+		// nothing to remove. Upgrading a second time, with the same explicit value subset
+		// phase 2 used, must leave the same certificate in place: the webhook configurations
+		// carry a caBundle that only matches the certificate in this Secret, so regenerating
+		// it would leave admission serving a certificate nothing trusts until the controller
+		// patches the caBundles again.
 		before := webhookCertSerial(f)
 		runHelmUpgrade(f)
 		gomega.Expect(webhookCertSerial(f)).To(gomega.Equal(before),
@@ -1173,12 +1204,21 @@ func RunUpgradeSpecs(f *framework.Framework) {
 // through the release's manifest, so any change across an upgrade is a regeneration and not
 // a roll of the release.
 func webhookCertSerial(f *framework.Framework) string {
+	return certSerial(readWebhookCertSecret(f))
+}
+
+// readWebhookCertSecret returns the webhook certificate Secret as it is in the cluster.
+func readWebhookCertSecret(f *framework.Framework) *corev1.Secret {
 	secret := &corev1.Secret{}
 	gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{
 		Namespace: controllerNamespace(),
 		Name:      webhook.WebhookCertSecretName,
 	}, secret)).To(gomega.Succeed(), "could not read the webhook certificate Secret")
+	return secret
+}
 
+// certSerial returns the serial number of the certificate in the Secret.
+func certSerial(secret *corev1.Secret) string {
 	encoded := secret.Data[corev1.TLSCertKey]
 	gomega.Expect(encoded).ToNot(gomega.BeEmpty(),
 		"the webhook certificate Secret holds no %s", corev1.TLSCertKey)

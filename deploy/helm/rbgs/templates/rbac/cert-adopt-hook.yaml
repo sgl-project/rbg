@@ -1,0 +1,128 @@
+{{- /*
+Every release before this one let the controller create rbgs-webhook-cert through the API, so
+an existing cluster has that Secret untracked by the Helm release and without ownership
+metadata. This chart puts the Secret into the release manifest for the first time, and a plain
+`helm upgrade` refuses to take over an object it does not own. This pre-upgrade hook adds the
+ownership metadata first, so the upgrade adopts the Secret and keeps its certificate instead
+of failing on it.
+
+The template itself stays a plain Secret with no conditional rendering: a lookup would make
+`helm template` depend on a live cluster, which breaks GitOps pipelines that render offline.
+*/ -}}
+{{- $secretName := "rbgs-webhook-cert" -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: rbgs-webhook-cert-adopt
+  labels:
+    app.kubernetes.io/name: rbgs
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-3"
+    "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
+spec:
+{{- if .Values.crdUpgrade.ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ .Values.crdUpgrade.ttlSecondsAfterFinished }}
+{{- end }}
+{{- if hasKey .Values.crdUpgrade "backoffLimit" }}
+  backoffLimit: {{ .Values.crdUpgrade.backoffLimit }}
+{{- end }}
+  template:
+    spec:
+      {{- with .Values.crdUpgrade.imagePullSecrets | default (.Values.global).imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.crdUpgrade.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.crdUpgrade.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: rbgs-webhook-cert-adopt
+      restartPolicy: OnFailure
+      containers:
+        - name: rbgs-webhook-cert-adopt
+          # The image the CRD upgrade hook already uses: alpine with kubectl, nothing new to ship.
+          image: "{{ .Values.crdUpgrade.image.repository }}:{{ .Values.crdUpgrade.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.crdUpgrade.image.pullPolicy | default "IfNotPresent" }}
+          env:
+            - name: SECRET_NAME
+              value: {{ $secretName | quote }}
+            - name: SECRET_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: RELEASE_NAME
+              value: {{ .Release.Name | quote }}
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              if ! kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" >/dev/null 2>&1; then
+                echo "no ${SECRET_NAME} in ${SECRET_NAMESPACE}; nothing to adopt"
+                exit 0
+              fi
+              # The three marks Helm checks before it takes over an existing object.
+              kubectl label secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+                app.kubernetes.io/managed-by=Helm --overwrite
+              kubectl annotate secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+                meta.helm.sh/release-name="${RELEASE_NAME}" \
+                meta.helm.sh/release-namespace="${SECRET_NAMESPACE}" --overwrite
+              echo "adopted the existing ${SECRET_NAME} into release ${RELEASE_NAME}"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: rbgs-webhook-cert-adopt
+  labels:
+    app.kubernetes.io/name: rbgs
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: rbgs-webhook-cert-adopt
+  labels:
+    app.kubernetes.io/name: rbgs
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
+rules:
+  # Named access only: this hook may read and re-label that one Secret and nothing else.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "patch", "update"]
+    resourceNames:
+      - {{ $secretName | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: rbgs-webhook-cert-adopt
+  labels:
+    app.kubernetes.io/name: rbgs
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-4"
+    "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rbgs-webhook-cert-adopt
+subjects:
+  - kind: ServiceAccount
+    name: rbgs-webhook-cert-adopt
+    namespace: {{ .Release.Namespace }}
