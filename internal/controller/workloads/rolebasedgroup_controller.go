@@ -2181,6 +2181,12 @@ func heldStrategiesForAllRules(
 		if rule.Strategy.RollingUpdate == nil {
 			continue
 		}
+		// A rule that lists one role returns no strategy on the success path, so it must not
+		// pin one here either: freezing an independent solo rule because another rule's
+		// configuration cannot be read would stop a rollout this coordination does not control.
+		if len(rule.Roles) <= 1 {
+			continue
+		}
 		for _, roleName := range rule.Roles {
 			replicas := renderedReplicas(rbg, roleName, scalingTargets)
 			if replicas <= 0 {

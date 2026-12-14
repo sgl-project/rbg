@@ -3790,6 +3790,57 @@ func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStill
 		"a must keep the user's partition of 1 rather than being rolled past the pin")
 }
 
+// Test_heldStrategiesForAllRules_LeavesSoloRulesAlone covers a single-role rule on the hold
+// path. calculateRollingUpdateForPolicyRule returns no strategy for such a rule and
+// effectiveRolePartitions skips it, so it renders nothing on the success path; pinning it here
+// because a different rule's configuration cannot be read would freeze a rollout the
+// coordination does not control until the broken rule is fixed.
+func Test_heldStrategiesForAllRules_LeavesSoloRulesAlone(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+	brokenPartition := intstr.FromString("abc")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+				{Name: "solo", Replicas: replicas(4)},
+			},
+		},
+	}
+	policies := []workloadsv1alpha2.CoordinatedPolicyRule{
+		{
+			Name:  "a-b",
+			Roles: []string{"a", "b"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+					MaxSkew:   &maxSkewTen,
+					Partition: &brokenPartition,
+				},
+			},
+		},
+		{
+			Name:  "solo",
+			Roles: []string{"solo"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "solo", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	held := heldStrategiesForAllRules(rbg, policies, roleStatuses, nil)
+	require.NotContains(t, held, "solo",
+		"a single-role rule renders no strategy, so the hold must not pin its role")
+	require.Contains(t, held, "a", "the broken rule's own roles are still held")
+	require.Contains(t, held, "b")
+}
+
 // Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling covers the wiring the
 // per-rule hold depends on. CalculateRollingUpdateForAllCoordination can return usable
 // strategies alongside an error for a rule whose maxSkew cannot be read, and
