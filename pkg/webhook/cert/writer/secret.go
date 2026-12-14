@@ -249,6 +249,9 @@ func certRejectionReason(certs *generator.Artifacts, dnsName string) string {
 	}
 	// The chain is the check validCert makes that the ones above do not: a leaf that does not
 	// verify against the CA stored beside it is the likeliest real adoption failure.
+	if len(certs.CACert) == 0 {
+		return "the secret holds no CA certificate"
+	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(certs.CACert) {
 		return "the stored CA certificate does not parse"

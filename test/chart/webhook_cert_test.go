@@ -46,7 +46,8 @@ func TestWebhookCertAdoptionHook(t *testing.T) {
 	var job batchv1.Job
 	require.NoError(t, yaml.Unmarshal([]byte(objs["Job/rbgs-webhook-cert-adopt"].raw), &job))
 	require.Equal(t, "pre-install,pre-upgrade", job.Annotations["helm.sh/hook"])
-	require.Equal(t, "-3", job.Annotations["helm.sh/hook-weight"])
+	require.Equal(t, "-6", job.Annotations["helm.sh/hook-weight"],
+		"the adoption hook runs before the CRD upgrader, so a failure aborts before the CRD mutation")
 	require.Contains(t, job.Annotations["helm.sh/hook-delete-policy"], "before-hook-creation")
 	require.Equal(t, "rbgs-webhook-cert-adopt", job.Spec.Template.Spec.ServiceAccountName)
 	require.Len(t, job.Spec.Template.Spec.Containers, 1)
@@ -102,14 +103,12 @@ func TestWebhookCertAdoptionHook(t *testing.T) {
 // needs, while the Secret itself still ships.
 func TestWebhookCertAdoptionDisabled(t *testing.T) {
 	for name, flags := range map[string][]string{
-		"toggle off":       {"--set", "webhookCertAdoption.enabled=false"},
-		"crd upgrader off": {"--set", "crdUpgrade.enabled=false"},
+		"toggle off": {"--set", "webhookCertAdoption.enabled=false"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			objs := splitObjects(t, renderChart(t, append([]string{"--is-upgrade"}, flags...)...))
 			for key := range objs {
-				require.NotContains(t, key, "webhook-cert-adopt",
-					"no hook objects may render: the hook runs from the CRD upgrader image")
+				require.NotContains(t, key, "webhook-cert-adopt", "the disabled toggle must render no hook objects")
 			}
 			require.Contains(t, objs, "Secret/rbgs-webhook-cert")
 		})

@@ -120,12 +120,12 @@ podLabelMigration:
 # an rbgs-webhook-cert that an earlier release's controller created, so the upgrade can take the
 # Secret over instead of failing on it.
 #
-# The default follows crdUpgrade.enabled, because the hook runs from that image: a cluster that
-# turned the CRD upgrader off because the image is not mirrored must not get a Job that cannot
-# pull. Set webhookCertAdoption.enabled explicitly to override either way, and follow the manual
-# adoption step in doc/install.md when it is off.
-webhookCertAdoption: {}
-#  enabled: true
+# On by default, independently of crdUpgrade.enabled: that value is also disabled for manual CRD
+# management, and the first upgrade still needs the Secret adopted. It runs from the crdUpgrade
+# image, so a cluster that disables the upgrader and cannot pull that image sets this to false
+# and follows the manual adoption step in doc/install.md.
+webhookCertAdoption:
+  enabled: true
 
 crdUpgrade:
   # Whether to enable CRD Upgrader Job (runs before install/upgrade)

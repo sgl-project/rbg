@@ -14,15 +14,15 @@ step in doc/install.md. For the kubectl-apply path, render with `--no-hooks` as 
 already says: helm template renders hook resources as ordinary ones, and applying this Job that
 way would stamp ownership metadata for a release Helm never performed.
 
-It is on by default only when the CRD upgrader is on, because it runs from that image: a cluster
-that disabled the upgrader because the image is not mirrored must not get a Job that cannot pull.
+It is on by default independently of the CRD upgrader, because users disable that one for manual
+CRD management as well as for an unmirrored image, and the first upgrade needs the Secret adopted
+either way. A cluster that disables the upgrader and cannot pull the image sets
+webhookCertAdoption.enabled=false and follows the manual adoption step in doc/install.md.
+
+The weights sit below the CRD upgrader's (-5 and -4), so a failure here aborts the upgrade before
+the one-way CRD mutation has happened.
 */ -}}
-{{- $adoption := .Values.webhookCertAdoption | default dict }}
-{{- $adoptEnabled := .Values.crdUpgrade.enabled }}
-{{- if hasKey $adoption "enabled" }}
-{{- $adoptEnabled = $adoption.enabled }}
-{{- end }}
-{{- if $adoptEnabled }}
+{{- if .Values.webhookCertAdoption.enabled }}
 {{- $secretName := "rbgs-webhook-cert" -}}
 apiVersion: batch/v1
 kind: Job
@@ -34,7 +34,7 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name | quote }}
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-3"
+    "helm.sh/hook-weight": "-6"
     "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
 spec:
 {{- if .Values.crdUpgrade.ttlSecondsAfterFinished }}
@@ -106,7 +106,7 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name | quote }}
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-weight": "-8"
     "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -119,7 +119,7 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name | quote }}
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-weight": "-8"
     "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
 rules:
   # Named access only: this hook may read and re-label that one Secret and nothing else.
@@ -140,7 +140,7 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name | quote }}
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-4"
+    "helm.sh/hook-weight": "-7"
     "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
 roleRef:
   apiGroup: rbac.authorization.k8s.io

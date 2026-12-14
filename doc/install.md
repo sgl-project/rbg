@@ -62,16 +62,18 @@ kubectl rollout restart deployment/rbgs-controller-manager -n rbgs-system
 ```
 
 ```bash
-# Path 2: create the Secret yourself.
+# Path 2: create the Secret yourself, with the annotation the chart puts on it.
 kubectl create secret generic rbgs-webhook-cert -n rbgs-system
+kubectl annotate secret rbgs-webhook-cert -n rbgs-system helm.sh/resource-policy=keep
 kubectl rollout restart deployment/rbgs-controller-manager -n rbgs-system
 ```
 
 The Secret the chart creates carries `helm.sh/resource-policy: keep`, so it survives a `helm rollback` or a
 downgrade to a chart that did not track it, which would otherwise delete the CA and the serving
-certificate. A Secret created by hand in path 2 has neither that annotation nor the Helm
-ownership metadata until the next chart-managed upgrade puts them back, so a rollback before
-then deletes it along with its new certificate. The same policy means `helm uninstall` leaves the Secret behind: delete it by hand
+certificate. A hand-created Secret only has that annotation if the path above set it: the next
+chart-managed upgrade restores the Helm ownership metadata, but the keep annotation is unchanged
+between the old and the new manifest, so the merge does not put it back on an object that lacks
+it. The same policy means `helm uninstall` leaves the Secret behind: delete it by hand
 if the namespace is reused.
 
 The chart adopts a Secret an earlier release left untracked through a pre-upgrade hook that adds
@@ -88,7 +90,7 @@ kubectl annotate secret rbgs-webhook-cert -n rbgs-system \
 
 | Parameter | Description | Default |
 |-----------|-------------|------|
-| `webhookCertAdoption.enabled` | Enable the pre-upgrade hook that adopts a Secret left by an earlier release | `true` |
+| `webhookCertAdoption.enabled` | Enable the pre-upgrade hook that adopts a Secret left by an earlier release. It runs from the CRD Upgrader image, so with `crdUpgrade.enabled=false` and no mirror of that image set this to `false` and adopt the Secret by hand as described above | `true` |
 | `crdUpgrade.enabled` | Enable CRD Upgrader Job | `true` |
 | `crdUpgrade.image.repository` | CRD Upgrader image repository | `rolebasedgroup/rbgs-upgrade-crd` |
 | `crdUpgrade.image.tag` | CRD Upgrader image tag | Same as `controller.image.tag` |
