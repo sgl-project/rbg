@@ -105,6 +105,11 @@ type certReadWriter interface {
 	overwrite(resourceVersion string) (*generator.Artifacts, error)
 }
 
+// renewalWindowMonths is how far ahead a stored certificate has to still be valid. A
+// certificate inside this window is treated as unusable and regenerated, and the same window is
+// what the adoption-failure log reports, so both read it from here.
+const renewalWindowMonths = 6
+
 func validCert(certs *generator.Artifacts, dnsName string) bool {
 	if certs == nil || certs.Cert == nil || certs.Key == nil || certs.CACert == nil {
 		return false
@@ -132,7 +137,7 @@ func validCert(certs *generator.Artifacts, dnsName string) bool {
 	ops := x509.VerifyOptions{
 		DNSName:     dnsName,
 		Roots:       pool,
-		CurrentTime: time.Now().AddDate(0, 6, 0),
+		CurrentTime: time.Now().AddDate(0, renewalWindowMonths, 0),
 	}
 	_, err = cert.Verify(ops)
 	return err == nil

@@ -242,7 +242,7 @@ func certRejectionReason(certs *generator.Artifacts, dnsName string) string {
 	}
 	// validCert also requires the certificate to outlive the renewal window, so one that is
 	// still valid but due for renewal is a rejection reason of its own.
-	if cert.NotAfter.Before(time.Now().AddDate(0, 6, 0)) {
+	if cert.NotAfter.Before(time.Now().AddDate(0, renewalWindowMonths, 0)) {
 		return "the stored certificate expires within the renewal window"
 	}
 	return "the stored certificate did not pass validation for an unlisted reason"

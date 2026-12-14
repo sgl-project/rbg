@@ -66,9 +66,18 @@ spec:
           args:
             - |
               set -euo pipefail
-              if ! kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" >/dev/null 2>&1; then
+              # Only a missing Secret means there is nothing to adopt. Any other failure, an
+              # unreachable API server or a missing permission, has to fail the hook: exiting 0
+              # there would let the upgrade go on and fail later on Helm's ownership check with
+              # nothing pointing at the real cause.
+              if get_out=$(kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" 2>&1); then
+                :
+              elif printf '%s' "${get_out}" | grep -q '(NotFound)'; then
                 echo "no ${SECRET_NAME} in ${SECRET_NAMESPACE}; nothing to adopt"
                 exit 0
+              else
+                echo "could not read ${SECRET_NAME} in ${SECRET_NAMESPACE}: ${get_out}"
+                exit 1
               fi
               # The three marks Helm checks before it takes over an existing object.
               kubectl label secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \

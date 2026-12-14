@@ -155,6 +155,12 @@ kubectl -n rbgs-system get pods -l control-plane=rbgs-controller
 | `controller.features.portAllocator.portRange` | Size of the allocatable port range | `5000` |
 | `controller.deprecatedWorkloadTypes.enabled` | Compatibility for existing deprecated workloads — `false` recommended for new installations and completed migrations — see [Deprecated workload types](#deprecated-workload-types) | `true` |
 
+### Webhook Certificate Adoption
+
+| Key | Description | Default |
+| --- | ----------- | ------- |
+| `webhookCertAdoption.enabled` | Run the `pre-install,pre-upgrade` hook that adds the Helm ownership metadata to a `rbgs-webhook-cert` an earlier release left untracked. It runs from the CRD Upgrader image and pod settings, so turn it off and adopt the Secret by hand if you disable the upgrader and do not mirror that image | `true` |
+
 ### CRD Upgrader
 
 | Key | Description | Default |
@@ -187,6 +193,15 @@ helm uninstall rbgs --namespace rbgs-system
 
 # Optional: delete CRDs (WARNING: this deletes all RoleBasedGroup resources)
 kubectl delete -f config/crd/bases/
+```
+
+`rbgs-webhook-cert` carries `helm.sh/resource-policy: keep`, so the uninstall leaves it behind
+with the CA and the serving certificate, including the CA private key. That is what keeps a
+rollback or a downgrade to a chart that did not track the Secret working, but it means the
+Secret outlives the release. Delete it when the namespace is not going to be reused:
+
+```bash
+kubectl delete secret rbgs-webhook-cert -n rbgs-system
 ```
 
 ## Upgrading
