@@ -470,7 +470,7 @@ kubectl get pods -l rbg.workloads.x-k8s.io/group-name=pd-rollout-demo -w
 > pd-rollout-demo-prefill-0   1/1     Running             0          29s
 ```
 
-通过更新节奏，可以观测到协作步骤：1p1d（1 prefill + 1 decode）- 1p - 1p1d - 1p - 1p1d - 1p - 1p，两个角色的进度差异始终受 `maxSkew` 约束。
+通过更新节奏，可以观测到协作步骤：1p1d（1 prefill + 1 decode）- 1p - 1p1d - 1p - 1p1d - 1p - 1p，每一步都以最慢角色的实际进度为参照受 `maxSkew` 限制，而不是限制两个角色之间差距的上限。
 
 ```bash
 # 更新完成后确认所有 Pod 使用新 command

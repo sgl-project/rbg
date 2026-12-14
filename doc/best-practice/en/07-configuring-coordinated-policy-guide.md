@@ -195,7 +195,7 @@ kubectl patch rbg -n default coordinated-rollout-demo --type='json' \
 
 - prefill and decode enter rolling update simultaneously
 - If one role updates too fast, the controller waits for the other role to catch up
-- During the update, the update progress difference between the two roles does not exceed 25% (in this example, the maximum difference equals 1 instance)
+- During the update, each role's next step is bounded against the slowest role's observed progress by `maxSkew`, 1 instance at this scale, so the two advance together without the difference between them being capped at 25%
 
 ### Verification (Coordinated Upgrade)
 

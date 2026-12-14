@@ -2142,7 +2142,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	//
 	// This runs after Step 3's status apply, and on a healthy RBG no later writer runs, so the
 	// value is persisted here rather than waiting for one that may never come.
-	aggregateResult, aggregateErr := reconcileStatusError(ctx, r.recordCoordinationMaxUnavailablePods(ctx, rbg, coordinationMaxUnavailablePods(rbg, coordinatedPolicy, scalingTargets)))
+	aggregateResult, aggregateErr := reconcileStatusError(ctx, r.recordCoordinationMaxUnavailablePods(ctx, rbg, coordinationMaxUnavailablePods(rbg, coordinatedPolicy, rollingUpdateStrategies, scalingTargets)))
 	if aggregateErr != nil {
 		return scalingTargets, rollingUpdateStrategies, false, aggregateErr
 	}
@@ -2905,9 +2905,15 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 // a role that sets no maxUnavailable anywhere resolves to the RoleInstanceSet default the child
 // itself would use, so the number matches what the children actually roll with. An unreadable
 // maxUnavailable is left out rather than counted as zero pods.
+//
+// mergedStrategies is the map CalculateRollingUpdateForAllCoordination returns, so the reported
+// number reads the same merge the renderer applies. Deriving it here from the rules instead was a
+// second implementation of that merge, and every divergence between the two showed up as a wrong
+// number in status.
 func coordinationMaxUnavailablePods(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policy *workloadsv1alpha2.CoordinatedPolicy,
+	mergedStrategies map[string]workloadsv1alpha2.RollingUpdate,
 	scalingTargets map[string]int32,
 ) int32 {
 	if rbg == nil || policy == nil {
@@ -2934,25 +2940,12 @@ func coordinationMaxUnavailablePods(
 		// Resolve the value from the strategy the child actually renders, which is the merge of
 		// every rule naming the role and keeps the smaller maxUnavailable. Reading the parallel
 		// rule alone would report a role's parallel allowance while a sequential rule sharing it
-		// is what caps the rollout.
-		var merged map[string]workloadsv1alpha2.RollingUpdate
-		for i := range policy.Spec.Policies {
-			rule := &policy.Spec.Policies[i]
-			if rule.Strategy.RollingUpdate == nil || len(rule.Roles) <= 1 {
-				continue
-			}
-			if !slices.Contains(rule.Roles, roleName) {
-				continue
-			}
-			candidate := roleRollingUpdate(rbg, roleName)
-			if rule.Strategy.RollingUpdate.MaxUnavailable != nil {
-				candidate.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
-			}
-			merged = mergeStrategyRollingUpdate(rbg, merged,
-				map[string]workloadsv1alpha2.RollingUpdate{roleName: candidate}, scalingTargets)
+		// is what caps the rollout. A covered role the renderer returned no strategy for falls
+		// back to the role's own settings, which is what the child renders then.
+		strategy, ok := mergedStrategies[roleName]
+		if !ok {
+			strategy = roleRollingUpdate(rbg, roleName)
 		}
-
-		strategy := merged[roleName]
 		maxUnavailable := strategy.MaxUnavailable
 		if maxUnavailable == nil {
 			// The rendered RoleInstanceSet falls back to this default when neither the role nor
@@ -3070,8 +3063,12 @@ func capByPartition(target int32, maxUpdated map[string]int32, role string) int3
 	return min(target, ceiling)
 }
 
-// resolvedMaxUnavailable is the value the child rolls with: an unset maxUnavailable, and one
-// it cannot read, both fall back to the RoleInstanceSet default.
+// resolvedMaxUnavailable is the value to compare a role's budget with. An unset maxUnavailable is
+// the RoleInstanceSet default the child falls back to, not "no limit":
+// GetScaledValueFromIntOrPercent reads nil as zero, so comparing the raw field would let an unset
+// side win. A set-but-unreadable value is compared as that same default even though the child
+// resolves one it cannot parse to zero, because a rule's unreadable maxUnavailable holds the rule
+// before its strategy merges and only a role-level value can arrive here.
 func resolvedMaxUnavailable(maxUnavailable *intstr.IntOrString) intstr.IntOrString {
 	if maxUnavailable != nil {
 		if resolved, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable"); err == nil {

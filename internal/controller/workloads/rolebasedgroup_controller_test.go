@@ -39,6 +39,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -5422,6 +5423,21 @@ func Test_CalculateNextRollingTarget_SequentialAdvanceMovesOnlyTheSlowestRole(t 
 		"the opt-in is what lets a follower advance in the same round")
 }
 
+// mergedStrategiesFor is the merge the renderer applies for a policy, which is the input the
+// aggregate reads. The tests go through the same merge the reconcile uses instead of a second
+// copy of it, so a divergence between rendering and reporting fails here.
+func mergedStrategiesFor(
+	t *testing.T,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policy *workloadsv1alpha2.CoordinatedPolicy,
+) map[string]workloadsv1alpha2.RollingUpdate {
+	t.Helper()
+	merged, err := (&RoleBasedGroupReconciler{}).CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, nil, nil)
+	require.NoError(t, err)
+	return merged
+}
+
 // Test_coordinationMaxUnavailablePods_SumsOnlyTheRulesThatOptIn pins the number the status
 // field reports: only rules that enable parallelAdvance roll their roles together, so only
 // they contribute, and 100, 10 and 1 replicas at 10% resolve to 10, 1 and 1 pods.
@@ -5452,17 +5468,17 @@ func Test_coordinationMaxUnavailablePods_SumsOnlyTheRulesThatOptIn(t *testing.T)
 		},
 	}
 
-	require.Equal(t, int32(0), coordinationMaxUnavailablePods(rbg, policy, nil),
+	require.Equal(t, int32(0), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
 		"a rule that keeps the default rolls one role at a time and contributes nothing")
 
 	policy.Spec.Policies[0].Strategy.RollingUpdate.ParallelAdvance = true
-	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, nil),
+	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
 		"100, 10 and 1 replicas at 10%% resolve to 10, 1 and 1 pods")
 
 	// With no maxUnavailable anywhere, the children fall back to the RoleInstanceSet default, so
 	// the aggregate must resolve that default rather than report 0 for a role that can lose 10%.
 	policy.Spec.Policies[0].Strategy.RollingUpdate.MaxUnavailable = nil
-	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, nil),
+	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
 		"the unset case resolves the 10%% child default: 10 + 1 + 1")
 }
 
@@ -5576,13 +5592,13 @@ func Test_coordinationMaxUnavailablePods_RoundsLikeTheChild(t *testing.T) {
 		},
 	}
 
-	require.Equal(t, int32(4), coordinationMaxUnavailablePods(rbg, policy, nil),
+	require.Equal(t, int32(4), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
 		"without maxSurge the child rounds 10%% of 15 up, so 2 + 2")
 
 	rbg.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
 		RollingUpdate: &workloadsv1alpha2.RollingUpdate{MaxSurge: &surge},
 	}
-	require.Equal(t, int32(3), coordinationMaxUnavailablePods(rbg, policy, nil),
+	require.Equal(t, int32(3), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
 		"a role with maxSurge 1 rounds 10%% of 15 down to 1, and the other role still rounds up to 2")
 }
 
@@ -5629,7 +5645,7 @@ func Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules(t *
 		},
 	}
 
-	require.Equal(t, int32(20), coordinationMaxUnavailablePods(rbg, policy, nil),
+	require.Equal(t, int32(20), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
 		"role a merges to the smaller 5, so the union is 5 + 10 + 5 rather than 10 + 10 + 5 + 5")
 }
 
@@ -5863,7 +5879,7 @@ func Test_coordinationMaxUnavailablePods_UsesTheMergedStrategy(t *testing.T) {
 		},
 	}
 
-	require.Equal(t, int32(15), coordinationMaxUnavailablePods(rbg, policy, nil),
+	require.Equal(t, int32(15), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
 		"prefill rolls with the sequential rule's 5, decode with 10, and the router does not opt in")
 }
 
@@ -5906,7 +5922,7 @@ func Test_coordinationMaxUnavailablePods_CountsPodsForMultiPodRoles(t *testing.T
 		},
 	}
 
-	require.Equal(t, int32(10), coordinationMaxUnavailablePods(rbg, policy, nil),
+	require.Equal(t, int32(10), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
 		"prefill allows 2 instances of 4 Pods each and decode 2 Pods of its own")
 }
 
@@ -6160,4 +6176,181 @@ func Test_mergeStrategyRollingUpdate_NilMaxUnavailableUsesTheChildDefault(t *tes
 				"the merge must keep the smaller budget, with an unset side resolved to the 10%% default")
 		})
 	}
+}
+
+// Test_getFastestAndSlowestRole_BreaksTiesByRoleName pins the last sort key. Two roles that start
+// a rollout together have equal progress and often equal size, so without the name key the pick
+// fell through to map iteration order and which role paced the round changed between runs.
+func Test_getFastestAndSlowestRole_BreaksTiesByRoleName(t *testing.T) {
+	roles := sets.New[string]("prefill", "decode")
+	desired := map[string]int32{"prefill": 4, "decode": 4}
+	updated := map[string]int32{"prefill": 2, "decode": 2}
+	for range 20 {
+		fastest, slowest := getFastestAndSlowestRole(roles, desired, updated)
+		require.Equal(t, "prefill", fastest, "the later name wins the tie for fastest")
+		require.Equal(t, "decode", slowest, "the earlier name wins the tie for slowest")
+	}
+}
+
+// Test_handleCoordinationStrategies_RaisesTheGangMinimumBeforeTheHold covers the ordering the
+// rendered-replica basis depends on. The hold partition is derived from the count the role renders
+// with, and the gang minimum raises that count: computing the strategies before the raise pins the
+// role at the lower count, which lets extra replicas roll or rolls an updated one back.
+func Test_handleCoordinationStrategies_RaisesTheGangMinimumBeforeTheHold(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+	brokenPartition := intstr.FromString("abc")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "a",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &brokenPartition},
+					},
+				},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "scale-a",
+					Roles: []string{"a"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+	}
+	// The gang raises role a above both its spec count and its scaling target, so the hold has to
+	// be derived from 6 rather than from 4.
+	gang := &common.GangStrategy{
+		Roles:       sets.New[string]("a"),
+		MinReplicas: map[string]int32{"a": 6},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	r := &RoleBasedGroupReconciler{
+		client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build(),
+		recorder: record.NewFakeRecorder(10),
+	}
+
+	_, strategies, _, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, gang)
+	require.NoError(t, err, "the reconcile must continue so the held strategies can be applied")
+	require.NotNil(t, strategies)
+	require.NotNil(t, strategies["a"].Partition)
+	require.Equal(t, int32(5), strategies["a"].Partition.IntVal,
+		"role a renders at the gang minimum of 6, so the hold is 6 minus its 1 updated replica")
+	require.NotNil(t, strategies["b"].Partition)
+	require.Equal(t, int32(3), strategies["b"].Partition.IntVal,
+		"role b is outside the gang and still renders at its 4 spec replicas")
+}
+
+// Test_Reconcile_CoordinationConflictRequeues covers the requeue's whole path. RBGPredicate only
+// enqueues spec and annotation changes, so a requeue lost between the coordination step and the
+// returned ctrl.Result would leave status.coordinationMaxUnavailablePods stale until the next spec
+// edit, and nothing would notice.
+func Test_Reconcile_CoordinationConflictRequeues(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New())
+	testScheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(testScheme))
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").Obj()
+	second := *rbg.Spec.Roles[0].DeepCopy()
+	second.Name = "second"
+	rbg.Spec.Roles = append(rbg.Spec.Roles, second)
+
+	tenPercent := intstr.FromString("10%")
+	maxSkewTen := intstr.FromString("10%")
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: rbg.Name, Namespace: rbg.Namespace},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "both",
+					Roles: []string{rbg.Spec.Roles[0].Name, second.Name},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew:         &maxSkewTen,
+							MaxUnavailable:  &tenPercent,
+							ParallelAdvance: true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// Only the patch that carries the aggregate conflicts: Step 3's status apply writes the field
+	// as zero and has to go through, so the reconcile reaches the coordination step.
+	conflicts := 0
+	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).
+		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).
+		WithObjects(rbg, policy).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(
+				ctx context.Context, cl client.Client, subresource string,
+				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption,
+			) error {
+				if subresource == "status" && conflicts == 0 {
+					if u, ok := obj.(*unstructured.Unstructured); ok {
+						aggregate, found, _ := unstructured.NestedInt64(u.Object, "status", "coordinationMaxUnavailablePods")
+						if found && aggregate > 0 {
+							conflicts++
+							return apierrors.NewConflict(
+								schema.GroupResource{Group: "workloads.x-k8s.io", Resource: "rolebasedgroups"},
+								obj.GetName(), errors.New("simulated conflict"))
+						}
+					}
+				}
+				return cl.Status().Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+
+	r := &RoleBasedGroupReconciler{
+		client:             fakeClient,
+		apiReader:          fakeClient,
+		scheme:             testScheme,
+		recorder:           record.NewFakeRecorder(50),
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+	request := reconcile.Request{NamespacedName: types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}}
+
+	result, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.True(t, result.Requeue, //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+		"the conflicted aggregate write must requeue the reconcile")
+
+	stored := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, stored))
+	require.Zero(t, stored.Status.CoordinationMaxUnavailablePods, "the conflicted write did not land")
+
+	result, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.False(t, result.Requeue, //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
+		"the retried write must not requeue again")
+	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, stored))
+	require.NotZero(t, stored.Status.CoordinationMaxUnavailablePods, "the retry records the aggregate")
 }
