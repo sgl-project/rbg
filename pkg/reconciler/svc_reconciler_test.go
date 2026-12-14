@@ -380,7 +380,8 @@ func TestSemanticallyEqualService(t *testing.T) {
 // reconcile succeeds, the Service reconcile re-points the Service at it; while the
 // StatefulSet is its only owner, the garbage collector would delete it together with
 // the StatefulSet. A pass where the RoleInstanceSet reconcile fails never reaches the
-// Service reconcile and is not covered here.
+// Service reconcile; TestCleanupOrphanedObjs_DefersOldKindWorkloadUntilServiceHandoff
+// covers the cleanup side of that pass.
 func TestServiceReconciler_reconcileHeadlessService_FollowsWorkloadKindChange(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, workloadsv1alpha2.AddToScheme(s))

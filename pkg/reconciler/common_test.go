@@ -884,3 +884,108 @@ func TestWorkloadReconcilers_CheckWorkloadReady_MaxSkewCoordination(t *testing.T
 		}
 	}
 }
+
+// On a migration pass where the new workload's reconcile fails, the Service is not
+// re-pointed, but the cleanup still runs. Deleting the StatefulSet then would let the
+// garbage collector delete the Service it solely owns, so the cleanup keeps it until the
+// Service carries another owner, and keeps its existing behavior otherwise.
+func TestCleanupOrphanedObjs_DefersOldKindWorkloadUntilServiceHandoff(t *testing.T) {
+	stsGVK := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "StatefulSet"}
+	rbgOwner := metav1.OwnerReference{
+		APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleBasedGroup",
+		Name: "test-rbg", UID: "rbg-uid", Controller: ptr.To(true),
+	}
+	stsOwner := metav1.OwnerReference{
+		APIVersion: "apps/v1", Kind: "StatefulSet", Name: "test-rbg-worker", UID: "sts-uid",
+	}
+	risOwner := metav1.OwnerReference{
+		APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleInstanceSet", Name: "test-rbg-worker", UID: "ris-uid",
+	}
+
+	tests := []struct {
+		name         string
+		workloadType string
+		svcName      string
+		svcOwners    []metav1.OwnerReference
+		wantKept     bool
+	}{
+		{
+			name:         "legacy service owned only by the old statefulset keeps it",
+			workloadType: constants.RoleInstanceSetWorkloadType,
+			svcName:      "test-rbg-worker",
+			svcOwners:    []metav1.OwnerReference{stsOwner},
+			wantKept:     true,
+		},
+		{
+			name:         "s-prefixed service owned only by the old statefulset keeps it",
+			workloadType: constants.RoleInstanceSetWorkloadType,
+			svcName:      "s-test-rbg-worker",
+			svcOwners:    []metav1.OwnerReference{stsOwner},
+			wantKept:     true,
+		},
+		{
+			name:         "service already handed over to the roleinstanceset deletes it",
+			workloadType: constants.RoleInstanceSetWorkloadType,
+			svcName:      "test-rbg-worker",
+			svcOwners:    []metav1.OwnerReference{stsOwner, risOwner},
+			wantKept:     false,
+		},
+		{
+			name:         "no service deletes it",
+			workloadType: constants.RoleInstanceSetWorkloadType,
+			wantKept:     false,
+		},
+		{
+			name:         "new kind without a headless service deletes it",
+			workloadType: "apps/v1/Deployment",
+			svcName:      "test-rbg-worker",
+			svcOwners:    []metav1.OwnerReference{stsOwner},
+			wantKept:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rbg := &workloadsv1alpha2.RoleBasedGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg", Namespace: "default", UID: "rbg-uid"},
+				Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+					Roles: []workloadsv1alpha2.RoleSpec{{
+						Name:        "worker",
+						Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: tt.workloadType},
+					}},
+				},
+			}
+			require.Equal(t, "s-test-rbg-worker", rbg.GetServiceName(&rbg.Spec.Roles[0]))
+
+			sts := &unstructured.Unstructured{}
+			sts.SetGroupVersionKind(stsGVK)
+			sts.SetName("test-rbg-worker")
+			sts.SetNamespace("default")
+			sts.SetUID("sts-uid")
+			sts.SetOwnerReferences([]metav1.OwnerReference{rbgOwner})
+			sts.SetLabels(map[string]string{constants.GroupNameLabelKey: "test-rbg"})
+			objs := []client.Object{sts}
+			if tt.svcName != "" {
+				objs = append(objs, &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+					Name: tt.svcName, Namespace: "default", OwnerReferences: tt.svcOwners,
+				}})
+			}
+
+			s := runtime.NewScheme()
+			require.NoError(t, workloadsv1alpha2.AddToScheme(s))
+			require.NoError(t, appsv1.AddToScheme(s))
+			require.NoError(t, corev1.AddToScheme(s))
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+
+			require.NoError(t, CleanupOrphanedObjs(context.Background(), c, rbg, stsGVK))
+
+			got := &appsv1.StatefulSet{}
+			err := c.Get(context.Background(), client.ObjectKey{Name: "test-rbg-worker", Namespace: "default"}, got)
+			if tt.wantKept {
+				assert.NoError(t, err)
+			} else {
+				assert.True(t, apierrors.IsNotFound(err), "expected the statefulset to be deleted, got %v", err)
+			}
+		})
+	}
+}

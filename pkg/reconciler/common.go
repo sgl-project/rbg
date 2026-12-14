@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -112,6 +113,17 @@ func CleanupOrphanedObjs(ctx context.Context, c client.Client, rbg *workloadsv1a
 			}
 		}
 		if !found {
+			deferred, err := deferForHeadlessServiceHandoff(ctx, c, rbg, &obj)
+			if err != nil {
+				return err
+			}
+			if deferred {
+				logger.Info("defer deleting old-kind workload until its headless service names the new workload",
+					"gvk", obj.GetObjectKind().GroupVersionKind().String(),
+					"namespace", obj.GetNamespace(),
+					"obj", obj.GetName())
+				continue
+			}
 			if err := c.Delete(ctx, &obj); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
 			}
@@ -124,6 +136,67 @@ func CleanupOrphanedObjs(ctx context.Context, c client.Client, rbg *workloadsv1a
 	}
 
 	return nil
+}
+
+// headlessServiceWorkloadKinds are the workload kinds whose reconcilers apply the role's headless
+// Service (see StatefulSetReconciler and RoleInstanceSetReconciler).
+var headlessServiceWorkloadKinds = map[string]bool{
+	"StatefulSet":     true,
+	"RoleInstanceSet": true,
+}
+
+// deferForHeadlessServiceHandoff reports whether deleting obj, a workload no role claims under
+// its kind, must wait because a role still uses the same workload name under another kind that
+// reconciles a headless Service, and that role's Service is still owned only by obj. Deleting obj
+// then would garbage collect the Service; for a legacy Service named after the workload, the
+// recreated Service would also move to the s-prefixed name. The role's workload reconcile
+// re-points the Service before the cleanup runs on a successful pass, so the deletion happens
+// there; a failed workload reconcile returns an error and requeues, so the deferral does not stall.
+func deferForHeadlessServiceHandoff(
+	ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, obj *unstructured.Unstructured,
+) (bool, error) {
+	var role *workloadsv1alpha2.RoleSpec
+	for i := range rbg.Spec.Roles {
+		r := &rbg.Spec.Roles[i]
+		if rbg.GetWorkloadName(r) == obj.GetName() && headlessServiceWorkloadKinds[r.GetWorkloadSpec().Kind] {
+			role = r
+			break
+		}
+	}
+	if role == nil {
+		return false, nil
+	}
+	names := []string{rbg.GetWorkloadName(role)}
+	if svcName := rbg.GetServiceName(role); svcName != names[0] {
+		names = append(names, svcName)
+	}
+	for _, name := range names {
+		svc := &corev1.Service{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}, svc); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, fmt.Errorf("get headless service %s error: %w", name, err)
+		}
+		if ownedOnlyBy(svc.OwnerReferences, obj.GetUID()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ownedOnlyBy reports whether every owner reference names uid, so deleting that owner lets the
+// garbage collector delete the dependent.
+func ownedOnlyBy(refs []v1.OwnerReference, uid types.UID) bool {
+	if len(refs) == 0 {
+		return false
+	}
+	for _, ref := range refs {
+		if ref.UID != uid {
+			return false
+		}
+	}
+	return true
 }
 
 // ErrWorkloadNotClaimable reports that a role's workload exists under its name but the

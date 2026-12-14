@@ -155,10 +155,10 @@ func semanticallyEqualService(svc1, svc2 *corev1.Service) (bool, error) {
 	// RoleInstanceSet) keeps its Service under the same name. A Service still owned
 	// only by the old workload is garbage collected when the orphan cleanup deletes
 	// that workload, so it must name the current workload as an owner. This only
-	// helps on a pass where the role's workload reconcile succeeds and reaches the
-	// Service reconcile: if creating or applying the new workload fails, the Service
-	// is not updated in that pass and the cleanup can still delete the old workload
-	// while it is the Service's only owner.
+	// happens on a pass where the role's workload reconcile succeeds and reaches the
+	// Service reconcile; on a pass where creating or applying the new workload fails,
+	// CleanupOrphanedObjs keeps the old workload while it is still the Service's only
+	// owner (see deferForHeadlessServiceHandoff).
 	if missing := missingOwnerReferences(svc1.OwnerReferences, svc2.OwnerReferences); len(missing) > 0 {
 		return false, fmt.Errorf("owner references not equal, old: %v, missing: %v",
 			ownerReferenceSummaries(svc1.OwnerReferences), ownerReferenceSummaries(missing))
@@ -168,7 +168,8 @@ func semanticallyEqualService(svc1, svc2 *corev1.Service) (bool, error) {
 }
 
 // missingOwnerReferences returns the desired owner references whose UID the live
-// object does not carry. Owners added by others are left alone.
+// object does not carry. Owners added by others are left alone. Desired references
+// without a UID are ignored and never reported missing.
 func missingOwnerReferences(live, desired []metav1.OwnerReference) []metav1.OwnerReference {
 	var missing []metav1.OwnerReference
 	for _, want := range desired {
