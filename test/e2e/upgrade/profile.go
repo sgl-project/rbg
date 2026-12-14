@@ -191,7 +191,11 @@ func v080Profile() *releaseProfile {
 //     replica count the role renders with, so "90%" of four replicas pins three instances
 //     rather than four;
 //   - a partition or ceiling resolves against the rendered replica count, which includes
-//     the coordinated scaling target and the gang minimum, not spec.replicas.
+//     the coordinated scaling target and the gang minimum, not spec.replicas;
+//   - the slowest role is released once no other role can advance in a round, which a role
+//     pinned by its own partition needs in either mode, and a target is never moved below the
+//     role's observed count. Both change the pacing of a default-mode rollout that never sets
+//     parallelAdvance, and both are accepted here as fixes rather than as new behavior.
 //
 // These are accepted as fixes that restore the documented semantics rather than as new
 // behavior: parallelAdvance is the only field the new pacing is gated behind, and it is

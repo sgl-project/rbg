@@ -234,7 +234,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `spec.policies[].name` | string | Yes | - | Policy name, unique within the CoordinatedPolicy |
 | `spec.policies[].roles` | []string | Yes | - | List of role names that need coordination |
-| `spec.policies[].strategy.rollingUpdate.maxSkew` | string | No | `"100%"` | Allowance for a follower role's next step over the slowest role's observed progress (percentage). Lower values mean tighter coordination |
+| `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | No | `"100%"` | Allowance for a follower role's next step over the slowest role's observed progress (percentage). Lower values mean tighter coordination |
 | `spec.policies[].strategy.rollingUpdate.maxUnavailable` | string | No | - | Maximum proportion of unavailable instances allowed during coordinated update |
 
 ### How Coordinated Upgrades Work

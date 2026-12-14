@@ -255,6 +255,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `strategy.rollingUpdate.maxSkew` | intOrString | 否 | `"100%"` | 允许的角色间更新进度偏差 |
 | `strategy.rollingUpdate.maxUnavailable` | intOrString | 否 | - | 协作更新过程中，单个角色允许不可用的最大实例数，百分比按各角色自身副本数换算。该值会覆盖角色自身的 `rolloutStrategy.rollingUpdate.maxUnavailable` |
+| `strategy.rollingUpdate.parallelAdvance` | bool | 否 | `false` | 允许跟随角色与最慢角色在同一轮推进，而不是每轮只推进一个角色。仅对列出两个及以上角色的规则有意义 |
 | `strategy.rollingUpdate.partition` | intOrString | 否 | - | 协作更新的分区值，百分比按各角色自身副本数换算（如 `"50%"` 在 7 副本角色上为 4，在 3 副本角色上为 2）。该值仅作为下限：若 `maxSkew` 推导出更大的分区值，以后者为准 |
 
 
@@ -262,7 +263,7 @@ spec:
 假设 Prefill 有 7 个实例，Decode 有 3 个实例，`maxSkew: "10%"`：
 
 1. **计算更新进度**：每个角色的更新进度 = 已更新实例数 / 总实例数
-2. **限制各角色的推进幅度**：每个跟随角色的目标以最慢角色的实际进度为参照，最慢角色自身的推进以最快角色为参照。该上限按角色分别计算：跟随角色可以在同一轮中推进，因此两个角色之间的差距可能超过 `maxSkew`；当某一轮中没有任何其他角色可以推进、释放逻辑生效后，差距还可能进一步扩大。准确语义见 [Coordinated Policy](../../features/coordinated-policy.md)
+2. **限制各角色的推进幅度**：每个跟随角色的目标以最慢角色的实际进度为参照，最慢角色自身的推进以最快角色为参照。该上限按角色分别计算，并不限制角色之间的差距。默认每轮只有最慢的角色推进，这也是引入 `parallelAdvance` 之前所有版本的节奏；设置 `parallelAdvance: true` 后跟随角色可以在同一轮中推进，因此两个角色之间的差距可能超过 `maxSkew`；当某一轮中没有任何其他角色可以推进、释放逻辑生效后，差距还可能进一步扩大。准确语义见 [Coordinated Policy](../../features/coordinated-policy.md)
 3. **协调更新顺序**：如果 Prefill 更新过快，Controller 暂缓 Prefill 的更新，等待 Decode 跟上
 
 #### 协作升级过程（maxSkew: 10%）

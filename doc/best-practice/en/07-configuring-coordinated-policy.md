@@ -265,6 +265,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `strategy.rollingUpdate.maxSkew` | intOrString | No | `"100%"` | Allowed update progress deviation between roles |
 | `strategy.rollingUpdate.maxUnavailable` | intOrString | No | - | Maximum unavailable instances allowed per role during coordinated update. Percentages are scaled against each role's own replica count. This value overrides the role's own `rolloutStrategy.rollingUpdate.maxUnavailable` |
+| `strategy.rollingUpdate.parallelAdvance` | bool | No | `false` | Let the followers advance in the same round as the slowest role instead of one role per round. Only meaningful for a rule that lists two or more roles |
 | `strategy.rollingUpdate.partition` | intOrString | No | - | Partition value for coordinated updates. Percentages are scaled against each role's own replica count (e.g., `"50%"` becomes 4 on a 7-replica role and 2 on a 3-replica one). It acts as a floor only: if `maxSkew` derives a larger partition, the latter wins |
 
 ### How Coordinated Upgrade Works
@@ -272,7 +273,7 @@ spec:
 Assume Prefill has 7 instances and Decode has 3 instances, with `maxSkew: "10%"`:
 
 1. **Calculate update progress**: Each role's update progress = updated instances / total instances
-2. **Bound each role's step**: every follower role's target is bounded against the slowest role's observed progress, and the slowest role's own step against the fastest. The bound applies per role: followers can advance in the same round, so the spread between two roles can exceed `maxSkew`, and it can exceed it further in a round where no other role advances, when the release lets the slowest role finish. See [Coordinated Policy](../../features/coordinated-policy.md) for the exact guarantee
+2. **Bound each role's step**: every follower role's target is bounded against the slowest role's observed progress, and the slowest role's own step against the fastest. The bound applies per role, not to the spread between roles. By default only the slowest role advances in a round, which is the pacing every release before `parallelAdvance` had; with `parallelAdvance: true` the followers advance in the same round, so the spread can exceed `maxSkew`, and it can exceed it further in a round where no other role advances, when the release lets the slowest role finish. See [Coordinated Policy](../../features/coordinated-policy.md) for the exact guarantee
 3. **Coordinate update order**: If Prefill updates too fast, the Controller temporarily holds Prefill's update and waits for Decode to catch up
 
 #### Coordinated Upgrade Process (maxSkew: 10%)

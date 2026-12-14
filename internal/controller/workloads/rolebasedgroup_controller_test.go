@@ -5552,3 +5552,96 @@ func Test_coordinationMaxUnavailablePods_UsesTheMergedStrategy(t *testing.T) {
 	require.Equal(t, int32(15), coordinationMaxUnavailablePods(rbg, policy, nil),
 		"prefill rolls with the sequential rule's 5, decode with 10, and the router does not opt in")
 }
+
+// Test_coordinationMaxUnavailablePods_CountsPodsForMultiPodRoles covers the field's promise: it
+// is a Pod count, and a leader-worker replica renders Size pods, so a role allowed 2 instances
+// at Size 4 can lose 8 Pods, not 2.
+func Test_coordinationMaxUnavailablePods_CountsPodsForMultiPodRoles(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	two := intstr.FromInt32(2)
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "prefill",
+					Replicas: replicas(10),
+					Pattern: workloadsv1alpha2.Pattern{
+						LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{
+							Size: ptr.To(int32(4)),
+						},
+					},
+				},
+				{Name: "decode", Replicas: replicas(10)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "pd",
+					Roles: []string{"prefill", "decode"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxUnavailable:  &two,
+							ParallelAdvance: true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	require.Equal(t, int32(10), coordinationMaxUnavailablePods(rbg, policy, nil),
+		"prefill allows 2 instances of 4 Pods each and decode 2 Pods of its own")
+}
+
+// Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards covers the floor in default
+// mode. The bound is measured from the fastest role, so it can sit below what the slowest role
+// already reached; without the floor that role would be rolled back, which no release did.
+func Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards(t *testing.T) {
+	maxSkew := intstr.FromInt32(50)
+	coordinationRoles := sets.New("big", "small")
+	desired := map[string]int32{"big": 1000, "small": 10}
+	updated := map[string]int32{"big": 100, "small": 9}
+	ready := map[string]int32{"big": 100, "small": 9}
+
+	targets, err := calculateNextRollingTarget(&maxSkew, coordinationRoles, desired, updated, ready, nil, false)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, targets["big"], updated["big"],
+		"the slowest role must never be given a target below its observed count")
+	require.GreaterOrEqual(t, targets["small"], updated["small"])
+}
+
+// Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole pins the documented
+// consequence of excluding zero-rendered roles: a two-role rule left with one rendered role has
+// no second progress to measure a band against, so it gets no skew target and the surviving role
+// rolls on its own maxUnavailable.
+func Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole(t *testing.T) {
+	maxSkew := intstr.FromString("10%")
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: ptr.To(int32(4))},
+				{Name: "decode", Replicas: ptr.To(int32(4))},
+			},
+		},
+	}
+	rule := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "pd",
+		Roles: []string{"prefill", "decode"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkew},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "decode", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	targets, err := calculateNextRollingTargetFromPolicy(
+		rbg, rule, roleStatuses, sets.New("prefill", "decode"), nil, map[string]int32{"decode": 0})
+	require.NoError(t, err)
+	require.Empty(t, targets,
+		"one rendered role leaves no band, which is the one-role case")
+}
