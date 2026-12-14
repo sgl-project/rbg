@@ -17,7 +17,11 @@ limitations under the License.
 package writer
 
 import (
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -112,6 +116,14 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 	if err != nil {
 		return nil, err
 	}
+	// A full-object update replaces metadata, so carry over the labels and annotations the
+	// install put on the Secret. They are the release's record that it manages this object, and
+	// dropping them on the first fill would leave the next upgrade looking at an unmanaged
+	// Secret it cannot adopt.
+	if current, readErr := GetSecret(s.Client, s.Secret.Name, s.Secret.Namespace); readErr == nil {
+		secret.Labels = current.Labels
+		secret.Annotations = current.Annotations
+	}
 	secret.ResourceVersion = resourceVersion
 	err = UpdateSecret(s.Client, secret)
 	if apierrors.IsConflict(err) {
@@ -120,7 +132,7 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 		// finds no certificate and regenerates one. Take what the other replica wrote instead
 		// of overwriting it. Two replicas that each keep their own certificate leave the
 		// webhook serving a certificate the caBundle does not trust.
-		// Every reason adoption can fail is logged before the conflict is returned: the process
+		// Both ways adoption can fail are logged before the conflict is returned: the process
 		// exits on it, so the log is the only account of why the other replica's certificate
 		// could not be used.
 		current, readErr := GetSecret(s.Client, s.Secret.Name, s.Secret.Namespace)
@@ -134,7 +146,8 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 		} else {
 			log.Info("Cert writer lost the race and the certificate the other replica wrote is "+
 				"not usable for this webhook", "secret", secret.Name,
-				"dnsName", s.dnsName, "resourceVersion", current.ResourceVersion)
+				"dnsName", s.dnsName, "resourceVersion", current.ResourceVersion,
+				"reason", certRejectionReason(secretToCerts(current), s.dnsName))
 		}
 	}
 	if err != nil {
@@ -195,4 +208,31 @@ func certsToSecret(certs *generator.Artifacts, sec types.NamespacedName) *corev1
 			ServerCertName2: certs.Cert,
 		},
 	}
+}
+
+// certRejectionReason names the first check the certificate in the Secret fails, for the log
+// line that is the only account of a startup failure: the process exits on the conflict that
+// made it re-read the Secret, so "not usable" on its own says nothing about what to look at.
+func certRejectionReason(certs *generator.Artifacts, dnsName string) string {
+	if certs == nil || len(certs.Cert) == 0 || len(certs.Key) == 0 {
+		return "the secret holds no certificate or key"
+	}
+	if _, err := tls.X509KeyPair(certs.Cert, certs.Key); err != nil {
+		return "the stored certificate and key are not a valid pair"
+	}
+	block, _ := pem.Decode(certs.Cert)
+	if block == nil {
+		return "the stored certificate is not PEM"
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "the stored certificate does not parse"
+	}
+	if err := cert.VerifyHostname(dnsName); err != nil {
+		return "the stored certificate does not cover " + dnsName
+	}
+	if time.Now().After(cert.NotAfter) {
+		return "the stored certificate expired at " + cert.NotAfter.Format(time.RFC3339)
+	}
+	return "the stored certificate is not signed by the stored CA"
 }

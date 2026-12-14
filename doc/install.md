@@ -44,16 +44,20 @@ make helm-deploy
 #### Webhook Certificate Secret
 
 The install creates an empty `rbgs-webhook-cert` Secret in the release namespace. The
-controller fills it with a self-signed certificate on startup and renews it in place. Its Role
-grants `get` and `update` on that one Secret, so the controller cannot create a Secret under
-any other name, and an upgrade leaves the certificate data alone.
+controller fills it with a self-signed certificate on startup, and renews it in place when it
+expires, which is also checked at startup. Its Role grants `get` and `update` on that one
+Secret, so the controller cannot create a Secret under any other name, and an upgrade leaves
+the certificate data alone.
 
 Because the controller no longer holds `create`, a `rbgs-webhook-cert` deleted by hand is not
-recreated by the controller. To recover, run `helm upgrade` again for the same release, or
-recreate the empty Secret and let the controller fill it:
+recreated by the controller, and nothing watches the Secret: the fill happens at controller
+startup, so a running controller will not notice a recreated Secret. To recover, run
+`helm upgrade` again for the same release, or recreate the empty Secret and restart the
+controller so it fills it:
 
 ```bash
 kubectl create secret generic rbgs-webhook-cert -n rbgs-system
+kubectl rollout restart deployment/rbgs-controller-manager -n rbgs-system
 ```
 
 #### CRD Upgrader Configuration

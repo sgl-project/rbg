@@ -57,7 +57,8 @@ type WebhookCertReconciler struct {
 // Secret access is intentionally namespace-scoped (Role, not ClusterRole) and is managed
 // manually in config/rbac/cert_role.yaml rather than generated from markers below,
 // because kubebuilder markers do not support resourceNames scoping.
-// The controller only needs: create secrets (any name, to bootstrap), get+update rbgs-webhook-cert.
+// The controller only needs get and update on rbgs-webhook-cert: the install creates the Secret
+// empty, so there is nothing for the controller to create.
 
 func (r *WebhookCertReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	log := ctrl.LoggerFrom(ctx).WithName("webhook-cert-reconciler")

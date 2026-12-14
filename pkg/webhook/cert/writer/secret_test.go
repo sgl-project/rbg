@@ -47,8 +47,15 @@ func TestEnsureCertFillsAPreCreatedSecretWithoutCreate(t *testing.T) {
 
 	created := 0
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
-		Type:       corev1.SecretTypeOpaque,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			// What the install puts on the Secret. The fill is a full-object update, so these
+			// have to survive it: they are the release's record that it manages this object.
+			Labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+			Annotations: map[string]string{"meta.helm.sh/release-name": "rbgs"},
+		},
+		Type: corev1.SecretTypeOpaque,
 	}
 	cl := fake.NewClientBuilder().
 		WithObjects(secret).
@@ -84,6 +91,10 @@ func TestEnsureCertFillsAPreCreatedSecretWithoutCreate(t *testing.T) {
 		"tls.crt must carry the same certificate as the PEM entry")
 	require.Equal(t, written.Data[ServerKeyName], written.Data[ServerKeyName2],
 		"tls.key must carry the same key as the PEM entry")
+	require.Equal(t, "Helm", written.Labels["app.kubernetes.io/managed-by"],
+		"the fill dropped the install's labels")
+	require.Equal(t, "rbgs", written.Annotations["meta.helm.sh/release-name"],
+		"the fill dropped the install's annotations")
 }
 
 // TestOverwriteAdoptsAnotherReplicasCertificateOnConflict covers the install that creates the
@@ -128,4 +139,62 @@ func TestOverwriteAdoptsAnotherReplicasCertificateOnConflict(t *testing.T) {
 	require.Equal(t, other.Cert, certs.Cert,
 		"the loser must serve the certificate the other replica wrote")
 	require.Equal(t, other.CACert, certs.CACert)
+}
+
+// TestOverwriteReturnsTheConflictWhenAdoptionIsImpossible covers the two branches where the
+// loser of the update race cannot adopt what the other replica wrote: a re-read that fails,
+// and a certificate the webhook cannot use. Both have to return the original conflict, and
+// neither may adopt a certificate that does not belong to this webhook.
+func TestOverwriteReturnsTheConflictWhenAdoptionIsImpossible(t *testing.T) {
+	const (
+		namespace = "rbgs-system"
+		name      = "rbgs-webhook-cert"
+		dnsName   = "rbgs-webhook-service.rbgs-system.svc"
+	)
+
+	// A certificate that is valid in itself but issued for a different webhook.
+	foreign, err := (&generator.SelfSignedCertGenerator{}).Generate("another-service.rbgs-system.svc")
+	require.NoError(t, err)
+	foreignSecret := certsToSecret(foreign, types.NamespacedName{Name: name, Namespace: namespace})
+
+	newWriter := func(cl client.Client) *secretCertWriter {
+		return &secretCertWriter{
+			SecretCertWriterOptions: &SecretCertWriterOptions{
+				Client:        cl,
+				CertGenerator: &generator.SelfSignedCertGenerator{},
+				Secret:        &types.NamespacedName{Name: name, Namespace: namespace},
+			},
+			dnsName: dnsName,
+		}
+	}
+	conflictUpdate := func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, obj.GetName(),
+			errors.New("the object has been modified"))
+	}
+
+	t.Run("the re-read fails", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithObjects(foreignSecret).WithInterceptorFuncs(interceptor.Funcs{
+			Update: conflictUpdate,
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				return errors.New("apiserver unavailable")
+			},
+		}).Build()
+
+		_, err := newWriter(cl).overwrite(foreignSecret.ResourceVersion)
+		require.Error(t, err)
+		require.True(t, apierrors.IsConflict(err),
+			"the original conflict must be returned when the re-read fails, not swallowed")
+	})
+
+	t.Run("the competing certificate is for another webhook", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithObjects(foreignSecret).WithInterceptorFuncs(interceptor.Funcs{
+			Update: conflictUpdate,
+		}).Build()
+
+		certs, err := newWriter(cl).overwrite(foreignSecret.ResourceVersion)
+		require.Error(t, err)
+		require.True(t, apierrors.IsConflict(err))
+		require.NotEqual(t, foreign.Cert, certs.Cert,
+			"a certificate issued for another webhook must not be adopted")
+	})
 }
