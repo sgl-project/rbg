@@ -345,7 +345,6 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 }
 
 func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
 	if err := r.applyRBGSAReplicasOverride(ctx, rbg); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -2819,21 +2818,18 @@ func calculateNextRollingTarget(
 	// leaves prefill held at 100 by its band from decode and encoder held at 200 by its
 	// ceiling from prefill's observed count, and once decode reaches 10 neither of them
 	// can move, because each ceiling is measured from the other's observed count.
-	// The check asks whether another role CAN advance, not whether this round moved it. In
-	// default mode no follower moves in a round, so a this-round comparison is structurally
-	// false and the release would fire while a follower still had unblocked progress of its
-	// own, growing the spread the band exists to bound. A role that is neither at its desired
-	// replicas nor held by its own partition ceiling can still advance.
-	anotherRoleCanAdvance := false
+	// The comparison is against this round's target, not against whether a role could move if
+	// the band let it: a role held by the band from the slowest role's observed count has
+	// progress of its own but no reachable target, and treating it as advancing keeps the
+	// three-role case above stuck for ever. In default mode no follower moves in a round, so
+	// this branch fires as soon as the slowest role is blocked; that is the documented
+	// default-mode reading, and the release is what lets such a rollout finish at all.
+	anyOtherRoleAdvanced := false
 	for role := range coordinationRoles {
-		if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
-			continue
+		if role != slowestRole && rollingTarget[role] > updatedReplicas[role] {
+			anyOtherRoleAdvanced = true
+			break
 		}
-		if ceiling, ok := maxUpdated[role]; ok && updatedReplicas[role] >= ceiling {
-			continue
-		}
-		anotherRoleCanAdvance = true
-		break
 	}
 	// The release is not gated on parallelAdvance: a role pinned by its own partition can never
 	// advance, in either mode, so the slowest role has to be let through or the rollout stops
@@ -2841,7 +2837,7 @@ func calculateNextRollingTarget(
 	// test/e2e/upgrade/profile.go records as an accepted interpretation change, with
 	// Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards pinning the floor that goes
 	// with it.
-	if !anotherRoleCanAdvance &&
+	if !anyOtherRoleAdvanced &&
 		rollingTarget[slowestRole] == updatedReplicas[slowestRole] &&
 		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
 		rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, desiredReplicas[slowestRole])
