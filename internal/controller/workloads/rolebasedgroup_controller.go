@@ -2181,7 +2181,10 @@ func effectiveRolePartitions(
 ) (map[string]int32, error) {
 	rollingRoles := sets.New[string]()
 	for i := range policies {
-		if policies[i].Strategy.RollingUpdate != nil {
+		// A rule with one role returns no strategy from calculateRollingUpdateForPolicyRule,
+		// so the merge never sees it and it renders nothing. Counting its partition here would
+		// pin the role through a rule that does not apply, which is not what the rule asks for.
+		if policies[i].Strategy.RollingUpdate != nil && len(policies[i].Roles) > 1 {
 			rollingRoles.Insert(policies[i].Roles...)
 		}
 	}
@@ -2206,6 +2209,9 @@ func effectiveRolePartitions(
 	for i := range policies {
 		rule := &policies[i]
 		if rule.Strategy.RollingUpdate == nil || rule.Strategy.RollingUpdate.Partition == nil {
+			continue
+		}
+		if len(rule.Roles) <= 1 {
 			continue
 		}
 		for _, roleName := range rule.Roles {

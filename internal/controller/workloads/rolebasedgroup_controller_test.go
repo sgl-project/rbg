@@ -4222,6 +4222,46 @@ func Test_EffectiveRolePartitions_PercentagePartitionMatchesCalculatePartitionRe
 	}
 }
 
+// Test_EffectiveRolePartitions_IgnoresSingleRoleRules covers a rule that lists one role.
+// calculateRollingUpdateForPolicyRule returns nothing for it, so its strategy never reaches the
+// merge and it renders nothing; counting its partition here would pin a role through a rule
+// that does not apply to the rollout.
+func Test_EffectiveRolePartitions_IgnoresSingleRoleRules(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+	partition50 := intstr.FromString("50%")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policies := []workloadsv1alpha2.CoordinatedPolicyRule{
+		{
+			Name:  "solo-a",
+			Roles: []string{"a"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{Partition: &partition50},
+			},
+		},
+		{
+			Name:  "a-b",
+			Roles: []string{"a", "b"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+			},
+		},
+	}
+
+	partitions, err := effectiveRolePartitions(rbg, policies, nil)
+	require.NoError(t, err)
+	require.Equal(t, int32(0), partitions["a"],
+		"the single-role rule renders nothing, so its 50% partition must not pin a through the a-b rule")
+}
+
 // Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRound covers
 // the partition parse error. A role-level partition like "abc" cannot be resolved, and
 // dropping it would let the skew-derived partition replace the user's pin, so the round has
