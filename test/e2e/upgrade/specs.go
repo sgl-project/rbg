@@ -458,17 +458,23 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// checkStillReady is dropped rather than taught about the freeze: the
 		// conditions are already asserted above, and every other detector must
 		// hold exactly.
-		frozenAfterAll := captureAll(gomega.Default, f)
+		// Both sides of the comparison are scoped to the frozen fixture: the
+		// other fixtures have their own expected upgrade changes and their own
+		// phase 3 spec. checkSameRBGSet compares the maps in both directions,
+		// so an unscoped after map would report every other fixture in the
+		// namespace as having appeared.
+		frozenBefore := map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}
+		frozenAfter := map[string]RBGSnapshot{fxFrozen: captureAll(gomega.Default, f)[fxFrozen]}
 		frozenDiff := &findings{}
-		checkSameRBGSet(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
-		checkNoPodChurn(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
-		checkNoRestarts(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
-		checkPodMetadataStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
-		checkServicesStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll, nil)
-		checkOwnersStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll, nil)
-		checkNoRevisionExplosion(frozenDiff, f, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll, nil)
-		checkDiscoveryConfigVersionStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll)
-		checkEngineRuntimeLabelStable(frozenDiff, map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}, frozenAfterAll, nil)
+		checkSameRBGSet(frozenDiff, frozenBefore, frozenAfter)
+		checkNoPodChurn(frozenDiff, frozenBefore, frozenAfter)
+		checkNoRestarts(frozenDiff, frozenBefore, frozenAfter)
+		checkPodMetadataStable(frozenDiff, frozenBefore, frozenAfter)
+		checkServicesStable(frozenDiff, frozenBefore, frozenAfter, nil)
+		checkOwnersStable(frozenDiff, frozenBefore, frozenAfter, nil)
+		checkNoRevisionExplosion(frozenDiff, f, frozenBefore, frozenAfter, nil)
+		checkDiscoveryConfigVersionStable(frozenDiff, frozenBefore, frozenAfter)
+		checkEngineRuntimeLabelStable(frozenDiff, frozenBefore, frozenAfter, nil)
 		frozenDiff.report()
 
 		sts, err := f.Clientset.AppsV1().StatefulSets(f.Namespace).Get(f.Ctx, frozenWorkload, metav1.GetOptions{})
@@ -485,10 +491,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		fs := &findings{}
 		checkNoPodChurn(fs, roleSnapshot(fxFrozen, frozenRole, before[fxFrozen].Roles[frozenRole]),
 			roleSnapshot(fxFrozen, frozenRole, afterPods))
-		frozenBefore := map[string]RBGSnapshot{fxFrozen: {Roles: before[fxFrozen].Roles}}
-		frozenAfter := map[string]RBGSnapshot{fxFrozen: {Roles: map[string]map[string]PodFacts{frozenRole: afterPods}}}
-		checkNoRestarts(fs, frozenBefore, frozenAfter)
-		checkPodMetadataStable(fs, frozenBefore, frozenAfter)
+		frozenPodsBefore := map[string]RBGSnapshot{fxFrozen: {Roles: before[fxFrozen].Roles}}
+		frozenPodsAfter := map[string]RBGSnapshot{fxFrozen: {Roles: map[string]map[string]PodFacts{frozenRole: afterPods}}}
+		checkNoRestarts(fs, frozenPodsBefore, frozenPodsAfter)
+		checkPodMetadataStable(fs, frozenPodsBefore, frozenPodsAfter)
 		fs.report()
 	})
 
