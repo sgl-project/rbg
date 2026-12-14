@@ -2172,7 +2172,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	heldRules := ruleIndicesTouchingRoles(policy.Spec.Policies, unreadableRoles)
 	if heldRules.Len() > 0 {
 		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg,
-			heldStrategiesForRules(rbg, policy.Spec.Policies, heldRules, roleStatuses, scalingTargets), strategyRollingUpdate)
+			heldStrategiesForRules(rbg, policy.Spec.Policies, heldRules, roleStatuses, scalingTargets), strategyRollingUpdate, scalingTargets)
 	}
 	for i := range policy.Spec.Policies {
 		if heldRules.Has(i) {
@@ -2185,7 +2185,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 			// holds while the rest of the RBG keeps reconciling.
 			ruleErrors = append(ruleErrors, err)
 		}
-		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, strategyByCoord, strategyRollingUpdate)
+		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, strategyByCoord, strategyRollingUpdate, scalingTargets)
 	}
 	if len(ruleErrors) > 0 {
 		return strategyRollingUpdate, fmt.Errorf("%d coordinated policy rule(s) could not be applied: %v", len(ruleErrors), ruleErrors)
@@ -2548,7 +2548,16 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 		updatedReplicas[status.Name] = status.UpdatedReplicas
 	}
 
-	return calculateNextRollingTarget(policyRule.Strategy.RollingUpdate.MaxSkew, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated, policyRule.Strategy.RollingUpdate.ParallelAdvance)
+	// The band runs over the roles that actually render. Leaving a zero-rendered role in the
+	// set is not enough to skip its desired count: the ratio loop would still divide by the
+	// missing count, and the tie-break would make it the fastest reference, so the bound would
+	// collapse and drop the skew band for every other role in the rule.
+	bandRoles := sets.New[string]()
+	for roleName := range desiredReplicas {
+		bandRoles.Insert(roleName)
+	}
+
+	return calculateNextRollingTarget(policyRule.Strategy.RollingUpdate.MaxSkew, bandRoles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated, policyRule.Strategy.RollingUpdate.ParallelAdvance)
 }
 
 func calculateNextRollingTarget(
@@ -2726,65 +2735,84 @@ func coordinationMaxUnavailablePods(
 	if rbg == nil || policy == nil {
 		return 0
 	}
-	// A role can sit in more than one rule, and the rendered strategy for it is the merged one,
-	// which keeps the smaller maxUnavailable. Summing per rule would count such a role twice and
-	// report more than the children can actually take down, so keep the smallest resolved value
-	// per role across the rules that opt in and sum the roles once.
-	perRole := make(map[string]int32)
+	// Only roles that a rule with parallelAdvance rolls together contribute: a rule that keeps
+	// the default pacing does not move its roles in the same round, so it has no blast radius
+	// to add.
+	covered := sets.New[string]()
 	for i := range policy.Spec.Policies {
 		rule := &policy.Spec.Policies[i]
-		// A rule with one role returns no strategy on the success path, so it has no
-		// coordination to sum.
 		if rule.Strategy.RollingUpdate == nil || !rule.Strategy.RollingUpdate.ParallelAdvance || len(rule.Roles) <= 1 {
 			continue
 		}
-		for _, roleName := range rule.Roles {
-			replicas := renderedReplicas(rbg, roleName, scalingTargets)
-			if replicas <= 0 {
+		covered.Insert(rule.Roles...)
+	}
+
+	var total int32
+	for roleName := range covered {
+		replicas := renderedReplicas(rbg, roleName, scalingTargets)
+		if replicas <= 0 {
+			continue
+		}
+		// Resolve the value from the strategy the child actually renders, which is the merge of
+		// every rule naming the role and keeps the smaller maxUnavailable. Reading the parallel
+		// rule alone would report a role's parallel allowance while a sequential rule sharing it
+		// is what caps the rollout.
+		var merged map[string]workloadsv1alpha2.RollingUpdate
+		for i := range policy.Spec.Policies {
+			rule := &policy.Spec.Policies[i]
+			if rule.Strategy.RollingUpdate == nil || len(rule.Roles) <= 1 {
 				continue
 			}
-			strategy := workloadsv1alpha2.RollingUpdate{}
-			for _, role := range rbg.Spec.Roles {
-				if role.Name == roleName && role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
-					strategy = *(role.RolloutStrategy.RollingUpdate.DeepCopy())
-					break
-				}
+			if !slices.Contains(rule.Roles, roleName) {
+				continue
 			}
+			candidate := roleRollingUpdate(rbg, roleName)
 			if rule.Strategy.RollingUpdate.MaxUnavailable != nil {
-				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
+				candidate.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
 			}
-			maxUnavailable := strategy.MaxUnavailable
-			if maxUnavailable == nil {
-				// The rendered RoleInstanceSet falls back to this default when neither the role
-				// nor the rule sets maxUnavailable, so the aggregate has to resolve the same
-				// value: skipping the role would report 0 for a child that can take 10% down.
-				fallback := intstr.FromString(workloadsv1alpha2.DefaultRoleInstanceSetMaxUnavailable)
-				maxUnavailable = &fallback
-			}
-			// The child rounds a percentage maxUnavailable up only when it has no surge
-			// allowance (see calculateDiffsWithExpectation), so mirror that: always rounding up
-			// here would report 2 where a child with maxSurge allows 1.
-			roundUp := true
-			if strategy.MaxSurge != nil {
-				surge, surgeErr := intstr.GetScaledValueFromIntOrPercent(strategy.MaxSurge, int(replicas), true)
-				if surgeErr == nil {
-					roundUp = surge == 0
-				}
-			}
-			value, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, int(replicas), roundUp)
-			if err != nil {
-				continue
-			}
-			if current, seen := perRole[roleName]; !seen || int32(value) < current {
-				perRole[roleName] = int32(value)
+			merged = mergeStrategyRollingUpdate(rbg, merged,
+				map[string]workloadsv1alpha2.RollingUpdate{roleName: candidate}, scalingTargets)
+		}
+
+		strategy := merged[roleName]
+		maxUnavailable := strategy.MaxUnavailable
+		if maxUnavailable == nil {
+			// The rendered RoleInstanceSet falls back to this default when neither the role nor
+			// any rule sets maxUnavailable, so the aggregate has to resolve the same value:
+			// skipping the role would report 0 for a child that can take 10% down.
+			fallback := intstr.FromString(workloadsv1alpha2.DefaultRoleInstanceSetMaxUnavailable)
+			maxUnavailable = &fallback
+		}
+		// The child rounds a percentage maxUnavailable up only when it has no surge allowance
+		// (see calculateDiffsWithExpectation), so mirror that: always rounding up here would
+		// report 2 where a child with maxSurge allows 1.
+		roundUp := true
+		if strategy.MaxSurge != nil {
+			surge, surgeErr := intstr.GetScaledValueFromIntOrPercent(strategy.MaxSurge, int(replicas), true)
+			if surgeErr == nil {
+				roundUp = surge == 0
 			}
 		}
-	}
-	var total int32
-	for _, value := range perRole {
-		total += value
+		value, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, int(replicas), roundUp)
+		if err != nil {
+			continue
+		}
+		total += int32(value)
 	}
 	return total
+}
+
+// roleRollingUpdate returns a copy of the role's own rolling update strategy, which is what
+// every rule starts from before it applies its own maxUnavailable.
+func roleRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) workloadsv1alpha2.RollingUpdate {
+	strategy := workloadsv1alpha2.RollingUpdate{}
+	for _, role := range rbg.Spec.Roles {
+		if role.Name == roleName && role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
+			strategy = *(role.RolloutStrategy.RollingUpdate.DeepCopy())
+			break
+		}
+	}
+	return strategy
 }
 
 // mergeStrategyRollingUpdate merges the strategies of two coordination rules,
@@ -2792,7 +2820,8 @@ func coordinationMaxUnavailablePods(
 // rules control. Values are scaled against the role's replicas, so an integer
 // and a percentage compare by the number of replicas they stand for.
 func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
-	strategiesA, strategiesB map[string]workloadsv1alpha2.RollingUpdate) map[string]workloadsv1alpha2.RollingUpdate {
+	strategiesA, strategiesB map[string]workloadsv1alpha2.RollingUpdate,
+	scalingTargets map[string]int32) map[string]workloadsv1alpha2.RollingUpdate {
 	merged := make(map[string]workloadsv1alpha2.RollingUpdate, len(strategiesA))
 	for role, strategyA := range strategiesA {
 		merged[role] = strategyA
@@ -2803,7 +2832,10 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 			merged[role] = strategyB
 			continue
 		}
-		replicas := int(utils.GetRoleReplicasV2(rbg, role))
+		// The rules resolved their partitions against the count the role renders with, so the
+		// comparison between two of them has to use that same basis: against spec replicas a
+		// scaling target below spec can keep a partition the rendered count would not.
+		replicas := int(renderedReplicas(rbg, role, scalingTargets))
 		maxUnavailableA, _ := intstr.GetScaledValueFromIntOrPercent(strategyA.MaxUnavailable, replicas, true)
 		maxUnavailableB, _ := intstr.GetScaledValueFromIntOrPercent(strategyB.MaxUnavailable, replicas, true)
 		if maxUnavailableA > maxUnavailableB {

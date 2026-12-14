@@ -1719,11 +1719,12 @@ func Test_mergeStrategyRollingUpdate(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		replicas    map[string]int32
-		strategiesA map[string]workloadsv1alpha2.RollingUpdate
-		strategiesB map[string]workloadsv1alpha2.RollingUpdate
-		expected    map[string]workloadsv1alpha2.RollingUpdate
+		name           string
+		replicas       map[string]int32
+		scalingTargets map[string]int32
+		strategiesA    map[string]workloadsv1alpha2.RollingUpdate
+		strategiesB    map[string]workloadsv1alpha2.RollingUpdate
+		expected       map[string]workloadsv1alpha2.RollingUpdate
 	}{
 		{
 			name:        "merge empty maps",
@@ -1912,12 +1913,28 @@ func Test_mergeStrategyRollingUpdate(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:           "a scaling target below spec decides the merge",
+			replicas:       map[string]int32{"role1": 10},
+			scalingTargets: map[string]int32{"role1": 4},
+			strategiesA: map[string]workloadsv1alpha2.RollingUpdate{
+				"role1": {Partition: ptr.To(intstr.FromString("50%"))},
+			},
+			strategiesB: map[string]workloadsv1alpha2.RollingUpdate{
+				"role1": {Partition: ptr.To(intstr.FromInt32(3))},
+			},
+			expected: map[string]workloadsv1alpha2.RollingUpdate{
+				// 50% of the 4 rendered replicas is 2, so the integer 3 wins; against the 10
+				// spec replicas the percentage would have resolved to 5 and won instead.
+				"role1": {Partition: ptr.To(intstr.FromInt32(3))},
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(
 			tt.name, func(t *testing.T) {
-				result := mergeStrategyRollingUpdate(rbgWithReplicas(tt.replicas), tt.strategiesA, tt.strategiesB)
+				result := mergeStrategyRollingUpdate(rbgWithReplicas(tt.replicas), tt.strategiesA, tt.strategiesB, tt.scalingTargets)
 				if len(result) != len(tt.expected) {
 					t.Errorf("mergeStrategyRollingUpdate() result length = %v, want %v", len(result), len(tt.expected))
 					return
@@ -5437,4 +5454,101 @@ func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionStaysScope
 	require.NotNil(t, strategies["d"].Partition, "role d has no partition")
 	require.Equal(t, int32(3), strategies["d"].Partition.IntVal,
 		"role d is the slowest role of the healthy rule and holds at its observed mix")
+}
+
+// Test_calculateNextRollingTargetFromPolicy_ZeroRenderedRoleLeavesTheBand covers a role that
+// coordinated scaling holds at zero inside a rule whose other roles still roll. Skipping its
+// desired count is not enough: left in the role set it divides to NaN in the ratio loop and the
+// desired-replica tie-break makes it the fastest reference, which collapses the bound and drops
+// the skew band for every other role in the rule.
+func Test_calculateNextRollingTargetFromPolicy_ZeroRenderedRoleLeavesTheBand(t *testing.T) {
+	maxSkew := intstr.FromString("10%")
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: ptr.To(int32(4))},
+				{Name: "decode", Replicas: ptr.To(int32(4))},
+				{Name: "router", Replicas: ptr.To(int32(4))},
+			},
+		},
+	}
+	rule := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "pd",
+		Roles: []string{"prefill", "decode", "router"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkew},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 4, UpdatedReplicas: 2, ReadyReplicas: 2},
+		{Name: "decode", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "router", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+	coordinationRoles := sets.New("prefill", "decode", "router")
+	// Coordinated scaling holds the router at zero while its spec replicas stay at 4.
+	scalingTargets := map[string]int32{"router": 0}
+
+	var first map[string]int32
+	for i := 0; i < 20; i++ {
+		targets, err := calculateNextRollingTargetFromPolicy(
+			rbg, rule, roleStatuses, coordinationRoles, nil, scalingTargets)
+		require.NoError(t, err)
+		require.NotContains(t, targets, "router",
+			"a role held at zero takes no part in the band, so it gets no skew target")
+		require.Contains(t, targets, "prefill",
+			"the remaining roles keep their band: a zero-rendered role must not collapse it")
+		if i == 0 {
+			first = targets
+			continue
+		}
+		require.Equal(t, first, targets,
+			"the pacing decision must not depend on map iteration order")
+	}
+}
+
+// Test_coordinationMaxUnavailablePods_UsesTheMergedStrategy covers a role that one parallel rule
+// and one default rule share. The child renders the merged strategy, which keeps the smaller
+// maxUnavailable, so the aggregate has to report the sequential rule's cap rather than the
+// parallel rule's allowance: 5 + 10, not 10 + 10.
+func Test_coordinationMaxUnavailablePods_UsesTheMergedStrategy(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: replicas(100)},
+				{Name: "decode", Replicas: replicas(100)},
+				{Name: "router", Replicas: replicas(100)},
+			},
+		},
+	}
+	ten := intstr.FromInt32(10)
+	five := intstr.FromInt32(5)
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "parallel",
+					Roles: []string{"prefill", "decode"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxUnavailable:  &ten,
+							ParallelAdvance: true,
+						},
+					},
+				},
+				{
+					Name:  "sequential",
+					Roles: []string{"prefill", "router"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxUnavailable: &five,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	require.Equal(t, int32(15), coordinationMaxUnavailablePods(rbg, policy, nil),
+		"prefill rolls with the sequential rule's 5, decode with 10, and the router does not opt in")
 }
