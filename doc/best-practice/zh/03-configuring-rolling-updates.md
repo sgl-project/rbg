@@ -169,7 +169,7 @@ spec:
 
 ### 配置 CoordinatedPolicy
 
-`CoordinatedPolicy` 是一个独立的 CRD，用于定义跨角色的协作策略。它通过 `maxSkew` 参数控制各角色之间的更新进度差异。
+`CoordinatedPolicy` 是一个独立的 CRD，用于定义跨角色的协作策略。它通过 `maxSkew` 参数，以最慢角色的实际进度为参照限制每个角色的下一步推进幅度。该限制按角色分别计算，并不限制角色之间进度差距的上限。
 
 > **重要**：`CoordinatedPolicy` 与 `RoleBasedGroup` 的绑定关系基于**同一命名空间下的同名匹配**——即 `CoordinatedPolicy` 只会对与其**命名空间相同、名称相同**的 RBG 生效。因此，`CoordinatedPolicy` 的 `metadata.name` 和 `metadata.namespace` 必须与目标 RBG 完全一致。一个 RBG 至多绑定一个 CoordinatedPolicy。
 
@@ -242,8 +242,8 @@ spec:
 假设 Prefill 有 7 个实例，Decode 有 3 个实例，`maxSkew: "10%"`：
 
 1. **计算更新进度**：每个角色的更新进度 = 已更新实例数 / 总实例数
-2. **控制进度差异**：Controller 会确保 Prefill 和 Decode 的更新进度差异不超过 10%
-3. **协调更新顺序**：如果 Prefill 更新过快，Controller 会暂停 Prefill 的更新，等待 Decode 跟上；反之亦然
+2. **限制单步幅度**：Controller 以最慢角色的实际进度为参照，限制每个角色在 `maxSkew` 允许范围（加上整副本取整）内的下一步推进幅度。该限制按角色计算，两个角色之间的差距仍可能超过 10%
+3. **协调更新顺序**：默认每轮只有最慢的角色推进，跟随角色最多只能推进到其相对最慢角色的允许幅度。设置 `parallelAdvance: true` 后跟随角色可在同一轮推进，此时差距可能超过 `maxSkew`
 
 **示例**：
 

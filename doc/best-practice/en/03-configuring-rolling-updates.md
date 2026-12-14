@@ -169,7 +169,7 @@ In PD-disaggregated architecture, Prefill and Decode are two independent roles, 
 
 ### Configuring CoordinatedPolicy
 
-`CoordinatedPolicy` is an independent CRD used to define cross-role coordination policies. It controls the update progress difference between roles via the `maxSkew` parameter.
+`CoordinatedPolicy` is an independent CRD used to define cross-role coordination policies. It bounds each follower role's next step against the slowest role's observed progress via the `maxSkew` parameter. That is a per-role bound, not a cap on the spread between roles; see the [coordinated policy](../../features/coordinated-policy.md) feature doc for the exact reading.
 
 > **Important**: The binding between a `CoordinatedPolicy` and a `RoleBasedGroup` is based on **same-name matching within the same namespace** — that is, a `CoordinatedPolicy` only takes effect for the RBG that has the **same namespace and the same name**. Therefore, the `CoordinatedPolicy`'s `metadata.name` and `metadata.namespace` must exactly match those of the target RBG. Each RBG can be bound to at most one CoordinatedPolicy.
 
@@ -234,7 +234,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `spec.policies[].name` | string | Yes | - | Policy name, unique within the CoordinatedPolicy |
 | `spec.policies[].roles` | []string | Yes | - | List of role names that need coordination |
-| `spec.policies[].strategy.rollingUpdate.maxSkew` | string | No | `"100%"` | Maximum allowed progress deviation (percentage). Lower values mean tighter coordination |
+| `spec.policies[].strategy.rollingUpdate.maxSkew` | string | No | `"100%"` | Allowance for a follower role's next step over the slowest role's observed progress (percentage). Lower values mean tighter coordination |
 | `spec.policies[].strategy.rollingUpdate.maxUnavailable` | string | No | - | Maximum proportion of unavailable instances allowed during coordinated update |
 
 ### How Coordinated Upgrades Work
@@ -242,8 +242,8 @@ spec:
 Assume Prefill has 7 instances, Decode has 3 instances, `maxSkew: "10%"`:
 
 1. **Calculate update progress**: Each role's update progress = updated instances / total instances
-2. **Control progress difference**: Controller ensures the update progress difference between Prefill and Decode does not exceed 10%
-3. **Coordinate update order**: If Prefill updates too fast, Controller pauses Prefill's update, waiting for Decode to catch up; and vice versa
+2. **Bound each step**: Controller bounds a role's next step against the slowest role's observed progress, within the `maxSkew` allowance plus whole-replica rounding. That is a per-role bound, so the difference between the two can still exceed 10%; it is not a cap on the spread
+3. **Coordinate update order**: By default only the slowest role advances in a round, and a follower can only move up to its allowance over that role. With `parallelAdvance: true` the followers advance in the same round and the spread can exceed `maxSkew`
 
 **Example**:
 

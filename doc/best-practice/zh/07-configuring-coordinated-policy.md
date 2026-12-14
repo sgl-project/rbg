@@ -48,7 +48,7 @@
 - 新版本的 Prefill 与旧版本的 Decode 可能存在协议不兼容
 - Prefill 大量实例不可用，Decode 还在正常服务
 
-`CoordinatedPolicy` 通过 `maxSkew` 参数控制各角色之间的进度差异，确保它们"齐头并进"。
+`CoordinatedPolicy` 通过 `maxSkew` 参数，以最慢角色的实际进度为参照限制每个角色的下一步推进幅度，使各角色同步推进。该限制按角色分别计算，并不限制角色之间差距的上限。
 
 ---
 

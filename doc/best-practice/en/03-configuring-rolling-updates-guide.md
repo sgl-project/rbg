@@ -407,7 +407,7 @@ kubectl patch rbg pd-rollout-demo --type='json' \
 ### Expected Behavior (Coordinated Upgrade)
 
 - Prefill and Decode start updating simultaneously
-- `maxSkew: "10%"` constrains the update progress difference between the two roles to within 10%
+- `maxSkew: "10%"` bounds each role's next step against the slowest role's observed progress by 10%, so the two progress together; it is not a cap on the difference between them, which can exceed 10%
 - If Prefill updates too fast (progress difference > 10%), Controller pauses Prefill, waiting for Decode to catch up
 - Both roles' update progress remains close at all times
 - `command` is a non-image field, so the update proceeds via Pod rebuild (Pods terminate and are recreated with the same ordinals one by one)
@@ -471,7 +471,7 @@ kubectl get pods -l rbg.workloads.x-k8s.io/group-name=pd-rollout-demo -w
 > pd-rollout-demo-prefill-0   1/1     Running             0          29s
 ```
 
-From the update cadence, you can observe the coordination steps: 1p1d (1 prefill + 1 decode) - 1p - 1p1d - 1p - 1p1d - 1p - 1p, with the progress difference between the two roles always constrained by `maxSkew`.
+From the update cadence, you can observe the coordination steps: 1p1d (1 prefill + 1 decode) - 1p - 1p1d - 1p - 1p1d - 1p - 1p, with each step bounded by `maxSkew` against the slowest role's observed progress rather than by a cap on the difference between the two.
 
 ```bash
 # After update completes, confirm all Pods use the new command
@@ -511,4 +511,4 @@ kubectl delete rbg pd-rollout-demo
 | Basic rolling update | maxUnavailable / maxSurge | One-by-one replacement, always 3/4 available |
 | Canary release | partition partition control | Only instances with ordinal >= partition are updated |
 | Pause and resume | paused pause mechanism | No updates when paused, continues after resume |
-| Coordinated upgrade | CoordinatedPolicy maxSkew | Two roles' update progress difference <= 10% |
+| Coordinated upgrade | CoordinatedPolicy maxSkew | Each role's next step bounded against the slowest role's progress; the spread can exceed 10% (see [coordinated policy](../../features/coordinated-policy.md)) |

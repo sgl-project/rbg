@@ -181,7 +181,7 @@ EOF
 
 - 4 prefill Pods and 4 decode Pods are created
 - Once the RBG status is Ready, you can trigger updates for both roles simultaneously
-- `rollingUpdate.maxSkew: "25%"`: The update progress difference between the two roles is at most 25% (in this example, the maximum difference equals 1 instance)
+- `rollingUpdate.maxSkew: "25%"`: each role's next step is bounded against the slowest role's observed progress by 25%, which is 1 instance at this scale; the difference between the two is not capped at that
 
 ### Step 2: Update Environment Variables for Both Roles Simultaneously
 
@@ -247,4 +247,4 @@ kubectl delete rbg -n default coordinated-rollout-demo
 | Operation | Validation Point | Key Expectation |
 | --- | --- | --- |
 | Coordinated scaling | scaling.maxSkew / progression | Multi-role initial deployment creates Pods at similar progress rates |
-| Coordinated upgrade | rollingUpdate.maxSkew / maxUnavailable | Multi-role update progress difference stays within limits |
+| Coordinated upgrade | rollingUpdate.maxSkew / maxUnavailable | Each follower's next step stays within its `maxSkew` allowance over the slowest role; the spread between roles is not capped |

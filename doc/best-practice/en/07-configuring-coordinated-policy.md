@@ -51,7 +51,7 @@ Problems:
 - New-version Prefill and old-version Decode may have protocol incompatibilities
 - Prefill has many unavailable instances while Decode is still serving normally
 
-`CoordinatedPolicy` uses the `maxSkew` parameter to control the progress difference between roles, ensuring they advance in lockstep.
+`CoordinatedPolicy` uses the `maxSkew` parameter to bound each role's next step against the slowest role's observed progress, so roles advance together. The bound is per role; it does not cap the difference between roles.
 
 ---
 
