@@ -417,6 +417,11 @@ jobs:
           - git_tag: v0.8.0
             image_tag: v0.8.0-16705159
             target: pod-cache
+          # The production hop: v0.9.0 is the release v0.10.0 upgrades from, and the
+          # last one whose chart defaults the deprecated workload types to enabled.
+          - git_tag: v0.9.0
+            image_tag: v0.9.0-f19ec8a4
+            target: published
     env:
       GOPATH: ${{ github.workspace }}
       GO111MODULE: on

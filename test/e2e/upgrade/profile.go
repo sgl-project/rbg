@@ -92,9 +92,11 @@ func fromProfile() *releaseProfile {
 		return v070Profile()
 	case "v0.8.0":
 		return v080Profile()
+	case "v0.9.0":
+		return v090Profile()
 	}
 	ginkgo.Fail(fmt.Sprintf(
-		"RBGS_FROM_GIT_TAG=%q is not a release this suite can upgrade from; known: v0.7.0, v0.8.0",
+		"RBGS_FROM_GIT_TAG=%q is not a release this suite can upgrade from; known: v0.7.0, v0.8.0, v0.9.0",
 		fromGitTag()))
 	return nil
 }
@@ -178,6 +180,60 @@ func v080Profile() *releaseProfile {
 		prunesRestartPolicyConfig:  false,
 		rewrites:                   rewrites,
 		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
+	}
+}
+
+// v090Profile is the v0.9.0 -> current hop.
+//
+// This is the production hop the v0.10.0 release is expected from: v0.9.0 is the last
+// release whose chart still defaults controller.deprecatedWorkloadTypes.enabled to true,
+// so its clusters are the population the frozen-deprecated-role contract covers, and it is
+// the release doc/migration-v1alpha1-to-v1alpha2.md starts from.
+func v090Profile() *releaseProfile {
+	// v0.9.0 already ships the engine-runtime label backfill and its set controller already
+	// heals a child's legacy strategy type before writing the child, so neither of those is
+	// a rewrite here: the fixtures are created already in that shape. The one heal left is
+	// the RoleInstanceSet written for a directly stored RoleBasedGroup. v0.9.0 has no
+	// RoleInstanceSet webhook, so it copies the legacy spelling into the workload verbatim,
+	// and the webhook the version under test adds heals it on the first write.
+	//
+	// Nothing else is recorded, which is the point of this hop: the KEP-260 selector
+	// narrowing, the KEP-576 discovery ConfigMap rewrite and the group-unique-hash ->
+	// group-uid rename all landed before v0.9.0, so a v0.9.0 cluster upgrading to the
+	// version under test must see no rendering change at all.
+	rewrites := recordedRewrites{
+		specRewrites: map[string]func(map[string]any) error{
+			"RoleInstanceSet/" + legacyStrategyRISName(): healStoredStrategyType,
+		},
+	}
+
+	return &releaseProfile{
+		installValues: []string{
+			// v0.9.0 uses the same controller.* layout as v0.8.0. The values are still
+			// passed explicitly, because the chart defaults to the images of its own
+			// release while the suite pins exact ones.
+			"--set", "controller.image.repository=" + fromRepo(),
+			"--set", "controller.image.tag=" + fromTag(),
+			"--set", "controller.image.pullPolicy=IfNotPresent",
+			"--set", "crdUpgrade.image.repository=" + fromCRDUpgradeRepo(),
+			"--set", "crdUpgrade.image.tag=" + fromTag(),
+			"--set", "crdUpgrade.image.pullPolicy=IfNotPresent",
+			"--set", "controller.features.portAllocator.enabled=true",
+		},
+		pullSecretPath: "global.imagePullSecrets",
+		// v0.9.0's bundle already carries the warmup CRD and the RoleInstanceSet strategy
+		// enum, so neither marks this hop. The DEGRADED printer column is what the version
+		// under test adds to the RoleBasedGroup CRD, and no v0.9.0 CRD has it.
+		newBundleMarker: bundleMarker{
+			description: "the DEGRADED printer column on CRD " + rbgCRDName,
+			present:     degradedColumnPresent,
+		},
+		// v0.9.0's CRDs already carry restartPolicyConfig, so there is nothing for the
+		// phase-1 prune probe to watch disappear.
+		prunesRestartPolicyConfig: false,
+		rewrites:                  rewrites,
+		// v0.9.0 already generates the exclusive-topology selector from group-uid.
+		exclusiveTopologyFromLabel: constants.GroupUIDLabelKey,
 	}
 }
 
@@ -284,6 +340,42 @@ func risStrategyEnumPresent(f *framework.Framework) (bool, error) {
 		}
 		for _, value := range enum {
 			if value == string(workloadsv1alpha2.RecreatePodUpdateStrategyType) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// degradedColumnPresent reports whether the RoleBasedGroup CRD prints the DEGRADED
+// column. The column is what the version under test adds to that CRD, and no v0.9.0 CRD
+// has it, so its presence marks the new CRD bundle.
+func degradedColumnPresent(f *framework.Framework) (bool, error) {
+	crd := newCRDObject()
+	exists, err := crdExists(f, rbgCRDName)
+	if err != nil || !exists {
+		return false, err
+	}
+	if err := f.Client.Get(f.Ctx, clientObjectKey(rbgCRDName), crd); err != nil {
+		return false, err
+	}
+
+	versions, found, err := unstructured.NestedSlice(crd.Object, "spec", "versions")
+	if err != nil || !found {
+		return false, err
+	}
+	for _, item := range versions {
+		version, _ := item.(map[string]interface{})
+		columns, found, err := unstructured.NestedSlice(version, "additionalPrinterColumns")
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			continue
+		}
+		for _, column := range columns {
+			printerColumn, _ := column.(map[string]interface{})
+			if printerColumn["name"] == "DEGRADED" {
 				return true, nil
 			}
 		}

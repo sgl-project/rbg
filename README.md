@@ -301,6 +301,19 @@ RBG integrates with ecosystem components for production LLM inference:
 | v0.5.0 | >=v1.28.x | >=v0.6.0 |
 | v0.4.0 | >=v1.28.x | >=v0.7.0 |
 
+### Supported Upgrade Paths
+
+The supported source for a v0.10.0 upgrade is **v0.9.0, with the
+[v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) completed**. A
+cluster older than v0.9.0 upgrades to v0.9.0 first and then to v0.10.0.
+
+The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
+from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg is the only one that
+exercises the multi-hop rewrites (the KEP-260 shared Service selector default, the KEP-576
+discovery ConfigMap rewrite, and group-unique-hash to group-uid), because a v0.9.0 cluster is
+already in that shape. The v0.9.0 leg is the production hop and asserts that the upgrade moves
+nothing on a cluster that has completed the migration.
+
 ---
 
 ## 🌐 Ecosystem Projects
