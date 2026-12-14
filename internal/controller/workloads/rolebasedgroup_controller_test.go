@@ -3790,12 +3790,12 @@ func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStill
 		"a must keep the user's partition of 1 rather than being rolled past the pin")
 }
 
-// Test_heldStrategiesForAllRules_LeavesSoloRulesAlone covers a single-role rule on the hold
+// Test_heldStrategiesForRules_LeavesSoloRulesAlone covers a single-role rule on the hold
 // path. calculateRollingUpdateForPolicyRule returns no strategy for such a rule and
 // effectiveRolePartitions skips it, so it renders nothing on the success path; pinning it here
 // because a different rule's configuration cannot be read would freeze a rollout the
 // coordination does not control until the broken rule is fixed.
-func Test_heldStrategiesForAllRules_LeavesSoloRulesAlone(t *testing.T) {
+func Test_heldStrategiesForRules_LeavesSoloRulesAlone(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 	maxSkewTen := intstr.FromString("10%")
 	brokenPartition := intstr.FromString("abc")
@@ -3834,7 +3834,7 @@ func Test_heldStrategiesForAllRules_LeavesSoloRulesAlone(t *testing.T) {
 		{Name: "solo", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
 	}
 
-	held := heldStrategiesForAllRules(rbg, policies, roleStatuses, nil)
+	held := heldStrategiesForRules(rbg, policies, nil, roleStatuses, nil)
 	require.NotContains(t, held, "solo",
 		"a single-role rule renders no strategy, so the hold must not pin its role")
 	require.Contains(t, held, "a", "the broken rule's own roles are still held")
@@ -4332,8 +4332,9 @@ func Test_EffectiveRolePartitions_PercentagePartitionMatchesCalculatePartitionRe
 	require.NoError(t, err)
 	require.Equal(t, int32(3), int32(expected), "CalculatePartitionReplicas resolves 90% of 4 to 3")
 
-	partitions, err := effectiveRolePartitions(rbg, policies, nil)
+	partitions, unreadable, err := effectiveRolePartitions(rbg, policies, nil)
 	require.NoError(t, err)
+	require.Empty(t, unreadable)
 	for _, role := range []string{"a", "b"} {
 		require.Equal(t, int32(3), partitions[role],
 			"the partition of role %s must match CalculatePartitionReplicas rather than the raw percentage", role)
@@ -4425,17 +4426,18 @@ func Test_EffectiveRolePartitions_IgnoresSingleRoleRules(t *testing.T) {
 		},
 	}
 
-	partitions, err := effectiveRolePartitions(rbg, policies, nil)
+	partitions, unreadable, err := effectiveRolePartitions(rbg, policies, nil)
 	require.NoError(t, err)
+	require.Empty(t, unreadable)
 	require.Equal(t, int32(0), partitions["a"],
 		"the single-role rule renders nothing, so its 50% partition must not pin a through the a-b rule")
 }
 
-// Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRound covers
+// Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionHoldsItsRule covers
 // the partition parse error. A role-level partition like "abc" cannot be resolved, and
-// dropping it would let the skew-derived partition replace the user's pin, so the round has
-// to fail the way main does on that input rather than silently ignoring the field.
-func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionFailsTheRound(t *testing.T) {
+// dropping it would let the skew-derived partition replace the user's pin, so the rule that
+// references the role is held rather than silently ignoring the field.
+func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionHoldsItsRule(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 	maxSkewTen := intstr.FromString("10%")
 	brokenPartition := intstr.FromString("abc")
@@ -5334,8 +5336,9 @@ func Test_EffectiveRolePartitions_KeepsThePinOfARoleWithoutSpecReplicas(t *testi
 		},
 	}
 
-	partitions, err := effectiveRolePartitions(rbg, policies, nil)
+	partitions, unreadable, err := effectiveRolePartitions(rbg, policies, nil)
 	require.NoError(t, err)
+	require.Empty(t, unreadable)
 	require.Equal(t, int32(1), partitions["a"],
 		"a role without spec.replicas renders 1 replica and keeps its 100%% pin")
 }
@@ -5357,4 +5360,81 @@ func Test_forgetDeletedRBG_DropsTheWarningEntry(t *testing.T) {
 	require.False(t, seen, "the deleted RBG must lose its warning entry")
 	_, kept := r.coordinationWarnings.Load(other)
 	require.True(t, kept, "another RBG's entry must be untouched")
+}
+
+// Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionStaysScopedToItsRule is
+// the partition counterpart of the maxSkew isolation test. An unreadable partition in one
+// rule must hold that rule's roles and any rule that shares a role with it, and leave a rule
+// that shares nothing with it computing its own partition: an invalid partition in a-b used
+// to fail the whole pass and freeze c-d as well.
+func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionStaysScopedToItsRule(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+	brokenPartition := intstr.FromString("abc")
+	maxSkewHundred := intstr.FromString("100%")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "a",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &brokenPartition},
+					},
+				},
+				{Name: "b", Replicas: replicas(4)},
+				{Name: "c", Replicas: replicas(4)},
+				{Name: "d", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+				{
+					Name:  "c-d",
+					Roles: []string{"c", "d"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew: &maxSkewHundred,
+						},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "c", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "d", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	require.Error(t, err, "an unreadable partition must still be reported")
+	require.NotNil(t, strategies, "an unreadable partition must still hold the roles it applies to")
+
+	for _, role := range []string{"a", "b"} {
+		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
+		require.Equal(t, int32(3), strategies[role].Partition.IntVal,
+			"role %s must be frozen at its observed mix when its partition cannot be read", role)
+	}
+	// The healthy rule keeps its own pacing: one role advances a step and the slowest holds at
+	// its observed mix. A whole-pass hold would have frozen both at 3, which is what this
+	// asserts against.
+	require.NotNil(t, strategies["c"].Partition, "role c has no partition")
+	require.Equal(t, int32(1), strategies["c"].Partition.IntVal,
+		"role c shares no role with the broken rule, so its rule still advances it a step")
+	require.NotNil(t, strategies["d"].Partition, "role d has no partition")
+	require.Equal(t, int32(3), strategies["d"].Partition.IntVal,
+		"role d is the slowest role of the healthy rule and holds at its observed mix")
 }

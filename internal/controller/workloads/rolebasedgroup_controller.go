@@ -2155,19 +2155,31 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	// larger of two partitions, so the release decision inside one rule has to see the
 	// ceiling the other rules impose. Without this, a rule can plan an advance that the
 	// merge then takes away, and the state repeats for ever.
-	effectivePartitions, err := effectiveRolePartitions(rbg, policy.Spec.Policies, scalingTargets)
-	if err != nil {
-		// A partition we cannot read must hold the coordinated roles where they are, not
-		// drop their partitions: the caller keeps the strategies and emits a warning, so
-		// returning nothing would render every role with no coordination partition and let
-		// the rollout run unbounded on each role's own limiter.
-		return heldStrategiesForAllRules(rbg, policy.Spec.Policies, roleStatuses, scalingTargets), err
-	}
+	effectivePartitions, unreadableRoles, parseErr := effectiveRolePartitions(rbg, policy.Spec.Policies, scalingTargets)
 
 	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
 	var ruleErrors []error
-	for _, policyRule := range policy.Spec.Policies {
-		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, roleStatuses, effectivePartitions, scalingTargets)
+	if parseErr != nil {
+		ruleErrors = append(ruleErrors, parseErr)
+	}
+	// A partition we cannot read must hold the coordinated roles where it is applied, not
+	// drop their partitions: the caller keeps the strategies and emits a warning, so
+	// returning nothing would render every role with no coordination partition and let the
+	// rollout run unbounded on each role's own limiter. The hold covers the rules that
+	// reference the unreadable roles only, because those are the rules whose merged
+	// partition is unknown; freezing a rule that shares no role with them would stop a
+	// rollout this error does not affect.
+	heldRules := ruleIndicesTouchingRoles(policy.Spec.Policies, unreadableRoles)
+	if heldRules.Len() > 0 {
+		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg,
+			heldStrategiesForRules(rbg, policy.Spec.Policies, heldRules, roleStatuses, scalingTargets), strategyRollingUpdate)
+	}
+	for i := range policy.Spec.Policies {
+		if heldRules.Has(i) {
+			continue
+		}
+		policyRule := &policy.Spec.Policies[i]
+		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, effectivePartitions, scalingTargets)
 		if err != nil {
 			// The failing rule's roles come back pinned, so the rollout for that rule
 			// holds while the rest of the RBG keeps reconciling.
@@ -2214,15 +2226,16 @@ func holdStrategy(strategy workloadsv1alpha2.RollingUpdate, replicas, updatedRep
 	return strategy
 }
 
-// heldStrategiesForAllRules freezes every coordinated role at its observed mix, so a rule
+// heldStrategiesForRules freezes every coordinated role at its observed mix, so a rule
 // whose configuration cannot be read holds its rollout instead of rendering an unpartitioned
 // one. The role's own rolling update settings are kept, with two fields replaced: the
 // partition is forced to the observed mix, and maxUnavailable is taken from the rule when the
 // rule sets one, matching the success path, so the held path's disruption budget is the same
 // budget the rule asked for.
-func heldStrategiesForAllRules(
+func heldStrategiesForRules(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	only sets.Set[int],
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	scalingTargets map[string]int32,
 ) map[string]workloadsv1alpha2.RollingUpdate {
@@ -2233,6 +2246,9 @@ func heldStrategiesForAllRules(
 
 	held := make(map[string]workloadsv1alpha2.RollingUpdate)
 	for i := range policies {
+		if only != nil && !only.Has(i) {
+			continue
+		}
 		rule := &policies[i]
 		if rule.Strategy.RollingUpdate == nil {
 			continue
@@ -2272,7 +2288,12 @@ func effectiveRolePartitions(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
 	scalingTargets map[string]int32,
-) (map[string]int32, error) {
+) (map[string]int32, sets.Set[string], error) {
+	// unreadable collects the roles whose partition could not be resolved. The caller holds
+	// the rules that reference them, so the parse error stays scoped to those rules instead
+	// of freezing every coordinated role in the RBG.
+	unreadable := sets.New[string]()
+	var parseErrs []error
 	rollingRoles := sets.New[string]()
 	for i := range policies {
 		// A rule with one role returns no strategy from calculateRollingUpdateForPolicyRule,
@@ -2299,7 +2320,9 @@ func effectiveRolePartitions(
 			role.RolloutStrategy.RollingUpdate.Partition != nil {
 			partition, err := utils.CalculatePartitionReplicas(role.RolloutStrategy.RollingUpdate.Partition, &rendered)
 			if err != nil {
-				return nil, fmt.Errorf("role %q: %w", role.Name, err)
+				unreadable.Insert(role.Name)
+				parseErrs = append(parseErrs, fmt.Errorf("role %q: %w", role.Name, err))
+				continue
 			}
 			if int32(partition) > partitions[role.Name] {
 				partitions[role.Name] = int32(partition)
@@ -2321,14 +2344,40 @@ func effectiveRolePartitions(
 			}
 			partition, err := utils.CalculatePartitionReplicas(rule.Strategy.RollingUpdate.Partition, &replicas)
 			if err != nil {
-				return nil, fmt.Errorf("coordinated policy %q: %w", rule.Name, err)
+				// The rule's partition applies to every role it lists, so all of them are
+				// unknown, and every rule sharing one of them with this rule is affected.
+				unreadable.Insert(rule.Roles...)
+				parseErrs = append(parseErrs, fmt.Errorf("coordinated policy %q: %w", rule.Name, err))
+				break
 			}
 			if int32(partition) > partitions[roleName] {
 				partitions[roleName] = int32(partition)
 			}
 		}
 	}
-	return partitions, nil
+	return partitions, unreadable, stderrors.Join(parseErrs...)
+}
+
+// ruleIndicesTouchingRoles returns the rules that reference any of the given roles. A rule
+// whose merged partition depends on an unreadable one has to be held, and so does every
+// rule that shares a role with it, because the merge keeps the larger partition.
+func ruleIndicesTouchingRoles(
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	roles sets.Set[string],
+) sets.Set[int] {
+	touching := sets.New[int]()
+	if roles.Len() == 0 {
+		return touching
+	}
+	for i := range policies {
+		for _, roleName := range policies[i].Roles {
+			if roles.Has(roleName) {
+				touching.Insert(i)
+				break
+			}
+		}
+	}
+	return touching
 }
 
 func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
@@ -2360,8 +2409,9 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	maxUpdatedFromPartition := make(map[string]int32, len(coordinationRoles))
 
 	if effectivePartitions == nil {
-		partitions, err := effectiveRolePartitions(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, scalingTargets)
+		partitions, _, err := effectiveRolePartitions(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, scalingTargets)
 		if err != nil {
+			// The rule's own roles are the ones the error scopes to, so the whole rule holds.
 			return nil, err
 		}
 		effectivePartitions = partitions
