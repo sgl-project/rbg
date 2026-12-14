@@ -316,62 +316,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			).Should(gomega.Succeed())
 			midRollPodsAtPartition = listPodFactsForRole(gomega.Default, f, target, midRollRole)
 
-			// The second half-rolled fixture is held by its CoordinatedPolicy rather than by
-			// a partition of its own, which is the state the maxSkew rewrite has to be
-			// exercised in: the object whose interpretation changed is the one the halted
-			// rollout is running under. One update carries both roles' new template and the
-			// partition that pins coordRoleA, because written separately the old controller
-			// could observe the new template while the partition was still zero and roll
-			// every instance before it arrived.
-			coordTarget := findFixture(rbgs, fxCoordinated)
-			mutated = append(mutated, coordTarget.Name)
-			coordinatedPodsBefore = map[string]map[string]PodFacts{
-				coordRoleA: listPodFactsForRole(gomega.Default, f, coordTarget, coordRoleA),
-				coordRoleB: listPodFactsForRole(gomega.Default, f, coordTarget, coordRoleB),
-			}
-			gomega.Expect(coordinatedPodsBefore[coordRoleA]).To(gomega.HaveLen(coordReplicas))
-			gomega.Expect(coordinatedPodsBefore[coordRoleB]).To(gomega.HaveLen(coordReplicas))
-
-			ginkgo.By("starting a coordinated rollout of " + coordTarget.Name)
-			startCoordinatedRollout(f, coordTarget)
-
-			// The pin is what holds the state. coordRoleB's progress is left to the policy,
-			// because the from-releases pace a coordinated rollout differently: this waits
-			// for the pinned role to halt and for every pod of both roles to be Running, not
-			// for a particular split of coordRoleB.
-			ginkgo.By(fmt.Sprintf("waiting for the coordinated rollout to halt with %d instances of %s at the old revision", coordPartition, coordRoleA))
-			gomega.Eventually(
-				func(g gomega.Gomega) {
-					pinned := listPodFactsForRole(g, f, coordTarget, coordRoleA)
-					g.Expect(pinned).To(gomega.HaveLen(coordReplicas))
-					g.Expect(countSurvivors(coordinatedPodsBefore[coordRoleA], pinned)).To(
-						gomega.Equal(coordPartition),
-						"the coordinated rollout did not halt at the partition",
-					)
-					for _, role := range []string{coordRoleA, coordRoleB} {
-						for name, facts := range listPodFactsForRole(g, f, coordTarget, role) {
-							g.Expect(facts.Phase).To(gomega.Equal(corev1.PodRunning), "pod %s/%s is %s", role, name, facts.Phase)
-						}
-					}
-				}, utils.Timeout, utils.Interval,
-			).Should(gomega.Succeed())
-
-			// Sampled over a few seconds before it is recorded: a replacement in flight in
-			// coordRoleB would otherwise enter the snapshot as a missing pod and be reported
-			// as churn the upgrade caused.
-			coordinatedPodsAtPartition = map[string]map[string]PodFacts{}
-			for _, role := range []string{coordRoleA, coordRoleB} {
-				gomega.Consistently(
-					func(g gomega.Gomega) {
-						pods := listPodFactsForRole(g, f, coordTarget, role)
-						g.Expect(pods).To(gomega.HaveLen(coordReplicas))
-						if role == coordRoleA {
-							g.Expect(countSurvivors(coordinatedPodsBefore[role], pods)).To(gomega.Equal(coordPartition))
-						}
-					}, 5*time.Second, time.Second,
-				).Should(gomega.Succeed())
-				coordinatedPodsAtPartition[role] = listPodFactsForRole(gomega.Default, f, coordTarget, role)
-			}
+			coordinatedPodsBefore, coordinatedPodsAtPartition = prepareCoordinatedMidRollout(f, rbgs, &mutated)
 
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
@@ -651,50 +596,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		"[phase 3] leaves the coordinated half-rolled group alone and still finishes its rollout", func() {
-			// The mid-rollout fixture above is held by its own partition. This one is held by
-			// a CoordinatedPolicy, the object whose maxSkew interpretation changed: the hop
-			// must not restart the instances that already moved, must not roll the ones the
-			// partition pinned, and must still be able to finish the rollout the old
-			// controller started.
-			target := findFixture(rbgs, fxCoordinated)
-
-			ginkgo.By("checking the upgrade left the coordinated rollout where it halted")
-			fs := &findings{}
-			for _, role := range []string{coordRoleA, coordRoleB} {
-				atPartition := roleSnapshot(target.Name, role, coordinatedPodsAtPartition[role])
-				nowSnap := roleSnapshot(target.Name, role, listPodFactsForRole(gomega.Default, f, target, role))
-				checkNoPodChurn(fs, atPartition, nowSnap)
-				checkNoRestarts(fs, atPartition, nowSnap)
-				checkPodMetadataStable(fs, atPartition, nowSnap)
-			}
-			fs.report()
-
-			ginkgo.By("checking the upgraded controller keeps the policy it read")
-			live := &workloadsv1alpha2.CoordinatedPolicy{}
-			gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(coordinatedPolicy), live)).To(gomega.Succeed())
-			gomega.Expect(live.Spec.Policies).To(gomega.HaveLen(1))
-			gomega.Expect(live.Spec.Policies[0].Roles).To(gomega.ConsistOf(coordRoleA, coordRoleB))
-			gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate).ToNot(gomega.BeNil())
-			gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew.String()).To(gomega.Equal(coordMaxSkew))
-
-			ginkgo.By("lifting the partition so the coordinated rollout can finish")
-			releaseCoordinatedRollout(f, target)
-			gomega.Eventually(
-				func(g gomega.Gomega) {
-					for _, role := range []string{coordRoleA, coordRoleB} {
-						pods := listPodFactsForRole(g, f, target, role)
-						g.Expect(pods).To(gomega.HaveLen(coordReplicas))
-						g.Expect(countSurvivors(coordinatedPodsBefore[role], pods)).To(
-							gomega.BeZero(), "the coordinated rollout of %s is stuck part-way through", role,
-						)
-						for name, facts := range pods {
-							g.Expect(facts.Phase).To(gomega.Equal(corev1.PodRunning), "pod %s/%s is %s", role, name, facts.Phase)
-						}
-					}
-				}, utils.Timeout, utils.Interval,
-			).Should(gomega.Succeed())
-
-			f.ExpectRbgV2Equal(target)
+			assertCoordinatedMidRolloutHeld(f, rbgs, coordinatedPolicy, coordinatedPodsBefore, coordinatedPodsAtPartition)
 		},
 	)
 
@@ -1932,4 +1834,126 @@ func applyCoordinatedRollout(role *workloadsv1alpha2.RoleSpec, env corev1.EnvVar
 	gomega.Expect(role.RolloutStrategy).ToNot(gomega.BeNil())
 	gomega.Expect(role.RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 	role.RolloutStrategy.RollingUpdate.Partition = partition
+}
+
+// prepareCoordinatedMidRollout rolls the fxCoordinated fixture to a halt under its
+// CoordinatedPolicy and returns its pods before the rollout and once it halted. It lives in a
+// function rather than inline because RunUpgradeSpecs is already at the repo's
+// cyclomatic-complexity limit.
+func prepareCoordinatedMidRollout(
+	f *framework.Framework,
+	rbgs []*workloadsv1alpha2.RoleBasedGroup,
+	mutated *[]string,
+) (before, at map[string]map[string]PodFacts) {
+	// The second half-rolled fixture is held by its CoordinatedPolicy rather than by
+	// a partition of its own, which is the state the maxSkew rewrite has to be
+	// exercised in: the object whose interpretation changed is the one the halted
+	// rollout is running under. One update carries both roles' new template and the
+	// partition that pins coordRoleA, because written separately the old controller
+	// could observe the new template while the partition was still zero and roll
+	// every instance before it arrived.
+	coordTarget := findFixture(rbgs, fxCoordinated)
+	*mutated = append(*mutated, coordTarget.Name)
+	before = map[string]map[string]PodFacts{
+		coordRoleA: listPodFactsForRole(gomega.Default, f, coordTarget, coordRoleA),
+		coordRoleB: listPodFactsForRole(gomega.Default, f, coordTarget, coordRoleB),
+	}
+	gomega.Expect(before[coordRoleA]).To(gomega.HaveLen(coordReplicas))
+	gomega.Expect(before[coordRoleB]).To(gomega.HaveLen(coordReplicas))
+
+	ginkgo.By("starting a coordinated rollout of " + coordTarget.Name)
+	startCoordinatedRollout(f, coordTarget)
+
+	// The pin is what holds the state. coordRoleB's progress is left to the policy,
+	// because the from-releases pace a coordinated rollout differently: this waits
+	// for the pinned role to halt and for every pod of both roles to be Running, not
+	// for a particular split of coordRoleB.
+	ginkgo.By(fmt.Sprintf("waiting for the coordinated rollout to halt with %d instances of %s at the old revision", coordPartition, coordRoleA))
+	gomega.Eventually(
+		func(g gomega.Gomega) {
+			pinned := listPodFactsForRole(g, f, coordTarget, coordRoleA)
+			g.Expect(pinned).To(gomega.HaveLen(coordReplicas))
+			g.Expect(countSurvivors(before[coordRoleA], pinned)).To(
+				gomega.Equal(coordPartition),
+				"the coordinated rollout did not halt at the partition",
+			)
+			for _, role := range []string{coordRoleA, coordRoleB} {
+				for name, facts := range listPodFactsForRole(g, f, coordTarget, role) {
+					g.Expect(facts.Phase).To(gomega.Equal(corev1.PodRunning), "pod %s/%s is %s", role, name, facts.Phase)
+				}
+			}
+		}, utils.Timeout, utils.Interval,
+	).Should(gomega.Succeed())
+
+	// Sampled over a few seconds before it is recorded: a replacement in flight in
+	// coordRoleB would otherwise enter the snapshot as a missing pod and be reported
+	// as churn the upgrade caused.
+	at = map[string]map[string]PodFacts{}
+	for _, role := range []string{coordRoleA, coordRoleB} {
+		gomega.Consistently(
+			func(g gomega.Gomega) {
+				pods := listPodFactsForRole(g, f, coordTarget, role)
+				g.Expect(pods).To(gomega.HaveLen(coordReplicas))
+				if role == coordRoleA {
+					g.Expect(countSurvivors(before[role], pods)).To(gomega.Equal(coordPartition))
+				}
+			}, 5*time.Second, time.Second,
+		).Should(gomega.Succeed())
+		at[role] = listPodFactsForRole(gomega.Default, f, coordTarget, role)
+	}
+
+	return before, at
+}
+
+// assertCoordinatedMidRolloutHeld checks that the hop left the coordinated mid-rollout where it
+// halted, that the policy it read is intact, and that lifting the partition still finishes the
+// rollout the old controller started.
+func assertCoordinatedMidRolloutHeld(
+	f *framework.Framework,
+	rbgs []*workloadsv1alpha2.RoleBasedGroup,
+	policy *workloadsv1alpha2.CoordinatedPolicy,
+	before, at map[string]map[string]PodFacts,
+) {
+	target := findFixture(rbgs, fxCoordinated)
+	// The mid-rollout fixture above is held by its own partition. This one is held by
+	// a CoordinatedPolicy, the object whose maxSkew interpretation changed: the hop
+	// must not restart the instances that already moved, must not roll the ones the
+	// partition pinned, and must still be able to finish the rollout the old
+	// controller started.
+	ginkgo.By("checking the upgrade left the coordinated rollout where it halted")
+	fs := &findings{}
+	for _, role := range []string{coordRoleA, coordRoleB} {
+		atPartition := roleSnapshot(target.Name, role, at[role])
+		nowSnap := roleSnapshot(target.Name, role, listPodFactsForRole(gomega.Default, f, target, role))
+		checkNoPodChurn(fs, atPartition, nowSnap)
+		checkNoRestarts(fs, atPartition, nowSnap)
+		checkPodMetadataStable(fs, atPartition, nowSnap)
+	}
+	fs.report()
+
+	ginkgo.By("checking the upgraded controller keeps the policy it read")
+	live := &workloadsv1alpha2.CoordinatedPolicy{}
+	gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(policy), live)).To(gomega.Succeed())
+	gomega.Expect(live.Spec.Policies).To(gomega.HaveLen(1))
+	gomega.Expect(live.Spec.Policies[0].Roles).To(gomega.ConsistOf(coordRoleA, coordRoleB))
+	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate).ToNot(gomega.BeNil())
+	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew.String()).To(gomega.Equal(coordMaxSkew))
+
+	ginkgo.By("lifting the partition so the coordinated rollout can finish")
+	releaseCoordinatedRollout(f, target)
+	gomega.Eventually(
+		func(g gomega.Gomega) {
+			for _, role := range []string{coordRoleA, coordRoleB} {
+				pods := listPodFactsForRole(g, f, target, role)
+				g.Expect(pods).To(gomega.HaveLen(coordReplicas))
+				g.Expect(countSurvivors(before[role], pods)).To(
+					gomega.BeZero(), "the coordinated rollout of %s is stuck part-way through", role,
+				)
+				for name, facts := range pods {
+					g.Expect(facts.Phase).To(gomega.Equal(corev1.PodRunning), "pod %s/%s is %s", role, name, facts.Phase)
+				}
+			}
+		}, utils.Timeout, utils.Interval,
+	).Should(gomega.Succeed())
+	f.ExpectRbgV2Equal(target)
 }
