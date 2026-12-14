@@ -4222,6 +4222,53 @@ func Test_EffectiveRolePartitions_PercentagePartitionMatchesCalculatePartitionRe
 	}
 }
 
+// Test_CalculateRollingUpdateForAllCoordination_SkewBandUsesTheRenderedCount covers the
+// desired replicas the band is resolved against. With a coordinated scaling target below spec,
+// resolving maxSkew against spec replicas gives the follower a bound of its whole rendered
+// count, so it rolls in full while the slowest role is still at zero: spec 4, rendered 2 and
+// maxSkew 50% resolve to a bound of 1 against the rendered count and 2 against the spec count.
+// Both roles hold at partition 1 here; against spec replicas the follower renders 0.
+func Test_CalculateRollingUpdateForAllCoordination_SkewBandUsesTheRenderedCount(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewFifty := intstr.FromString("50%")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewFifty},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 2, UpdatedReplicas: 0, ReadyReplicas: 2},
+		{Name: "b", Replicas: 2, UpdatedReplicas: 0, ReadyReplicas: 2},
+	}
+	scalingTargets := map[string]int32{"a": 2, "b": 2}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, scalingTargets)
+	require.NoError(t, err)
+	for _, role := range []string{"a", "b"} {
+		require.NotNil(t, strategies[role].Partition)
+		require.Equal(t, int32(1), strategies[role].Partition.IntVal,
+			"role %s must be bounded against the 2 replicas it renders, not the 4 in its spec", role)
+	}
+}
+
 // Test_EffectiveRolePartitions_IgnoresSingleRoleRules covers a rule that lists one role.
 // calculateRollingUpdateForPolicyRule returns nothing for it, so its strategy never reaches the
 // merge and it renders nothing; counting its partition here would pin a role through a rule

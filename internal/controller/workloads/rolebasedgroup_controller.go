@@ -2304,7 +2304,7 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	}
 
 	// Calculate the next rolling target based on maxSkew.
-	nextRollingTarget, err := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, coordinationRoles, maxUpdatedFromPartition)
+	nextRollingTarget, err := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, coordinationRoles, maxUpdatedFromPartition, scalingTargets)
 	if err != nil {
 		// Hold this rule's roles where they are rather than letting them render with no
 		// partition, which would roll them in parallel with no skew bound at all. The
@@ -2358,6 +2358,7 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	coordinationRoles sets.Set[string],
 	maxUpdated map[string]int32,
+	scalingTargets map[string]int32,
 ) (map[string]int32, error) {
 	// single role no need coordination for skew, just return
 	if policyRule.Strategy.RollingUpdate == nil ||
@@ -2377,7 +2378,10 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 		if !coordinationRoles.Has(role.Name) {
 			continue
 		}
-		desiredReplicas[role.Name] = *role.Replicas
+		// The band is a share of what the role renders with, so the desired count has to be
+		// the rendered count: against spec replicas a scaling target below spec resolves the
+		// follower bound to more replicas than the role runs and lets it roll in full.
+		desiredReplicas[role.Name] = renderedReplicas(rbg, role.Name, scalingTargets)
 	}
 	for _, status := range roleStatuses {
 		if !coordinationRoles.Has(status.Name) {
