@@ -152,9 +152,13 @@ func semanticallyEqualService(svc1, svc2 *corev1.Service) (bool, error) {
 	}
 
 	// A role that changes workload kind (for example from a StatefulSet to a
-	// RoleInstanceSet) keeps its Service, while the orphan cleanup deletes the old
-	// workload in the same pass. A Service still owned only by the old workload would
-	// be garbage collected with it, so it must name the current workload as an owner.
+	// RoleInstanceSet) keeps its Service under the same name. A Service still owned
+	// only by the old workload is garbage collected when the orphan cleanup deletes
+	// that workload, so it must name the current workload as an owner. This only
+	// helps on a pass where the role's workload reconcile succeeds and reaches the
+	// Service reconcile: if creating or applying the new workload fails, the Service
+	// is not updated in that pass and the cleanup can still delete the old workload
+	// while it is the Service's only owner.
 	if missing := missingOwnerReferences(svc1.OwnerReferences, svc2.OwnerReferences); len(missing) > 0 {
 		return false, fmt.Errorf("owner references not equal, old: %v, missing: %v",
 			ownerReferenceSummaries(svc1.OwnerReferences), ownerReferenceSummaries(missing))

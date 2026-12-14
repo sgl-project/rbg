@@ -31,6 +31,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/utils"
@@ -375,9 +376,11 @@ func TestSemanticallyEqualService(t *testing.T) {
 }
 
 // A role that moves from a StatefulSet to a RoleInstanceSet keeps its headless
-// Service, and the orphan cleanup deletes the StatefulSet in the same pass. The
-// Service must be re-pointed at the RoleInstanceSet first: while the StatefulSet is
-// its only owner, the garbage collector deletes it together with the StatefulSet.
+// Service, and the orphan cleanup deletes the StatefulSet. When the RoleInstanceSet
+// reconcile succeeds, the Service reconcile re-points the Service at it; while the
+// StatefulSet is its only owner, the garbage collector would delete it together with
+// the StatefulSet. A pass where the RoleInstanceSet reconcile fails never reaches the
+// Service reconcile and is not covered here.
 func TestServiceReconciler_reconcileHeadlessService_FollowsWorkloadKindChange(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, workloadsv1alpha2.AddToScheme(s))
@@ -422,4 +425,76 @@ func TestServiceReconciler_reconcileHeadlessService_FollowsWorkloadKindChange(t 
 	assert.Equal(t, roleInstanceSet.UID, svc.OwnerReferences[0].UID)
 	assert.Equal(t, "RoleInstanceSet", svc.OwnerReferences[0].Kind)
 	assert.Equal(t, "workloads.x-k8s.io/v1alpha2", svc.OwnerReferences[0].APIVersion)
+}
+
+// A Service that already names its workload as an owner must not be written again,
+// even when someone else added another owner. Comparing the owner list exactly would
+// turn every reconcile into a Service write after an upgrade.
+func TestServiceReconciler_reconcileHeadlessService_NoWriteWhenOwnerPresent(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(s))
+	require.NoError(t, appsv1.AddToScheme(s))
+	require.NoError(t, corev1.AddToScheme(s))
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").WithRoles(
+		[]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("worker").WithWorkload("workloads.x-k8s.io/v1alpha2", "RoleInstanceSet").Obj(),
+		},
+	).Obj()
+	roleInstanceSet := &workloadsv1alpha2.RoleInstanceSet{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleInstanceSet"},
+		ObjectMeta: metav1.ObjectMeta{Name: rbg.GetWorkloadName(&rbg.Spec.Roles[0]), Namespace: rbg.Namespace, UID: "ris-uid"},
+	}
+
+	writes := 0
+	countWrites := false
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(rbg).WithInterceptorFuncs(interceptor.Funcs{
+		Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+			if countWrites {
+				writes++
+			}
+			return c.Apply(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if countWrites {
+				writes++
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if countWrites {
+				writes++
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if countWrites {
+				writes++
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}).Build()
+	reconciler := NewServiceReconciler(cl)
+	ctx := context.Background()
+	require.NoError(t, reconciler.reconcileHeadlessService(ctx, rbg, &rbg.Spec.Roles[0], roleInstanceSet))
+
+	svcName, err := utils.GetCompatibleHeadlessServiceName(ctx, cl, rbg, &rbg.Spec.Roles[0])
+	require.NoError(t, err)
+	svcKey := types.NamespacedName{Name: svcName, Namespace: rbg.Namespace}
+	svc := &corev1.Service{}
+	require.NoError(t, cl.Get(ctx, svcKey, svc))
+	foreign := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "someone-else", UID: "foreign-uid"}
+	svc.OwnerReferences = append([]metav1.OwnerReference{foreign}, svc.OwnerReferences...)
+	require.NoError(t, cl.Update(ctx, svc))
+	require.NoError(t, cl.Get(ctx, svcKey, svc))
+	resourceVersion := svc.ResourceVersion
+
+	countWrites = true
+	require.NoError(t, reconciler.reconcileHeadlessService(ctx, rbg, &rbg.Spec.Roles[0], roleInstanceSet))
+	assert.Zero(t, writes, "reconcile wrote a Service that already names its workload as an owner")
+
+	require.NoError(t, cl.Get(ctx, svcKey, svc))
+	assert.Equal(t, resourceVersion, svc.ResourceVersion)
+	require.Len(t, svc.OwnerReferences, 2)
+	assert.ElementsMatch(t, []types.UID{"foreign-uid", "ris-uid"}, []types.UID{svc.OwnerReferences[0].UID, svc.OwnerReferences[1].UID})
 }
