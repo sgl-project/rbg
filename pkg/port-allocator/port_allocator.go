@@ -61,8 +61,10 @@ type PortAllocatorInterface interface {
 	// Implementations must follow two invariants that allocatePodScopedPorts relies on:
 	//   - every returned port lies in [startPort, startPort+portRange) as passed to the factory;
 	//   - the ports returned by a single call are distinct.
-	// Together they guarantee that a batch of N+R ports, with R reserved ports in range,
-	// always yields at least N ports outside the reserved set.
+	// Together they guarantee that a batch of N+R ports, where R is the largest number of
+	// in-range reserved ports of any one protocol, always yields at least N ports outside
+	// the reserved ports of each protocol. Reserved ports are counted per protocol, not
+	// across protocols: TCP and UDP can each reserve R ports.
 	AllocateBatch(num int32) ([]int32, error)
 }
 

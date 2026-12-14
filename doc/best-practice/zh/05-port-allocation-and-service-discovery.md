@@ -439,6 +439,8 @@ customComponentsPattern:
 | `protocol` | string | 否 | 容器端口协议：`TCP`（默认）、`UDP` 或 `SCTP` |
 | `annotationKey` | string | 否 | 同时注入到 Pod 注解的 key（可选） |
 
+> **注意**：`RoleScoped` 端口只在创建 RoleInstanceSet 时分配，并以 `<component>.<port-name>` 注解保存在该 RoleInstanceSet 上。在已有的 RoleInstanceSet 上新增 `RoleScoped` 分配时没有对应注解，该组件的新实例会创建失败并报错 `role-scoped port not found in RoleInstanceSet annotations`，错误会体现在 RoleInstanceSet 的 `Progressing` 条件和 Warning 事件中；已有实例不受影响。恢复方式：在 RoleInstanceSet 上添加 `<component>.<port-name>` 注解，值为端口分配范围内的空闲端口（更新时会保留该注解），或重建该 RoleInstanceSet 以重新分配所有 `RoleScoped` 端口。
+
 
 ### 引用其他组件的端口
 
