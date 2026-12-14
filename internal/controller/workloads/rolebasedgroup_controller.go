@@ -1911,6 +1911,35 @@ func (r *RoleBasedGroupReconciler) recordCoordinationWarning(
 	r.coordinationWarnings.Store(key, signature)
 }
 
+// recordCoordinationMaxUnavailablePods persists the aggregate a coordination can take down at
+// once. The value is computed in Step 5, after the role-status apply in Step 3 has already run,
+// so it is written here: on a stable RBG neither the reconcile-outcome report nor the rollout
+// finalizer writes status, and the value would otherwise never leave memory. The write only
+// happens when the value changes, so a steady RBG does not patch its status every reconcile.
+func (r *RoleBasedGroupReconciler) recordCoordinationMaxUnavailablePods(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	aggregate int32,
+) error {
+	if rbg.Status.CoordinationMaxUnavailablePods == aggregate {
+		return nil
+	}
+	rbg.Status.CoordinationMaxUnavailablePods = aggregate
+	return r.applyGroupStatus(ctx, rbg, false)
+}
+
+// clearCoordinationState drops what a deleted CoordinatedPolicy leaves behind: the recorded
+// aggregate and the warning de-duplication entry. Without it a non-zero aggregate persisted
+// during a rollout stays on the RBG for the life of the object, and a recreated policy that
+// reaches the same failure would match the stale signature and lose its first warning event.
+func (r *RoleBasedGroupReconciler) clearCoordinationState(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+) error {
+	r.coordinationWarnings.Delete(types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace})
+	return r.recordCoordinationMaxUnavailablePods(ctx, rbg, 0)
+}
+
 // handleCoordinationStrategies calculates coordination scaling targets and rolling update strategies.
 // It fetches CoordinatedPolicy CR with the same name and namespace as the RBG.
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
@@ -1924,8 +1953,11 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	err := r.client.Get(ctx, types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}, coordinatedPolicy)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			// No CoordinatedPolicy found, return empty maps
-			return nil, nil, nil
+			// No CoordinatedPolicy found, return empty maps. A policy that was deleted leaves
+			// its aggregate and its warning entry behind, so clear both here: nothing else on a
+			// healthy RBG writes that field, and a stale non-zero value would contradict the
+			// field's contract that it is zero when no policy applies.
+			return nil, nil, r.clearCoordinationState(ctx, rbg)
 		}
 		return nil, nil, err
 	}
@@ -1959,9 +1991,12 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	// once exists only for the rules that enable it. Record the resolved number in status so
 	// an operator can read what the policy allows instead of deriving it from percentages and
 	// replica counts. Rules that keep the default are not summed: they roll one role at a time.
-	rbg.Status.CoordinationMaxUnavailablePods = coordinationMaxUnavailablePods(rbg, coordinatedPolicy, scalingTargets)
+	//
+	// This runs after Step 3's status apply, and on a healthy RBG no later writer runs, so the
+	// value is persisted here rather than waiting for one that may never come.
+	aggregateErr := r.recordCoordinationMaxUnavailablePods(ctx, rbg, coordinationMaxUnavailablePods(rbg, coordinatedPolicy, scalingTargets))
 
-	return scalingTargets, rollingUpdateStrategies, nil
+	return scalingTargets, rollingUpdateStrategies, aggregateErr
 }
 
 // CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
@@ -2606,7 +2641,9 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 // resolved maxUnavailable. It is the number doc/features/coordinated-policy.md describes, and
 // it is only meaningful for the rules that actually roll their roles together, so a rule that
 // keeps the default contributes nothing. A role resolves against the count it renders with, and
-// an unreadable maxUnavailable is left out rather than counted as zero pods.
+// a role that sets no maxUnavailable anywhere resolves to the RoleInstanceSet default the child
+// itself would use, so the number matches what the children actually roll with. An unreadable
+// maxUnavailable is left out rather than counted as zero pods.
 func coordinationMaxUnavailablePods(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policy *workloadsv1alpha2.CoordinatedPolicy,
@@ -2638,7 +2675,15 @@ func coordinationMaxUnavailablePods(
 			if rule.Strategy.RollingUpdate.MaxUnavailable != nil {
 				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
 			}
-			value, err := intstr.GetScaledValueFromIntOrPercent(strategy.MaxUnavailable, int(replicas), true)
+			maxUnavailable := strategy.MaxUnavailable
+			if maxUnavailable == nil {
+				// The rendered RoleInstanceSet falls back to this default when neither the role
+				// nor the rule sets maxUnavailable, so the aggregate has to resolve the same
+				// value: skipping the role would report 0 for a child that can take 10% down.
+				fallback := intstr.FromString(workloadsv1alpha2.DefaultRoleInstanceSetMaxUnavailable)
+				maxUnavailable = &fallback
+			}
+			value, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, int(replicas), true)
 			if err != nil {
 				continue
 			}

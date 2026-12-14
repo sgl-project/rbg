@@ -5125,4 +5125,87 @@ func Test_coordinationMaxUnavailablePods_SumsOnlyTheRulesThatOptIn(t *testing.T)
 	policy.Spec.Policies[0].Strategy.RollingUpdate.ParallelAdvance = true
 	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, nil),
 		"100, 10 and 1 replicas at 10%% resolve to 10, 1 and 1 pods")
+
+	// With no maxUnavailable anywhere, the children fall back to the RoleInstanceSet default, so
+	// the aggregate must resolve that default rather than report 0 for a role that can lose 10%.
+	policy.Spec.Policies[0].Strategy.RollingUpdate.MaxUnavailable = nil
+	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, nil),
+		"the unset case resolves the 10%% child default: 10 + 1 + 1")
+}
+
+// Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate covers the lifecycle the review
+// asked for: enabling parallelAdvance records the aggregate in the persisted status, changing the
+// policy records the new number, and deleting the policy resets the field and drops the warning
+// entry. Step 3's status apply has already run by the time Step 5 computes the aggregate, and on a
+// healthy RBG no later writer runs, so the value has to be written here rather than assumed to ride
+// along with one that may never come.
+func Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate(t *testing.T) {
+	ctx := context.Background()
+	replicas := func(n int32) *int32 { return &n }
+	tenPercent := intstr.FromString("10%")
+	twentyPercent := intstr.FromString("20%")
+	maxSkew := intstr.FromString("10%")
+	key := types.NamespacedName{Name: "pd", Namespace: "default"}
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: replicas(100)},
+				{Name: "decode", Replicas: replicas(10)},
+				{Name: "router", Replicas: replicas(1)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "pd",
+					Roles: []string{"prefill", "decode", "router"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew:         &maxSkew,
+							MaxUnavailable:  &tenPercent,
+							ParallelAdvance: true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rbg).WithObjects(rbg, policy).Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(10)}
+	stored := &workloadsv1alpha2.RoleBasedGroup{}
+
+	_, _, err := r.handleCoordinationStrategies(ctx, rbg, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, int32(12), rbg.Status.CoordinationMaxUnavailablePods,
+		"100, 10 and 1 replicas at 10%% resolve to 12")
+	require.NoError(t, c.Get(ctx, key, stored))
+	require.Equal(t, int32(12), stored.Status.CoordinationMaxUnavailablePods,
+		"the aggregate must be persisted, not only assigned in memory")
+
+	require.NoError(t, c.Get(ctx, key, policy))
+	policy.Spec.Policies[0].Strategy.RollingUpdate.MaxUnavailable = &twentyPercent
+	require.NoError(t, c.Update(ctx, policy))
+	_, _, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, key, stored))
+	require.Equal(t, int32(23), stored.Status.CoordinationMaxUnavailablePods,
+		"20%% of 100, 10 and 1 resolves to 20 + 2 + 1")
+
+	r.coordinationWarnings.Store(key, "pd/1/boom")
+	require.NoError(t, c.Delete(ctx, policy))
+	_, _, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, key, stored))
+	require.Equal(t, int32(0), stored.Status.CoordinationMaxUnavailablePods,
+		"a deleted policy must not leave a stale aggregate on the RBG")
+	_, seen := r.coordinationWarnings.Load(key)
+	require.False(t, seen, "a deleted policy must drop its warning entry")
 }
