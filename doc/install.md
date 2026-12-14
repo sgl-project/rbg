@@ -51,14 +51,15 @@ the certificate data alone.
 
 Because the controller no longer holds `create`, a `rbgs-webhook-cert` deleted by hand is not
 recreated by the controller, and nothing watches the Secret: the fill happens at controller
-startup, so a running controller will not notice a recreated Secret. Both recovery paths below
-end with a restart for that reason:
+startup, so a running controller will not notice a recreated Secret. Recreate it one of these
+two ways, then restart, because an upgrade that changes nothing else does not roll the
+Deployment and would leave the new Secret empty:
 
 ```bash
-# Either let the chart recreate the empty Secret, ...
+# Either let the chart recreate the empty Secret, or create it yourself.
 helm upgrade rbgs deploy/helm/rbgs --namespace rbgs-system --reuse-values
-# ... or create it yourself, then restart so the controller fills it.
 kubectl create secret generic rbgs-webhook-cert -n rbgs-system
+# Then restart so the controller fills it.
 kubectl rollout restart deployment/rbgs-controller-manager -n rbgs-system
 ```
 
