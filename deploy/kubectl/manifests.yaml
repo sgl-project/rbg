@@ -99787,12 +99787,6 @@ metadata:
 rules:
 - apiGroups:
   - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-- apiGroups:
-  - ""
   resourceNames:
   - rbgs-webhook-cert
   resources:
@@ -100035,6 +100029,16 @@ subjects:
 - kind: ServiceAccount
   name: rbgs-controller-sa
   namespace: rbgs-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: rbgs
+  name: rbgs-webhook-cert
+  namespace: rbgs-system
+type: Opaque
 ---
 apiVersion: v1
 kind: Service

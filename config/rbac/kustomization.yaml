@@ -4,3 +4,4 @@ resources:
   - service_account.yaml
   - cert_role.yaml
   - cert_role_binding.yaml
+  - cert_secret.yaml

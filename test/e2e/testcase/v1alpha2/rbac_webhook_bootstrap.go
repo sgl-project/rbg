@@ -116,7 +116,7 @@ func RunRBACAndWebhookBootstrapTestCases(f *framework.Framework) {
 			)
 
 			ginkgo.It(
-				"should scope the webhook-cert Role to exactly secret create + rbgs-webhook-cert get/update", func() {
+				"should scope the webhook-cert Role to exactly rbgs-webhook-cert get/update", func() {
 					role, err := f.Clientset.RbacV1().Roles(ns).Get(f.Ctx, certRoleName, metav1.GetOptions{})
 					gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "Role %s/%s should exist", ns, certRoleName)
 
@@ -125,15 +125,15 @@ func RunRBACAndWebhookBootstrapTestCases(f *framework.Framework) {
 					// resource other than core secrets) — not just if a needed verb is missing.
 					secret := rbgwebhook.WebhookCertSecretName
 					gomega.Expect(secretRuleViolations(role, secret)).Should(gomega.BeEmpty(),
-						"cert Role must grant exactly: create secrets; get/update on %s only", secret)
+						"cert Role must grant exactly: get/update on %s only", secret)
 				},
 			)
 
 			ginkgo.It(
-				"should bootstrap the webhook-cert secret in the live cluster", func() {
-					// This only succeeds if the controller could create+get+update the secret
-					// through the cert Role above (no RBAC Forbidden), so it exercises the Role
-					// for real rather than just reading its rules.
+				"should fill the pre-created webhook-cert secret in the live cluster", func() {
+					// The install creates the secret empty and the controller fills it through
+					// the cert Role above, so this only succeeds if the get+update grant really
+					// works (no RBAC Forbidden) rather than just reading the Role's rules.
 					secret := rbgwebhook.WebhookCertSecretName
 					gomega.Eventually(func() error {
 						s, err := f.Clientset.CoreV1().Secrets(ns).Get(f.Ctx, secret, metav1.GetOptions{})
@@ -259,14 +259,13 @@ func subjectsHaveServiceAccount(subjects []rbacv1.Subject, name, namespace strin
 }
 
 // secretRuleViolations returns human-readable reasons the cert Role deviates from the
-// intended least-privilege grant set — create on secrets (any name), plus get/update on
-// only the named webhook-cert secret. An empty result means the Role is exactly scoped.
-// It reports both missing grants and over-permissive ones (extra verbs, unrestricted
-// get/update, wildcards, or any resource beyond core secrets).
+// intended least-privilege grant set: get and update on only the named webhook-cert secret.
+// An empty result means the Role is exactly scoped. It reports both missing grants and
+// over-permissive ones (extra verbs, unrestricted get/update, wildcards, any resource beyond
+// core secrets, and any grant on a Secret the install does not pre-create).
 func secretRuleViolations(role *rbacv1.Role, secretName string) []string {
 	// Expected effective grants keyed as "verb|comma-joined-sorted-resourceNames".
 	expected := map[string]bool{
-		"create|":              true, // create cannot be resourceName-scoped
 		"get|" + secretName:    true,
 		"update|" + secretName: true,
 	}

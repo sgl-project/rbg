@@ -8,14 +8,8 @@ metadata:
     app.kubernetes.io/name: rbgs
     app.kubernetes.io/managed-by: kustomize
 rules:
-# Allow creating the webhook cert secret if it does not yet exist.
-- apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-# Allow reading and updating only the specific webhook cert secret.
+# Read and update only the specific webhook cert secret. The install creates it empty
+# (cert_secret.yaml), so no create verb is needed.
 - apiGroups:
   - ""
   resources:

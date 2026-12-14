@@ -41,6 +41,21 @@ Or use the Makefile shortcut:
 make helm-deploy
 ```
 
+#### Webhook Certificate Secret
+
+The install creates an empty `rbgs-webhook-cert` Secret in the release namespace. The
+controller fills it with a self-signed certificate on startup and renews it in place. Its Role
+grants `get` and `update` on that one Secret, so the controller cannot create a Secret under
+any other name, and an upgrade leaves the certificate data alone.
+
+Because the controller no longer holds `create`, a `rbgs-webhook-cert` deleted by hand is not
+recreated by the controller. To recover, run `helm upgrade` again for the same release, or
+recreate the empty Secret and let the controller fill it:
+
+```bash
+kubectl create secret generic rbgs-webhook-cert -n rbgs-system
+```
+
 #### CRD Upgrader Configuration
 
 | Parameter | Description | Default |
@@ -71,6 +86,12 @@ helm upgrade --install rbgs deploy/helm/rbgs \
     --set crdUpgrade.enabled=false \
     --wait
 ```
+
+#### Webhook Certificate Secret
+
+The kubectl install creates the same empty `rbgs-webhook-cert` Secret, and the controller's
+Role grants `get` and `update` on it only. A deleted Secret is recovered the same way as the
+Helm path above: recreate it, or re-apply the manifests.
 
 ### Uninstall
 

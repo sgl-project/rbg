@@ -4,14 +4,9 @@ metadata:
   name: rbgs-controller-secret-role
   namespace: {{ .Release.Namespace }}
 rules:
-# Allow creating the webhook cert secret if it does not yet exist.
-- apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-# Allow reading and updating only the specific webhook cert secret.
+# Read and update only the specific webhook cert secret. The chart creates it empty
+# (templates/rbac/cert-secret.yaml), so no create verb is needed and the controller cannot
+# create a Secret under any other name.
 - apiGroups:
   - ""
   resources:
