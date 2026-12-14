@@ -581,6 +581,14 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 	// holds filled slots that may never have been created, so status is
 	// recounted over the slots observed before filling (observedReplicas),
 	// condemned, and created.
+	//
+	// The two counts differ on purpose. Without a fill error every non-nil
+	// slot counts, including the pending slots fillMissingReplicas built that
+	// are created later in this pass. With one, a filled slot counts only once
+	// it is created, since the pass may return before creating it. So while an
+	// allocation error persists, status.Replicas counts only instances that
+	// exist: a scale-up from 1 to 5 where no slot can be created reports 1,
+	// and reports 5 on the first pass after the error clears.
 	var created []*workloadsv1alpha2.RoleInstance
 	recountStatus := func() {
 		if fillErr != nil {

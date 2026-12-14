@@ -464,3 +464,37 @@ func TestSummarizeAllocationErrorsKeepsEveryCauseMatchable(t *testing.T) {
 	require.ErrorIs(t, err, ErrRoleScopedPortNotFound)
 	assert.Equal(t, "component leader: invalid port allocator config (and 1 more port allocation errors)", err.Error())
 }
+
+// shortAllocator breaks the AllocateBatch contract by returning one port
+// fewer than requested without an error, as a third-party strategy could.
+type shortAllocator struct{}
+
+func (shortAllocator) Start(_ client.Client) error { return nil }
+
+func (shortAllocator) Release(_ int32) error { return nil }
+
+func (shortAllocator) AllocateBatch(num int32) ([]int32, error) {
+	ports := make([]int32, 0, num)
+	for i := int32(1); i < num; i++ {
+		ports = append(ports, 30000+i)
+	}
+	return ports, nil
+}
+
+func TestAllocateBatchRejectsShortReturn(t *testing.T) {
+	portAllocator = &PortAllocator{enabled: true, pa: shortAllocator{}}
+
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{
+			{Name: "a", Env: "A", Scope: RoleScoped},
+			{Name: "b", Env: "B", Scope: RoleScoped},
+			{Name: "c", Env: "C", Scope: PodScoped},
+		},
+	}
+	require.NotPanics(t, func() {
+		_, err := AllocateRoleScopedPorts(config, "worker")
+		require.ErrorContains(t, err, "returned 1 ports, 2 requested")
+	})
+	_, err := allocatePodScopedPorts(config, "pod-0", nil)
+	require.ErrorContains(t, err, "returned 0 ports, 1 requested")
+}

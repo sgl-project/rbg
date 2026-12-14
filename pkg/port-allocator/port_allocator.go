@@ -58,10 +58,12 @@ type PortAllocatorInterface interface {
 	// Release releases a port, input the port to release
 	Release(port int32) error
 	// AllocateBatch allocates multiple ports, input the number of ports to allocate, output the list of allocated port numbers.
-	// Implementations must follow two invariants that allocatePodScopedPorts relies on:
+	// Implementations must follow three invariants that the callers rely on:
+	//   - a call that returns a nil error returns exactly num ports;
 	//   - every returned port lies in [startPort, startPort+portRange) as passed to the factory;
 	//   - the ports returned by a single call are distinct.
-	// Together they guarantee that a batch of N+R ports, where R is the largest number of
+	// A call that cannot satisfy them must return an error instead.
+	// The last two guarantee that a batch of N+R ports, where R is the largest number of
 	// in-range reserved ports of any one protocol, always yields at least N ports outside
 	// the reserved ports of each protocol. Reserved ports are counted per protocol, not
 	// across protocols: TCP and UDP can each reserve R ports.
@@ -92,7 +94,14 @@ func AllocateBatch(num int32) ([]int32, error) {
 	if portAllocator == nil || !IsEnabled() {
 		return nil, ErrPortAllocatorDisabled
 	}
-	return portAllocator.pa.AllocateBatch(num)
+	ports, err := portAllocator.pa.AllocateBatch(num)
+	if err != nil {
+		return nil, err
+	}
+	if int32(len(ports)) != num {
+		return nil, fmt.Errorf("port allocator returned %d ports, %d requested", len(ports), num)
+	}
+	return ports, nil
 }
 
 // inAllocatorRange reports whether port lies in the configured port range, so
