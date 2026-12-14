@@ -241,7 +241,7 @@ When a role references an engine runtime profile, delivery follows the reference
 | RoleInstanceSet, standalonePattern or customComponentsPattern | every component template |
 | RoleInstanceSet, leaderWorkerPattern | the leader template only (the worker chain omits the sidecar injector) |
 
-v0.10.0 and later render every role as a RoleInstanceSet, so the table above covers every supported workload. The deprecated Deployment, StatefulSet, and LeaderWorkerSet backends were removed; see [v1alpha1 to v1alpha2 migration](../migration-v1alpha1-to-v1alpha2.md) for their historical behavior. Under leaderWorkerPattern, `component: worker` is new capability, not a narrowing: it reaches a component the default never touches.
+v0.10.0 and later render every role the controller still reconciles as a RoleInstanceSet, so the table above covers every supported workload. The deprecated Deployment, StatefulSet, and LeaderWorkerSet backends were removed; see [v1alpha1 to v1alpha2 migration](../migration-v1alpha1-to-v1alpha2.md) for their historical behavior. A role that still stores a non-RoleInstanceSet selector is frozen by preCheck before any rendering; migrate it before profile injection can resume. Under leaderWorkerPattern, `component: worker` is new capability, not a narrowing: it reaches a component the default never touches.
 
 Application order, per rendered component template:
 

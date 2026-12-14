@@ -290,9 +290,11 @@ See [Coordinated Policy](coordinated-policy.md) for details.
 
 ## Supported Workloads
 
-v0.10.0 and later render every role as a RoleInstanceSet; the deprecated
-StatefulSet, Deployment, and LeaderWorkerSet backends were removed. The rollout
-strategy parameters below apply to the RoleInstanceSet workload.
+v0.10.0 and later render every role the controller still reconciles as a
+RoleInstanceSet; the deprecated StatefulSet, Deployment, and LeaderWorkerSet backends
+were removed. The rollout strategy parameters below apply to the RoleInstanceSet
+workload. A role that still stores a non-RoleInstanceSet selector is frozen by preCheck
+before any rendering; migrate it before these parameters can apply to it again.
 
 | Workload | maxUnavailable | maxSurge | partition | InPlaceIfPossible |
 |----------|---------------|----------|-----------|-------------------|

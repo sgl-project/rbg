@@ -118,7 +118,9 @@ gone; remove the foreign finalizer or force-delete the stuck Pod and the wave th
 on its own.
 
 `activateAfter` is supported by native RoleInstanceSet workloads, which v0.10.0 renders
-for every role.
+for every role the controller still reconciles. A stored non-RoleInstanceSet selector is
+frozen by preCheck before rendering; migrate it to `RoleInstanceSet` before its
+reconciliation resumes.
 
 **Deleting a single member rebuilds the whole RoleInstance.** That is the intended
 semantics for this policy — the members of a multi-rank workload agree on a one-shot
