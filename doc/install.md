@@ -87,7 +87,7 @@ helm upgrade --install rbgs deploy/helm/rbgs \
     --wait
 ```
 
-#### Webhook Certificate Secret
+#### Webhook Certificate Secret (kubectl install)
 
 The kubectl install creates the same empty `rbgs-webhook-cert` Secret, and the controller's
 Role grants `get` and `update` on it only. A deleted Secret is recovered the same way as the
