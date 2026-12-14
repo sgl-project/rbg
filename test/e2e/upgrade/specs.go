@@ -172,22 +172,15 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(found).To(
 				gomega.BeTrue(), "the explicit empty strategy type was dropped instead of stored",
 			)
+			gomega.Expect(val).To(
+				gomega.Equal(storedEmptyStrategyType()),
+				"the stored empty strategy type is not the value this release stores for an empty field",
+			)
+
 			// The fixture is part of the experiment, so it must converge like every
 			// other one before the snapshot is taken.
 			expect := buildLegacyStrategyEmptyFixture(f.Namespace)
-			if fromProfile().normalizesStrategyTypeOnWrite {
-				// This release defaults the field on write, so what is stored is the
-				// enum default rather than the empty string the fixture asked for.
-				// Phase 3 asserts the upgrade leaves it there.
-				gomega.Expect(val).To(
-					gomega.Equal(string(workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType)),
-					"the empty strategy type was not defaulted on write",
-				)
-				expect.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type =
-					workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
-			} else {
-				gomega.Expect(val).To(gomega.BeEmpty())
-			}
+			expectStoredEmptyStrategyType(expect)
 			f.ExpectRbgV2Equal(expect)
 		},
 	)
@@ -478,12 +471,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// The raw spelling is only in storage on a release with no defaulter; one
 			// that defaults the field on write stored the normalized value instead, and
 			// the upgrade has to leave either alone.
-			wantLegacyType := workloadsv1alpha2.LegacyRecreateUpdateStrategyType
-			if fromProfile().normalizesStrategyTypeOnWrite {
-				wantLegacyType = workloadsv1alpha2.RecreatePodUpdateStrategyType
-			}
 			gomega.Expect(legacyRBG.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				gomega.Equal(wantLegacyType),
+				gomega.Equal(storedLegacyStrategyType()),
 				"the stored strategy type changed across the upgrade",
 			)
 
@@ -497,16 +486,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(found).To(
 				gomega.BeTrue(), "the explicit empty strategy type was removed from the stored object",
 			)
-			if fromProfile().normalizesStrategyTypeOnWrite {
-				gomega.Expect(val).To(
-					gomega.Equal(string(workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType)),
-					"the stored defaulted strategy type changed across the upgrade",
-				)
-			} else {
-				gomega.Expect(val).To(
-					gomega.BeEmpty(), "the stored empty strategy type was rewritten",
-				)
-			}
+			gomega.Expect(val).To(
+				gomega.Equal(storedEmptyStrategyType()),
+				"the stored empty strategy type changed across the upgrade",
+			)
 		},
 	)
 
@@ -533,12 +516,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// write stored the normalized value in the template, so it must still be
 			// there. The child below is normalized either way, because the RBGS
 			// controller re-applies it with the strategy type normalized.
-			wantTemplateType := workloadsv1alpha2.LegacyRecreateUpdateStrategyType
-			if fromProfile().normalizesStrategyTypeOnWrite {
-				wantTemplateType = workloadsv1alpha2.RecreatePodUpdateStrategyType
-			}
 			gomega.Expect(set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				gomega.Equal(wantTemplateType),
+				gomega.Equal(storedLegacyStrategyType()),
 				"the stored template strategy type changed across the upgrade",
 			)
 
@@ -1782,4 +1761,34 @@ func countSurvivors(before, after map[string]PodFacts) int {
 		}
 	}
 	return survivors
+}
+
+// storedLegacyStrategyType is the update strategy type a stored fixture written with the
+// v1alpha1 "Recreate" spelling is expected to hold. A from-release with no defaulter stored
+// the raw spelling; one that defaults the field on write stored the normalized value, and
+// either has to survive the upgrade unchanged.
+func storedLegacyStrategyType() workloadsv1alpha2.UpdateStrategyType {
+	if fromProfile().normalizesStrategyTypeOnWrite {
+		return workloadsv1alpha2.RecreatePodUpdateStrategyType
+	}
+	return workloadsv1alpha2.LegacyRecreateUpdateStrategyType
+}
+
+// storedEmptyStrategyType is the same for the fixture written with the strategy type empty:
+// the empty string, or the enum default the from-release's defaulter wrote in its place.
+func storedEmptyStrategyType() string {
+	if fromProfile().normalizesStrategyTypeOnWrite {
+		return string(workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType)
+	}
+	return ""
+}
+
+// expectStoredEmptyStrategyType rewrites an expected empty-strategy fixture into the shape
+// the from-release actually stores, so the convergence check compares against what is there
+// rather than against the empty field the fixture was submitted with.
+func expectStoredEmptyStrategyType(expect *workloadsv1alpha2.RoleBasedGroup) {
+	if fromProfile().normalizesStrategyTypeOnWrite {
+		expect.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type =
+			workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+	}
 }
