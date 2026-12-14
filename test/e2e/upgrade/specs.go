@@ -17,6 +17,8 @@ limitations under the License.
 package upgrade
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"maps"
 	"slices"
@@ -37,6 +39,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"sigs.k8s.io/rbgs/pkg/webhook"
 	"sigs.k8s.io/yaml"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -1150,6 +1153,41 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			).Should(gomega.Succeed())
 		},
 	)
+
+	ginkgo.It("[phase 5] keeps the webhook certificate across a second upgrade", func() {
+		// The install creates the webhook certificate Secret empty and the controller
+		// fills it, so the data was never part of the release's stored manifest and an
+		// upgrade has nothing to remove. Upgrading a second time, which re-applies the
+		// release's own values the way --reuse-values does, must leave the same
+		// certificate in place: regenerating it would leave every already-running pod
+		// holding a caBundle that no longer matches what the webhook serves.
+		before := webhookCertSerial(f)
+		runHelmUpgrade(f)
+		gomega.Expect(webhookCertSerial(f)).To(gomega.Equal(before),
+			"the second upgrade regenerated the webhook certificate")
+	})
+}
+
+// webhookCertSerial returns the serial number of the certificate the webhook serves, read
+// from the certificate Secret. The controller writes that data through the API rather than
+// through the release's manifest, so any change across an upgrade is a regeneration and not
+// a roll of the release.
+func webhookCertSerial(f *framework.Framework) string {
+	secret := &corev1.Secret{}
+	gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{
+		Namespace: controllerNamespace(),
+		Name:      webhook.WebhookCertSecretName,
+	}, secret)).To(gomega.Succeed(), "could not read the webhook certificate Secret")
+
+	encoded := secret.Data[corev1.TLSCertKey]
+	gomega.Expect(encoded).ToNot(gomega.BeEmpty(),
+		"the webhook certificate Secret holds no %s", corev1.TLSCertKey)
+	block, _ := pem.Decode(encoded)
+	gomega.Expect(block).ToNot(gomega.BeNil(), "the stored certificate is not PEM")
+
+	certificate, err := x509.ParseCertificate(block.Bytes)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "the stored certificate does not parse")
+	return certificate.SerialNumber.String()
 }
 
 // runPruneProbe is the phase-1 spec body that proves the fixtures are being written
