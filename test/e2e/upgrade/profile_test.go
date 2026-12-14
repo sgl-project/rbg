@@ -41,15 +41,18 @@ func TestFromProfileResolvesEverySupportedRelease(t *testing.T) {
 	}
 }
 
-// TestV090ProfileRecordsOnlyTheRISStrategyHeal pins what the v0.9.0 hop expects to change.
-// v0.9.0 already backfills the engine-runtime label and heals a set child's legacy strategy
-// type, so the only rewrite left is the RoleInstanceSet written for a directly stored
-// RoleBasedGroup, and no revision may be added.
-func TestV090ProfileRecordsOnlyTheRISStrategyHeal(t *testing.T) {
+// TestV090ProfileRecordsNoRewrites pins that the v0.9.0 hop expects nothing to change.
+// v0.9.0 ships the mutating webhooks that normalize every legacy update strategy spelling,
+// backfills the engine-runtime label and generates the exclusive-topology selector from
+// group-uid, so there is no stored legacy value and no label for the upgrade to heal. The
+// KEP-260, KEP-576 and group-unique-hash rewrites all landed before it.
+func TestV090ProfileRecordsNoRewrites(t *testing.T) {
 	t.Setenv("RBGS_FROM_GIT_TAG", "v0.9.0")
 	t.Setenv("RBGS_FROM_TAG", "")
 
 	profile := v090Profile()
+	require.Empty(t, profile.rewrites.specRewrites,
+		"v0.9.0's defaulters normalize the strategy type on write, so nothing is healed on upgrade")
 	require.Empty(t, profile.rewrites.engineRuntimeLabelPins,
 		"v0.9.0 already backfills the has-engine-runtimes label")
 	require.Empty(t, profile.rewrites.revisionAdds,
@@ -58,11 +61,9 @@ func TestV090ProfileRecordsOnlyTheRISStrategyHeal(t *testing.T) {
 		"KEP-260 landed before v0.9.0")
 	require.Empty(t, profile.rewrites.discoveryConfigChildren)
 	require.Empty(t, profile.rewrites.discoveryConfigRBGs)
-	require.Len(t, profile.rewrites.specRewrites, 1,
-		"the only recorded spec rewrite is the RoleInstanceSet the upgraded webhook heals")
-	require.Contains(t, profile.rewrites.specRewrites,
-		"RoleInstanceSet/"+legacyStrategyRISName())
 
+	require.True(t, profile.normalizesStrategyTypeOnWrite,
+		"v0.9.0 stores the normalized strategy type, so the fixtures are created already normalized")
 	require.False(t, profile.prunesRestartPolicyConfig,
 		"v0.9.0's CRDs already carry restartPolicyConfig")
 	require.Equal(t, "global.imagePullSecrets", profile.pullSecretPath)

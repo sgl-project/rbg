@@ -308,11 +308,13 @@ The supported source for a v0.10.0 upgrade is **v0.9.0, with the
 cluster older than v0.9.0 upgrades to v0.9.0 first and then to v0.10.0.
 
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
-from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg is the only one that
-exercises the multi-hop rewrites (the KEP-260 shared Service selector default, the KEP-576
-discovery ConfigMap rewrite, and group-unique-hash to group-uid), because a v0.9.0 cluster is
-already in that shape. The v0.9.0 leg is the production hop and asserts that the upgrade moves
-nothing on a cluster that has completed the migration.
+from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises all three
+multi-hop rewrites: the KEP-260 shared Service selector default, the KEP-576 discovery
+ConfigMap rewrite, and group-unique-hash to group-uid. The v0.8.0 leg exercises the last two
+only, because v0.8.0 already resolves the shared Service selection to LeaderOnly but still
+writes the discovery ConfigMap the old way and still derives the exclusive-topology selector
+from group-unique-hash. The v0.9.0 leg exercises none of them: it is the production hop and
+asserts that the upgrade moves nothing on a cluster that has completed the migration.
 
 ---
 

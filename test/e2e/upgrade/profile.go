@@ -67,6 +67,16 @@ type releaseProfile struct {
 	// See recordedRewrites.
 	rewrites recordedRewrites
 
+	// normalizesStrategyTypeOnWrite is true when the from-release already ships the
+	// mutating webhooks that map the v1alpha1 update strategy spellings to the current
+	// enum values on write. The strategy fixtures are created through the API, so on
+	// such a release they are stored already normalized: there is nothing for the
+	// upgrade to heal, and the phase-1 and phase-3 assertions have to expect the
+	// normalized values rather than the raw ones. v0.9.0 ships all three defaulters
+	// (RoleBasedGroup, RoleBasedGroupSet and RoleInstanceSet); v0.7.0 and v0.8.0 ship
+	// none.
+	normalizesStrategyTypeOnWrite bool
+
 	// exclusiveTopologyFromLabel is the generated selector key in the from-release.
 	// Its replacement is allowed to roll only the isolated exclusive-topology fixture.
 	exclusiveTopologyFromLabel string
@@ -144,9 +154,10 @@ func v070Profile() *releaseProfile {
 				return crdExists(f, warmupCRDName)
 			},
 		},
-		prunesRestartPolicyConfig:  true,
-		rewrites:                   rewrites,
-		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
+		prunesRestartPolicyConfig:     true,
+		normalizesStrategyTypeOnWrite: false,
+		rewrites:                      rewrites,
+		exclusiveTopologyFromLabel:    constants.GroupUniqueHashLabelKey,
 	}
 }
 
@@ -177,9 +188,10 @@ func v080Profile() *releaseProfile {
 			description: "the update strategy type enum on CRD " + risCRDName,
 			present:     risStrategyEnumPresent,
 		},
-		prunesRestartPolicyConfig:  false,
-		rewrites:                   rewrites,
-		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
+		prunesRestartPolicyConfig:     false,
+		normalizesStrategyTypeOnWrite: false,
+		rewrites:                      rewrites,
+		exclusiveTopologyFromLabel:    constants.GroupUniqueHashLabelKey,
 	}
 }
 
@@ -190,22 +202,22 @@ func v080Profile() *releaseProfile {
 // so its clusters are the population the frozen-deprecated-role contract covers, and it is
 // the release doc/migration-v1alpha1-to-v1alpha2.md starts from.
 func v090Profile() *releaseProfile {
-	// v0.9.0 already ships the engine-runtime label backfill and its set controller already
-	// heals a child's legacy strategy type before writing the child, so neither of those is
-	// a rewrite here: the fixtures are created already in that shape. The one heal left is
-	// the RoleInstanceSet written for a directly stored RoleBasedGroup. v0.9.0 has no
-	// RoleInstanceSet webhook, so it copies the legacy spelling into the workload verbatim,
-	// and the webhook the version under test adds heals it on the first write.
+	// Nothing is recorded, which is the point of this hop.
 	//
-	// Nothing else is recorded, which is the point of this hop: the KEP-260 selector
-	// narrowing, the KEP-576 discovery ConfigMap rewrite and the group-unique-hash ->
-	// group-uid rename all landed before v0.9.0, so a v0.9.0 cluster upgrading to the
-	// version under test must see no rendering change at all.
-	rewrites := recordedRewrites{
-		specRewrites: map[string]func(map[string]any) error{
-			"RoleInstanceSet/" + legacyStrategyRISName(): healStoredStrategyType,
-		},
-	}
+	// v0.9.0 ships a defaulter for all three kinds that carry the update strategy type --
+	// RoleBasedGroup, RoleBasedGroupSet and RoleInstanceSet -- and each maps the v1alpha1
+	// spellings ("" and "Recreate") to the current enum values on write. A v0.9.0 cluster
+	// therefore holds no stored legacy value for the upgrade to heal, so there is no spec
+	// rewrite here: the fixtures are created already normalized, and normalizesStrategyTypeOnWrite
+	// tells the phase-1 and phase-3 assertions to expect that. v0.9.0 also backfills the
+	// engine-runtime label, generates the exclusive-topology selector from group-uid and
+	// already renders the KEP-576 discovery ConfigMap the current way, so none of those are
+	// rewrites either.
+	//
+	// The KEP-260 selector narrowing, the KEP-576 discovery ConfigMap rewrite and the
+	// group-unique-hash -> group-uid rename all landed before v0.9.0, so a v0.9.0 cluster
+	// upgrading to the version under test must see no rendering change at all.
+	rewrites := recordedRewrites{}
 
 	return &releaseProfile{
 		installValues: []string{
@@ -230,8 +242,9 @@ func v090Profile() *releaseProfile {
 		},
 		// v0.9.0's CRDs already carry restartPolicyConfig, so there is nothing for the
 		// phase-1 prune probe to watch disappear.
-		prunesRestartPolicyConfig: false,
-		rewrites:                  rewrites,
+		prunesRestartPolicyConfig:     false,
+		normalizesStrategyTypeOnWrite: true,
+		rewrites:                      rewrites,
 		// v0.9.0 already generates the exclusive-topology selector from group-uid.
 		exclusiveTopologyFromLabel: constants.GroupUIDLabelKey,
 	}
