@@ -85,6 +85,18 @@ func TestNewCoordinationScaler(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "nan maxSkew is rejected",
+			coordination: &workloadsv1alpha2.CoordinatedPolicyRule{
+				Roles: []string{"prefill", "decode"},
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{
+						MaxSkew: ptr.To(intstr.FromString("NaN%")),
+					},
+				},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -705,6 +717,14 @@ func TestParsePercentage(t *testing.T) {
 			name:       "exact 1%",
 			percentStr: "1%",
 			want:       big.NewRat(1, 100),
+			wantErr:    false,
+		},
+		{
+			// ParseFloat accepts Go hexadecimal floating-point literals, so the
+			// documented grammar admits them; 0x1p-2 is 0.25.
+			name:       "hexadecimal percentage",
+			percentStr: "0x1p-2%",
+			want:       big.NewRat(1, 400),
 			wantErr:    false,
 		},
 		{

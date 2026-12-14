@@ -506,35 +506,54 @@ func ratchetError(err error, oldViolation map[string]bool) error {
 // violation; the aggregate error string does not, because it changes whenever
 // any sibling violation is repaired).
 func violationKeys(err error) []string {
+	leaves := violationLeaves(err)
+	keys := make([]string, 0, len(leaves))
+	for _, leaf := range leaves {
+		if statusErr, ok := leaf.(*apierrors.StatusError); ok && statusErr.Status().Details != nil {
+			for _, cause := range statusErr.Status().Details.Causes {
+				keys = append(keys, fmt.Sprintf("%s: %s: %s",
+					cause.Field, cause.Type, cause.Message))
+			}
+			continue
+		}
+		keys = append(keys, leaf.Error())
+	}
+	return keys
+}
+
+// violationLeaves splits err into the concrete violations it reports, which is the
+// walk violationKeys builds its keys on. Aggregates and multi-error unwraps are
+// split, a single wrapped error is followed down to the error that carries the
+// message, and an API status error with causes is a leaf because its causes are its
+// violations. The ratchet compares these leaves and the keys are derived from the
+// same leaves, so a new error shape cannot make one of them split differently from
+// the other.
+func violationLeaves(err error) []error {
 	if err == nil {
 		return nil
 	}
-	var keys []string
 	if aggregate, ok := err.(interface{ Errors() []error }); ok {
+		var leaves []error
 		for _, single := range aggregate.Errors() {
-			keys = append(keys, violationKeys(single)...)
+			leaves = append(leaves, violationLeaves(single)...)
 		}
-		return keys
+		return leaves
 	}
 	if aggregate, ok := err.(interface{ Unwrap() []error }); ok {
+		var leaves []error
 		for _, single := range aggregate.Unwrap() {
-			keys = append(keys, violationKeys(single)...)
+			leaves = append(leaves, violationLeaves(single)...)
 		}
-		return keys
+		return leaves
 	}
-	if statusErr, ok := err.(*apierrors.StatusError); ok && statusErr.Status().Details != nil {
-		for _, cause := range statusErr.Status().Details.Causes {
-			keys = append(keys, fmt.Sprintf("%s: %s: %s",
-				cause.Field, cause.Type, cause.Message))
-		}
-		if len(keys) > 0 {
-			return keys
-		}
+	if statusErr, ok := err.(*apierrors.StatusError); ok &&
+		statusErr.Status().Details != nil && len(statusErr.Status().Details.Causes) > 0 {
+		return []error{err}
 	}
 	if wrapped := errors.Unwrap(err); wrapped != nil {
-		return violationKeys(wrapped)
+		return violationLeaves(wrapped)
 	}
-	return []string{err.Error()}
+	return []error{err}
 }
 
 // ValidateDelete just implements admission.CustomValidator. This verb is currently no-op.

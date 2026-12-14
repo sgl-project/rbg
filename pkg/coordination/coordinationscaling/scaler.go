@@ -17,9 +17,7 @@ limitations under the License.
 package coordinationscaling
 
 import (
-	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"sort"
 	"strconv"
@@ -307,46 +305,32 @@ const (
 
 // parsePercentage parses a percentage string (e.g., "5%") to an exact fraction (e.g., 1/20).
 //
-// strconv.ParseFloat still decides which strings parse and the 0-100 range,
-// as it did before the parser became exact, so values main accepted keep
-// parsing. The one deliberate exception is "NaN%": main accepted it because
-// NaN fails both range comparisons, and the scaler then converted
-// ceil(NaN * desired) to int32, which is platform dependent in Go. A NaN skew
-// never had a defined meaning, so it is now an error instead.
+// The grammar is shared with the CoordinatedPolicy admission webhook through
+// ParseScalingPercentage, so a maxSkew that admission accepts on a new write is never
+// one the scaler rejects at reconcile time. An update that keeps a stored absolute or
+// non-finite value is admitted by the ratchet and still rejected here.
+// ParseScalingPercentage decides which strings parse and the 0-100 range; this
+// function only converts an accepted value to an exact fraction.
 func parsePercentage(percentStr string) (*big.Rat, error) {
-	percentStr = strings.TrimSpace(percentStr)
-	if !strings.HasSuffix(percentStr, "%") {
-		return nil, fmt.Errorf("percentage string must end with '%%'")
-	}
-
-	numStr := strings.TrimSuffix(percentStr, "%")
-	// ParseFloat stays the compatibility gate: it accepts what main accepted
-	// (including hex floats, which exactDecimal leaves to the float64 path,
-	// and Go-style digit separators such as "0_0.2") and rejects forms
-	// big.Rat.SetString alone would take, such as "50/100". Inf and NaN pass
-	// ParseFloat but are rejected by the range check below.
-	f, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
-		// A *strconv.NumError quotes the whole input; wrap only its
-		// ErrSyntax/ErrRange cause so the error stays short.
-		var numErr *strconv.NumError
-		if errors.As(err, &numErr) {
-			err = numErr.Err
-		}
-		return nil, fmt.Errorf("failed to parse percentage number: %w", err)
-	}
-	if math.IsNaN(f) || f < 0 || f > 100 {
-		// Format the parsed value, not numStr, so the error (and the event
-		// it ends up in) stays short for arbitrarily long input.
-		return nil, fmt.Errorf("percentage must be between 0 and 100, got %g", f)
+	if _, err := workloadsv1alpha2.ParseScalingPercentage(percentStr); err != nil {
+		return nil, err
 	}
 
 	// Parse the decimal text exactly when that is cheap; 0.01 has no exact
-	// float64 form.
-	// ParseFloat has already validated where any '_' separators sit, so
-	// dropping them leaves the same number in plain decimal form.
+	// float64 form. ParseScalingPercentage accepts what strconv.ParseFloat
+	// accepts (including hex floats, which exactDecimal leaves to the float64
+	// path, and Go-style digit separators such as "0_0.2"); ParseFloat has
+	// already validated where any '_' separators sit, so dropping them leaves
+	// the same number in plain decimal form.
+	numStr := strings.TrimSuffix(strings.TrimSpace(percentStr), "%")
 	num := exactDecimal(strings.ReplaceAll(numStr, "_", ""))
 	if num == nil {
+		// Same float64 value of the percentage the check above accepted, so
+		// the error cannot happen here.
+		f, err := strconv.ParseFloat(numStr, 64)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse percentage number: %w", err)
+		}
 		num = new(big.Rat).SetFloat64(f)
 	}
 	// A value within float64 rounding of a bound, such as
