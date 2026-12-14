@@ -2119,6 +2119,16 @@ func holdPartition(replicas, updatedReplicas int32) int32 {
 	return max(replicas-updatedReplicas, 0)
 }
 
+// holdStrategy keeps a role's strategy and forces the partition that freezes it at its
+// observed mix. Both paths that cannot read a coordinated configuration hold their roles this
+// way, so they share one helper rather than each writing the partition themselves.
+func holdStrategy(strategy workloadsv1alpha2.RollingUpdate, replicas, updatedReplicas int32) workloadsv1alpha2.RollingUpdate {
+	if replicas > 0 {
+		strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas)))
+	}
+	return strategy
+}
+
 // heldStrategiesForAllRules freezes every coordinated role at its observed mix, so a rule
 // whose configuration cannot be read holds its rollout instead of rendering an unpartitioned
 // one. The role's own rolling update settings are kept, only the partition is forced.
@@ -2154,8 +2164,7 @@ func heldStrategiesForAllRules(
 			if rule.Strategy.RollingUpdate != nil && rule.Strategy.RollingUpdate.MaxUnavailable != nil {
 				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
 			}
-			strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas[roleName])))
-			held[roleName] = strategy
+			held[roleName] = holdStrategy(strategy, replicas, updatedReplicas[roleName])
 		}
 	}
 	return held
@@ -2300,11 +2309,11 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		}
 		heldStrategies := make(map[string]workloadsv1alpha2.RollingUpdate, len(coordinationRoles))
 		for roleName := range coordinationRoles {
-			strategy := strategyRollingUpdate[roleName]
-			if replicas := renderedReplicas(rbg, roleName, scalingTargets); replicas > 0 {
-				strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas[roleName])))
-			}
-			heldStrategies[roleName] = strategy
+			heldStrategies[roleName] = holdStrategy(
+				strategyRollingUpdate[roleName],
+				renderedReplicas(rbg, roleName, scalingTargets),
+				updatedReplicas[roleName],
+			)
 		}
 		return heldStrategies, fmt.Errorf("coordinated policy %q: %w", policyRule.Name, err)
 	}
