@@ -2860,7 +2860,13 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 		if utils.ABSFloat64(rollingRatio[roles[i]]-rollingRatio[roles[j]]) > 1e-6 {
 			return rollingRatio[roles[i]] < rollingRatio[roles[j]]
 		}
-		return desiredReplicas[roles[i]] > desiredReplicas[roles[j]]
+		if desiredReplicas[roles[i]] != desiredReplicas[roles[j]] {
+			return desiredReplicas[roles[i]] > desiredReplicas[roles[j]]
+		}
+		// Equal progress and equal size would otherwise leave the pick to map iteration order,
+		// and the pacing decision with it: two roles that start a rollout together are exactly
+		// this case.
+		return roles[i] < roles[j]
 	})
 	return roles[coordinationRoles.Len()-1], roles[0]
 }
