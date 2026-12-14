@@ -373,3 +373,53 @@ func TestSemanticallyEqualService(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+// A role that moves from a StatefulSet to a RoleInstanceSet keeps its headless
+// Service, and the orphan cleanup deletes the StatefulSet in the same pass. The
+// Service must be re-pointed at the RoleInstanceSet first: while the StatefulSet is
+// its only owner, the garbage collector deletes it together with the StatefulSet.
+func TestServiceReconciler_reconcileHeadlessService_FollowsWorkloadKindChange(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(s))
+	require.NoError(t, appsv1.AddToScheme(s))
+	require.NoError(t, corev1.AddToScheme(s))
+
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").WithRoles(
+		[]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("worker").WithWorkload("apps/v1", "StatefulSet").Obj(),
+		},
+	).Obj()
+	workloadName := rbg.GetWorkloadName(&rbg.Spec.Roles[0])
+	statefulSet := &appsv1.StatefulSet{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "StatefulSet"},
+		ObjectMeta: metav1.ObjectMeta{Name: workloadName, Namespace: rbg.Namespace, UID: "sts-uid"},
+	}
+	roleInstanceSet := &workloadsv1alpha2.RoleInstanceSet{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleInstanceSet"},
+		ObjectMeta: metav1.ObjectMeta{Name: workloadName, Namespace: rbg.Namespace, UID: "ris-uid"},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(rbg).Build()
+	reconciler := NewServiceReconciler(cl)
+	require.NoError(t, reconciler.reconcileHeadlessService(context.Background(), rbg, &rbg.Spec.Roles[0], statefulSet))
+
+	svcName, err := utils.GetCompatibleHeadlessServiceName(context.Background(), cl, rbg, &rbg.Spec.Roles[0])
+	require.NoError(t, err)
+	svcKey := types.NamespacedName{Name: svcName, Namespace: rbg.Namespace}
+	svc := &corev1.Service{}
+	require.NoError(t, cl.Get(context.Background(), svcKey, svc))
+	require.Len(t, svc.OwnerReferences, 1)
+	require.Equal(t, statefulSet.UID, svc.OwnerReferences[0].UID)
+
+	// Migrate the role as documented: remove the workload type annotation, so the
+	// role renders as a RoleInstanceSet under the same name.
+	delete(rbg.Spec.Roles[0].Annotations, constants.RoleWorkloadTypeAnnotationKey)
+	require.Equal(t, "RoleInstanceSet", rbg.Spec.Roles[0].GetWorkloadSpec().Kind)
+	require.NoError(t, reconciler.reconcileHeadlessService(context.Background(), rbg, &rbg.Spec.Roles[0], roleInstanceSet))
+
+	require.NoError(t, cl.Get(context.Background(), svcKey, svc))
+	require.Len(t, svc.OwnerReferences, 1)
+	assert.Equal(t, roleInstanceSet.UID, svc.OwnerReferences[0].UID)
+	assert.Equal(t, "RoleInstanceSet", svc.OwnerReferences[0].Kind)
+	assert.Equal(t, "workloads.x-k8s.io/v1alpha2", svc.OwnerReferences[0].APIVersion)
+}

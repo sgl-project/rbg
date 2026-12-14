@@ -23,6 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	coreapplyv1 "k8s.io/client-go/applyconfigurations/core/v1"
@@ -150,5 +151,44 @@ func semanticallyEqualService(svc1, svc2 *corev1.Service) (bool, error) {
 		return false, fmt.Errorf("selector not equal, old: %v, new: %v", svc1.Spec.Selector, svc2.Spec.Selector)
 	}
 
+	// A role that changes workload kind (for example from a StatefulSet to a
+	// RoleInstanceSet) keeps its Service, while the orphan cleanup deletes the old
+	// workload in the same pass. A Service still owned only by the old workload would
+	// be garbage collected with it, so it must name the current workload as an owner.
+	if missing := missingOwnerReferences(svc1.OwnerReferences, svc2.OwnerReferences); len(missing) > 0 {
+		return false, fmt.Errorf("owner references not equal, old: %v, missing: %v",
+			ownerReferenceSummaries(svc1.OwnerReferences), ownerReferenceSummaries(missing))
+	}
+
 	return true, nil
+}
+
+// missingOwnerReferences returns the desired owner references whose UID the live
+// object does not carry. Owners added by others are left alone.
+func missingOwnerReferences(live, desired []metav1.OwnerReference) []metav1.OwnerReference {
+	var missing []metav1.OwnerReference
+	for _, want := range desired {
+		if want.UID == "" {
+			continue
+		}
+		found := false
+		for _, have := range live {
+			if have.UID == want.UID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, want)
+		}
+	}
+	return missing
+}
+
+func ownerReferenceSummaries(refs []metav1.OwnerReference) []string {
+	summaries := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		summaries = append(summaries, fmt.Sprintf("%s/%s(%s)", ref.Kind, ref.Name, ref.UID))
+	}
+	return summaries
 }
