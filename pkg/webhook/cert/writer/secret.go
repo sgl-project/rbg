@@ -114,6 +114,21 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 	}
 	secret.ResourceVersion = resourceVersion
 	err = UpdateSecret(s.Client, secret)
+	if apierrors.IsConflict(err) {
+		// Another replica wrote the Secret between this replica's read and this update, which
+		// the install makes likely: it creates the Secret empty, so every replica that starts
+		// finds no certificate and regenerates one. Take what the other replica wrote instead
+		// of overwriting it. Two replicas that each keep their own certificate leave the
+		// webhook serving a certificate the caBundle does not trust.
+		current, readErr := GetSecret(s.Client, s.Secret.Name, s.Secret.Namespace)
+		if readErr == nil {
+			if currentCerts := secretToCerts(current); validCert(currentCerts, s.dnsName) {
+				log.Info("Cert writer lost the race to another replica, adopting its certificate",
+					"secret", secret.Name, "resourceVersion", current.ResourceVersion)
+				return currentCerts, nil
+			}
+		}
+	}
 	if err != nil {
 		log.Error(err, "Cert writer update secret failed", "secret", secret.Name)
 		return certs, err

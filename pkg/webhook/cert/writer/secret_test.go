@@ -18,6 +18,7 @@ package writer
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,6 +30,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"sigs.k8s.io/rbgs/pkg/webhook/cert/generator"
 )
 
 // TestEnsureCertFillsAPreCreatedSecretWithoutCreate covers the install path where the chart
@@ -75,4 +78,48 @@ func TestEnsureCertFillsAPreCreatedSecretWithoutCreate(t *testing.T) {
 	require.NotEmpty(t, written.Data[ServerCertName], "tls.crt must be written")
 	require.NotEmpty(t, written.Data[ServerKeyName], "tls.key must be written")
 	require.NotEmpty(t, written.Data[CACertName], "ca.crt must be written")
+}
+
+// TestOverwriteAdoptsAnotherReplicasCertificateOnConflict covers the install that creates the
+// webhook cert Secret empty: every replica that starts finds no certificate and regenerates
+// one, so two replicas updating the same Secret race. The loser used to return the conflict and
+// take the process down with it; it has to adopt the certificate the other replica wrote
+// instead, because two replicas serving their own certificate leaves the webhook serving one
+// the caBundle does not trust.
+func TestOverwriteAdoptsAnotherReplicasCertificateOnConflict(t *testing.T) {
+	const (
+		namespace = "rbgs-system"
+		name      = "rbgs-webhook-cert"
+		dnsName   = "rbgs-webhook-service.rbgs-system.svc"
+	)
+
+	// What the other replica wrote between this replica's read and its update.
+	other, err := (&generator.SelfSignedCertGenerator{}).Generate(dnsName)
+	require.NoError(t, err)
+	existing := certsToSecret(other, types.NamespacedName{Name: name, Namespace: namespace})
+
+	cl := fake.NewClientBuilder().
+		WithObjects(existing).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, obj.GetName(),
+					errors.New("the object has been modified"))
+			},
+		}).
+		Build()
+
+	writer := &secretCertWriter{
+		SecretCertWriterOptions: &SecretCertWriterOptions{
+			Client:        cl,
+			CertGenerator: &generator.SelfSignedCertGenerator{},
+			Secret:        &types.NamespacedName{Name: name, Namespace: namespace},
+		},
+		dnsName: dnsName,
+	}
+
+	certs, err := writer.overwrite(existing.ResourceVersion)
+	require.NoError(t, err, "losing the update race must not fail the process")
+	require.Equal(t, other.Cert, certs.Cert,
+		"the loser must serve the certificate the other replica wrote")
+	require.Equal(t, other.CACert, certs.CACert)
 }
