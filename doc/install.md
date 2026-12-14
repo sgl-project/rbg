@@ -69,9 +69,11 @@ kubectl create secret generic rbgs-webhook-cert -n rbgs-system
 kubectl rollout restart deployment/rbgs-controller-manager -n rbgs-system
 ```
 
-The Secret carries `helm.sh/resource-policy: keep`, so it survives a `helm rollback` or a
+The Secret the chart creates carries `helm.sh/resource-policy: keep`, so it survives a `helm rollback` or a
 downgrade to a chart that did not track it, which would otherwise delete the CA and the serving
-certificate. The same policy means `helm uninstall` leaves the Secret behind: delete it by hand
+certificate. A Secret created by hand in path 2 has neither that annotation nor the Helm
+ownership metadata until the next chart-managed upgrade puts them back, so a rollback before
+then deletes it along with its new certificate. The same policy means `helm uninstall` leaves the Secret behind: delete it by hand
 if the namespace is reused.
 
 The chart adopts a Secret an earlier release left untracked through a pre-upgrade hook that adds

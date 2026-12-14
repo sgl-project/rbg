@@ -150,8 +150,10 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 				"secret", secret.Name, "resourceVersion", current.ResourceVersion)
 			return currentCerts, nil
 		} else {
-			log.Info("Cert writer lost the race and the certificate the other replica wrote is "+
-				"not usable for this webhook", "secret", secret.Name,
+			// Error level, not Info: the conflict below is what exits the process, so this line
+			// is the only account of why the other replica's certificate could not be used.
+			log.Error(err, "Cert writer lost the race and the certificate the other replica wrote "+
+				"is not usable for this webhook", "secret", secret.Name,
 				"dnsName", s.dnsName, "resourceVersion", current.ResourceVersion,
 				"reason", certRejectionReason(secretToCerts(current), s.dnsName))
 		}
@@ -244,6 +246,19 @@ func certRejectionReason(certs *generator.Artifacts, dnsName string) string {
 	// still valid but due for renewal is a rejection reason of its own.
 	if cert.NotAfter.Before(time.Now().AddDate(0, renewalWindowMonths, 0)) {
 		return "the stored certificate expires within the renewal window"
+	}
+	// The chain is the check validCert makes that the ones above do not: a leaf that does not
+	// verify against the CA stored beside it is the likeliest real adoption failure.
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certs.CACert) {
+		return "the stored CA certificate does not parse"
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{
+		Roots:       pool,
+		DNSName:     dnsName,
+		CurrentTime: time.Now().AddDate(0, renewalWindowMonths, 0),
+	}); err != nil {
+		return "the stored certificate does not verify against the stored CA"
 	}
 	return "the stored certificate did not pass validation for an unlisted reason"
 }

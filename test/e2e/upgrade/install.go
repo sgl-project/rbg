@@ -28,6 +28,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
+	"sigs.k8s.io/rbgs/pkg/webhook"
 	"sigs.k8s.io/rbgs/test/e2e/framework"
 	wrappersv1 "sigs.k8s.io/rbgs/test/wrappers/v1alpha1"
 )
@@ -119,6 +121,24 @@ func requireCleanCluster(f *framework.Framework) {
 
 	if err := requireNoRelease(ns, helmRelease()); err != nil {
 		ginkgo.Fail(cleanupInstructions(err.Error()))
+		return
+	}
+
+	// The chart keeps the webhook certificate Secret when it leaves the release, so an earlier
+	// run leaves it behind with the release's ownership metadata. Phase 1 asserts the
+	// from-release left it untracked, so a leftover would fail that assertion and blame the
+	// wrong thing.
+	certSecret := &corev1.Secret{}
+	err = f.Client.Get(f.Ctx, client.ObjectKey{Namespace: ns, Name: webhook.WebhookCertSecretName}, certSecret)
+	switch {
+	case err == nil:
+		ginkgo.Fail(cleanupInstructions(fmt.Sprintf(
+			"Secret %s/%s already exists; phase 1 asserts the from-release leaves it untracked, and a "+
+				"Secret kept by an earlier run carries the release's ownership metadata",
+			ns, webhook.WebhookCertSecretName)))
+	case !apierrors.IsNotFound(err):
+		ginkgo.Fail(cleanupInstructions(fmt.Sprintf(
+			"could not read Secret %s/%s: %v", ns, webhook.WebhookCertSecretName, err)))
 	}
 }
 
@@ -284,6 +304,17 @@ func teardownFromRelease(f *framework.Framework) {
 	ginkgo.By("running helm " + strings.Join(args, " "))
 	if out, err := exec.Command("helm", args...).CombinedOutput(); err != nil {
 		ginkgo.GinkgoWriter.Printf("[teardown] helm uninstall failed: %v\n%s\n", err, out)
+	}
+
+	// The webhook certificate Secret carries helm.sh/resource-policy: keep, so the uninstall
+	// leaves it behind on purpose. Delete it here, or the next run starts from a Secret phase 1
+	// asserts cannot be there.
+	certSecret := &corev1.Secret{}
+	certSecret.SetNamespace(ns)
+	certSecret.SetName(webhook.WebhookCertSecretName)
+	if err := f.Client.Delete(f.Ctx, certSecret); err != nil && !apierrors.IsNotFound(err) {
+		ginkgo.GinkgoWriter.Printf("[teardown] could not delete Secret %s/%s: %v\n",
+			ns, webhook.WebhookCertSecretName, err)
 	}
 
 	// The chart does not own the CRDs -- they are applied by the crd-upgrade hook Job,
