@@ -34,9 +34,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	"sigs.k8s.io/rbgs/test/e2e/framework"
-	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
+	wrappersv1 "sigs.k8s.io/rbgs/test/wrappers/v1alpha1"
 )
 
 // crdGroupSuffix identifies the CRDs this suite owns. Matching on the group rather
@@ -236,22 +236,27 @@ func verifyOnFromRelease(f *framework.Framework) {
 }
 
 // waitFromReleaseServing waits until the freshly installed controller actually serves
-// its webhooks. The probe uses v1alpha2, which every supported from-release serves.
+// its webhooks. The probe uses v1alpha1: this is the pre-upgrade phase of the suite,
+// where every supported from-release serves v1alpha1 and stores v1alpha2, so the
+// create must go through the conversion webhook. v0.7.0 has no admission webhook
+// configuration at all, and a v1alpha2 probe there would be stored directly without
+// reaching the controller -- the gate would pass while the webhook server was still
+// starting.
 //
 // `helm install --wait` returns once the Deployment reports Available, which is weaker
 // than the webhook server on 9443 accepting connections. The gap is short but real, and
-// it lands on the first write: that goes through the validating webhook and fails
-// with `connection refused` when it loses the race.
+// it lands on the first v1alpha1 write: that goes through the conversion webhook and
+// fails with `connection refused` when it loses the race.
 //
 // The probe is a dry-run create, so nothing is persisted and there is nothing to clean
 // up, while the apiserver still runs the from-release conversion and validation exactly
 // as it would for a real write. Both webhooks declare sideEffects: None, which is what
 // makes a dry-run request admissible for them.
 func waitFromReleaseServing(f *framework.Framework) {
-	probe := wrappersv2.BuildBasicRoleBasedGroup(servingProbeName, f.Namespace).
+	probe := wrappersv1.BuildBasicRoleBasedGroup(servingProbeName, f.Namespace).
 		WithRoles(
-			[]workloadsv1alpha2.RoleSpec{
-				wrappersv2.BuildStandaloneRole("probe").WithReplicas(1).Obj(),
+			[]workloadsv1alpha1.RoleSpec{
+				wrappersv1.BuildBasicRole("probe").WithReplicas(1).Obj(),
 			},
 		).Obj()
 
@@ -261,7 +266,7 @@ func waitFromReleaseServing(f *framework.Framework) {
 			g.Expect(f.Client.Create(f.Ctx, probe.DeepCopy(), client.DryRunAll)).To(gomega.Succeed())
 		}, gateTimeout, gateInterval,
 	).Should(gomega.Succeed(),
-		"the %s controller never accepted a v1alpha2 RoleBasedGroup, so its validating "+
+		"the %s controller never accepted a v1alpha1 RoleBasedGroup, so its conversion or validating "+
 			"webhook is not serving", fromTag())
 }
 
