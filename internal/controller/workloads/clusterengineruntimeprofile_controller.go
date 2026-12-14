@@ -24,7 +24,6 @@ import (
 
 	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -309,7 +308,7 @@ func (r *ClusterEngineRuntimeProfileReconciler) backfillEngineRuntimeLabel(
 		r.warnedEngineRuntimeLabelBackfill.Delete(key)
 		return engineRuntimeLabelBackfillOutcome{}, nil
 	}
-	if engineRuntimeBackfillWouldChangeSpec(ctx, obj) {
+	if metadataBackfillWouldChangeSpec(ctx, obj) {
 		r.warnEngineRuntimeLabelBackfillSkipped(obj)
 		return engineRuntimeLabelBackfillOutcome{stuck: true}, nil
 	}
@@ -461,25 +460,6 @@ func setEngineRuntimeLabelObject(obj client.Object) {
 		workloadsv1alpha2.SetHasEngineRuntimesLabel(typed)
 	case *workloadsv1alpha2.RoleBasedGroupSet:
 		workloadsv1alpha2.SetRoleBasedGroupSetHasEngineRuntimesLabel(typed)
-	}
-}
-
-func engineRuntimeBackfillWouldChangeSpec(ctx context.Context, obj client.Object) bool {
-	switch typed := obj.(type) {
-	case *workloadsv1alpha2.RoleBasedGroup:
-		candidate := typed.DeepCopy()
-		if err := (&workloadsv1alpha2.RoleBasedGroupDefaulter{}).Default(ctx, candidate); err != nil {
-			return true
-		}
-		return !apiequality.Semantic.DeepEqual(typed.Spec, candidate.Spec)
-	case *workloadsv1alpha2.RoleBasedGroupSet:
-		candidate := typed.DeepCopy()
-		if err := (&workloadsv1alpha2.RoleBasedGroupSetDefaulter{}).Default(ctx, candidate); err != nil {
-			return true
-		}
-		return !apiequality.Semantic.DeepEqual(typed.Spec, candidate.Spec)
-	default:
-		return true
 	}
 }
 
