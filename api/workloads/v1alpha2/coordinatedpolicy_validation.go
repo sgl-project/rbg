@@ -17,12 +17,14 @@ limitations under the License.
 package v1alpha2
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -191,11 +193,23 @@ func ParseScalingPercentage(percentStr string) (float64, error) {
 // up in a Warning event, so the message must not grow with the input.
 const maxQuotedPercentageBytes = 32
 
-// quoteBounded quotes s, truncated to maxQuotedPercentageBytes with a trailing
-// "..." when it is longer.
+// quoteBounded quotes s, truncated to at most maxQuotedPercentageBytes when it is
+// longer. The cut backs off to a rune boundary so a multi-byte character is not
+// rendered as dangling \xNN escapes.
+//
+// A truncated value also carries a short digest of the whole value. The
+// CoordinatedPolicy update ratchet keys stored violations by message text, so two
+// different invalid values that share the same prefix must still produce
+// different messages; otherwise one could replace the other as if it were the
+// already stored violation.
 func quoteBounded(s string) string {
 	if len(s) <= maxQuotedPercentageBytes {
 		return strconv.Quote(s)
 	}
-	return strconv.Quote(s[:maxQuotedPercentageBytes]) + "..."
+	cut := maxQuotedPercentageBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	sum := sha256.Sum256([]byte(s))
+	return fmt.Sprintf("%s... (sha256:%x)", strconv.Quote(s[:cut]), sum[:8])
 }

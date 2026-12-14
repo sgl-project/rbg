@@ -925,7 +925,7 @@ func TestParsePercentageErrorIsBounded(t *testing.T) {
 			if err == nil {
 				t.Fatal("parsePercentage() expected an error")
 			}
-			if len(err.Error()) > 100 {
+			if len(err.Error()) > 200 {
 				t.Errorf("parsePercentage() error is %d bytes, want a bounded message", len(err.Error()))
 			}
 			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
