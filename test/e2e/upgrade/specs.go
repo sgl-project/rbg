@@ -390,17 +390,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	)
 
 	ginkgo.It("[phase 3] migrates the generated exclusive topology selector", func() {
-		want := exclusiveBefore.ris.Spec.DeepCopy()
-		want.RoleInstanceTemplate.Components[0].Template.Spec.Affinity = exclusiveTopologyAffinity(exclusiveGroup, constants.GroupUIDLabelKey)
-		gomega.Eventually(func(g gomega.Gomega) {
-			after := captureExclusiveTopology(g, f, exclusiveGroup, constants.GroupUIDLabelKey)
-			g.Expect(after.ris.UID).To(gomega.Equal(exclusiveBefore.ris.UID))
-			g.Expect(storedSpecDiff(want, after.ris.Spec)).To(gomega.BeEmpty())
-			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision))
-			g.Expect(after.pod.UID).NotTo(gomega.Equal(exclusiveBefore.pod.UID))
-			g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(
-				gomega.Equal(exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
-		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
+		checkExclusiveTopologyHop(f, exclusiveBefore, exclusiveGroup)
 	})
 
 	ginkgo.It("[phase 3] creates the direct legacy RBG's discovery ConfigMap", func() {
@@ -1791,4 +1781,38 @@ func expectStoredEmptyStrategyType(expect *workloadsv1alpha2.RoleBasedGroup) {
 		expect.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type =
 			workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
 	}
+}
+
+// checkExclusiveTopologyHop asserts what the hop does to the fixture whose exclusive-topology
+// selector the controller generates from a label.
+//
+// A from-release that already derives it from group-uid has nothing to migrate, so the hop
+// must leave the RoleInstanceSet spec, its revision and its pod exactly as they were: that is
+// the no-change claim this hop makes, and it fails if the upgraded controller rewrites the
+// affinity it already wrote. An older release derives the selector from the group-unique hash,
+// so the upgrade has to rewrite the affinity and roll the pod once.
+func checkExclusiveTopologyHop(f *framework.Framework, before exclusiveTopologySnapshot, group *workloadsv1alpha2.RoleBasedGroup) {
+	alreadyCurrent := fromProfile().exclusiveTopologyFromLabel == constants.GroupUIDLabelKey
+	want := before.ris.Spec.DeepCopy()
+	if !alreadyCurrent {
+		want.RoleInstanceTemplate.Components[0].Template.Spec.Affinity =
+			exclusiveTopologyAffinity(group, constants.GroupUIDLabelKey)
+	}
+
+	gomega.Eventually(func(g gomega.Gomega) {
+		after := captureExclusiveTopology(g, f, group, constants.GroupUIDLabelKey)
+		g.Expect(after.ris.UID).To(gomega.Equal(before.ris.UID))
+		g.Expect(storedSpecDiff(want, after.ris.Spec)).To(gomega.BeEmpty())
+		if alreadyCurrent {
+			g.Expect(after.ris.Status.UpdateRevision).To(gomega.Equal(before.ris.Status.UpdateRevision),
+				"a hop with nothing to migrate still moved the RoleInstanceSet revision")
+			g.Expect(after.pod.UID).To(gomega.Equal(before.pod.UID),
+				"a hop with nothing to migrate still replaced the pod")
+			return
+		}
+		g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(before.ris.Status.UpdateRevision))
+		g.Expect(after.pod.UID).NotTo(gomega.Equal(before.pod.UID))
+		g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(
+			gomega.Equal(before.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
+	}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 }

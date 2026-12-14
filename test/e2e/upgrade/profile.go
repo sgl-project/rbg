@@ -18,6 +18,7 @@ package upgrade
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/onsi/ginkgo/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -106,10 +107,15 @@ func fromProfile() *releaseProfile {
 		return v090Profile()
 	}
 	ginkgo.Fail(fmt.Sprintf(
-		"RBGS_FROM_GIT_TAG=%q is not a release this suite can upgrade from; known: v0.7.0, v0.8.0, v0.9.0",
-		fromGitTag()))
+		"RBGS_FROM_GIT_TAG=%q is not a release this suite can upgrade from; known: %s",
+		fromGitTag(), strings.Join(supportedFromTags, ", ")))
 	return nil
 }
+
+// supportedFromTags lists the releases this suite can upgrade from. The profile switch's
+// error message and the tests that keep the switches in step both read it, so a tag added to
+// one cannot leave the others behind.
+var supportedFromTags = []string{"v0.7.0", "v0.8.0", "v0.9.0"}
 
 // v070Profile is the v0.7.0 -> current hop.
 func v070Profile() *releaseProfile {

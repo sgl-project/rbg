@@ -417,11 +417,18 @@ jobs:
           - git_tag: v0.8.0
             image_tag: v0.8.0-16705159
             target: pod-cache
+            to_tag: pod-cache-e2e
           # The production hop: v0.9.0 is the release v0.10.0 upgrades from, and the
           # last one whose chart defaults the deprecated workload types to enabled.
+          #
+          # The target is built from this checkout, not the chart's published defaults:
+          # the hop's new-bundle marker is the DEGRADED printer column, which only exists
+          # in the version under test, so upgrading onto the published v0.9.0 images would
+          # apply v0.9.0 CRDs onto themselves and never see the marker.
           - git_tag: v0.9.0
             image_tag: v0.9.0-f19ec8a4
-            target: published
+            target: source
+            to_tag: upgrade-e2e
     env:
       GOPATH: ${{ github.workspace }}
       GO111MODULE: on
@@ -543,15 +550,17 @@ jobs:
             kind load image-archive "${image_archive}" --name rbgs-upgrade-e2e
           done < /tmp/chart-images.txt
 
-      - name: Build and load images for the Pod cache upgrade
-        if: matrix.from.target == 'pod-cache'
+      # Both source-built targets upgrade onto images from this checkout: pod-cache because it
+      # exercises an opt-in feature, source because the hop's bundle marker only exists here.
+      - name: Build and load images for the source-built targets
+        if: matrix.from.target == 'pod-cache' || matrix.from.target == 'source'
         run: |
           set -euo pipefail
-          make docker-build-controller docker-build-crd-upgrader TAG=pod-cache-e2e
+          make docker-build-controller docker-build-crd-upgrader TAG=${{ matrix.from.to_tag }}
           image_archive=$(mktemp "${RUNNER_TEMP}/kind-image.XXXXXX")
           trap 'rm -f "${image_archive}"' EXIT
           docker image save --platform "${KIND_IMAGE_PLATFORM}" --output "${image_archive}" \
-            rolebasedgroup/rbgs-controller:pod-cache-e2e rolebasedgroup/rbgs-upgrade-crd:pod-cache-e2e
+            rolebasedgroup/rbgs-controller:${{ matrix.from.to_tag }} rolebasedgroup/rbgs-upgrade-crd:${{ matrix.from.to_tag }}
           kind load image-archive "${image_archive}" --name rbgs-upgrade-e2e
 
       - name: Run upgrade-compatibility E2E tests
@@ -559,7 +568,7 @@ jobs:
           CI: "true"
           RBGS_FROM_GIT_TAG: ${{ matrix.from.git_tag }}
           RBGS_FROM_TAG: ${{ matrix.from.image_tag }}
-          RBGS_TO_TAG: ${{ matrix.from.target == 'pod-cache' && 'pod-cache-e2e' || '' }}
+          RBGS_TO_TAG: ${{ matrix.from.to_tag || '' }}
           RBGS_POD_CACHE_SCOPE: ${{ matrix.from.target == 'pod-cache' && 'filtered' || '' }}
           RBGS_WATCH_LIST_CLIENT: ${{ matrix.from.target == 'pod-cache' && 'true' || '' }}
           RBGS_POD_LABEL_MIGRATION: ${{ matrix.from.target == 'pod-cache' && 'true' || '' }}

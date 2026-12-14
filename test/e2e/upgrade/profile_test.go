@@ -33,7 +33,11 @@ func TestFromProfileResolvesEverySupportedRelease(t *testing.T) {
 		"v0.8.0": "v0.8.0-16705159",
 		"v0.9.0": "v0.9.0-f19ec8a4",
 	}
-	for gitTag, imageTag := range imageTags {
+	require.Len(t, imageTags, len(supportedFromTags),
+		"every supported from-tag needs a pinned image tag here")
+	for _, gitTag := range supportedFromTags {
+		imageTag, pinned := imageTags[gitTag]
+		require.True(t, pinned, "%s is supported but has no pinned image tag", gitTag)
 		t.Setenv("RBGS_FROM_GIT_TAG", gitTag)
 		t.Setenv("RBGS_FROM_TAG", "")
 		require.NotNil(t, fromProfile(), "no profile for %s", gitTag)
