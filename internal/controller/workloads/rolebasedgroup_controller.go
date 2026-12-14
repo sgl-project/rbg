@@ -144,6 +144,12 @@ type RoleBasedGroupReconciler struct {
 	// revisionEqualityCache caches semantic revision equality results to avoid
 	// expensive ApplyRevision + getRBGPatch reconstruction on every reconcile.
 	revisionEqualityCache *lru.Cache
+	// coordinationWarnings records the last FailedCalculateRollingUpdate emitted for each RBG,
+	// keyed by the object's namespaced name. A policy that stays invalid would otherwise warn
+	// on every reconcile, because the error is swallowed and the reconcile succeeds; the entry
+	// is dropped as soon as the coordination calculates cleanly again, so it only ever holds
+	// the RBGs that are broken right now.
+	coordinationWarnings sync.Map
 }
 
 func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.SchedulerPluginType, schedulerProfileName string, bindings *instancesync.NodeBindingStore) (*RoleBasedGroupReconciler, error) {
@@ -1873,6 +1879,37 @@ func raiseScalingTargetsToGangMinimum(
 	return raised
 }
 
+// recordCoordinationWarning emits the FailedCalculateRollingUpdate warning once per distinct
+// failure, not once per reconcile. The error is swallowed so the reconcile can continue with
+// the per-rule hold, which means any watch-driven reconcile repeats it, and an event stream
+// that repeats the same message crowds out the events that carry new information. The
+// signature is the policy, its generation and the error, so a spec change or a different
+// failure warns again; repeats are logged at V(1). A nil error clears the entry.
+func (r *RoleBasedGroupReconciler) recordCoordinationWarning(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policy *workloadsv1alpha2.CoordinatedPolicy,
+	coordinationErr error,
+) {
+	key := types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}
+	if coordinationErr == nil {
+		r.coordinationWarnings.Delete(key)
+		return
+	}
+
+	signature := fmt.Sprintf("%s/%d/%v", policy.Name, policy.Generation, coordinationErr)
+	if last, seen := r.coordinationWarnings.Load(key); seen && last == signature {
+		ctrl.LoggerFrom(ctx).V(1).Info("Coordinated rolling update still failing with the same error",
+			"policy", policy.Name, "error", coordinationErr)
+		return
+	}
+	r.recorder.Eventf(
+		rbg, corev1.EventTypeWarning, FailedCalculateRollingUpdate,
+		"Failed to apply coordinated rolling update for %s: %v", rbg.Name, coordinationErr,
+	)
+	r.coordinationWarnings.Store(key, signature)
+}
+
 // handleCoordinationStrategies calculates coordination scaling targets and rolling update strategies.
 // It fetches CoordinatedPolicy CR with the same name and namespace as the RBG.
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
@@ -1915,12 +1952,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	// aborting the whole RBG, which would also stop role rendering, gang scheduling and
 	// cleanup for roles the policy does not cover.
 	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses, scalingTargets)
-	if err != nil {
-		r.recorder.Eventf(
-			rbg, corev1.EventTypeWarning, FailedCalculateRollingUpdate,
-			"Failed to apply coordinated rolling update for %s: %v", rbg.Name, err,
-		)
-	}
+	r.recordCoordinationWarning(ctx, rbg, coordinatedPolicy, err)
 
 	return scalingTargets, rollingUpdateStrategies, nil
 }

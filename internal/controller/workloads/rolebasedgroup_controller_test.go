@@ -3872,6 +3872,69 @@ func Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling(t *testing.T)
 	}
 }
 
+// Test_handleCoordinationStrategies_WarnsOncePerDistinctFailure covers the event gate. The
+// coordination error is swallowed so the reconcile can continue with the per-rule hold, which
+// means every watch-driven reconcile would repeat the same FailedCalculateRollingUpdate; the
+// project convention is that events fire on transitions. Two reconciles of the same invalid
+// policy must produce one event, and a policy generation change must produce a second.
+func Test_handleCoordinationStrategies_WarnsOncePerDistinctFailure(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	invalid := intstr.FromString("ten")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", Generation: 1},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "broken",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &invalid},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	recorder := record.NewFakeRecorder(10)
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build()
+	r := &RoleBasedGroupReconciler{client: cl, recorder: recorder}
+
+	for i := 0; i < 2; i++ {
+		_, strategies, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+		require.NoError(t, err, "reconcile %d must still continue with the held strategies", i)
+		require.NotNil(t, strategies, "reconcile %d must return the pinned strategies", i)
+	}
+	require.Len(t, recorder.Events, 1,
+		"two reconciles of the same invalid policy must emit one warning, not one per reconcile")
+
+	// A spec change is a new failure to report: bump the generation and reconcile again.
+	stored := &workloadsv1alpha2.CoordinatedPolicy{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "grp", Namespace: "default"}, stored))
+	stored.Generation = 2
+	require.NoError(t, cl.Update(context.Background(), stored))
+
+	_, _, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+	require.NoError(t, err)
+	require.Len(t, recorder.Events, 2,
+		"a policy generation change must emit a second warning")
+}
+
 // Test_handleCoordinationStrategies_UnreadablePartitionHoldsTheRoles covers the partition
 // error at the same level as the maxSkew one. The round fails, but the pinned strategies
 // still have to reach the renderer: dropping them would leave every coordinated role with
