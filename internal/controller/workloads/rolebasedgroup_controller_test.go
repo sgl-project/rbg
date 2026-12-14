@@ -5210,6 +5210,49 @@ func Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate(t *testing.
 	require.False(t, seen, "a deleted policy must drop its warning entry")
 }
 
+// Test_coordinationMaxUnavailablePods_RoundsLikeTheChild pins the rounding rule. The child rounds
+// a percentage maxUnavailable up only when maxSurge resolves to 0, so 10% of 15 replicas is 2
+// without a surge allowance and 1 with one.
+func Test_coordinationMaxUnavailablePods_RoundsLikeTheChild(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: ptr.To(int32(15))},
+				{Name: "b", Replicas: ptr.To(int32(15))},
+			},
+		},
+	}
+	tenPercent := intstr.FromString("10%")
+	maxSkew := intstr.FromString("10%")
+	surge := intstr.FromInt32(1)
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew:         &maxSkew,
+							MaxUnavailable:  &tenPercent,
+							ParallelAdvance: true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	require.Equal(t, int32(4), coordinationMaxUnavailablePods(rbg, policy, nil),
+		"without maxSurge the child rounds 10%% of 15 up, so 2 + 2")
+
+	rbg.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+		RollingUpdate: &workloadsv1alpha2.RollingUpdate{MaxSurge: &surge},
+	}
+	require.Equal(t, int32(3), coordinationMaxUnavailablePods(rbg, policy, nil),
+		"a role with maxSurge 1 rounds 10%% of 15 down to 1, and the other role still rounds up to 2")
+}
+
 // Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules covers a role that sits
 // in two rules that both opt in. The rendered strategy for such a role is the merged one, which
 // keeps the smaller maxUnavailable, so summing per rule would report 30 for a set the children can

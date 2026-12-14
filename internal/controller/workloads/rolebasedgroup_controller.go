@@ -2700,7 +2700,17 @@ func coordinationMaxUnavailablePods(
 				fallback := intstr.FromString(workloadsv1alpha2.DefaultRoleInstanceSetMaxUnavailable)
 				maxUnavailable = &fallback
 			}
-			value, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, int(replicas), true)
+			// The child rounds a percentage maxUnavailable up only when it has no surge
+			// allowance (see calculateDiffsWithExpectation), so mirror that: always rounding up
+			// here would report 2 where a child with maxSurge allows 1.
+			roundUp := true
+			if strategy.MaxSurge != nil {
+				surge, surgeErr := intstr.GetScaledValueFromIntOrPercent(strategy.MaxSurge, int(replicas), true)
+				if surgeErr == nil {
+					roundUp = surge == 0
+				}
+			}
+			value, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, int(replicas), roundUp)
 			if err != nil {
 				continue
 			}
