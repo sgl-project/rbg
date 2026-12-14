@@ -2274,12 +2274,18 @@ func effectiveRolePartitions(
 
 	partitions := make(map[string]int32)
 	for _, role := range rbg.Spec.Roles {
-		if role.Replicas == nil || !rollingRoles.Has(role.Name) {
+		if !rollingRoles.Has(role.Name) {
+			continue
+		}
+		// The count comes from renderedReplicas rather than role.Replicas so a role that omits
+		// spec.replicas (default 1) keeps the pin it sets: skipping it here left no entry, and
+		// the step partition then overwrote the user's partition for that role.
+		rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+		if rendered <= 0 {
 			continue
 		}
 		if role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil &&
 			role.RolloutStrategy.RollingUpdate.Partition != nil {
-			rendered := renderedReplicas(rbg, role.Name, scalingTargets)
 			partition, err := utils.CalculatePartitionReplicas(role.RolloutStrategy.RollingUpdate.Partition, &rendered)
 			if err != nil {
 				return nil, fmt.Errorf("role %q: %w", role.Name, err)
@@ -2464,7 +2470,14 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 		// The band is a share of what the role renders with, so the desired count has to be
 		// the rendered count: against spec replicas a scaling target below spec resolves the
 		// follower bound to more replicas than the role runs and lets it roll in full.
-		desiredReplicas[role.Name] = renderedReplicas(rbg, role.Name, scalingTargets)
+		rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+		if rendered <= 0 {
+			// Coordinated scaling can hold a role at zero. A zero desired count divides to NaN
+			// in getFastestAndSlowestRole, which makes the slowest-role pick depend on map
+			// iteration order, so such a role takes no part in the band at all.
+			continue
+		}
+		desiredReplicas[role.Name] = rendered
 	}
 	for _, status := range roleStatuses {
 		if !coordinationRoles.Has(status.Name) {
@@ -2652,7 +2665,11 @@ func coordinationMaxUnavailablePods(
 	if rbg == nil || policy == nil {
 		return 0
 	}
-	var total int32
+	// A role can sit in more than one rule, and the rendered strategy for it is the merged one,
+	// which keeps the smaller maxUnavailable. Summing per rule would count such a role twice and
+	// report more than the children can actually take down, so keep the smallest resolved value
+	// per role across the rules that opt in and sum the roles once.
+	perRole := make(map[string]int32)
 	for i := range policy.Spec.Policies {
 		rule := &policy.Spec.Policies[i]
 		// A rule with one role returns no strategy on the success path, so it has no
@@ -2687,8 +2704,14 @@ func coordinationMaxUnavailablePods(
 			if err != nil {
 				continue
 			}
-			total += int32(value)
+			if current, seen := perRole[roleName]; !seen || int32(value) < current {
+				perRole[roleName] = int32(value)
+			}
 		}
+	}
+	var total int32
+	for _, value := range perRole {
+		total += value
 	}
 	return total
 }

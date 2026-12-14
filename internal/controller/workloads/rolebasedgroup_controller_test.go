@@ -5209,3 +5209,90 @@ func Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate(t *testing.
 	_, seen := r.coordinationWarnings.Load(key)
 	require.False(t, seen, "a deleted policy must drop its warning entry")
 }
+
+// Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules covers a role that sits
+// in two rules that both opt in. The rendered strategy for such a role is the merged one, which
+// keeps the smaller maxUnavailable, so summing per rule would report 30 for a set the children can
+// only take 20 down from.
+func Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: ptr.To(int32(10))},
+				{Name: "b", Replicas: ptr.To(int32(10))},
+				{Name: "c", Replicas: ptr.To(int32(10))},
+			},
+		},
+	}
+	ten := intstr.FromInt32(10)
+	five := intstr.FromInt32(5)
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "a-b",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxUnavailable:  &ten,
+							ParallelAdvance: true,
+						},
+					},
+				},
+				{
+					Name:  "a-c",
+					Roles: []string{"a", "c"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxUnavailable:  &five,
+							ParallelAdvance: true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	require.Equal(t, int32(20), coordinationMaxUnavailablePods(rbg, policy, nil),
+		"role a merges to the smaller 5, so the union is 5 + 10 + 5 rather than 10 + 10 + 5 + 5")
+}
+
+// Test_EffectiveRolePartitions_KeepsThePinOfARoleWithoutSpecReplicas covers a role that omits
+// spec.replicas, which defaults to 1. The guard used to skip such a role, leaving no entry, and
+// the step partition then overwrote the user's partition for it.
+func Test_EffectiveRolePartitions_KeepsThePinOfARoleWithoutSpecReplicas(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkew := intstr.FromString("10%")
+	pinned := intstr.FromString("100%")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name: "a",
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &pinned},
+					},
+				},
+				{Name: "b", Replicas: replicas(2)},
+			},
+		},
+	}
+	policies := []workloadsv1alpha2.CoordinatedPolicyRule{
+		{
+			Name:  "a-b",
+			Roles: []string{"a", "b"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+					MaxSkew:         &maxSkew,
+					ParallelAdvance: true,
+				},
+			},
+		},
+	}
+
+	partitions, err := effectiveRolePartitions(rbg, policies, nil)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), partitions["a"],
+		"a role without spec.replicas renders 1 replica and keeps its 100%% pin")
+}
