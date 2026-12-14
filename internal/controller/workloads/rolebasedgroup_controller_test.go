@@ -5339,3 +5339,22 @@ func Test_EffectiveRolePartitions_KeepsThePinOfARoleWithoutSpecReplicas(t *testi
 	require.Equal(t, int32(1), partitions["a"],
 		"a role without spec.replicas renders 1 replica and keeps its 100%% pin")
 }
+
+// Test_forgetDeletedRBG_DropsTheWarningEntry covers the delete side of the warning cache. A
+// deleted RBG never reconciles again, so without this the signature survives for the life of the
+// process and a recreated object with the same name could lose its first warning to a stale match.
+func Test_forgetDeletedRBG_DropsTheWarningEntry(t *testing.T) {
+	r := &RoleBasedGroupReconciler{}
+	key := types.NamespacedName{Name: "pd", Namespace: "default"}
+	other := types.NamespacedName{Name: "other", Namespace: "default"}
+	r.coordinationWarnings.Store(key, "pd/1/boom")
+	r.coordinationWarnings.Store(other, "other/1/boom")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"}}
+	r.forgetDeletedRBG(rbg)
+
+	_, seen := r.coordinationWarnings.Load(key)
+	require.False(t, seen, "the deleted RBG must lose its warning entry")
+	_, kept := r.coordinationWarnings.Load(other)
+	require.True(t, kept, "another RBG's entry must be untouched")
+}

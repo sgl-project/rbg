@@ -1783,9 +1783,8 @@ func (r *RoleBasedGroupReconciler) SetupWithManager(mgr ctrl.Manager, options co
 			// in-memory bindings using the UID (which is only available
 			// from the delete event, not from a subsequent Get).
 			DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-				if e.Object != nil && r.NodeBindings != nil {
-					uid := string(e.Object.GetUID())
-					r.NodeBindings.EvictByUID(uid)
+				if e.Object != nil {
+					r.forgetDeletedRBG(e.Object)
 				}
 			},
 		}).
@@ -1878,6 +1877,18 @@ func raiseScalingTargetsToGangMinimum(
 	}
 	sort.Strings(raised)
 	return raised
+}
+
+// forgetDeletedRBG drops the in-memory state keyed to an RBG that no longer exists. A deleted
+// object never reconciles again, so nothing else would ever clear its entries: the warning
+// signature would stay for the life of the process, and a recreated object with the same name
+// that reached the same failure would match it and lose its first warning event. The UID-keyed
+// bindings have to be evicted here too, because a later Get cannot see the UID.
+func (r *RoleBasedGroupReconciler) forgetDeletedRBG(obj client.Object) {
+	r.coordinationWarnings.Delete(types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()})
+	if r.NodeBindings != nil {
+		r.NodeBindings.EvictByUID(string(obj.GetUID()))
+	}
 }
 
 // recordCoordinationWarning emits the FailedCalculateRollingUpdate warning once per distinct
