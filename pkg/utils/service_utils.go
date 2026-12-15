@@ -20,11 +20,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -67,6 +72,19 @@ func HeadlessServiceTemplateOf(set *workloadsv1alpha2.RoleInstanceSet) (tpl Head
 	if len(tpl.Selector) == 0 {
 		// An empty selector would select every pod in the namespace.
 		return tpl, false, fmt.Errorf("invalid %s annotation: empty selector", constants.HeadlessServiceAnnotationKey)
+	}
+	// The annotation has no admission coverage. Reject what the apiserver would
+	// reject, so an out-of-band write is treated like an unparseable one (the RBG
+	// render rewrites it) instead of failing every Service apply.
+	if errs := validation.IsDNS1035Label(tpl.Name); len(errs) > 0 {
+		return tpl, false, fmt.Errorf("invalid %s annotation: service name %q: %s",
+			constants.HeadlessServiceAnnotationKey, tpl.Name, strings.Join(errs, "; "))
+	}
+	fieldErrs := metav1validation.ValidateLabels(tpl.Selector, field.NewPath("selector"))
+	fieldErrs = append(fieldErrs, metav1validation.ValidateLabels(tpl.Labels, field.NewPath("labels"))...)
+	fieldErrs = append(fieldErrs, apivalidation.ValidateAnnotations(tpl.Annotations, field.NewPath("annotations"))...)
+	if len(fieldErrs) > 0 {
+		return tpl, false, fmt.Errorf("invalid %s annotation: %w", constants.HeadlessServiceAnnotationKey, fieldErrs.ToAggregate())
 	}
 	return tpl, true, nil
 }

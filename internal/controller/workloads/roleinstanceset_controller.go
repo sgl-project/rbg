@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -54,9 +55,17 @@ type RoleInstanceSetReconciler struct {
 	apiReader     client.Reader
 	recorder      record.EventRecorder
 	// headlessServiceConflicts remembers the last conflict reported per set
-	// (types.UID -> string), so a persistent conflict emits one event per
-	// transition instead of one per retry.
+	// (types.NamespacedName -> headlessServiceConflict), so a persistent conflict
+	// emits one event per transition instead of one per retry. It is keyed by name,
+	// not UID, so the NotFound path of a deleted set can drop its entry.
 	headlessServiceConflicts sync.Map
+}
+
+// headlessServiceConflict is the last conflict reported for a set. The UID
+// tells a set recreated under the same name from the one that was reported.
+type headlessServiceConflict struct {
+	uid     types.UID
+	message string
 }
 
 func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler, error) {
@@ -86,6 +95,7 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 	set := &v1alpha2.RoleInstanceSet{}
 	if err := r.client.Get(ctx, request.NamespacedName, set); err != nil {
 		if errors.IsNotFound(err) {
+			r.headlessServiceConflicts.Delete(request.NamespacedName)
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
@@ -113,6 +123,14 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 			// filtered Service cache), so poll at a fixed interval instead of
 			// relying on the error backoff, which grows to its 1000s cap while a
 			// conflict persists and would delay recovery once it is cleared.
+			ctrl.LoggerFrom(ctx).Info("Headless Service name is taken by a Service this set does not control; "+
+				"instances are not reconciled until it is released", "roleInstanceSet", klog.KObj(set),
+				"conflict", err.Error(), "requeueAfter", headlessServiceConflictRequeueAfter)
+			if statusErr := r.reportHeadlessServiceConflict(ctx, set, err); statusErr != nil {
+				// Keep the fixed poll: the next attempt retries the status write too.
+				ctrl.LoggerFrom(ctx).Error(statusErr, "Failed to record the headless Service conflict in status",
+					"roleInstanceSet", klog.KObj(set))
+			}
 			return reconcile.Result{RequeueAfter: headlessServiceConflictRequeueAfter}, nil
 		}
 		return reconcile.Result{}, err
@@ -148,20 +166,61 @@ const headlessServiceConflictRequeueAfter = 10 * time.Second
 // reported with a warning event when the conflict starts or changes, and Reconcile
 // retries it every headlessServiceConflictRequeueAfter; it is never modified.
 func (r *RoleInstanceSetReconciler) reconcileHeadlessService(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {
+	key := client.ObjectKeyFromObject(set)
 	if set.DeletionTimestamp != nil {
-		r.headlessServiceConflicts.Delete(set.UID)
+		r.headlessServiceConflicts.Delete(key)
 		return nil
 	}
 	err := reconciler.ReconcileRoleInstanceSetHeadlessService(ctx, r.client, r.apiReader, set)
 	switch {
 	case stderrors.Is(err, reconciler.ErrHeadlessServiceConflict):
-		if last, seen := r.headlessServiceConflicts.Swap(set.UID, err.Error()); !seen || last != err.Error() {
+		current := headlessServiceConflict{uid: set.UID, message: err.Error()}
+		if last, seen := r.headlessServiceConflicts.Swap(key, current); !seen || last != current {
 			r.recorder.Event(set, corev1.EventTypeWarning, headlessServiceConflictReason, err.Error())
 		}
 	case err == nil:
-		r.headlessServiceConflicts.Delete(set.UID)
+		r.headlessServiceConflicts.Delete(key)
 	}
 	return err
+}
+
+// reportHeadlessServiceConflict records a headless Service conflict as the set's
+// Progressing blocker, the way validateCommittedMembership records an invalid
+// committed membership: the conflict stops the reconcile before the pattern
+// reconcilers write status, so without it the set status would not say why the
+// role is not progressing. The pattern reconcilers replace the condition once the
+// conflict clears. The status is written only when the recorded blocker changes.
+func (r *RoleInstanceSetReconciler) reportHeadlessServiceConflict(ctx context.Context, set *v1alpha2.RoleInstanceSet, cause error) error {
+	blocker := v1alpha2.RoleInstanceSetCondition{
+		Type: v1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+		Reason: constants.ProgressingReasonUnclassifiedBlocker, Message: cause.Error(),
+		ObservedGeneration: set.Generation, LastTransitionTime: metav1.Now(),
+	}
+	updated := set.DeepCopy()
+	conditions := updated.Status.Conditions[:0]
+	for _, condition := range updated.Status.Conditions {
+		if condition.Type != v1alpha2.RoleInstanceSetProgressing {
+			conditions = append(conditions, condition)
+			continue
+		}
+		if condition.Status == blocker.Status && condition.Reason == blocker.Reason &&
+			condition.Message == blocker.Message && condition.ObservedGeneration == blocker.ObservedGeneration &&
+			set.Status.ObservedGeneration == set.Generation {
+			return nil
+		}
+		if condition.Status == corev1.ConditionTrue {
+			// lastTransitionTime changes only when the condition status changes.
+			blocker.LastTransitionTime = condition.LastTransitionTime
+		}
+	}
+	updated.Status.Conditions = append(conditions, blocker)
+	updated.Status.ObservedGeneration = set.Generation
+	roleinstanceset.SetDegradedObservationIncomplete(set, &updated.Status,
+		"cannot observe instances while the headless Service name is taken")
+	// An update rather than a merge patch: a set blocked from its first reconcile has
+	// no status yet, and its required replica counters must be written with it. The
+	// resourceVersion keeps the write optimistic.
+	return r.client.Status().Update(ctx, updated)
 }
 
 func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {

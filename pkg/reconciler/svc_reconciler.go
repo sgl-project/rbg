@@ -103,7 +103,7 @@ func ReconcileRoleInstanceSetHeadlessService(
 	case err != nil:
 		return err
 	default:
-		if live.DeletionTimestamp != nil && metav1.IsControlledBy(live, set) {
+		if live.DeletionTimestamp != nil && headlessServiceClaimedBy(live, set) {
 			// The set's own Service is going away. Its delete event re-enqueues
 			// the set, and the next reconcile recreates it.
 			logger.V(1).Info("headless service is terminating, wait for it to be recreated", "service", tpl.Name)
@@ -141,6 +141,21 @@ func getLiveHeadlessService(
 	}
 	live = &corev1.Service{}
 	return live, apiReader.Get(ctx, key, live)
+}
+
+// headlessServiceClaimedBy reports whether svc is the set's own Service: the set
+// controls it, or it lists the set's uid as a non-controller owner while no one
+// else controls it, which is how a Service written before the upgrade looks.
+func headlessServiceClaimedBy(svc *corev1.Service, set *workloadsv1alpha2.RoleInstanceSet) bool {
+	if ref := metav1.GetControllerOfNoCopy(svc); ref != nil {
+		return ref.UID == set.UID
+	}
+	for _, ref := range svc.OwnerReferences {
+		if ref.UID == set.UID {
+			return true
+		}
+	}
+	return false
 }
 
 // checkHeadlessServiceClaimable accepts a Service the set controls, or one that

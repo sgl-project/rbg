@@ -487,6 +487,84 @@ func TestReconcileRoleInstanceSetHeadlessService_OwnTerminatingServiceIsNotAConf
 	assert.Zero(t, writes)
 }
 
+// A terminating Service that lists the set as a non-controller owner, the shape
+// a Service written before the upgrade has, is the set's own Service going away:
+// not a conflict, and nothing is written to it.
+func TestReconcileRoleInstanceSetHeadlessService_OwnTerminatingLegacyServiceIsNotAConflict(t *testing.T) {
+	ctx := context.Background()
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").Obj()}).Obj()
+	role := &rbg.Spec.Roles[0]
+	set := setWithHeadlessService(t, rbg, role, rbg.GetServiceName(role))
+	now := metav1.Now()
+	terminating := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: rbg.GetServiceName(role), Namespace: "default",
+		Labels:            rbg.GetCommonLabelsFromRole(role),
+		DeletionTimestamp: &now, Finalizers: []string{"example.com/hold"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleInstanceSet", Name: set.Name, UID: set.UID,
+		}},
+	}}
+	writes := 0
+	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set, terminating).
+		WithInterceptorFuncs(countServiceWrites(&writes)).Build()
+
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
+	assert.Zero(t, writes)
+}
+
+// A terminating Service another object controls is still a conflict, even when
+// it also lists the set as a non-controller owner.
+func TestReconcileRoleInstanceSetHeadlessService_TerminatingForeignServiceIsAConflict(t *testing.T) {
+	ctx := context.Background()
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").Obj()}).Obj()
+	role := &rbg.Spec.Roles[0]
+	set := setWithHeadlessService(t, rbg, role, rbg.GetServiceName(role))
+	now := metav1.Now()
+	terminating := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: rbg.GetServiceName(role), Namespace: "default",
+		DeletionTimestamp: &now, Finalizers: []string{"example.com/hold"},
+		OwnerReferences: []metav1.OwnerReference{
+			{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: "sts-uid", Controller: ptr.To(true)},
+			{APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleInstanceSet", Name: set.Name, UID: set.UID},
+		},
+	}}
+	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set, terminating).Build()
+
+	err := ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set)
+	require.ErrorIs(t, err, ErrHeadlessServiceConflict)
+}
+
+// Values the apiserver would reject are rejected when the template is read, so an
+// out-of-band annotation write is handled like an unparseable one.
+func TestHeadlessServiceTemplateOf_RejectsInvalidValues(t *testing.T) {
+	for _, tt := range []struct{ raw, want string }{
+		{raw: `{"name":"Not_DNS","selector":{"app":"x"}}`, want: "service name"},
+		{raw: `{"name":"1svc","selector":{"app":"x"}}`, want: "service name"},
+		{raw: `{"name":"svc","selector":{"bad key!":"x"}}`, want: "selector"},
+		{raw: `{"name":"svc","selector":{"app":"bad value!"}}`, want: "selector"},
+		{raw: `{"name":"svc","selector":{"app":"x"},"labels":{"app":"-x"}}`, want: "labels"},
+		{raw: `{"name":"svc","selector":{"app":"x"},"annotations":{"a/b/c":"x"}}`, want: "annotations"},
+	} {
+		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+			Name: "set", Namespace: "default",
+			Annotations: map[string]string{constants.HeadlessServiceAnnotationKey: tt.raw},
+		}}
+		_, ok, err := utils.HeadlessServiceTemplateOf(set)
+		require.Error(t, err, tt.raw)
+		assert.False(t, ok, tt.raw)
+		assert.Contains(t, err.Error(), tt.want, tt.raw)
+	}
+	valid := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "set", Namespace: "default",
+		Annotations: map[string]string{constants.HeadlessServiceAnnotationKey: `{"name":"s-rbg-worker","selector":{"rbg.workloads.x-k8s.io/name":"rbg"},"labels":{"app":"x"},"annotations":{"example.com/a":"anything goes"}}`},
+	}}
+	_, ok, err := utils.HeadlessServiceTemplateOf(valid)
+	require.NoError(t, err)
+	assert.True(t, ok)
+}
+
 func TestHeadlessServiceTemplateOf_RejectsEmptySelector(t *testing.T) {
 	for _, raw := range []string{`{"name":"x"}`, `{"name":"x","selector":{}}`} {
 		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
@@ -520,6 +598,7 @@ func TestGetCompatibleHeadlessServiceName_InvalidAnnotationFallsBack(t *testing.
 		{name: "empty selector, component uses s- name", raw: `{"name":"x"}`, componentName: rbg.GetServiceName(role), want: rbg.GetServiceName(role)},
 		{name: "bad json, legacy Service exists", raw: "{not json", legacyExists: true, want: rbg.GetWorkloadName(role)},
 		{name: "bad json, nothing else", raw: "{not json", want: rbg.GetServiceName(role)},
+		{name: "invalid service name, component uses legacy name", raw: `{"name":"Bad_Name","selector":{"app":"x"}}`, componentName: rbg.GetWorkloadName(role), want: rbg.GetWorkloadName(role)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

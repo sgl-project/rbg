@@ -680,8 +680,10 @@ func TestReconcileHeadlessService_ConflictEventsOnTransition(t *testing.T) {
 
 // A headless Service conflict is polled at a fixed interval rather than returned
 // as an error: nothing watches the conflicting Service, and the error backoff
-// would grow to its cap while the conflict persists. Once the conflicting Service
-// is gone, the next reconcile creates the set's own Service.
+// would grow to its cap while the conflict persists. While it lasts, a valid set
+// with replicas creates no RoleInstance and its status records the blocker. Once
+// the conflicting Service is gone, the next reconcile creates the set's own
+// Service and dispatches to the pattern reconciler.
 func TestReconcile_HeadlessServiceConflictRequeuesAfterInterval(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
@@ -689,13 +691,16 @@ func TestReconcile_HeadlessServiceConflictRequeuesAfterInterval(t *testing.T) {
 	require.NoError(t, corev1.AddToScheme(scheme))
 	set := &workloadsv1alpha2.RoleInstanceSet{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "set", Namespace: "default", UID: "ris-uid",
+			Name: "set", Namespace: "default", UID: "ris-uid", Generation: 3,
 			Annotations: map[string]string{
 				constants.HeadlessServiceAnnotationKey: `{"name":"svc","selector":{"app":"x"}}`,
-				constants.RoleInstancePatternKey:       "unknown-pattern",
+				constants.RoleInstancePatternKey:       string(constants.StatefulPattern),
 			},
 		},
-		Spec: workloadsv1alpha2.RoleInstanceSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Replicas: ptr.To[int32](2),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}},
+		},
 	}
 	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
 		Name: "svc", Namespace: "default",
@@ -703,21 +708,87 @@ func TestReconcile_HeadlessServiceConflictRequeuesAfterInterval(t *testing.T) {
 			APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: "sts-1", Controller: ptr.To(true),
 		}},
 	}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, foreign).Build()
-	r := &RoleInstanceSetReconciler{client: c, apiReader: c, recorder: record.NewFakeRecorder(10)}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, foreign).WithStatusSubresource(set).Build()
+	dispatched := 0
+	stateful := reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+		dispatched++
+		return reconcile.Result{}, nil
+	})
+	r := &RoleInstanceSetReconciler{client: c, apiReader: c, recorder: record.NewFakeRecorder(10), statefulMode: stateful}
 	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
 
-	for range 2 {
+	var firstTransition metav1.Time
+	for i := range 2 {
 		res, err := r.Reconcile(ctx, req)
 		require.NoError(t, err)
 		require.Equal(t, headlessServiceConflictRequeueAfter, res.RequeueAfter)
+
+		instances := &workloadsv1alpha2.RoleInstanceList{}
+		require.NoError(t, c.List(ctx, instances, client.InNamespace("default")))
+		require.Empty(t, instances.Items, "a conflict defers RoleInstance creation")
+		require.Zero(t, dispatched, "a conflict stops the reconcile before pattern dispatch")
+
+		got := &workloadsv1alpha2.RoleInstanceSet{}
+		require.NoError(t, c.Get(ctx, req.NamespacedName, got))
+		var progressing *workloadsv1alpha2.RoleInstanceSetCondition
+		for k := range got.Status.Conditions {
+			if got.Status.Conditions[k].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+				require.Nil(t, progressing, "one Progressing condition")
+				progressing = &got.Status.Conditions[k]
+			}
+		}
+		require.NotNil(t, progressing, "the conflict is recorded in the set status")
+		require.Equal(t, corev1.ConditionTrue, progressing.Status)
+		require.Equal(t, constants.ProgressingReasonUnclassifiedBlocker, progressing.Reason)
+		require.Contains(t, progressing.Message, "controlled by StatefulSet sts")
+		require.Equal(t, int64(3), progressing.ObservedGeneration)
+		require.Equal(t, int64(3), got.Status.ObservedGeneration)
+		if i == 0 {
+			firstTransition = progressing.LastTransitionTime
+		} else {
+			require.Equal(t, firstTransition, progressing.LastTransitionTime, "a persistent conflict does not rewrite the condition")
+		}
 	}
 
 	require.NoError(t, c.Delete(ctx, foreign))
-	// The unknown pattern stops the reconcile right after the headless Service step.
-	_, err := r.Reconcile(ctx, req)
-	require.ErrorContains(t, err, "unknown role instance pattern")
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+	require.Equal(t, 1, dispatched, "the cleared conflict lets the pattern reconciler run")
 	own := &corev1.Service{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "svc", Namespace: "default"}, own))
 	require.Equal(t, types.UID("ris-uid"), metav1.GetControllerOf(own).UID)
+}
+
+// The conflict record of a set deleted while in conflict is dropped by the
+// NotFound path of its last reconcile, so the map does not grow with deleted sets.
+func TestReconcile_DeletedSetDropsHeadlessServiceConflictRecord(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "set", Namespace: "default", UID: "ris-uid",
+		Annotations: map[string]string{constants.HeadlessServiceAnnotationKey: `{"name":"svc","selector":{"app":"x"}}`},
+	}}
+	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: "svc", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: "sts-1", Controller: ptr.To(true),
+		}},
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, foreign).WithStatusSubresource(set).Build()
+	r := &RoleInstanceSetReconciler{client: c, apiReader: c, recorder: record.NewFakeRecorder(10)}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, recorded := r.headlessServiceConflicts.Load(req.NamespacedName)
+	require.True(t, recorded)
+
+	require.NoError(t, c.Delete(ctx, set))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, recorded = r.headlessServiceConflicts.Load(req.NamespacedName)
+	require.False(t, recorded, "a deleted set leaves no conflict record behind")
 }

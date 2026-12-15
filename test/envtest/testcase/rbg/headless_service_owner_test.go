@@ -32,6 +32,7 @@ import (
 	metaapplyv1 "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/utils"
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
@@ -196,6 +197,12 @@ var _ = Describe("RoleBasedGroup headless Service ownership", func() {
 			}
 			g.Expect(found).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
+		Eventually(func(g Gomega) {
+			progressing := setProgressing(g, rbg)
+			g.Expect(progressing).NotTo(BeNil(), "the conflict is recorded in the set status")
+			g.Expect(progressing.Reason).To(Equal(constants.ProgressingReasonUnclassifiedBlocker))
+			g.Expect(progressing.Message).To(ContainSubstring("headless service is not owned by this RoleInstanceSet"))
+		}, timeout, interval).Should(Succeed())
 		Consistently(func(g Gomega) {
 			current := &corev1.Service{}
 			g.Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(legacy), current)).To(Succeed())
@@ -211,6 +218,12 @@ var _ = Describe("RoleBasedGroup headless Service ownership", func() {
 		expectControlledBy(legacyKey, set)
 		set = getSet(rbg)
 		Expect(set.Spec.RoleInstanceTemplate.Components[0].ServiceName).To(Equal(legacyName))
+		Eventually(func(g Gomega) {
+			progressing := setProgressing(g, rbg)
+			g.Expect(progressing).NotTo(BeNil())
+			g.Expect(progressing.Message).NotTo(ContainSubstring("headless service is not owned"),
+				"the pattern reconciler replaces the conflict blocker once it clears")
+		}, timeout, interval).Should(Succeed())
 		Consistently(func() error {
 			return testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{
 				Namespace: testNs, Name: rbg.GetServiceName(role),
@@ -218,3 +231,17 @@ var _ = Describe("RoleBasedGroup headless Service ownership", func() {
 		}, 2*time.Second, interval).ShouldNot(Succeed())
 	})
 })
+
+// setProgressing returns the Progressing condition of rbg's RoleInstanceSet for role 0.
+func setProgressing(g Gomega, rbg *workloadsv1alpha2.RoleBasedGroup) *workloadsv1alpha2.RoleInstanceSetCondition {
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	g.Expect(testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{
+		Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+	}, set)).To(Succeed())
+	for i := range set.Status.Conditions {
+		if set.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+			return &set.Status.Conditions[i]
+		}
+	}
+	return nil
+}
