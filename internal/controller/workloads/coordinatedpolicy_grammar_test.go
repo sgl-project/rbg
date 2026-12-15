@@ -76,7 +76,6 @@ func isNegativeValue(value intstr.IntOrString) bool {
 // way; without this test only a matching edit keeps that true.
 func TestRollingUpdateGrammar_AdmissionMatchesTheReconciler(t *testing.T) {
 	for _, value := range rollingUpdateGrammarCorpus() {
-		value := value
 		t.Run("maxUnavailable/"+value.String(), func(t *testing.T) {
 			admissionErr := workloadsv1alpha2.ValidateCoordinatedPolicyRollingUpdate(rollingPolicyWith("maxUnavailable", value))
 			_, canonicalErr := canonicalCountOrPercent(value, "maxUnavailable")
