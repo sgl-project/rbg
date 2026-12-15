@@ -133,6 +133,41 @@ roles:
 
 HPA can target individual roles via RoleBasedGroupScalingAdapter. See [Autoscaling](autoscaler.md) for details.
 
+## Updating Roles with `kubectl patch`
+
+A JSON merge patch (`kubectl patch --type=merge`) replaces arrays wholesale. Patching
+`spec.roles` therefore replaces the whole roles array, and any field you leave out of a
+replacement role falls back to its CRD schema default instead of keeping the value stored
+on the object. `replicas` defaults to `1`, so a patch that updates one field of a role
+silently scales that role down:
+
+```bash
+# The role currently has replicas: 5. This patch does not mention replicas,
+# so the replacement role takes the schema default and the role scales to 1.
+kubectl patch rbg my-rbg --type=merge -p '{"spec":{"roles":[{
+  "name": "worker",
+  "rolloutStrategy": {"type": "RollingUpdate"},
+  "standalonePattern": {"template": {"spec": {"containers": [{"name": "nginx", "image": "nginx:alpine"}]}}}
+}]}}'
+```
+
+Admission cannot reject this: the resulting object is valid, and the API server cannot tell
+"the user wants 1 replica" from "the user left the field out". Pod counts change with no
+warning and no event.
+
+Two ways to avoid it:
+
+- Send every field the role uses in each replacement element of `spec.roles`.
+- Change a single field in place with a JSON patch, which does not replace the array:
+
+  ```bash
+  kubectl patch rbg my-rbg --type=json \
+    -p '[{"op": "replace", "path": "/spec/roles/0/rolloutStrategy/type", "value": "RollingUpdate"}]'
+  ```
+
+Read the roles back after a merge patch (`kubectl get rbg my-rbg -o yaml`) if you are unsure
+which fields the stored roles carried.
+
 ## Examples
 
 - [Multirole with Standalone Pattern](../../examples/basic/rbg/patterns/standalone-pattern.yaml)
