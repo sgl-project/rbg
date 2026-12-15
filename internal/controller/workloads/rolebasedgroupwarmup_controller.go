@@ -223,7 +223,8 @@ func (r *RoleBasedGroupWarmupReconciler) reconcileUnfinished(ctx context.Context
 			"InvalidWarmupSpec", err.Error())
 	}
 
-	activePods, err = r.replaceLegacyHostnamePinnedPods(ctx, warmup, activePods)
+	activePods, succeededPods, failedPods, err = r.replaceLegacyHostnamePinnedPods(ctx, warmup,
+		activePods, succeededPods, failedPods)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1245,36 +1246,72 @@ func legacyHostnamePinned(pod *corev1.Pod) bool {
 		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil
 }
 
+// wrongBoundLegacyPod reports whether pod is a warmup Pod pinned by the legacy
+// kubernetes.io/hostname selector that is not bound to the Node it tracks: still
+// unscheduled, or bound to another Node that carries the matching hostname label.
+func wrongBoundLegacyPod(pod *corev1.Pod) bool {
+	nodeName := warmupPodNodeName(pod)
+	return legacyHostnamePinned(pod) && nodeName != "" && pod.Spec.NodeName != nodeName
+}
+
 // replaceLegacyHostnamePinnedPods is the one-hop migration for warmup Pods that an
 // earlier controller pinned by the kubernetes.io/hostname label. Such a Pod is
-// deleted when it is not bound to the Node it tracks: still unscheduled (the
-// hostname label may name no Node, leaving it Pending until the global timeout, if
-// any) or bound to another Node that carries the matching hostname label (its result
-// would be counted for the wrong Node). collectPendingNodes then sees the Node as
-// unoccupied and a replacement Pod with the metadata.name affinity is created. A
-// legacy Pod already bound to its own Node is left to finish. The deleted Pods are
-// dropped from the returned active Pods; they never reach Failed, so they do not
-// count against backoffLimitPerNode.
+// deleted, whatever its phase, when it is not bound to the Node it tracks (see
+// wrongBoundLegacyPod): an unscheduled one may name no Node and stay Pending until
+// the global timeout, if any, and one bound to another Node did its work on the
+// wrong Node. collectPendingNodes then sees the Node as unoccupied and a replacement
+// Pod with the metadata.name affinity is created. A legacy Pod already bound to its
+// own Node is left to finish.
+//
+// Wrong-bound legacy Pods are dropped from all three returned lists, including those
+// already terminating: deletion is asynchronous, so a Pod deleted here can still
+// reach Succeeded or Failed during its grace period, and that result must neither
+// mark the tracked Node warmed nor count against backoffLimitPerNode. The delete is
+// conditioned on the observed resourceVersion, so a reconcile against a stale cache
+// does not delete the same Pod again, and ReplacedLegacyPod is recorded only for a
+// delete that took effect.
 func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx context.Context,
-	warmup *workloadsv1alpha2.RoleBasedGroupWarmup, activePods []*corev1.Pod) ([]*corev1.Pod, error) {
+	warmup *workloadsv1alpha2.RoleBasedGroupWarmup, activePods, succeededPods, failedPods []*corev1.Pod,
+) (active, succeeded, failed []*corev1.Pod, err error) {
 	logger := log.FromContext(ctx)
-	kept := activePods[:0:0]
-	for _, pod := range activePods {
-		nodeName := warmupPodNodeName(pod)
-		if !legacyHostnamePinned(pod) || nodeName == "" || pod.Spec.NodeName == nodeName {
-			kept = append(kept, pod)
-			continue
+	migrate := func(pods []*corev1.Pod) ([]*corev1.Pod, error) {
+		kept := pods[:0:0]
+		for _, pod := range pods {
+			if !wrongBoundLegacyPod(pod) {
+				kept = append(kept, pod)
+				continue
+			}
+			if !pod.DeletionTimestamp.IsZero() {
+				continue
+			}
+			nodeName := warmupPodNodeName(pod)
+			logger.Info("Replacing warmup Pod pinned by the legacy hostname selector",
+				"pod", klog.KObj(pod), "node", nodeName, "boundNode", pod.Spec.NodeName, "phase", pod.Status.Phase)
+			err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+			switch {
+			case err == nil:
+				r.Recorder.Eventf(warmup, corev1.EventTypeNormal, "ReplacedLegacyPod",
+					"Deleted warmup Pod %s for node %s pinned by the legacy kubernetes.io/hostname selector; it will be recreated pinned by Node name",
+					pod.Name, nodeName)
+			case apierrors.IsNotFound(err), apierrors.IsConflict(err):
+				// Already deleted or changed since this observation (for example
+				// marked for deletion by an earlier reconcile); nothing to report.
+			default:
+				return nil, fmt.Errorf("delete legacy hostname-pinned warmup Pod %s: %w", pod.Name, err)
+			}
 		}
-		logger.Info("Replacing warmup Pod pinned by the legacy hostname selector",
-			"pod", klog.KObj(pod), "node", nodeName, "boundNode", pod.Spec.NodeName)
-		if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
-			return activePods, fmt.Errorf("delete legacy hostname-pinned warmup Pod %s: %w", pod.Name, err)
-		}
-		r.Recorder.Eventf(warmup, corev1.EventTypeNormal, "ReplacedLegacyPod",
-			"Deleted warmup Pod %s for node %s pinned by the legacy kubernetes.io/hostname selector; it will be recreated pinned by Node name",
-			pod.Name, nodeName)
+		return kept, nil
 	}
-	return kept, nil
+	if active, err = migrate(activePods); err != nil {
+		return activePods, succeededPods, failedPods, err
+	}
+	if succeeded, err = migrate(succeededPods); err != nil {
+		return activePods, succeededPods, failedPods, err
+	}
+	if failed, err = migrate(failedPods); err != nil {
+		return activePods, succeededPods, failedPods, err
+	}
+	return active, succeeded, failed, nil
 }
 
 // buildWarmupPod constructs a Pod specification for warming up images on a specific node.

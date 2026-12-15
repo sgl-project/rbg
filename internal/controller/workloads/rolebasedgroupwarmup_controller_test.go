@@ -3286,3 +3286,133 @@ func TestReconcile_ReplacesLegacyHostnamePinnedPods(t *testing.T) {
 		t.Fatalf("expected replacement Pods for node-pending and node-wrong, got %v", replacements)
 	}
 }
+
+// A legacy hostname-pinned Pod that reached Succeeded or Failed on another Node did
+// its work on the wrong Node. It is migrated like an active one: deleted, not counted
+// for the Node it tracks (so a multi-node Warmup cannot complete without warming
+// that Node, and the failure does not use up backoffLimitPerNode), and replaced.
+// The same holds for a deleted legacy Pod that reaches a terminal phase while it is
+// still terminating.
+func TestReconcile_TerminalWrongBoundLegacyPodsAreNotCounted(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-terminal", Namespace: "default", UID: "uid-legacy-terminal"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetNodes: &workloadsv1alpha2.TargetNodes{
+				NodeNames: []string{"node-succeeded", "node-failed", "node-term-succeeded", "node-term-failed", "node-running"},
+				WarmupActions: workloadsv1alpha2.WarmupActions{
+					ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
+				},
+			},
+			Policies: &workloadsv1alpha2.WarmupPolicies{BackoffLimitPerNode: ptr.To[int32](0), MaxFailedNodes: ptr.To[int32](0)},
+		},
+		Status: workloadsv1alpha2.RoleBasedGroupWarmupStatus{Phase: workloadsv1alpha2.WarmupJobPhaseRunning},
+	}
+	legacy := func(name, nodeName string, phase corev1.PodPhase, terminating bool) *corev1.Pod {
+		pod := makeWarmupPod(name, "default", warmup.Name, string(warmup.UID), nodeName, phase)
+		pod.Spec.NodeSelector = map[string]string{corev1.LabelHostname: nodeName}
+		// Another Node carries the hostname label value.
+		pod.Spec.NodeName = "node-other"
+		if terminating {
+			pod.DeletionTimestamp = ptr.To(metav1.Now())
+			pod.Finalizers = []string{"test/hold"}
+		}
+		return pod
+	}
+	succeeded := legacy("legacy-succeeded", "node-succeeded", corev1.PodSucceeded, false)
+	failed := legacy("legacy-failed", "node-failed", corev1.PodFailed, false)
+	termSucceeded := legacy("legacy-term-succeeded", "node-term-succeeded", corev1.PodSucceeded, true)
+	termFailed := legacy("legacy-term-failed", "node-term-failed", corev1.PodFailed, true)
+	running := makeWarmupPod("running", "default", warmup.Name, string(warmup.UID), "node-running", corev1.PodRunning)
+	running.Spec.NodeName = "node-running"
+	r := newWarmupReconciler(warmup, succeeded, failed, termSucceeded, termFailed, running)
+	recorder := r.Recorder.(*record.FakeRecorder)
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	for _, gone := range []string{succeeded.Name, failed.Name} {
+		err := r.Get(ctx, types.NamespacedName{Name: gone, Namespace: "default"}, &corev1.Pod{})
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("terminal legacy Pod %s bound to another Node must be deleted, got err=%v", gone, err)
+		}
+	}
+	updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := r.Get(ctx, req.NamespacedName, updated); err != nil {
+		t.Fatalf("get warmup: %v", err)
+	}
+	if updated.Status.Phase == workloadsv1alpha2.WarmupJobPhaseCompleted || updated.Status.Phase == workloadsv1alpha2.WarmupJobPhaseFailed {
+		t.Fatalf("wrong-Node results must not finish the Warmup, got phase %s: %#v", updated.Status.Phase, updated.Status.Conditions)
+	}
+	if updated.Status.Succeeded != 0 || updated.Status.Failed != 0 {
+		t.Fatalf("wrong-Node results must not be counted, got succeeded=%d failed=%d", updated.Status.Succeeded, updated.Status.Failed)
+	}
+
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+		t.Fatalf("list warmup pods: %v", err)
+	}
+	replacements := map[string]bool{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !legacyHostnamePinned(pod) && pod.Name != running.Name {
+			replacements[warmupPodNodeName(pod)] = true
+		}
+	}
+	for _, node := range []string{"node-succeeded", "node-failed", "node-term-succeeded", "node-term-failed"} {
+		if !replacements[node] {
+			t.Fatalf("expected a replacement Pod for %s, got %v", node, replacements)
+		}
+	}
+
+	replaced := 0
+	for done := false; !done; {
+		select {
+		case ev := <-recorder.Events:
+			if strings.Contains(ev, "ReplacedLegacyPod") {
+				replaced++
+			}
+		default:
+			done = true
+		}
+	}
+	if replaced != 2 {
+		t.Fatalf("expected ReplacedLegacyPod only for the two Pods deleted here, got %d", replaced)
+	}
+}
+
+// A reconcile against a stale cache sees a migrated Pod as not yet deleted. The
+// delete is conditioned on the observed resourceVersion, so the Pod is not deleted
+// again and ReplacedLegacyPod is recorded once.
+func TestReplaceLegacyHostnamePinnedPods_StaleCacheRecordsOneEvent(t *testing.T) {
+	ctx := context.Background()
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-stale", Namespace: "default", UID: "uid-legacy-stale"},
+	}
+	pod := makeWarmupPod("legacy", "default", warmup.Name, string(warmup.UID), "node-a", corev1.PodRunning)
+	pod.Spec.NodeSelector = map[string]string{corev1.LabelHostname: "node-a"}
+	pod.Spec.NodeName = "node-other"
+	// A kubelet-managed Pod stays until the kubelet confirms termination.
+	pod.Finalizers = []string{"test/hold"}
+	r := newWarmupReconciler(warmup, pod)
+	recorder := r.Recorder.(*record.FakeRecorder)
+	stale := &corev1.Pod{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(pod), stale); err != nil {
+		t.Fatalf("get pod: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		active, _, _, err := r.replaceLegacyHostnamePinnedPods(ctx, warmup, []*corev1.Pod{stale.DeepCopy()}, nil, nil)
+		if err != nil {
+			t.Fatalf("pass %d: %v", i, err)
+		}
+		if len(active) != 0 {
+			t.Fatalf("pass %d: a wrong-bound legacy Pod must be dropped from the active Pods", i)
+		}
+	}
+	if n := len(recorder.Events); n != 1 {
+		t.Fatalf("expected one ReplacedLegacyPod event across a stale second pass, got %d", n)
+	}
+}

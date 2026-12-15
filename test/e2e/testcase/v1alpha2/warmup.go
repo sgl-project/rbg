@@ -40,6 +40,8 @@ const (
 	LabelWarmupName = "workloads.x-k8s.io/warmup-name"
 	LabelWarmupUID  = "workloads.x-k8s.io/warmup-uid"
 	LabelNodeName   = "workloads.x-k8s.io/node-name"
+	// AnnotationNodeName records the full Node name of a warmup Pod.
+	AnnotationNodeName = "workloads.x-k8s.io/node-name"
 )
 
 // RunWarmupTestCases runs all warmup e2e test cases.
@@ -240,7 +242,9 @@ func RunWarmupTestCases(f *framework.Framework) {
 			// Should have 1 Pod per unique node (both RBG pods on same node → 1 warmup Pod with 2 containers)
 			gomega.Expect(warmupPodList.Items).To(gomega.HaveLen(1))
 			warmupPod := warmupPodList.Items[0]
-			gomega.Expect(warmupPod.Labels[LabelNodeName]).To(gomega.Equal(nodeName))
+			// The label holds a label-safe form of a Node name longer than 63
+			// characters; the annotation always holds the full name.
+			gomega.Expect(warmupPod.Annotations[AnnotationNodeName]).To(gomega.Equal(nodeName))
 
 			// Verify 2 containers (1 image-preload from prefill + 1 customized action from decode)
 			gomega.Expect(warmupPod.Spec.Containers).To(gomega.HaveLen(2))
