@@ -415,7 +415,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// has to happen before the rolling update strategies are computed, because a role is
 	// rendered with its scaling target rather than its spec replicas.
 	ctx, gangStrategy, gangErr := gangcommon.ResolveGangStrategy(ctx, r.client, rbg)
-	scalingTargets, rollingUpdateStrategies, coordinationRequeue, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, gangStrategy)
+	scalingTargets, rollingUpdateStrategies, coordinationRequeue, coordinationStatusErr, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, gangStrategy)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -443,10 +443,13 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// fails the reconcile.
 	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies)
 	// KEP-502: report operation failures as blockers without counting conflicts.
-	statusErr := r.reportRoleReconcileOutcome(
+	// A coordination status write that failed is reported here rather than from Step 5, so an
+	// informational field cannot stop role rendering, gang scheduling or cleanup. finishReconcile
+	// joins it the way it joins Step 3's status error.
+	statusErr := stderrors.Join(coordinationStatusErr, r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
 		roleStatuses, expectedRolesRevisionHash, entryBlocker,
-	)
+	))
 
 	// Step 8: Cleanup orphaned resources.
 	operationErr := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr)
@@ -2081,7 +2084,12 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	gangStrategy *gangcommon.GangStrategy,
-) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, bool, error) {
+) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, bool, error, error) {
+	// The returns are the scaling targets, the rolling update strategies, whether a status
+	// conflict asks for a requeue, the error a status write produced, and the error that has to
+	// stop the reconcile. The status error is carried rather than returned: the aggregate is an
+	// informational field, and failing to persist it must not abort before role rendering, gang
+	// scheduling and orphan cleanup.
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
 	err := r.client.Get(ctx, types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}, coordinatedPolicy)
@@ -2092,12 +2100,9 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			// healthy RBG writes that field, and a stale non-zero value would contradict the
 			// field's contract that it is zero when no policy applies.
 			clearResult, clearErr := reconcileStatusError(ctx, r.clearCoordinationState(ctx, rbg))
-			if clearErr != nil {
-				return nil, nil, false, clearErr
-			}
-			return nil, nil, statusConflictRequeue(clearResult), nil
+			return nil, nil, statusConflictRequeue(clearResult), clearErr, nil
 		}
-		return nil, nil, false, err
+		return nil, nil, false, nil, err
 	}
 
 	// Calculate target replicas for coordination scaling
@@ -2117,7 +2122,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			// again, so a conflict here must not hide the original cause.
 			ctrl.LoggerFrom(ctx).V(1).Info("Could not clear the recorded coordination aggregate", "error", clearErr.Error())
 		}
-		return nil, nil, false, err
+		return nil, nil, false, nil, err
 	}
 
 	// Raise the scaling targets to the gang minimum before the rolling update strategies
@@ -2143,14 +2148,12 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	// This runs after Step 3's status apply, and on a healthy RBG no later writer runs, so the
 	// value is persisted here rather than waiting for one that may never come.
 	aggregateResult, aggregateErr := reconcileStatusError(ctx, r.recordCoordinationMaxUnavailablePods(ctx, rbg, coordinationMaxUnavailablePods(rbg, coordinatedPolicy, rollingUpdateStrategies, scalingTargets)))
-	if aggregateErr != nil {
-		return scalingTargets, rollingUpdateStrategies, false, aggregateErr
-	}
 
 	// A plain status conflict is not a reason to abort before role rendering, gang scheduling
 	// and cleanup, so the reconcile continues and carries the requeue to the caller. Without
-	// that requeue nothing retries the write and the recorded value stays stale.
-	return scalingTargets, rollingUpdateStrategies, statusConflictRequeue(aggregateResult), nil
+	// that requeue nothing retries the write and the recorded value stays stale. A real write
+	// error is carried the same way, and finishReconcile reports it after the roles are done.
+	return scalingTargets, rollingUpdateStrategies, statusConflictRequeue(aggregateResult), aggregateErr, nil
 }
 
 // CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
@@ -2314,8 +2317,13 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	// rollout this error does not affect.
 	heldRules := ruleIndicesTouchingRoles(policy.Spec.Policies, unreadableRoles)
 	if heldRules.Len() > 0 {
-		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg,
-			heldStrategiesForRules(rbg, policy.Spec.Policies, heldRules, roleStatuses, scalingTargets), strategyRollingUpdate, scalingTargets)
+		heldStrategies, holdErr := heldStrategiesForRules(rbg, policy.Spec.Policies, heldRules, roleStatuses, scalingTargets)
+		if holdErr != nil {
+			// A role the hold cannot freeze is reported like any other rule failure, and the
+			// strategies it did produce still apply.
+			ruleErrors = append(ruleErrors, holdErr)
+		}
+		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, heldStrategies, strategyRollingUpdate, scalingTargets)
 	}
 	for i := range policy.Spec.Policies {
 		if heldRules.Has(i) {
@@ -2362,11 +2370,28 @@ func holdPartition(replicas, updatedReplicas int32) int32 {
 // holdStrategy keeps a role's strategy and forces the partition that freezes it at its
 // observed mix. Both paths that cannot read a coordinated configuration hold their roles this
 // way, so they share one helper rather than each writing the partition themselves.
-func holdStrategy(strategy workloadsv1alpha2.RollingUpdate, replicas, updatedReplicas int32) workloadsv1alpha2.RollingUpdate {
-	if replicas > 0 {
-		strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas)))
+//
+// A role whose observed updated count is above the count it now renders with cannot be held:
+// the partition that freezes it would have to be negative, and holdPartition's clamp to zero
+// would let the child update every remaining old instance instead of freezing the rule. That
+// case fails closed, so the caller reports the rule and leaves the role out of the strategies
+// rather than rendering it as if it had been pinned.
+func holdStrategy(
+	roleName string,
+	strategy workloadsv1alpha2.RollingUpdate,
+	replicas, updatedReplicas int32,
+) (workloadsv1alpha2.RollingUpdate, error) {
+	if replicas <= 0 {
+		return strategy, nil
 	}
-	return strategy
+	if updatedReplicas > replicas {
+		return strategy, fmt.Errorf(
+			"role %q reports %d updated replicas but renders %d, so it cannot be held",
+			roleName, updatedReplicas, replicas,
+		)
+	}
+	strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas)))
+	return strategy, nil
 }
 
 // heldStrategiesForRules freezes every coordinated role at its observed mix, so a rule
@@ -2381,7 +2406,8 @@ func heldStrategiesForRules(
 	only sets.Set[int],
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	scalingTargets map[string]int32,
-) map[string]workloadsv1alpha2.RollingUpdate {
+) (map[string]workloadsv1alpha2.RollingUpdate, error) {
+	var holdErrs []error
 	updatedReplicas := make(map[string]int32, len(roleStatuses))
 	for _, status := range roleStatuses {
 		updatedReplicas[status.Name] = status.UpdatedReplicas
@@ -2417,10 +2443,15 @@ func heldStrategiesForRules(
 			if rule.Strategy.RollingUpdate != nil && rule.Strategy.RollingUpdate.MaxUnavailable != nil {
 				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
 			}
-			held[roleName] = holdStrategy(strategy, replicas, updatedReplicas[roleName])
+			heldStrategy, holdErr := holdStrategy(roleName, strategy, replicas, updatedReplicas[roleName])
+			if holdErr != nil {
+				holdErrs = append(holdErrs, holdErr)
+				continue
+			}
+			held[roleName] = heldStrategy
 		}
 	}
-	return held
+	return held, stderrors.Join(holdErrs...)
 }
 
 // effectiveRolePartitions returns the partition that applies to each coordinated role once
@@ -2543,8 +2574,8 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	// smaller blast radius than the child uses.
 	if maxUnavailable := policyRule.Strategy.RollingUpdate.MaxUnavailable; maxUnavailable != nil {
 		if _, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable"); err != nil {
-			return heldStrategiesForRules(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, nil, roleStatuses, scalingTargets),
-				fmt.Errorf("coordinated policy %q: %w", policyRule.Name, err)
+			heldStrategies, holdErr := heldStrategiesForRules(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, nil, roleStatuses, scalingTargets)
+			return heldStrategies, fmt.Errorf("coordinated policy %q: %w", policyRule.Name, stderrors.Join(err, holdErr))
 		}
 	}
 
@@ -2619,14 +2650,21 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 			updatedReplicas[status.Name] = status.UpdatedReplicas
 		}
 		heldStrategies := make(map[string]workloadsv1alpha2.RollingUpdate, len(coordinationRoles))
+		var holdErrs []error
 		for roleName := range coordinationRoles {
-			heldStrategies[roleName] = holdStrategy(
+			heldStrategy, holdErr := holdStrategy(
+				roleName,
 				strategyRollingUpdate[roleName],
 				renderedReplicas(rbg, roleName, scalingTargets),
 				updatedReplicas[roleName],
 			)
+			if holdErr != nil {
+				holdErrs = append(holdErrs, holdErr)
+				continue
+			}
+			heldStrategies[roleName] = heldStrategy
 		}
-		return heldStrategies, fmt.Errorf("coordinated policy %q: %w", policyRule.Name, err)
+		return heldStrategies, fmt.Errorf("coordinated policy %q: %w", policyRule.Name, stderrors.Join(append([]error{err}, holdErrs...)...))
 	}
 
 	// Calculate the partition based one the next rolling target.
@@ -2812,10 +2850,11 @@ func calculateNextRollingTarget(
 	// from that role's observed count, so a role that is behind by count can catch up
 	// without taking the others past the skew.
 	//
-	// It runs only when the rule opts into parallelAdvance. Without the opt-in a round
-	// moves the slowest role and nothing else, which is the behaviour every release before
-	// this one had, so an existing CoordinatedPolicy keeps its pacing across an upgrade and
-	// the aggregate disruption stays one role's maxUnavailable at a time.
+	// It runs only when the rule opts into parallelAdvance. Without the opt-in a round moves the
+	// slowest role and nothing else, so the aggregate disruption stays one role's maxUnavailable
+	// at a time. That is the pacing every earlier release had, but this release does change how
+	// partitions, ceilings and the release are resolved for a policy that never sets the field:
+	// the upgrade notes in doc/features/coordinated-policy.md list those changes.
 	if parallelAdvance {
 		for role := range coordinationRoles {
 			if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
@@ -2946,14 +2985,12 @@ func coordinationMaxUnavailablePods(
 		if !ok {
 			strategy = roleRollingUpdate(rbg, roleName)
 		}
-		maxUnavailable := strategy.MaxUnavailable
-		if maxUnavailable == nil {
-			// The rendered RoleInstanceSet falls back to this default when neither the role nor
-			// any rule sets maxUnavailable, so the aggregate has to resolve the same value:
-			// skipping the role would report 0 for a child that can take 10% down.
-			fallback := intstr.FromString(workloadsv1alpha2.DefaultRoleInstanceSetMaxUnavailable)
-			maxUnavailable = &fallback
-		}
+		// Resolve the value through the same helper the merge uses, so an unset maxUnavailable is
+		// the RoleInstanceSet default the child falls back to and an unreadable or negative one
+		// does not silently contribute zero or subtract from the total. Skipping the role would
+		// report 0 for a child that can take 10% down.
+		resolved := resolvedMaxUnavailable(strategy.MaxUnavailable)
+		maxUnavailable := &resolved
 		// The child rounds a percentage maxUnavailable up only when it has no surge allowance
 		// (see calculateDiffsWithExpectation), so mirror that: always rounding up here would
 		// report 2 where a child with maxSurge allows 1.

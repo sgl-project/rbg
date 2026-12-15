@@ -244,4 +244,4 @@ kubectl delete rbg -n default coordinated-rollout-demo
 | 操作 | 验证点 | 关键预期 |
 | --- | --- | --- |
 | 协作伸缩 | scaling.maxSkew / progression | 多角色首次部署时按接近进度创建 Pod |
-| 协作升级 | rollingUpdate.maxSkew / maxUnavailable | 多角色更新进度差异保持在限制内 |
+| 协作升级 | rollingUpdate.maxSkew / maxUnavailable | 每个角色的下一步推进幅度以最慢角色的实际进度为参照受 maxSkew 限制，差距可能超过限制 |
