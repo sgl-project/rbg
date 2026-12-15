@@ -112,15 +112,14 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 	if err != nil {
 		return nil, err
 	}
-	// A full-object update replaces metadata, so carry over the labels and annotations the
-	// install put on the Secret. They are the release's record that it manages this object, and
-	// dropping them on the first fill would leave the next upgrade looking at an unmanaged
-	// Secret it cannot adopt.
+	// A full-object update replaces metadata, so carry over the install's labels and
+	// annotations. The adoption hook can restore Helm ownership on a later upgrade if
+	// enabled, but it does not restore helm.sh/resource-policy: keep, which protects
+	// the Secret and its certificate on rollback or downgrade.
 	current, readErr := GetSecret(s.Client, s.Secret.Name, s.Secret.Namespace)
 	if readErr != nil {
-		// Writing without the metadata would strip the release's ownership record and leave the
-		// next helm upgrade failing on an object it no longer recognises, long after this process
-		// reported a clean start. Fail instead and let the next start retry.
+		// Fail instead of dropping the ownership and retention metadata. The next
+		// controller start can retry once the Secret can be read.
 		log.Error(readErr, "Cert writer could not read the secret to keep its metadata", "secret", secret.Name)
 		return certs, readErr
 	}

@@ -93,20 +93,26 @@ The chart adopts a Secret an earlier release left untracked through a pre-instal
 the Helm ownership metadata. `helm upgrade --no-hooks` and `helm install --no-hooks` skip that
 hook. If an untracked Secret already exists, adopt it by hand before upgrading.
 
-Check who owns the Secret before you adopt it. A `rbgs-webhook-cert` that carries another
-release's ownership annotations belongs to that release, and re-parenting it would leave that
-release unable to manage its own certificate:
+Check the Secret's release name, release namespace, and `app.kubernetes.io/managed-by` label
+before making any changes. The output shows the three fields in that order, separated by `|`:
 
 ```bash
 kubectl get secret rbgs-webhook-cert -n rbgs-system \
-  -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.annotations.meta\.helm\.sh/release-namespace}{"\n"}'
+  -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{"|"}{.metadata.annotations.meta\.helm\.sh/release-namespace}{"|"}{.metadata.labels.app\.kubernetes\.io/managed-by}{"\n"}'
 ```
 
-If the output is a blank line, both ownership annotations are absent. Run the commands below
-only in that case. If the output matches this release (for example, `rbgs rbgs-system`),
-skip manual adoption. If just one annotation is set or either value points to a different
-release or namespace, stop and check the ownership before proceeding. The commands below
-deliberately omit `--overwrite`.
+For release `rbgs` in namespace `rbgs-system`:
+
+| Output | What to do |
+| ------ | ---------- |
+| `\|\|` | The Secret has none of the Helm marks. Run both commands below. |
+| `\|\|Helm` | The label is already correct. Run only `kubectl annotate`. |
+| `rbgs\|rbgs-system\|` | Both release annotations already match. Run only `kubectl label`. |
+| `rbgs\|rbgs-system\|Helm` | All three marks already match. Skip manual adoption. |
+
+For any other output, stop and check ownership before proceeding. A partial or foreign release
+annotation, or a different `managed-by` label, is not a reason to overwrite existing metadata.
+The commands below deliberately omit `--overwrite`.
 
 ```bash
 kubectl label secret rbgs-webhook-cert -n rbgs-system app.kubernetes.io/managed-by=Helm

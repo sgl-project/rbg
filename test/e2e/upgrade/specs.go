@@ -383,9 +383,9 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 			// This is the hop that puts the Secret into the release manifest for the first time.
 			// The adoption hook has to take the existing object over, and the certificate has to
-			// survive it: a regenerated certificate here leaves every pod holding a caBundle that
-			// no longer matches what the webhook serves, and phase 3's quiet-pod assertions would
-			// not notice, because the pods themselves are fine.
+			// survive it: a regenerated certificate would no longer match the caBundles on the
+			// CRDs and admission webhook configurations. Phase 3's quiet-Pod assertions would
+			// not detect that trust failure.
 			adopted := readWebhookCertSecret(f)
 			gomega.Expect(certSerial(adopted)).To(gomega.Equal(webhookCertSerialBeforeUpgrade),
 				"the upgrade regenerated the webhook certificate")
