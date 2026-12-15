@@ -226,7 +226,7 @@ func (m *GangScheduler) createOrUpdate(
 	desiredMinMember := minMember
 	if !metav1.IsControlledBy(podGroup, rbg) ||
 		podGroup.Spec.MinMember != desiredMinMember ||
-		podGroup.Spec.Queue != queue ||
+		!queueInSync(podGroup.Spec.Queue, queue) ||
 		podGroup.Spec.PriorityClassName != priorityClassName ||
 		!apiequality.Semantic.DeepEqual(podGroup.Spec.SubGroupPolicy, subGroupPolicy) {
 		updateErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -243,7 +243,9 @@ func (m *GangScheduler) createOrUpdate(
 				podGroup.OwnerReferences = append(podGroup.OwnerReferences, *metav1.NewControllerRef(rbg, utils.GetRbgGVK()))
 			}
 			podGroup.Spec.MinMember = desiredMinMember
-			podGroup.Spec.Queue = queue
+			if !queueInSync(podGroup.Spec.Queue, queue) {
+				podGroup.Spec.Queue = queue
+			}
 			podGroup.Spec.PriorityClassName = priorityClassName
 			podGroup.Spec.SubGroupPolicy = subGroupPolicy
 			return m.client.Update(ctx, podGroup)
@@ -454,4 +456,9 @@ func checkPodGroupCRDHasSubGroup(ctx context.Context, reader client.Reader) (boo
 		}
 	}
 	return false, nil
+}
+
+// Volcano's CRD stores a PodGroup written without a queue under its default queue name.
+func queueInSync(stored, desired string) bool {
+	return stored == desired || (desired == "" && stored == volcanoschedulingv1beta1.DefaultQueue)
 }
