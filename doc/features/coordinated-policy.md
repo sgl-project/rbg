@@ -178,6 +178,7 @@ is in flight when the controller is upgraded.
   that a coordinated rule also covers, resolves through the same helper as the
   policy-level partition. At 4 replicas `"90%"` is 3 rather than 4, so the pin leaves one
   replica of headroom where earlier releases held the whole role. `"100%"` is unchanged.
+
 The parallel advance is not one of them: it is opt-in through `parallelAdvance: true`, so an
 object that does not set it keeps moving one role per round. Setting it on a rule that is
 already rolling makes every coordinated role advance in the same round instead of one role at
