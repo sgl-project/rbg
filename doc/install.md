@@ -91,12 +91,25 @@ if the namespace is reused.
 
 The chart adopts a Secret an earlier release left untracked through a pre-install,pre-upgrade hook that adds
 the Helm ownership metadata. `helm upgrade --no-hooks` and `helm install --no-hooks` skip that
-hook, and the upgrade then fails on the existing Secret; adopt it by hand first:
+hook, and the upgrade then fails on the existing Secret; adopt it by hand first.
+
+Check who owns the Secret before you adopt it. A `rbgs-webhook-cert` that carries another
+release's ownership annotations belongs to that release, and re-parenting it would leave that
+release unable to manage its own certificate:
 
 ```bash
-kubectl label secret rbgs-webhook-cert -n rbgs-system app.kubernetes.io/managed-by=Helm --overwrite
+kubectl get secret rbgs-webhook-cert -n rbgs-system \
+  -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.annotations.meta\.helm\.sh/release-namespace}{"\n"}'
+```
+
+Adopt only when that prints nothing (the Secret is untracked) or prints this release's name and
+namespace. The two commands below deliberately have no `--overwrite`: on a Secret owned by another
+release they fail instead of taking it over.
+
+```bash
+kubectl label secret rbgs-webhook-cert -n rbgs-system app.kubernetes.io/managed-by=Helm
 kubectl annotate secret rbgs-webhook-cert -n rbgs-system \
-  meta.helm.sh/release-name=rbgs meta.helm.sh/release-namespace=rbgs-system --overwrite
+  meta.helm.sh/release-name=rbgs meta.helm.sh/release-namespace=rbgs-system
 ```
 
 If the hook fails, Helm's error names only the Job. The reason, including the refusal for a Secret
@@ -135,9 +148,14 @@ helm upgrade --install rbgs deploy/helm/rbgs \
     --wait
 ```
 
-The adoption hook runs from the CRD Upgrader image even with `crdUpgrade.enabled=false`. Where
-that image cannot be pulled and there is no Secret to adopt, add
-`--set webhookCertAdoption.enabled=false` and adopt by hand as described above.
+The adoption hook runs from the CRD Upgrader image even with `crdUpgrade.enabled=false`. If that
+image cannot be pulled, add `--set webhookCertAdoption.enabled=false` so the install does not wait
+on a Job it cannot run. Disabling the hook is only about the image: a fresh install has no Secret
+to adopt, and the chart creates the empty one itself.
+
+Adopt by hand only when an untracked Secret is actually there, which is the case when an earlier
+release left `rbgs-webhook-cert` behind. Follow the adoption steps above; there is nothing to adopt
+on a fresh install.
 
 #### Webhook Certificate Secret (kubectl install)
 

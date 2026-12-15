@@ -21,6 +21,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"time"
 
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
@@ -110,35 +111,39 @@ type certReadWriter interface {
 // what the adoption-failure log reports, so both read it from here.
 const renewalWindowMonths = 6
 
-func validCert(certs *generator.Artifacts, dnsName string) bool {
+// certRejection returns nil when certs hold a certificate usable for dnsName, or the reason they
+// do not. validCert and the adoption-failure log both read it, so the checks that decide whether a
+// stored certificate is reused and the ones the log names cannot drift apart.
+func certRejection(certs *generator.Artifacts, dnsName string) error {
 	if certs == nil || certs.Cert == nil || certs.Key == nil || certs.CACert == nil {
-		return false
+		return errors.New("the secret holds no certificate, key or CA")
 	}
-
-	// Verify key and cert are valid pair
-	_, err := tls.X509KeyPair(certs.Cert, certs.Key)
-	if err != nil {
-		return false
+	if _, err := tls.X509KeyPair(certs.Cert, certs.Key); err != nil {
+		return errors.New("the stored certificate and key are not a valid pair")
 	}
-
-	// Verify cert is good for desired DNS name and signed by CA and will be valid for desired period of time.
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(certs.CACert) {
-		return false
+		return errors.New("the stored CA certificate does not parse")
 	}
 	block, _ := pem.Decode(certs.Cert)
 	if block == nil {
-		return false
+		return errors.New("the stored certificate is not PEM")
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return false
+		return errors.New("the stored certificate does not parse")
 	}
-	ops := x509.VerifyOptions{
+	// Verify cert is good for desired DNS name and signed by CA and will be valid for desired period of time.
+	if _, err := cert.Verify(x509.VerifyOptions{
 		DNSName:     dnsName,
 		Roots:       pool,
 		CurrentTime: time.Now().AddDate(0, renewalWindowMonths, 0),
+	}); err != nil {
+		return fmt.Errorf("the stored certificate is not usable for %s within the renewal window: %w", dnsName, err)
 	}
-	_, err = cert.Verify(ops)
-	return err == nil
+	return nil
+}
+
+func validCert(certs *generator.Artifacts, dnsName string) bool {
+	return certRejection(certs, dnsName) == nil
 }

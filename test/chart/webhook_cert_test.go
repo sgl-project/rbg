@@ -203,6 +203,13 @@ exit 1
 			wantCalls: true,
 		},
 		{
+			// Same release name, different namespace: a release in another namespace owns it,
+			// so the namespace half of the guard has to refuse on its own.
+			name:     "Secret owned by a same-named release in another namespace is refused",
+			env:      []string{"FAKE_OWNER_OUT=rbgs|other-namespace"},
+			wantExit: 1,
+		},
+		{
 			name:     "Secret owned by another release is refused",
 			env:      []string{"FAKE_OWNER_OUT=other|other-namespace"},
 			wantExit: 1,

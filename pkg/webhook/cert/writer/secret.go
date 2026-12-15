@@ -17,11 +17,7 @@ limitations under the License.
 package writer
 
 import (
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -218,50 +214,13 @@ func certsToSecret(certs *generator.Artifacts, sec types.NamespacedName) *corev1
 	}
 }
 
-// certRejectionReason names the first check the certificate in the Secret fails, for the log
-// line that is the only account of a startup failure: the process exits on the conflict that
-// made it re-read the Secret, so "not usable" on its own says nothing about what to look at.
+// certRejectionReason reports why the certificate in the Secret was rejected, for the log line
+// that is the only account of a startup failure: the process exits on the conflict that made it
+// re-read the Secret, so "not usable" on its own says nothing about what to look at. It reads the
+// same validator as validCert, so the log cannot disagree with the decision that produced it.
 func certRejectionReason(certs *generator.Artifacts, dnsName string) string {
-	if certs == nil || len(certs.Cert) == 0 || len(certs.Key) == 0 {
-		return "the secret holds no certificate or key"
+	if err := certRejection(certs, dnsName); err != nil {
+		return err.Error()
 	}
-	if _, err := tls.X509KeyPair(certs.Cert, certs.Key); err != nil {
-		return "the stored certificate and key are not a valid pair"
-	}
-	block, _ := pem.Decode(certs.Cert)
-	if block == nil {
-		return "the stored certificate is not PEM"
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return "the stored certificate does not parse"
-	}
-	if err := cert.VerifyHostname(dnsName); err != nil {
-		return "the stored certificate does not cover " + dnsName
-	}
-	if time.Now().After(cert.NotAfter) {
-		return "the stored certificate expired at " + cert.NotAfter.Format(time.RFC3339)
-	}
-	// validCert also requires the certificate to outlive the renewal window, so one that is
-	// still valid but due for renewal is a rejection reason of its own.
-	if cert.NotAfter.Before(time.Now().AddDate(0, renewalWindowMonths, 0)) {
-		return "the stored certificate expires within the renewal window"
-	}
-	// The chain is the check validCert makes that the ones above do not: a leaf that does not
-	// verify against the CA stored beside it is the likeliest real adoption failure.
-	if len(certs.CACert) == 0 {
-		return "the secret holds no CA certificate"
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(certs.CACert) {
-		return "the stored CA certificate does not parse"
-	}
-	if _, err := cert.Verify(x509.VerifyOptions{
-		Roots:       pool,
-		DNSName:     dnsName,
-		CurrentTime: time.Now().AddDate(0, renewalWindowMonths, 0),
-	}); err != nil {
-		return "the stored certificate does not verify against the stored CA"
-	}
-	return "the stored certificate did not pass validation for an unlisted reason"
+	return "the certificate passed validation but the write still failed"
 }
