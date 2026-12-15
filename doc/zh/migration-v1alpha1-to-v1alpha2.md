@@ -133,8 +133,9 @@ kubectl get configmap RBG_NAME -n NAMESPACE
 5. 通过正常部署流程提交这个单 Role 的 `v1alpha2` 变更。如果配置源仍是 v1alpha1 清单，请先审查并把配置源转换为 v1alpha2。不要把多个 Role 合并成一次变更。
 
 6. 观察替换过程：
-   - 控制器创建 `RoleInstanceSet`，并在同一轮 reconcile 中把旧 Deployment、StatefulSet 或 LeaderWorkerSet 判定为孤儿删除。即使替代对象创建失败，删除也会发生。
-   - 在 `RoleInstanceSet` ready 之前，该 Role 没有任何 Pod。没有重叠或 surge 阶段。
+   - 控制器创建 `RoleInstanceSet`，并在同一轮 reconcile 中把旧 Deployment、StatefulSet 或 LeaderWorkerSet 判定为孤儿删除。即使替代对象创建失败，旧 Deployment 或 LeaderWorkerSet 也会被删除。
+   - 旧 StatefulSet 只有在该 Role 的 headless Service 已把 `RoleInstanceSet` 列为 owner 之后才会在这一轮中删除；如果 StatefulSet 仍是 Service 的唯一 owner，删除它会让垃圾回收删掉该 Service。如果这一轮在 Service 改指之前失败（例如创建或 apply `RoleInstanceSet` 失败），旧 StatefulSet 及其 Pod 会被保留，控制器会重试，并在第一轮完成交接的 reconcile 中删除它们。
+   - 除此之外，在 `RoleInstanceSet` ready 之前，该 Role 没有任何 Pod。旧 StatefulSet 被保留期间，该 Role 保留旧 Pod；如果失败前 `RoleInstanceSet` 已经创建，且新旧 Pod 的 label 都匹配 Service 的 selector，新旧 Pod 可能同时运行在同一个 headless Service 之后。不要把这种重叠当作 surge 阶段来规划，它只会持续到交接完成。
    - 如果新 Pod 停留在 `ContainerCreating` 并报 `configmap "RBG_NAME" not found`，说明 discovery ConfigMap 前置条件未完成；先补做前置条件，再重试迁移。
    - 该 Role 的全部 Pod 会重建。
 
@@ -248,7 +249,8 @@ kubectl get customresourcedefinition \
 ## 风险与失败模式
 
 - **Pod 重建：** workload Kind 变化对选定 Role 是破坏性变更，迁移期间该 Role 的全部 Pod 可能重建。
-- **切换期间零容量：** 旧 workload 会在创建 `RoleInstanceSet` 的同一轮 reconcile 中删除，即使替代对象创建失败也会删除。替代对象 ready 之前该 Role 没有任何 Pod；没有 surge 或重叠期。
+- **切换期间零容量：** 旧 workload 会在创建 `RoleInstanceSet` 的同一轮 reconcile 中删除。即使替代对象创建失败，旧 Deployment 或 LeaderWorkerSet 也会被删除。替代对象 ready 之前该 Role 没有任何 Pod；没有计划内的 surge 期。
+- **失败轮次中保留 StatefulSet：** 仍是该 Role headless Service 唯一 owner 的旧 StatefulSet 会被保留，直到某一轮 reconcile 把 Service 改指到 `RoleInstanceSet`。如果某一轮在此之前失败，旧 Pod 会继续运行；如果 `RoleInstanceSet` 已经存在，新旧 Pod 可能在同一个 Service 之后重叠，直到重试完成交接。
 - **部分 ready：** 每次只迁移一个 Role，不要自动化全部 Role。
 - **业务状态：** 仅 ready 可能不足。数据库、缓存、会话状态、流量摘除和调度行为必须由业务负责人审查。
 - **旧工作负载残留：** 兼容模式开启时，Role 切换到 `RoleInstanceSet` 后，孤儿清理会删除旧 Deployment、StatefulSet 或 LeaderWorkerSet。最终切断前必须验证清理已完成。除非控制器无法清理，否则不要手工删除。

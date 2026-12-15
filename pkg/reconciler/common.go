@@ -84,8 +84,18 @@ func ConstructWorkloadRoleStatus(
 	return ConstructRoleStatue(rbg, role, replicas, readyReplicas, updatedReplicas)
 }
 
-func CleanupOrphanedObjs(ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, gvk schema.GroupVersionKind) error {
+// CleanupOrphanedObjs deletes the objects of gvk that the RoleBasedGroup controls but no role
+// claims. reader serves the headless Service reads that decide whether a deletion must wait for
+// the Service handoff (see deferForHeadlessServiceHandoff); pass an uncached reader so a Service
+// re-pointed earlier in the same reconcile pass is seen. A nil reader falls back to c.
+func CleanupOrphanedObjs(
+	ctx context.Context, c client.Client, reader client.Reader,
+	rbg *workloadsv1alpha2.RoleBasedGroup, gvk schema.GroupVersionKind,
+) error {
 	logger := log.FromContext(ctx)
+	if reader == nil {
+		reader = c
+	}
 
 	objList := &unstructured.UnstructuredList{}
 	objList.SetGroupVersionKind(gvk)
@@ -113,7 +123,7 @@ func CleanupOrphanedObjs(ctx context.Context, c client.Client, rbg *workloadsv1a
 			}
 		}
 		if !found {
-			deferred, err := deferForHeadlessServiceHandoff(ctx, c, rbg, &obj)
+			deferred, err := deferForHeadlessServiceHandoff(ctx, reader, rbg, &obj)
 			if err != nil {
 				return err
 			}
@@ -149,11 +159,18 @@ var headlessServiceWorkloadKinds = map[string]bool{
 // its kind, must wait because a role still uses the same workload name under another kind that
 // reconciles a headless Service, and that role's Service is still owned only by obj. Deleting obj
 // then would garbage collect the Service; for a legacy Service named after the workload, the
-// recreated Service would also move to the s-prefixed name. The role's workload reconcile
-// re-points the Service before the cleanup runs on a successful pass, so the deletion happens
-// there; a failed workload reconcile returns an error and requeues, so the deferral does not stall.
+// recreated Service would also move to the s-prefixed name.
+//
+// The Service is read through reader, which must be uncached: the role's workload reconcile
+// re-points the Service with server-side apply earlier in the same pass, and the informer cache
+// usually still shows the old owner set at this point. The Service's owner is the workload, not
+// the RoleBasedGroup, so its update does not requeue the group; an uncached read lets the
+// deletion happen in the pass that re-pointed the Service. The deferral then only holds on a pass
+// where the role's reconcile did not reach the Service apply, and every such pass returns an
+// error from the role reconcile (failed workload or Service apply, unmet dependencies), so the
+// group is requeued with backoff until the handoff completes.
 func deferForHeadlessServiceHandoff(
-	ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, obj *unstructured.Unstructured,
+	ctx context.Context, reader client.Reader, rbg *workloadsv1alpha2.RoleBasedGroup, obj *unstructured.Unstructured,
 ) (bool, error) {
 	var role *workloadsv1alpha2.RoleSpec
 	for i := range rbg.Spec.Roles {
@@ -172,7 +189,7 @@ func deferForHeadlessServiceHandoff(
 	}
 	for _, name := range names {
 		svc := &corev1.Service{}
-		if err := c.Get(ctx, types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}, svc); err != nil {
+		if err := reader.Get(ctx, types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}, svc); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}

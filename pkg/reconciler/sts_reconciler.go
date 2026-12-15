@@ -49,6 +49,7 @@ import (
 type StatefulSetReconciler struct {
 	scheme        *runtime.Scheme
 	client        client.Client
+	apiReader     client.Reader
 	gangScheduler scheduler.GangScheduler
 	recorder      record.EventRecorder
 }
@@ -57,8 +58,16 @@ var _ WorkloadReconciler = &StatefulSetReconciler{}
 
 func NewStatefulSetReconciler(scheme *runtime.Scheme, client client.Client) *StatefulSetReconciler {
 	return &StatefulSetReconciler{
-		scheme: scheme,
-		client: client,
+		scheme:    scheme,
+		client:    client,
+		apiReader: client,
+	}
+}
+
+// SetAPIReader supplies uncached reads for the orphan cleanup's headless Service handoff check.
+func (r *StatefulSetReconciler) SetAPIReader(reader client.Reader) {
+	if reader != nil {
+		r.apiReader = reader
 	}
 }
 
@@ -608,7 +617,7 @@ func (r *StatefulSetReconciler) CheckWorkloadReady(
 func (r *StatefulSetReconciler) CleanupOrphanedWorkloads(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup,
 ) error {
-	return CleanupOrphanedObjs(ctx, r.client, rbg, schema.GroupVersionKind{
+	return CleanupOrphanedObjs(ctx, r.client, r.apiReader, rbg, schema.GroupVersionKind{
 		Group:   "apps",
 		Version: "v1",
 		Kind:    "StatefulSet"})

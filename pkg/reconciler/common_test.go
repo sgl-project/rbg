@@ -184,7 +184,7 @@ func TestCleanupOrphanedObjs(t *testing.T) {
 	}
 
 	// Execute cleanup
-	err := CleanupOrphanedObjs(context.Background(), fakeClient, rbg, gvk)
+	err := CleanupOrphanedObjs(context.Background(), fakeClient, nil, rbg, gvk)
 	assert.NoError(t, err)
 
 	// Verify valid object still exists
@@ -977,10 +977,92 @@ func TestCleanupOrphanedObjs_DefersOldKindWorkloadUntilServiceHandoff(t *testing
 			require.NoError(t, corev1.AddToScheme(s))
 			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
 
-			require.NoError(t, CleanupOrphanedObjs(context.Background(), c, rbg, stsGVK))
+			require.NoError(t, CleanupOrphanedObjs(context.Background(), c, nil, rbg, stsGVK))
 
 			got := &appsv1.StatefulSet{}
 			err := c.Get(context.Background(), client.ObjectKey{Name: "test-rbg-worker", Namespace: "default"}, got)
+			if tt.wantKept {
+				assert.NoError(t, err)
+			} else {
+				assert.True(t, apierrors.IsNotFound(err), "expected the statefulset to be deleted, got %v", err)
+			}
+		})
+	}
+}
+
+// The role's workload reconcile re-points the headless Service earlier in the same pass,
+// but the informer cache usually still shows the old owner set when the cleanup runs. The
+// handoff check therefore reads the Service through the uncached reader, so the old
+// StatefulSet is deleted in the pass that re-pointed the Service instead of waiting for an
+// event that may never come.
+func TestCleanupOrphanedObjs_HandoffCheckReadsServiceThroughReader(t *testing.T) {
+	stsGVK := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "StatefulSet"}
+	rbgOwner := metav1.OwnerReference{
+		APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleBasedGroup",
+		Name: "test-rbg", UID: "rbg-uid", Controller: ptr.To(true),
+	}
+	stsOwner := metav1.OwnerReference{
+		APIVersion: "apps/v1", Kind: "StatefulSet", Name: "test-rbg-worker", UID: "sts-uid",
+	}
+	risOwner := metav1.OwnerReference{
+		APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleInstanceSet", Name: "test-rbg-worker", UID: "ris-uid",
+	}
+	svcWithOwners := func(owners ...metav1.OwnerReference) *corev1.Service {
+		return &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+			Name: "s-test-rbg-worker", Namespace: "default", OwnerReferences: owners,
+		}}
+	}
+
+	tests := []struct {
+		name      string
+		cachedSvc *corev1.Service
+		liveSvc   *corev1.Service
+		wantKept  bool
+	}{
+		{
+			name:      "cache lags the re-point, live service names the roleinstanceset: deleted",
+			cachedSvc: svcWithOwners(stsOwner),
+			liveSvc:   svcWithOwners(stsOwner, risOwner),
+			wantKept:  false,
+		},
+		{
+			name:      "live service still owned only by the statefulset: kept",
+			cachedSvc: svcWithOwners(stsOwner, risOwner),
+			liveSvc:   svcWithOwners(stsOwner),
+			wantKept:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rbg := &workloadsv1alpha2.RoleBasedGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-rbg", Namespace: "default", UID: "rbg-uid"},
+				Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+					Roles: []workloadsv1alpha2.RoleSpec{{
+						Name:        "worker",
+						Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.RoleInstanceSetWorkloadType},
+					}},
+				},
+			}
+			sts := &unstructured.Unstructured{}
+			sts.SetGroupVersionKind(stsGVK)
+			sts.SetName("test-rbg-worker")
+			sts.SetNamespace("default")
+			sts.SetUID("sts-uid")
+			sts.SetOwnerReferences([]metav1.OwnerReference{rbgOwner})
+			sts.SetLabels(map[string]string{constants.GroupNameLabelKey: "test-rbg"})
+
+			s := runtime.NewScheme()
+			require.NoError(t, workloadsv1alpha2.AddToScheme(s))
+			require.NoError(t, appsv1.AddToScheme(s))
+			require.NoError(t, corev1.AddToScheme(s))
+			cached := fake.NewClientBuilder().WithScheme(s).WithObjects(sts, tt.cachedSvc).Build()
+			live := fake.NewClientBuilder().WithScheme(s).WithObjects(tt.liveSvc).Build()
+
+			require.NoError(t, CleanupOrphanedObjs(context.Background(), cached, live, rbg, stsGVK))
+
+			got := &appsv1.StatefulSet{}
+			err := cached.Get(context.Background(), client.ObjectKey{Name: "test-rbg-worker", Namespace: "default"}, got)
 			if tt.wantKept {
 				assert.NoError(t, err)
 			} else {

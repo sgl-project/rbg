@@ -1389,6 +1389,7 @@ func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *w
 		}
 
 		stsRecon := reconciler.NewStatefulSetReconciler(r.scheme, r.client)
+		stsRecon.SetAPIReader(r.apiReader)
 		if err := stsRecon.CleanupOrphanedWorkloads(ctx, rbg); err != nil {
 			errs = append(errs, err)
 		}
@@ -1400,6 +1401,7 @@ func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *w
 	}
 
 	roleInstanceSetRecon := reconciler.NewRoleInstanceSetReconciler(r.scheme, r.client)
+	roleInstanceSetRecon.SetAPIReader(r.apiReader)
 	if err := roleInstanceSetRecon.CleanupOrphanedWorkloads(ctx, rbg); err != nil {
 		errs = append(errs, err)
 	}

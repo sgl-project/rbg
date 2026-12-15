@@ -133,8 +133,9 @@ With the prerequisite above completed, migrate each `Deployment`, `StatefulSet`,
 5. Submit the single-role `v1alpha2` change through your normal deployment workflow. If the source of truth is still a v1alpha1 manifest, first review and convert that source to v1alpha2. Do not batch multiple roles in one change.
 
 6. Observe the replacement:
-   - The controller creates a `RoleInstanceSet` and treats the old Deployment, StatefulSet, or LeaderWorkerSet as an orphan, deleting it in the same reconcile pass. The deletion happens even if creating the replacement failed.
-   - The role runs with zero Pods until the `RoleInstanceSet` is Ready. There is no overlap or surge period.
+   - The controller creates a `RoleInstanceSet` and treats the old Deployment, StatefulSet, or LeaderWorkerSet as an orphan, deleting it in the same reconcile pass. A Deployment or LeaderWorkerSet is deleted even if creating the replacement failed.
+   - A StatefulSet is deleted in that pass only after the role's headless Service names the `RoleInstanceSet` as an owner; while the StatefulSet is still the Service's only owner, deleting it would garbage collect the Service. If the pass fails before the Service is re-pointed, for example because creating or applying the `RoleInstanceSet` failed, the old StatefulSet and its Pods are kept and the controller retries; they are deleted on the first pass that completes the handoff.
+   - Otherwise the role runs with zero Pods until the `RoleInstanceSet` is Ready. While an old StatefulSet is kept, the role keeps its old Pods instead, and if the `RoleInstanceSet` was created before the failure, old and new Pods can run at the same time behind the same headless Service when their labels match its selector. Do not plan on that overlap as a surge period; it lasts only until the handoff completes.
    - If the new Pods stay in `ContainerCreating` with `configmap "RBG_NAME" not found`, the discovery ConfigMap prerequisite above was not completed. Complete it before retrying the migration.
    - All Pods for that role are recreated.
 
@@ -252,7 +253,8 @@ Each value must contain only `v1alpha2`. If `v1alpha1` remains before the status
 ## Risks and failure modes
 
 - **Pod recreation:** changing the workload Kind is destructive for the selected role. All Pods for that role can be recreated during migration.
-- **Zero capacity during cutover:** the old workload is deleted in the same reconcile pass that creates the `RoleInstanceSet`, even if that creation fails. The role has zero Pods until the replacement is Ready; there is no surge or overlap period.
+- **Zero capacity during cutover:** the old workload is deleted in the same reconcile pass that creates the `RoleInstanceSet`. A Deployment or LeaderWorkerSet is deleted even if that creation fails. The role has zero Pods until the replacement is Ready; there is no planned surge period.
+- **Retained StatefulSet on a failed pass:** an old StatefulSet that is still the only owner of the role's headless Service is kept until a pass re-points the Service to the `RoleInstanceSet`. On a pass that fails before that, the old Pods keep running, and if the `RoleInstanceSet` already exists, old and new Pods can overlap behind the same Service until the retry completes the handoff.
 - **Partial readiness:** migrate one role at a time. Do not automate the full set of roles.
 - **Business state:** readiness alone may not be sufficient. Databases, caches, session state, traffic draining, and scheduler behavior must be reviewed by the service owner.
 - **Stale old workloads:** while compatibility is enabled, orphan cleanup removes an old Deployment, StatefulSet, or LeaderWorkerSet after its role moves to `RoleInstanceSet`. Verify that cleanup completed before the final cutoff. Do not manually delete one unless the controller cannot.
