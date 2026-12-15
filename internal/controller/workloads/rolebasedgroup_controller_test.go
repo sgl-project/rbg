@@ -5831,7 +5831,7 @@ func Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate(t *testing.
 	require.Equal(t, int32(23), stored.Status.CoordinationMaxUnavailablePods,
 		"20%% of 100, 10 and 1 resolves to 20 + 2 + 1")
 
-	r.coordinationWarnings.Store(key, "pd/1/boom")
+	r.coordinationWarnings.Store(key, coordinationWarningSignature{detail: "pd/1/boom"})
 	require.NoError(t, c.Delete(ctx, policy))
 	_, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
 	require.NoError(t, err)
@@ -5973,6 +5973,24 @@ func Test_EffectiveRolePartitions_KeepsThePinOfARoleWithoutSpecReplicas(t *testi
 		"a role without spec.replicas renders 1 replica and keeps its 100%% pin")
 }
 
+func Test_coordinationWarningDoesNotSuppressReplacementRBG(t *testing.T) {
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	old := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default", UID: "old"}}
+	replacement := old.DeepCopy()
+	replacement.UID = "replacement"
+	policy := &workloadsv1alpha2.CoordinatedPolicy{ObjectMeta: metav1.ObjectMeta{Name: "pd", Generation: 1}}
+	failure := errors.New("invalid rolling policy")
+	r.forgetDeletedRBG(old)
+	// An in-flight reconcile can re-store the old warning after the delete handler runs.
+	r.recordCoordinationWarning(context.Background(), old, policy, failure)
+	r.recordCoordinationWarning(context.Background(), replacement, policy, failure)
+	// A delayed notification about the old UID cannot erase the replacement's signature.
+	r.forgetDeletedRBG(old)
+	r.recordCoordinationWarning(context.Background(), replacement, policy, failure)
+	require.Len(t, recorder.Events, 2, "each object UID must warn once even when name and error are identical")
+}
+
 // Test_forgetDeletedRBG_DropsTheWarningEntry covers the delete side of the warning cache. A
 // deleted RBG never reconciles again, so without this the signature survives for the life of the
 // process and a recreated object with the same name could lose its first warning to a stale match.
@@ -5980,8 +5998,8 @@ func Test_forgetDeletedRBG_DropsTheWarningEntry(t *testing.T) {
 	r := &RoleBasedGroupReconciler{}
 	key := types.NamespacedName{Name: "pd", Namespace: "default"}
 	other := types.NamespacedName{Name: "other", Namespace: "default"}
-	r.coordinationWarnings.Store(key, "pd/1/boom")
-	r.coordinationWarnings.Store(other, "other/1/boom")
+	r.coordinationWarnings.Store(key, coordinationWarningSignature{detail: "pd/1/boom"})
+	r.coordinationWarnings.Store(other, coordinationWarningSignature{detail: "other/1/boom"})
 
 	rbg := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"}}
 	r.forgetDeletedRBG(rbg)

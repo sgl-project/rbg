@@ -1995,13 +1995,23 @@ func raiseScalingTargetsToGangMinimum(
 	return raised
 }
 
-// forgetDeletedRBG drops the in-memory state keyed to an RBG that no longer exists. A deleted
-// object never reconciles again, so nothing else would ever clear its entries: the warning
-// signature would stay for the life of the process, and a recreated object with the same name
-// that reached the same failure would match it and lose its first warning event. The UID-keyed
-// bindings have to be evicted here too, because a later Get cannot see the UID.
+type coordinationWarningSignature struct {
+	uid    types.UID
+	detail string
+}
+
+// clearCoordinationWarning removes only the signature of the supplied object. A
+// delete notification must not clear the signature of a same-name replacement.
+func (r *RoleBasedGroupReconciler) clearCoordinationWarning(obj client.Object) {
+	key := client.ObjectKeyFromObject(obj)
+	if last, ok := r.coordinationWarnings.Load(key); ok && last.(coordinationWarningSignature).uid == obj.GetUID() {
+		r.coordinationWarnings.CompareAndDelete(key, last)
+	}
+}
+
+// forgetDeletedRBG drops the warning and node bindings scoped to the deleted UID.
 func (r *RoleBasedGroupReconciler) forgetDeletedRBG(obj client.Object) {
-	r.coordinationWarnings.Delete(types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()})
+	r.clearCoordinationWarning(obj)
 	if r.NodeBindings != nil {
 		r.NodeBindings.EvictByUID(string(obj.GetUID()))
 	}
@@ -2021,11 +2031,15 @@ func (r *RoleBasedGroupReconciler) recordCoordinationWarning(
 ) {
 	key := types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}
 	if coordinationErr == nil {
-		r.coordinationWarnings.Delete(key)
+		r.clearCoordinationWarning(rbg)
 		return
 	}
 
-	signature := fmt.Sprintf("%s/%d/%v", policy.Name, policy.Generation, coordinationErr)
+	// A late reconcile of a deleted object can still store a signature; its
+	// UID prevents that signature from suppressing a same-name replacement.
+	signature := coordinationWarningSignature{
+		uid: rbg.UID, detail: fmt.Sprintf("%s/%d/%v", policy.Name, policy.Generation, coordinationErr),
+	}
 	if last, seen := r.coordinationWarnings.Load(key); seen && last == signature {
 		ctrl.LoggerFrom(ctx).V(1).Info("Coordinated rolling update still failing with the same error",
 			"policy", policy.Name, "error", coordinationErr)
@@ -2063,7 +2077,7 @@ func (r *RoleBasedGroupReconciler) clearCoordinationState(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 ) error {
-	r.coordinationWarnings.Delete(types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace})
+	r.clearCoordinationWarning(rbg)
 	return r.recordCoordinationMaxUnavailablePods(ctx, rbg, 0)
 }
 
