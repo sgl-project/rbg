@@ -6802,3 +6802,68 @@ func Test_CalculateRollingUpdateForAllCoordination_ScaleDownCannotHold(t *testin
 	require.Equal(t, int32(3), got["b"].Partition.IntVal,
 		"the other role in the rule is still frozen at its observed mix")
 }
+
+func Test_calculateRollingUpdateForPolicyRule_HoldErrorsAreOrdered(t *testing.T) {
+	// The joined hold errors become the FailedCalculateRollingUpdate signature, so their order
+	// has to be stable: ranging over the coordination set made the text differ between
+	// reconciles with two or more held roles, which re-emitted the warning on every retry.
+	skew := intstr.FromString("ten")
+	rule := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "prefill-decode-rollout",
+		Roles: []string{"decode", "prefill"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{
+		{Name: "prefill", Replicas: ptr.To(int32(2))},
+		{Name: "decode", Replicas: ptr.To(int32(2))},
+	}}}
+	// Both roles report more updated replicas than they render, so both hold attempts fail.
+	statuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 2, UpdatedReplicas: 3},
+		{Name: "decode", Replicas: 2, UpdatedReplicas: 3},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	first := ""
+	for i := 0; i < 20; i++ {
+		_, err := r.calculateRollingUpdateForPolicyRule(rbg, rule, statuses, nil, nil)
+		require.Error(t, err)
+		if i == 0 {
+			first = err.Error()
+			continue
+		}
+		require.Equal(t, first, err.Error(), "the hold error text must not depend on map iteration order")
+	}
+	require.Less(t, strings.Index(first, `role "decode"`), strings.Index(first, `role "prefill"`),
+		"the held roles are named in sorted order")
+}
+
+func Test_coordinationMaxUnavailablePods_ClampsToTheRenderedPods(t *testing.T) {
+	// Admission accepts counts close to the int32 limit. Two roles at 2000000000 used to wrap
+	// the int32 sum to a wrong or negative field, and a large count on a multi-Pod replica
+	// reported more Pods than the role renders.
+	huge := intstr.FromInt32(2000000000)
+	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"prefill", "decode"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
+		}}},
+	}}
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{
+		{Name: "prefill", Replicas: ptr.To(int32(2))},
+		{Name: "decode", Replicas: ptr.To(int32(2))},
+	}}}
+	strategies := map[string]workloadsv1alpha2.RollingUpdate{
+		"prefill": {MaxUnavailable: &huge}, "decode": {MaxUnavailable: &huge},
+	}
+	require.EqualValues(t, 4, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
+		"two roles that render two Pods each can take down four, not two billion")
+
+	rbg.Spec.Roles[1].Pattern = workloadsv1alpha2.Pattern{
+		LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{Size: ptr.To(int32(3))},
+	}
+	require.EqualValues(t, 8, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
+		"the clamped instance budget still multiplies by the three Pods a replica renders")
+}

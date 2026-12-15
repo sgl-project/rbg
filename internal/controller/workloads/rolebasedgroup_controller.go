@@ -440,7 +440,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// fails the reconcile.
 	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies)
 	// KEP-502: report operation failures as blockers without counting conflicts.
-	// A coordination status write that failed is reported here rather than from Step 5, so an
+	// A coordination status write that failed is reported here rather than from Step 4, so an
 	// informational field cannot stop role rendering, gang scheduling or cleanup. finishReconcile
 	// joins it the way it joins Step 3's status error.
 	statusErr := stderrors.Join(plan.statusErr, r.reportRoleReconcileOutcome(
@@ -2053,7 +2053,8 @@ func (r *RoleBasedGroupReconciler) recordCoordinationWarning(
 }
 
 // recordCoordinationMaxUnavailablePods persists the aggregate a coordination can take down at
-// once. The value is computed in Step 5, after the role-status apply in Step 3 has already run,
+// once. The value is computed in Step 4 with the coordination strategies, after the role-status
+// apply in Step 3 has already run,
 // so it is written here: on a stable RBG neither the reconcile-outcome report nor the rollout
 // finalizer writes status, and the value would otherwise never leave memory. The write only
 // happens when the value changes, so a steady RBG does not patch its status every reconcile.
@@ -2083,6 +2084,7 @@ func (r *RoleBasedGroupReconciler) clearCoordinationState(
 
 // handleCoordinationStrategies calculates coordination scaling targets and rolling update strategies.
 // It fetches CoordinatedPolicy CR with the same name and namespace as the RBG.
+
 // coordinationPlan is what evaluating the CoordinatedPolicy hands the rest of the reconcile: the
 // per-role scaling targets and rolling update strategies to render with, whether a status
 // conflict asks for a requeue, and the error a status write produced. The status error is
@@ -2452,13 +2454,7 @@ func heldStrategiesForRules(
 			if replicas <= 0 {
 				continue
 			}
-			strategy := workloadsv1alpha2.RollingUpdate{}
-			for _, role := range rbg.Spec.Roles {
-				if role.Name == roleName && role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
-					strategy = *(role.RolloutStrategy.RollingUpdate.DeepCopy())
-					break
-				}
-			}
+			strategy := roleRollingUpdate(rbg, roleName)
 			if rule.Strategy.RollingUpdate != nil && rule.Strategy.RollingUpdate.MaxUnavailable != nil {
 				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
 				// The held path renders the same budget the success path would, so it carries the
@@ -2683,7 +2679,11 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		}
 		heldStrategies := make(map[string]workloadsv1alpha2.RollingUpdate, len(coordinationRoles))
 		var holdErrs []error
-		for roleName := range coordinationRoles {
+		// Iterate in sorted order: the joined error becomes the warning signature, and a set's
+		// iteration order would make the text differ between reconciles and defeat the dedup.
+		roleNames := coordinationRoles.UnsortedList()
+		sort.Strings(roleNames)
+		for _, roleName := range roleNames {
 			heldStrategy, holdErr := holdStrategy(
 				roleName,
 				strategyRollingUpdate[roleName],
@@ -2994,9 +2994,11 @@ func coordinationMaxUnavailablePods(
 	if rbg == nil || policy == nil {
 		return 0
 	}
-	// Only roles that a rule with parallelAdvance rolls together contribute: a rule that keeps
-	// the default pacing does not move its roles in the same round, so it has no blast radius
-	// to add.
+	// Only roles that a rule with parallelAdvance rolls together contribute. A rule that keeps
+	// the default pacing advances one role per round, so the field reports the opt-in blast
+	// radius only: two default rules that each advance one role in the same round can still take
+	// Pods down concurrently while this number reads 0. Counting them here would report a number
+	// the opt-in does not describe, so the field's documentation states the scope instead.
 	covered := sets.New[string]()
 	for i := range policy.Spec.Policies {
 		rule := &policy.Spec.Policies[i]
@@ -3006,7 +3008,7 @@ func coordinationMaxUnavailablePods(
 		covered.Insert(rule.Roles...)
 	}
 
-	var total int32
+	var total int64
 	for roleName := range covered {
 		replicas := renderedReplicas(rbg, roleName, scalingTargets)
 		if replicas <= 0 {
@@ -3045,11 +3047,19 @@ func coordinationMaxUnavailablePods(
 		if err != nil {
 			continue
 		}
-		// The field is a Pod count, and a leader-worker or custom-components replica renders
-		// several Pods, so an instance count under-reports the blast radius of those roles.
-		total += coordinationRolePodBudget(rbg, roleName, int32(value), roundUp)
+		// A role cannot take down more Pods than it renders, and admission accepts counts close
+		// to the int32 limit, so clamp the instance budget to the rendered count before it turns
+		// into Pods. The field is a Pod count, and a leader-worker or custom-components replica
+		// renders several Pods, so an instance count under-reports the blast radius of those
+		// roles. The sum is accumulated in int64 and clamped on the way out: two roles at
+		// maxUnavailable 2000000000 would otherwise wrap the field to a wrong or negative number.
+		instances := int32(min(value, int(replicas)))
+		total += int64(coordinationRolePodBudget(rbg, roleName, instances, roundUp))
 	}
-	return total
+	if total > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(total)
 }
 
 // roleIsStateful reports whether the named role renders a stateful RoleInstanceSet. A role the
