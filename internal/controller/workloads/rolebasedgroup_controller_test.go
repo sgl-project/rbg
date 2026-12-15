@@ -1359,57 +1359,64 @@ func TestRoleBasedGroupReconciler_PreCheckFailureEmitsOneWarning(t *testing.T) {
 	}
 }
 
-func TestRoleBasedGroupReconciler_PreCheckGangAnnotationFailureEmitsOneWarning(t *testing.T) {
-	testScheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(testScheme)
-	_ = workloadsv1alpha2.AddToScheme(testScheme)
-
-	// The two gang-scheduling annotations are mutually exclusive at the RBG
-	// level, so preCheck fails before any workload declaration is validated.
-	// That is a non-workload preCheck failure, which this test pins to one
-	// warning per generation instead of one per retry.
-	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
-		WithAnnotations(map[string]string{
-			constants.GangSchedulingAnnotationKey:             "true",
-			constants.RoleInstanceGangSchedulingAnnotationKey: "true",
-		}).
-		WithRoles([]workloadsv1alpha2.RoleSpec{
-			wrappersv2.BuildStandaloneRole("worker").WithWorkload("apps/v1", "StatefulSet").Obj(),
-		}).Obj()
-	rbg.Generation = 3
-
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(testScheme).
-		WithObjects(rbg).
-		Build()
-	recorder := record.NewFakeRecorder(20)
-	r := &RoleBasedGroupReconciler{
-		client:             fakeClient,
-		apiReader:          fakeClient,
-		scheme:             testScheme,
-		recorder:           recorder,
-		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
-	}
-
-	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
-	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-rbg", Namespace: "default"}}
-	_, err := r.Reconcile(ctx, req)
-	require.Error(t, err)
-	_, err = r.Reconcile(ctx, req)
-	require.Error(t, err)
-
-	count := 0
-	for {
-		select {
-		case event := <-recorder.Events:
-			if strings.Contains(event, InvalidGangSchedulingAnnotations) {
-				count++
+func TestRoleBasedGroupReconciler_PreCheckWarningGate(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		setup  func(*workloadsv1alpha2.RoleBasedGroup)
+	}{
+		{reason: InvalidGangSchedulingAnnotations},
+		{reason: InvalidRoleTemplates, setup: func(rbg *workloadsv1alpha2.RoleBasedGroup) {
+			rbg.Spec.RoleTemplates = []workloadsv1alpha2.RoleTemplate{{}}
+		}},
+		{reason: InvalidTemplateRef, setup: func(rbg *workloadsv1alpha2.RoleBasedGroup) {
+			rbg.Spec.Roles[0] = wrappersv2.BuildStandaloneRole("worker").WithTemplateRef("missing").Obj()
+		}},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			testScheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(testScheme))
+			require.NoError(t, workloadsv1alpha2.AddToScheme(testScheme))
+			rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+				WithAnnotations(map[string]string{
+					constants.GangSchedulingAnnotationKey:             "true",
+					constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+				}).WithRoles([]workloadsv1alpha2.RoleSpec{
+				wrappersv2.BuildStandaloneRole("worker").WithWorkload("apps/v1", "StatefulSet").Obj(),
+			}).Obj()
+			rbg.Generation = 3
+			if tc.setup != nil {
+				tc.setup(rbg)
 			}
-		default:
-			assert.Equal(t, 1, count,
-				"a repeated gang-scheduling preCheck failure for the same generation must not re-emit its warning")
-			return
-		}
+			fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(rbg).Build()
+			recorder := record.NewFakeRecorder(20)
+			r := &RoleBasedGroupReconciler{
+				client: fakeClient, apiReader: fakeClient, scheme: testScheme, recorder: recorder,
+				workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+			}
+			ctx := context.Background()
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rbg)}
+			if tc.setup != nil {
+				// The annotation error masks the template error on the first pass.
+				// Repair only metadata so the next error appears in the same generation.
+				_, err := r.Reconcile(ctx, req)
+				require.Error(t, err)
+				require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, rbg))
+				delete(rbg.Annotations, constants.RoleInstanceGangSchedulingAnnotationKey)
+				require.NoError(t, fakeClient.Update(ctx, rbg))
+				require.EqualValues(t, 3, rbg.Generation)
+			}
+			for range 2 {
+				_, err := r.Reconcile(ctx, req)
+				require.Error(t, err)
+			}
+			count := 0
+			for len(recorder.Events) > 0 {
+				if strings.HasPrefix(<-recorder.Events, "Warning "+tc.reason+" ") {
+					count++
+				}
+			}
+			assert.Equal(t, 1, count, "emit a new failure once, but do not repeat it on retry")
+		})
 	}
 }
 
