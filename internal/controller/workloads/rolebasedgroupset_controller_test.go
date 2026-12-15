@@ -2165,3 +2165,137 @@ func TestRoleBasedGroupSetReconciler_FrozenSetRefreshesChildCounts(t *testing.T)
 	assert.Equal(t, int32(0), got.Status.Replicas, "the count follows the children after a deletion")
 	assert.Equal(t, int32(0), got.Status.ReadyReplicas)
 }
+
+// frozenTestSet builds a stored set whose template names a removed workload type.
+func frozenTestSet(name string, generation int64) *workloadsv1alpha2.RoleBasedGroupSet {
+	set := wrappersv2.BuildBasicRoleBasedGroupSet(name, "default").Obj()
+	set.UID, set.Generation = "set-uid", generation
+	set.Spec.Replicas = ptr.To(int32(2))
+	set.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{{
+		Name: "worker",
+		Annotations: map[string]string{
+			constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType,
+		},
+	}}
+	return set
+}
+
+func frozenTestChild(set *workloadsv1alpha2.RoleBasedGroupSet, name string) *workloadsv1alpha2.RoleBasedGroup {
+	child := newRBGForSet(set, 0)
+	child.Name, child.UID = name, types.UID(name+"-uid")
+	child.OwnerReferences = []metav1.OwnerReference{{UID: set.UID, Controller: ptr.To(true)}}
+	return child
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenFreezeWriteIsChangeGated(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+
+	statusWrites, conflicts := 0, 1
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if subresource != "status" {
+					return c.SubResource(subresource).Update(ctx, obj, opts...)
+				}
+				statusWrites++
+				if conflicts > 0 {
+					conflicts--
+					return apierrors.NewConflict(workloadsv1alpha2.GroupVersion.WithResource("rolebasedgroupsets").GroupResource(), obj.GetName(), fmt.Errorf("stale resourceVersion"))
+				}
+				return c.SubResource(subresource).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: recorder}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}}
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err, "a status conflict must be retried, not surfaced as an error")
+	firstWrites := statusWrites
+	require.Equal(t, 2, firstWrites, "the conflict retries the write once")
+
+	// A second reconcile of the unchanged object must not write again, and must not re-emit.
+	for range 2 {
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	require.Equal(t, firstWrites, statusWrites, "an unchanged frozen set must not patch its status on every retry")
+
+	count := 0
+	for len(recorder.Events) > 0 {
+		if strings.Contains(<-recorder.Events, constants.ProgressingReasonInvalidSpec) {
+			count++
+		}
+	}
+	require.Equal(t, 1, count, "the blocker warning is emitted once per generation")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenCountsIgnoreOrphansAndStaleChildren(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+
+	// An orphan carries the set's labels but no owner, and the frozen path refuses to adopt it.
+	orphan := frozenTestChild(set, "orphan")
+	orphan.OwnerReferences = nil
+	// An owned child that reports Ready=True for an older generation is not a ready replica.
+	stale := frozenTestChild(set, "stale")
+	stale.Generation = 3
+	meta.SetStatusCondition(&stale.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupReady), Status: metav1.ConditionTrue,
+		Reason: "AllReplicasReady", ObservedGeneration: 2,
+	})
+	stale.Status.ObservedGeneration = 2
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, orphan, stale).
+		WithStatusSubresource(set, stale).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	assert.Equal(t, int32(1), got.Status.Replicas, "the orphan the frozen path will not adopt is not one of the set's children")
+	assert.Equal(t, int32(0), got.Status.ReadyReplicas, "a child that has not observed its generation is not ready")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenRollingSetClearsTheRollingCondition(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: workloadsv1alpha2.RecreateStrategyType}
+	// The set was mid-rollout when the upgrade landed.
+	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), Status: metav1.ConditionTrue,
+		Reason: "RolloutInProgress", Message: "Updating RoleBasedGroups to revision old",
+		ObservedGeneration: 6,
+	})
+	set.Status.CurrentRevision, set.Status.UpdateRevision = "old", "new"
+	set.Status.ExpectedUpdatedReplicas = 2
+
+	child := frozenTestChild(set, "child")
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	rolling := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
+	require.NotNil(t, rolling)
+	assert.Equal(t, metav1.ConditionFalse, rolling.Status, "a frozen set is not rolling")
+	assert.Equal(t, "FrozenInvalidSpec", rolling.Reason)
+	ready := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	require.NotNil(t, ready)
+	assert.Equal(t, constants.ProgressingReasonInvalidSpec, ready.Reason, "the blocker stays")
+}

@@ -242,23 +242,45 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		previous.Status == metav1.ConditionFalse &&
 		previous.Reason == constants.ProgressingReasonInvalidSpec &&
 		previous.ObservedGeneration == rbgset.Generation
-	if !alreadyReported {
-		r.recorder.Event(
-			rbgset, corev1.EventTypeWarning, constants.ProgressingReasonInvalidSpec,
-			validationErr.Error(),
-		)
+	// The write is gated on a real change: a frozen object requeues forever, and the non-rolling
+	// path reaches here with the informer's copy, so an unconditional update would turn a stale
+	// resourceVersion into a conflict and error backoff on every retry.
+	if alreadyReported && rbgset.Status.ObservedGeneration == rbgset.Generation {
+		return true, nil
 	}
 
-	meta.SetStatusCondition(&rbgset.Status.Conditions, metav1.Condition{
+	condition := metav1.Condition{
 		Type:               string(workloadsv1alpha2.RoleBasedGroupSetReady),
 		Status:             metav1.ConditionFalse,
 		Reason:             constants.ProgressingReasonInvalidSpec,
 		Message:            validationErr.Error(),
 		ObservedGeneration: rbgset.Generation,
-	})
-	rbgset.Status.ObservedGeneration = rbgset.Generation
-	if err := r.client.Status().Update(ctx, rbgset); err != nil {
+	}
+	// Retry on a conflict against a fresh read, the same way updateStatus and
+	// updateRollingGroupSetStatus write, so a cached copy cannot turn the blocker into backoff.
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), latest); err != nil {
+			return err
+		}
+		meta.SetStatusCondition(&latest.Status.Conditions, condition)
+		latest.Status.ObservedGeneration = latest.Generation
+		if err := r.client.Status().Update(ctx, latest); err != nil {
+			return err
+		}
+		rbgset.Status = latest.Status
+		rbgset.ResourceVersion = latest.ResourceVersion
+		return nil
+	}); err != nil {
 		return true, err
+	}
+	// Emitted only once the blocker is durable: a failed write must not consume the
+	// once-per-generation event.
+	if !alreadyReported {
+		r.recorder.Event(
+			rbgset, corev1.EventTypeWarning, constants.ProgressingReasonInvalidSpec,
+			validationErr.Error(),
+		)
 	}
 	logger.Info(
 		"RoleBasedGroupSet template names a removed workload type; skipping child convergence",
@@ -276,18 +298,28 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
 ) error {
 	selector, _ := labels.Parse(fmt.Sprintf("%s=%s", constants.GroupSetNameLabelKey, rbgset.Name))
+	// A live list, not the cache: on the rolling path the cached list still holds the children
+	// this reconcile just deleted. Only owned children count, because the frozen paths refuse to
+	// adopt orphans, so counting an adoptable one would report a child the set does not manage.
 	var rbglist workloadsv1alpha2.RoleBasedGroupList
-	if err := r.client.List(
+	if err := r.apiReader.List(
 		ctx, &rbglist, client.InNamespace(rbgset.Namespace), client.MatchingLabelsSelector{Selector: selector},
 	); err != nil {
 		return err
 	}
-	r.filterOwnedItems(&rbglist, rbgset)
+	var owned []workloadsv1alpha2.RoleBasedGroup
+	for i := range rbglist.Items {
+		if metav1.IsControlledBy(&rbglist.Items[i], rbgset) {
+			owned = append(owned, rbglist.Items[i])
+		}
+	}
 
-	replicas := int32(len(rbglist.Items))
+	replicas := int32(len(owned))
 	var readyReplicas int32
-	for _, rbg := range rbglist.Items {
-		if meta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) {
+	for i := range owned {
+		// groupSetChildReady, not the bare Ready condition: a terminating child or one that has
+		// not observed its generation is not a ready serving replica.
+		if groupSetChildReady(&owned[i]) {
 			readyReplicas++
 		}
 	}
@@ -317,8 +349,12 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 		}
 		indexStr, ok := rbg.Labels[constants.GroupSetIndexLabelKey]
 		if !ok {
-			logger.Info("Found RoleBasedGroup with missing index label, marking for deletion", "rbgName", rbg.Name)
-			rbgsToDelete = append(rbgsToDelete, rbg)
+			// A frozen set must not delete what it cannot converge: the rolling frozen path
+			// preserves these children, so this one does too.
+			if adoptOrphans {
+				logger.Info("Found RoleBasedGroup with missing index label, marking for deletion", "rbgName", rbg.Name)
+				rbgsToDelete = append(rbgsToDelete, rbg)
+			}
 			continue
 		}
 		index, err := strconv.Atoi(indexStr)

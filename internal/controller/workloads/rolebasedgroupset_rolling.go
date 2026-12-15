@@ -277,6 +277,11 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		// A set frozen mid-rollout must not keep Rolling=True/RolloutInProgress with stale
+		// revisions: that contradicts Ready=False/InvalidSpec and reads as progress.
+		if err := r.markFrozenRollingCondition(ctx, set); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, set)
 	}
 	adopted, err := r.adoptGroupSetOrphans(ctx, set, children)
@@ -749,6 +754,38 @@ func (r *RoleBasedGroupSetReconciler) groupSetPartitionReady(
 		}
 	}
 	return ready == int(*set.Spec.Replicas)-partition
+}
+
+// markFrozenRollingCondition reports that the rollout is frozen rather than in progress. The
+// revisions are left as they were: the set cannot advance them while the template is invalid, and
+// rewriting them would claim a revision the children never received.
+func (r *RoleBasedGroupSetReconciler) markFrozenRollingCondition(
+	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet,
+) error {
+	frozen := metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), ObservedGeneration: set.Generation,
+		Status: metav1.ConditionFalse, Reason: "FrozenInvalidSpec",
+		Message: "Rollout is frozen: the group template names a workload type removed in v0.10.0.",
+	}
+	if reflect.DeepEqual(meta.FindStatusCondition(set.Status.Conditions, frozen.Type), &frozen) {
+		return nil
+	}
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(set), latest); err != nil {
+			return err
+		}
+		meta.SetStatusCondition(&latest.Status.Conditions, frozen)
+		if err := r.client.Status().Update(ctx, latest); err != nil {
+			return err
+		}
+		set.Status = latest.Status
+		set.ResourceVersion = latest.ResourceVersion
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (r *RoleBasedGroupSetReconciler) updateRollingGroupSetStatus(
