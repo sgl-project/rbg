@@ -2299,3 +2299,33 @@ func TestRoleBasedGroupSetReconciler_FrozenRollingSetClearsTheRollingCondition(t
 	require.NotNil(t, ready)
 	assert.Equal(t, constants.ProgressingReasonInvalidSpec, ready.Reason, "the blocker stays")
 }
+
+func TestRoleBasedGroupSetReconciler_FrozenSetKeepsChildWithUnparsableIndex(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+
+	// An owned child whose index label does not parse, but whose name is the in-range set-0. A
+	// converging reconcile repairs the label; a frozen one must leave it alone, because admission
+	// would refuse to recreate it and the serving child would be gone for good.
+	child := frozenTestChild(set, "set-0")
+	child.Labels[constants.GroupSetIndexLabelKey] = "not-a-number"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	err = fc.Get(ctx, types.NamespacedName{Name: "set-0", Namespace: "default"}, got)
+	require.NoError(t, err, "a frozen set must not delete a child it cannot recreate")
+	require.Nil(t, got.DeletionTimestamp)
+
+	children := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, children))
+	assert.Equal(t, int32(1), children.Status.Replicas, "the preserved child is still counted")
+}

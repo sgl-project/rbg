@@ -767,7 +767,11 @@ func (r *RoleBasedGroupSetReconciler) markFrozenRollingCondition(
 		Status: metav1.ConditionFalse, Reason: "FrozenInvalidSpec",
 		Message: "Rollout is frozen: the group template names a workload type removed in v0.10.0.",
 	}
-	if reflect.DeepEqual(meta.FindStatusCondition(set.Status.Conditions, frozen.Type), &frozen) {
+	// Compare the semantic fields, not the whole condition: the stored one carries a
+	// LastTransitionTime the local copy does not, so a DeepEqual gate never matches.
+	if existing := meta.FindStatusCondition(set.Status.Conditions, frozen.Type); existing != nil &&
+		existing.Status == frozen.Status && existing.Reason == frozen.Reason &&
+		existing.Message == frozen.Message && existing.ObservedGeneration == frozen.ObservedGeneration {
 		return nil
 	}
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {

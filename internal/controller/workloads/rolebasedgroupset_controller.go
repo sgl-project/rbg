@@ -263,6 +263,11 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), latest); err != nil {
 			return err
 		}
+		// A replaced set or one whose generation advanced must not receive this reconcile's
+		// blocker: it would stamp a stale InvalidSpec condition onto a different object.
+		if latest.UID != rbgset.UID || latest.Generation != rbgset.Generation {
+			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", rbgset.Name)
+		}
 		meta.SetStatusCondition(&latest.Status.Conditions, condition)
 		latest.Status.ObservedGeneration = latest.Generation
 		if err := r.client.Status().Update(ctx, latest); err != nil {
@@ -326,10 +331,24 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	if rbgset.Status.Replicas == replicas && rbgset.Status.ReadyReplicas == readyReplicas {
 		return nil
 	}
-	rbgset.Status.Replicas = replicas
-	rbgset.Status.ReadyReplicas = readyReplicas
-	rbgset.Status.ObservedGeneration = rbgset.Generation
-	return r.client.Status().Update(ctx, rbgset)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), latest); err != nil {
+			return err
+		}
+		if latest.UID != rbgset.UID || latest.Generation != rbgset.Generation {
+			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", rbgset.Name)
+		}
+		latest.Status.Replicas = replicas
+		latest.Status.ReadyReplicas = readyReplicas
+		latest.Status.ObservedGeneration = latest.Generation
+		if err := r.client.Status().Update(ctx, latest); err != nil {
+			return err
+		}
+		rbgset.Status = latest.Status
+		rbgset.ResourceVersion = latest.ResourceVersion
+		return nil
+	})
 }
 
 // indexChildren maps the set's children by their ordinal label and collects the ones that have
@@ -359,10 +378,15 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 		}
 		index, err := strconv.Atoi(indexStr)
 		if err != nil {
-			logger.Error(
-				err, "Failed to parse index label for RoleBasedGroup, marking for deletion", "rbgName", rbg.Name,
-			)
-			rbgsToDelete = append(rbgsToDelete, rbg)
+			// Same rule as the missing label: a frozen set must not delete a child it cannot
+			// converge. Admission rejects Create for a removed workload type, so deleting a
+			// serving child here would leave it permanently gone.
+			if adoptOrphans {
+				logger.Error(
+					err, "Failed to parse index label for RoleBasedGroup, marking for deletion", "rbgName", rbg.Name,
+				)
+				rbgsToDelete = append(rbgsToDelete, rbg)
+			}
 			continue
 		}
 		if metav1.GetControllerOfNoCopy(rbg) == nil {
