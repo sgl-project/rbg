@@ -38,6 +38,8 @@ import (
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
+// envtest runs no garbage collector, so these cases delete a Service by hand
+// where a cluster would remove it after its owner is gone.
 var _ = Describe("RoleBasedGroup headless Service ownership", func() {
 	const (
 		timeout  = time.Second * 30
@@ -55,90 +57,90 @@ var _ = Describe("RoleBasedGroup headless Service ownership", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
-	// setUp creates an RBG with one RoleInstanceSet role, waits for its headless
-	// Service, and creates a StatefulSet whose only job is to donate an owner UID for
-	// the workload the role used before a migration from a StatefulSet. It carries
-	// neither the group-name label nor an RBG owner reference, so the controller
-	// never touches it: these cases cover the Service owner handoff only.
-	setUp := func(name string) (*workloadsv1alpha2.RoleBasedGroup, *workloadsv1alpha2.RoleInstanceSet, *appsv1.StatefulSet, types.NamespacedName) {
-		rbg := wrappersv2.BuildBasicRoleBasedGroup(name, testNs).
+	newRBG := func(name string) *workloadsv1alpha2.RoleBasedGroup {
+		return wrappersv2.BuildBasicRoleBasedGroup(name, testNs).
 			WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").WithReplicas(0).Obj()}).Obj()
-		Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).To(Succeed())
+	}
 
-		role := &rbg.Spec.Roles[0]
-		risKey := types.NamespacedName{Namespace: testNs, Name: rbg.GetWorkloadName(role)}
-		svcKey := types.NamespacedName{Namespace: testNs, Name: rbg.GetServiceName(role)}
+	getSet := func(rbg *workloadsv1alpha2.RoleBasedGroup) *workloadsv1alpha2.RoleInstanceSet {
+		set := &workloadsv1alpha2.RoleInstanceSet{}
+		Eventually(func() error {
+			return testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{
+				Namespace: testNs, Name: rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+			}, set)
+		}, timeout, interval).Should(Succeed())
+		return set
+	}
 
-		ris := &workloadsv1alpha2.RoleInstanceSet{}
+	expectControlledBy := func(svcKey types.NamespacedName, set *workloadsv1alpha2.RoleInstanceSet) {
 		Eventually(func(g Gomega) {
-			g.Expect(testutil.K8sClient.Get(testutil.Ctx, risKey, ris)).To(Succeed())
 			svc := &corev1.Service{}
 			g.Expect(testutil.K8sClient.Get(testutil.Ctx, svcKey, svc)).To(Succeed())
-			g.Expect(ownerUIDs(svc)).To(ConsistOf(ris.UID))
+			g.Expect(svc.OwnerReferences).To(HaveLen(1))
+			g.Expect(metav1.IsControlledBy(svc, set)).To(BeTrue())
+			g.Expect(svc.Spec.ClusterIP).To(Equal(corev1.ClusterIPNone))
 		}, timeout, interval).Should(Succeed())
+	}
 
-		labels := map[string]string{"app": name + "-legacy"}
+	// foreignStatefulSet donates an owner UID that is neither the RBG nor its
+	// RoleInstanceSet. It carries no group label or RBG owner reference, so no
+	// controller touches it.
+	foreignStatefulSet := func(name string) *appsv1.StatefulSet {
+		labels := map[string]string{"app": name}
 		sts := &appsv1.StatefulSet{
-			ObjectMeta: metav1.ObjectMeta{Name: name + "-legacy", Namespace: testNs},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNs},
 			Spec: appsv1.StatefulSetSpec{
 				Replicas: ptr.To[int32](0),
 				Selector: &metav1.LabelSelector{MatchLabels: labels},
 				Template: corev1.PodTemplateSpec{
 					ObjectMeta: metav1.ObjectMeta{Labels: labels},
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "c", Image: "busybox"}},
-					},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
 				},
 			},
 		}
 		Expect(testutil.K8sClient.Create(testutil.Ctx, sts)).To(Succeed())
-		return rbg, ris, sts, svcKey
+		return sts
 	}
 
-	// resync triggers a reconcile without changing anything rendered into the Service.
-	resync := func(rbg *workloadsv1alpha2.RoleBasedGroup) {
-		Eventually(func() error {
-			latest := &workloadsv1alpha2.RoleBasedGroup{}
-			if err := testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(rbg), latest); err != nil {
-				return err
-			}
-			if latest.Annotations == nil {
-				latest.Annotations = map[string]string{}
-			}
-			latest.Annotations["example.com/resync"] = "1"
-			return testutil.K8sClient.Update(testutil.Ctx, latest)
+	It("creates the headless Service with the RoleInstanceSet as controller owner", func() {
+		rbg := newRBG("svc-owner-create")
+		Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).To(Succeed())
+		set := getSet(rbg)
+		svcKey := types.NamespacedName{Namespace: testNs, Name: rbg.GetServiceName(&rbg.Spec.Roles[0])}
+		expectControlledBy(svcKey, set)
+
+		// Deleting the Service (as garbage collection would) brings it back.
+		svc := &corev1.Service{}
+		Expect(testutil.K8sClient.Get(testutil.Ctx, svcKey, svc)).To(Succeed())
+		oldUID := svc.UID
+		Expect(testutil.K8sClient.Delete(testutil.Ctx, svc)).To(Succeed())
+		Eventually(func(g Gomega) {
+			current := &corev1.Service{}
+			g.Expect(testutil.K8sClient.Get(testutil.Ctx, svcKey, current)).To(Succeed())
+			g.Expect(current.UID).NotTo(Equal(oldUID))
 		}, timeout, interval).Should(Succeed())
-	}
+		expectControlledBy(svcKey, set)
+	})
 
-	legacyOwner := func(sts *appsv1.StatefulSet) metav1.OwnerReference {
-		return metav1.OwnerReference{
-			APIVersion:         "apps/v1",
-			Kind:               "StatefulSet",
-			Name:               sts.Name,
-			UID:                sts.UID,
-			BlockOwnerDeletion: ptr.To(true),
-		}
-	}
-
-	// This is the production migration: the controller itself applied the Service
-	// with the old StatefulSet as owner, so the "rbg" field manager owns that entry.
-	// After the role becomes a RoleInstanceSet, the controller's apply has to replace
-	// it, leaving the RoleInstanceSet as the only owner; otherwise garbage collection
-	// removes the Service when the old StatefulSet is deleted.
-	It("hands a Service applied with the old workload as owner over to the RoleInstanceSet", func() {
-		rbg, ris, sts, svcKey := setUp("svc-owner-ssa")
+	// Before the upgrade the RBG controller applied the Service with the
+	// RoleInstanceSet as a non-controller owner, from the "rbg" field manager.
+	It("takes over a Service that lists the RoleInstanceSet as a non-controller owner", func() {
+		rbg := newRBG("svc-owner-legacy")
+		Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).To(Succeed())
+		set := getSet(rbg)
+		svcKey := types.NamespacedName{Namespace: testNs, Name: rbg.GetServiceName(&rbg.Spec.Roles[0])}
+		expectControlledBy(svcKey, set)
 
 		svc := &corev1.Service{}
 		Expect(testutil.K8sClient.Get(testutil.Ctx, svcKey, svc)).To(Succeed())
 		applyConfig, err := coreapplyv1.ExtractService(svc, utils.FieldManager)
 		Expect(err).NotTo(HaveOccurred())
-		owner := legacyOwner(sts)
 		applyConfig.OwnerReferences = nil
 		applyConfig.WithOwnerReferences(metaapplyv1.OwnerReference().
-			WithAPIVersion(owner.APIVersion).
-			WithKind(owner.Kind).
-			WithName(owner.Name).
-			WithUID(owner.UID).
+			WithAPIVersion(workloadsv1alpha2.GroupVersion.String()).
+			WithKind("RoleInstanceSet").
+			WithName(set.Name).
+			WithUID(set.UID).
 			WithBlockOwnerDeletion(true))
 		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(applyConfig)
 		Expect(err).NotTo(HaveOccurred())
@@ -146,42 +148,73 @@ var _ = Describe("RoleBasedGroup headless Service ownership", func() {
 		Expect(testutil.K8sClient.Patch(testutil.Ctx, applied, client.Apply,
 			client.FieldOwner(utils.FieldManager), client.ForceOwnership)).To(Succeed())
 		Expect(applied.GetOwnerReferences()).To(HaveLen(1))
-		Expect(applied.GetOwnerReferences()[0].UID).To(Equal(sts.UID))
+		Expect(applied.GetOwnerReferences()[0].Controller).To(BeNil())
 
-		resync(rbg)
-
-		Eventually(func(g Gomega) {
-			current := &corev1.Service{}
-			g.Expect(testutil.K8sClient.Get(testutil.Ctx, svcKey, current)).To(Succeed())
-			g.Expect(ownerUIDs(current)).To(ConsistOf(ris.UID))
-		}, timeout, interval).Should(Succeed())
+		// The Service update re-enqueues the owning set.
+		expectControlledBy(svcKey, set)
 	})
 
-	// An owner entry written by another field manager is not the controller's to
-	// remove: the controller adds the RoleInstanceSet next to it and leaves it alone.
-	It("adds the RoleInstanceSet next to an owner written by another field manager", func() {
-		rbg, ris, sts, svcKey := setUp("svc-owner-foreign")
+	// A role that moved from a StatefulSet keeps its Service under the legacy
+	// <rbg>-<role> name, owned by the old StatefulSet. The RoleInstanceSet leaves
+	// that Service alone and reports the conflict; once it is gone the set
+	// recreates it under the same name, so the pods' subdomain never changes.
+	It("leaves a foreign-owned Service alone and recreates it under the same name once it is gone", func() {
+		rbg := newRBG("svc-owner-handoff")
+		role := &rbg.Spec.Roles[0]
+		legacyName := rbg.GetWorkloadName(role)
+		sts := foreignStatefulSet(legacyName)
+		legacy := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: legacyName, Namespace: testNs,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "StatefulSet", Name: sts.Name, UID: sts.UID,
+					BlockOwnerDeletion: ptr.To(true),
+				}},
+			},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: corev1.ClusterIPNone,
+				Selector:  map[string]string{"app": "legacy"},
+			},
+		}
+		Expect(testutil.K8sClient.Create(testutil.Ctx, legacy)).To(Succeed())
+		Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(legacy), legacy)).To(Succeed())
+		legacyRV := legacy.ResourceVersion
 
-		svc := &corev1.Service{}
-		Expect(testutil.K8sClient.Get(testutil.Ctx, svcKey, svc)).To(Succeed())
-		patch := client.MergeFrom(svc.DeepCopy())
-		svc.OwnerReferences = []metav1.OwnerReference{legacyOwner(sts)}
-		Expect(testutil.K8sClient.Patch(testutil.Ctx, svc, patch)).To(Succeed())
-
-		resync(rbg)
+		Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).To(Succeed())
+		set := getSet(rbg)
+		Expect(set.Spec.RoleInstanceTemplate.Components).NotTo(BeEmpty())
+		Expect(set.Spec.RoleInstanceTemplate.Components[0].ServiceName).To(Equal(legacyName))
 
 		Eventually(func(g Gomega) {
-			current := &corev1.Service{}
-			g.Expect(testutil.K8sClient.Get(testutil.Ctx, svcKey, current)).To(Succeed())
-			g.Expect(ownerUIDs(current)).To(ConsistOf(sts.UID, ris.UID))
+			events := &corev1.EventList{}
+			g.Expect(testutil.K8sClient.List(testutil.Ctx, events, client.InNamespace(testNs))).To(Succeed())
+			found := false
+			for _, ev := range events.Items {
+				if ev.InvolvedObject.UID == set.UID && ev.Reason == "HeadlessServiceConflict" {
+					found = true
+				}
+			}
+			g.Expect(found).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
+		Consistently(func(g Gomega) {
+			current := &corev1.Service{}
+			g.Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(legacy), current)).To(Succeed())
+			g.Expect(current.ResourceVersion).To(Equal(legacyRV))
+		}, 2*time.Second, interval).Should(Succeed())
+		Expect(testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{
+			Namespace: testNs, Name: rbg.GetServiceName(role),
+		}, &corev1.Service{})).NotTo(Succeed(), "no Service may appear under the s- name")
+
+		Expect(testutil.K8sClient.Delete(testutil.Ctx, legacy)).To(Succeed())
+
+		legacyKey := types.NamespacedName{Namespace: testNs, Name: legacyName}
+		expectControlledBy(legacyKey, set)
+		set = getSet(rbg)
+		Expect(set.Spec.RoleInstanceTemplate.Components[0].ServiceName).To(Equal(legacyName))
+		Consistently(func() error {
+			return testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{
+				Namespace: testNs, Name: rbg.GetServiceName(role),
+			}, &corev1.Service{})
+		}, 2*time.Second, interval).ShouldNot(Succeed())
 	})
 })
-
-func ownerUIDs(obj metav1.Object) []types.UID {
-	uids := make([]types.UID, 0, len(obj.GetOwnerReferences()))
-	for _, ref := range obj.GetOwnerReferences() {
-		uids = append(uids, ref.UID)
-	}
-	return uids
-}

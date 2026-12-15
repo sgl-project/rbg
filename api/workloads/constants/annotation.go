@@ -85,6 +85,7 @@ var SystemManagedRoleAnnotations = map[string]struct{}{
 	RoleWorkloadTypeAnnotationKey:      {},
 	ExcludedOrdinalsAnnotationKey:      {},
 	CommittedSkipOrdinalsAnnotationKey: {},
+	HeadlessServiceAnnotationKey:       {},
 	// A recovery request is read from a RoleInstance only. A copy on a role
 	// would reach the role's workload, where nothing acts on it.
 	RoleInstanceRecoverAnnotationKey: {},
@@ -97,6 +98,10 @@ const (
 	ExcludedOrdinalsAnnotationKey = RBGPrefix + "excluded-ordinals"
 	// CommittedSkipOrdinalsAnnotationKey is controller-owned membership on a child RIS.
 	CommittedSkipOrdinalsAnnotationKey = RBGPrefix + "committed-skip-ordinals"
+	// HeadlessServiceAnnotationKey is controller-owned on a child RIS. Its JSON
+	// value describes the headless Service the RoleInstanceSet controller creates
+	// and controls for the role: name, selector, labels and annotations.
+	HeadlessServiceAnnotationKey = RBGPrefix + "headless-service"
 )
 
 // IsSystemManagedRoleAnnotation reports whether the given annotation key is

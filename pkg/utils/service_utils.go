@@ -18,20 +18,79 @@ package utils
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
+// HeadlessServiceTemplate is the headless Service a RoleBasedGroup role asks its
+// RoleInstanceSet to create. The RBG controller renders it from the role and
+// stores it on the RoleInstanceSet (constants.HeadlessServiceAnnotationKey); the
+// RoleInstanceSet controller creates the Service from it and controls it.
+type HeadlessServiceTemplate struct {
+	Name        string            `json:"name"`
+	Selector    map[string]string `json:"selector"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
+// EncodeHeadlessServiceTemplate serializes tpl for constants.HeadlessServiceAnnotationKey.
+func EncodeHeadlessServiceTemplate(tpl HeadlessServiceTemplate) (string, error) {
+	raw, err := json.Marshal(tpl)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// HeadlessServiceTemplateOf returns the headless Service template stored on set.
+// ok is false when the set carries none, which is the case for a RoleInstanceSet
+// not created by a RoleBasedGroup: such a set manages no Service.
+func HeadlessServiceTemplateOf(set *workloadsv1alpha2.RoleInstanceSet) (tpl HeadlessServiceTemplate, ok bool, err error) {
+	raw := set.GetAnnotations()[constants.HeadlessServiceAnnotationKey]
+	if raw == "" {
+		return tpl, false, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &tpl); err != nil {
+		return tpl, false, fmt.Errorf("invalid %s annotation: %w", constants.HeadlessServiceAnnotationKey, err)
+	}
+	if tpl.Name == "" {
+		return tpl, false, fmt.Errorf("invalid %s annotation: empty service name", constants.HeadlessServiceAnnotationKey)
+	}
+	return tpl, true, nil
+}
+
 // GetCompatibleHeadlessServiceName returns the headless service name for a v1alpha2 RoleBasedGroup role.
+//
+// The name recorded on the role's live RoleInstanceSet wins. The RoleInstanceSet
+// controller recreates its Service under that name, so a role that still uses the
+// legacy <rbg>-<role> name keeps it, and its pod DNS names, even while the old
+// Service is gone (for example after its previous owner was deleted and garbage
+// collection removed it). Without a recorded name, an existing Service under the
+// legacy name selects it, and otherwise the s-<rbg>-<role> name is used.
 func GetCompatibleHeadlessServiceName(
 	ctx context.Context, kclient client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
 ) (string, error) {
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	err := kclient.Get(ctx, types.NamespacedName{Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace}, set)
+	switch {
+	case err == nil:
+		if tpl, ok, tplErr := HeadlessServiceTemplateOf(set); tplErr == nil && ok {
+			return tpl.Name, nil
+		}
+	case !apierrors.IsNotFound(err) && !runtime.IsNotRegisteredError(err):
+		return "", err
+	}
+
 	svc := &corev1.Service{}
-	err := kclient.Get(ctx, types.NamespacedName{Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace}, svc)
+	err = kclient.Get(ctx, types.NamespacedName{Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace}, svc)
 	if err == nil {
 		// if oldService exists, use old ServiceName
 		return rbg.GetWorkloadName(role), nil

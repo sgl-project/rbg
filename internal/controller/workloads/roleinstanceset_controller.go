@@ -18,6 +18,7 @@ package workloads
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -38,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode"
@@ -73,6 +75,7 @@ func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler,
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=roleinstances/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 
 func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	set := &v1alpha2.RoleInstanceSet{}
@@ -97,6 +100,12 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		return reconcile.Result{RequeueAfter: time.Second}, nil
 	}
 
+	// The headless Service comes before the instances: pods created without it
+	// would have no resolvable DNS names.
+	if err := r.reconcileHeadlessService(ctx, set); err != nil {
+		return reconcile.Result{}, err
+	}
+
 	// Dispatch based on the role instance pattern annotation
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
 	switch pattern {
@@ -112,7 +121,24 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 	}
 }
 
-const invalidCommittedOrdinalsReason = "InvalidCommittedOrdinals"
+const (
+	invalidCommittedOrdinalsReason = "InvalidCommittedOrdinals"
+	headlessServiceConflictReason  = "HeadlessServiceConflict"
+)
+
+// reconcileHeadlessService creates the set's headless Service and keeps it
+// controlled by the set. A same-name Service owned by something else is
+// reported with a warning event and retried with backoff; it is never modified.
+func (r *RoleInstanceSetReconciler) reconcileHeadlessService(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {
+	if set.DeletionTimestamp != nil {
+		return nil
+	}
+	err := reconciler.ReconcileRoleInstanceSetHeadlessService(ctx, r.client, set)
+	if stderrors.Is(err, reconciler.ErrHeadlessServiceConflict) {
+		r.recorder.Event(set, corev1.EventTypeWarning, headlessServiceConflictReason, err.Error())
+	}
+	return err
+}
 
 func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {
 	var validationErr error
@@ -270,6 +296,7 @@ func (r *RoleInstanceSetReconciler) SetupWithManager(mgr ctrl.Manager, options c
 		WithOptions(options).
 		For(&v1alpha2.RoleInstanceSet{}, builder.WithPredicates(roleInstanceSetOwnStatusPredicate())).
 		Owns(&v1alpha2.RoleInstance{}).
+		Owns(&corev1.Service{}).
 		Watches(&v1alpha2.RoleInstance{}, statelessmode.NewRoleInstanceEventHandler(mgr.GetClient())).
 		Complete(r)
 }

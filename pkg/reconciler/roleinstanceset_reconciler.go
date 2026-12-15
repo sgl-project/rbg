@@ -91,11 +91,11 @@ func (r *RoleInstanceSetReconciler) Reconciler(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
 	rollingUpdateStrategy *workloadsv1alpha2.RollingUpdate, revisionKey string,
 ) error {
-	workload, err := r.reconcileRoleInstanceSet(ctx, rbg, role, rollingUpdateStrategy, revisionKey)
-	if err != nil {
-		return err
-	}
-	return NewServiceReconciler(r.client).reconcileHeadlessService(ctx, rbg, role, workload)
+	// The headless Service is created and controlled by the RoleInstanceSet
+	// controller from the template stored on the set
+	// (constants.HeadlessServiceAnnotationKey), so it is not applied here.
+	_, err := r.reconcileRoleInstanceSet(ctx, rbg, role, rollingUpdateStrategy, revisionKey)
+	return err
 }
 
 func (r *RoleInstanceSetReconciler) reconcileRoleInstanceSet(
@@ -262,6 +262,19 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	if role.Annotations[constants.RoleInstancePatternKey] == "" {
 		roleInstanceSetAnnotation[constants.RoleInstancePatternKey] = string(constants.StatefulPattern)
 	}
+
+	// Record the role's headless Service for the RoleInstanceSet controller. The
+	// name comes from the live set when it already carries one, which keeps the
+	// pods' subdomain stable while the controller recreates the Service.
+	svcName, err := utils.GetCompatibleHeadlessServiceName(ctx, r.client, rbg, role)
+	if err != nil {
+		return nil, err
+	}
+	svcTemplate, err := utils.EncodeHeadlessServiceTemplate(headlessServiceTemplate(rbg, role, svcName))
+	if err != nil {
+		return nil, fmt.Errorf("encode headless service template: %w", err)
+	}
+	roleInstanceSetAnnotation[constants.HeadlessServiceAnnotationKey] = svcTemplate
 
 	// Derive the RoleInstance-level gang flag for every role the gang covers.
 	// A Volcano subGroup is exactly one RoleInstance, so without this the instance's

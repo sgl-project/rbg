@@ -283,20 +283,33 @@ func laggingRBG(role workloadsv1alpha2.RoleSpec) *workloadsv1alpha2.RoleBasedGro
 	return rbg
 }
 
+// headlessServiceOwner checks that the RBG reconcile left the Service to the
+// RoleInstanceSet controller, runs that controller's Service step on the live
+// set, and returns the Service's owner.
 func headlessServiceOwner(
 	t *testing.T, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup,
 ) metav1.OwnerReference {
 	t.Helper()
-	name, err := utils.GetCompatibleHeadlessServiceName(
-		context.Background(), c, rbg, &rbg.Spec.Roles[0],
-	)
+	ctx := context.Background()
+	svcs := &corev1.ServiceList{}
+	require.NoError(t, c.List(ctx, svcs, client.InNamespace(rbg.Namespace)))
+	require.Empty(t, svcs.Items, "the RBG controller must not write the headless Service")
+
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{
+		Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
+	}, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, c, set))
+
+	name, err := utils.GetCompatibleHeadlessServiceName(ctx, c, rbg, &rbg.Spec.Roles[0])
 	require.NoError(t, err)
 	svc := &corev1.Service{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKey{
+	require.NoError(t, c.Get(ctx, client.ObjectKey{
 		Namespace: rbg.Namespace,
 		Name:      name,
 	}, svc))
 	require.Len(t, svc.OwnerReferences, 1)
+	require.True(t, ptr.Deref(svc.OwnerReferences[0].Controller, false))
 	return svc.OwnerReferences[0]
 }
 
@@ -1168,4 +1181,41 @@ func TestRoleInstanceSetReconciler_DropsRecoverAnnotationAtRoleBoundary(t *testi
 	assert.NoError(t, err)
 	assert.NotContains(t, ris.Annotations, constants.RoleInstanceRecoverAnnotationKey)
 	assert.Equal(t, "a", ris.Annotations["team"], "user annotations on the role must still reach the RoleInstanceSet")
+}
+
+// The RBG reconcile records the role's headless Service on the RoleInstanceSet
+// and keeps the recorded name: a role on the legacy <rbg>-<role> name stays on it
+// after the old Service is gone, so the pods' subdomain does not change while the
+// RoleInstanceSet controller recreates the Service.
+func TestRoleInstanceSetReconciler_RecordsHeadlessServiceAndKeepsLegacyName(t *testing.T) {
+	ctx := context.Background()
+	s := laggingScheme(t)
+	rbg := laggingRBG(wrappersv2.BuildStandaloneRole("worker").Obj())
+	role := &rbg.Spec.Roles[0]
+	legacyName := rbg.GetWorkloadName(role)
+	legacySvc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: rbg.Namespace}}
+	backend := fake.NewClientBuilder().WithScheme(s).WithObjects(rbg, legacySvc).Build()
+	r := NewRoleInstanceSetReconciler(s, backend)
+
+	recorded := func() (utils.HeadlessServiceTemplate, *workloadsv1alpha2.RoleInstanceSet) {
+		t.Helper()
+		set := &workloadsv1alpha2.RoleInstanceSet{}
+		require.NoError(t, backend.Get(ctx, client.ObjectKey{Namespace: rbg.Namespace, Name: legacyName}, set))
+		tpl, ok, err := utils.HeadlessServiceTemplateOf(set)
+		require.NoError(t, err)
+		require.True(t, ok, "the set must carry the headless Service template")
+		return tpl, set
+	}
+
+	require.NoError(t, r.Reconciler(ctx, rbg, role, nil, "rev-1"))
+	tpl, set := recorded()
+	assert.Equal(t, headlessServiceTemplate(rbg, role, legacyName), tpl)
+	require.Len(t, set.Spec.RoleInstanceTemplate.Components, 1)
+	assert.Equal(t, legacyName, set.Spec.RoleInstanceTemplate.Components[0].ServiceName)
+
+	require.NoError(t, backend.Delete(ctx, legacySvc))
+	require.NoError(t, r.Reconciler(ctx, rbg, role, nil, "rev-1"))
+	tpl, set = recorded()
+	assert.Equal(t, legacyName, tpl.Name, "the recorded legacy name must survive the Service being gone")
+	assert.Equal(t, legacyName, set.Spec.RoleInstanceTemplate.Components[0].ServiceName)
 }

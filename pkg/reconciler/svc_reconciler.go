@@ -18,7 +18,9 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 
 	corev1 "k8s.io/api/core/v1"
@@ -35,103 +37,131 @@ import (
 	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
-type ServiceReconciler struct {
-	client client.Client
-}
+// ErrHeadlessServiceConflict reports that a Service with the name a
+// RoleInstanceSet wants for its headless Service exists but belongs to
+// something else. The RoleInstanceSet controller leaves such a Service alone.
+var ErrHeadlessServiceConflict = errors.New("headless service is not owned by this RoleInstanceSet")
 
-func NewServiceReconciler(client client.Client) *ServiceReconciler {
-	return &ServiceReconciler{
-		client: client,
-	}
-}
-
-func (r *ServiceReconciler) reconcileHeadlessService(
-	ctx context.Context,
-	rbg *workloadsv1alpha2.RoleBasedGroup,
-	role *workloadsv1alpha2.RoleSpec,
-	workload client.Object,
-) error {
-	logger := log.FromContext(ctx)
-	logger.V(1).Info("start to reconciling headless service")
-
-	svcApplyConfig, err := r.constructServiceApplyConfiguration(ctx, rbg, role, workload)
-	if err != nil {
-		return fmt.Errorf("constructServiceApplyConfiguration error: %s", err.Error())
-	}
-	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(svcApplyConfig)
-	if err != nil {
-		logger.Error(err, "Converting obj apply configuration to json.")
-		return err
-	}
-
-	newSvc := &corev1.Service{}
-	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(obj, newSvc); err != nil {
-		return fmt.Errorf("convert svcApplyConfig to svc error: %s", err.Error())
-	}
-
-	oldSvc := &corev1.Service{}
-	svcName, err := utils.GetCompatibleHeadlessServiceName(ctx, r.client, rbg, role)
-	if err != nil {
-		return fmt.Errorf("GetCompatibleHeadlessServiceName error: %s", err.Error())
-	}
-	err = r.client.Get(ctx, types.NamespacedName{Name: svcName, Namespace: rbg.Namespace}, oldSvc)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-
-	equal, err := semanticallyEqualService(oldSvc, newSvc)
-	if equal {
-		logger.V(1).Info("svc equal, skip reconcile")
-		return nil
-	}
-
-	logger.V(1).Info(fmt.Sprintf("svc not equal, diff: %s", err.Error()))
-
-	if _, err := utils.ApplyObjectConfiguration(ctx, r.client, svcApplyConfig, utils.ApplySpec); err != nil {
-		logger.Error(err, "Failed to patch svc apply configuration")
-		return err
-	}
-
-	return nil
-}
-
-func (r *ServiceReconciler) constructServiceApplyConfiguration(
-	ctx context.Context,
-	rbg *workloadsv1alpha2.RoleBasedGroup,
-	role *workloadsv1alpha2.RoleSpec,
-	workload client.Object,
-) (*coreapplyv1.ServiceApplyConfiguration, error) {
-	selectMap := map[string]string{
+// headlessServiceTemplate renders the headless Service of a RoleBasedGroup role.
+// The RBG controller stores it on the role's RoleInstanceSet, and the
+// RoleInstanceSet controller creates the Service from it.
+func headlessServiceTemplate(
+	rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, name string,
+) utils.HeadlessServiceTemplate {
+	selector := map[string]string{
 		constants.GroupNameLabelKey: rbg.Name,
 		constants.RoleNameLabelKey:  role.Name,
 	}
 	if role.GetSharedServiceSelection() == workloadsv1alpha2.SharedServiceSelectionLeaderOnly {
-		selectMap[constants.ComponentNameLabelKey] = string(constants.LeaderComponentType)
+		selector[constants.ComponentNameLabelKey] = string(constants.LeaderComponentType)
 	}
-	svcName, err := utils.GetCompatibleHeadlessServiceName(ctx, r.client, rbg, role)
+	return utils.HeadlessServiceTemplate{
+		Name:        name,
+		Selector:    selector,
+		Labels:      rbg.GetCommonLabelsFromRole(role),
+		Annotations: rbg.GetCommonAnnotationsFromRole(role),
+	}
+}
+
+// ReconcileRoleInstanceSetHeadlessService creates or updates the headless Service
+// described by the set's constants.HeadlessServiceAnnotationKey, with the set as
+// its controller owner. A set without the annotation manages no Service.
+//
+// A Service with that name that the set does not control is a conflict, and the
+// Service is left untouched. The one exception is a Service that lists the set
+// as a non-controller owner, which is how the RBG controller wrote it before the
+// RoleInstanceSet controller took the Service over: the set becomes its
+// controller so existing roles keep working after an upgrade.
+func ReconcileRoleInstanceSetHeadlessService(
+	ctx context.Context, c client.Client, set *workloadsv1alpha2.RoleInstanceSet,
+) error {
+	logger := log.FromContext(ctx)
+	tpl, ok, err := utils.HeadlessServiceTemplateOf(set)
+	if err != nil || !ok {
+		return err
+	}
+
+	applyConfig := headlessServiceApplyConfiguration(set, tpl)
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(applyConfig)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	workloadSpec := role.GetWorkloadSpec()
-	serviceConfig := coreapplyv1.Service(svcName, rbg.Namespace).
+	desired := &corev1.Service{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(content, desired); err != nil {
+		return fmt.Errorf("convert headless service apply configuration: %w", err)
+	}
+
+	live := &corev1.Service{}
+	err = c.Get(ctx, types.NamespacedName{Name: tpl.Name, Namespace: set.Namespace}, live)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return err
+	default:
+		if err := checkHeadlessServiceClaimable(live, set); err != nil {
+			return err
+		}
+		if metav1.IsControlledBy(live, set) {
+			equal, diff := semanticallyEqualService(live, desired)
+			if equal {
+				logger.V(1).Info("headless service up to date, skip apply", "service", tpl.Name)
+				return nil
+			}
+			logger.V(1).Info("headless service out of date", "service", tpl.Name, "diff", diff.Error())
+		}
+	}
+
+	if _, err := utils.ApplyObjectConfiguration(ctx, c, applyConfig, utils.ApplySpec); err != nil {
+		logger.Error(err, "Failed to apply headless service", "service", tpl.Name)
+		return err
+	}
+	return nil
+}
+
+// checkHeadlessServiceClaimable accepts a Service the set controls, or one that
+// lists the set's uid as a non-controller owner while no one else controls it.
+func checkHeadlessServiceClaimable(svc *corev1.Service, set *workloadsv1alpha2.RoleInstanceSet) error {
+	if svc.DeletionTimestamp != nil {
+		return fmt.Errorf("%w: service %s is being deleted", ErrHeadlessServiceConflict, svc.Name)
+	}
+	if ref := metav1.GetControllerOfNoCopy(svc); ref != nil {
+		if ref.UID == set.UID {
+			return nil
+		}
+		return fmt.Errorf("%w: service %s is controlled by %s %s (uid %s)",
+			ErrHeadlessServiceConflict, svc.Name, ref.Kind, ref.Name, ref.UID)
+	}
+	for _, ref := range svc.OwnerReferences {
+		if ref.UID == set.UID {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: service %s exists and does not list RoleInstanceSet %s (uid %s) as owner",
+		ErrHeadlessServiceConflict, svc.Name, set.Name, set.UID)
+}
+
+func headlessServiceApplyConfiguration(
+	set *workloadsv1alpha2.RoleInstanceSet, tpl utils.HeadlessServiceTemplate,
+) *coreapplyv1.ServiceApplyConfiguration {
+	return coreapplyv1.Service(tpl.Name, set.Namespace).
 		WithSpec(
 			coreapplyv1.ServiceSpec().
 				WithType(corev1.ServiceTypeClusterIP).
 				WithClusterIP(corev1.ClusterIPNone).
-				WithSelector(selectMap).
+				WithSelector(maps.Clone(tpl.Selector)).
 				WithPublishNotReadyAddresses(true),
 		).
-		WithLabels(rbg.GetCommonLabelsFromRole(role)).
-		WithAnnotations(rbg.GetCommonAnnotationsFromRole(role)).
+		WithLabels(maps.Clone(tpl.Labels)).
+		WithAnnotations(maps.Clone(tpl.Annotations)).
 		WithOwnerReferences(
 			metaapplyv1.OwnerReference().
-				WithAPIVersion(workloadSpec.APIVersion).
-				WithKind(workloadSpec.Kind).
-				WithName(workload.GetName()).
-				WithUID(workload.GetUID()).
+				WithAPIVersion(workloadsv1alpha2.GroupVersion.String()).
+				WithKind("RoleInstanceSet").
+				WithName(set.Name).
+				WithUID(set.UID).
+				WithController(true).
 				WithBlockOwnerDeletion(true),
 		)
-	return serviceConfig, nil
 }
 
 func semanticallyEqualService(svc1, svc2 *corev1.Service) (bool, error) {
@@ -151,46 +181,5 @@ func semanticallyEqualService(svc1, svc2 *corev1.Service) (bool, error) {
 		return false, fmt.Errorf("selector not equal, old: %v, new: %v", svc1.Spec.Selector, svc2.Spec.Selector)
 	}
 
-	// The Service must name the current workload as an owner. A Service left owned
-	// only by another object under the same name (a StatefulSet from before a role's
-	// move to RoleInstanceSet, or an earlier RoleInstanceSet that was deleted and
-	// re-created) is garbage collected together with that object, and nothing
-	// requeues the group because the Service is not controller-owned by it.
-	if missing := missingOwnerReferences(svc1.OwnerReferences, svc2.OwnerReferences); len(missing) > 0 {
-		return false, fmt.Errorf("owner references not equal, old: %v, missing: %v",
-			ownerReferenceSummaries(svc1.OwnerReferences), ownerReferenceSummaries(missing))
-	}
-
 	return true, nil
-}
-
-// missingOwnerReferences returns the desired owner references whose UID the live
-// object does not carry. Owners added by others are left alone. Desired references
-// without a UID are ignored and never reported missing.
-func missingOwnerReferences(live, desired []metav1.OwnerReference) []metav1.OwnerReference {
-	var missing []metav1.OwnerReference
-	for _, want := range desired {
-		if want.UID == "" {
-			continue
-		}
-		found := false
-		for _, have := range live {
-			if have.UID == want.UID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			missing = append(missing, want)
-		}
-	}
-	return missing
-}
-
-func ownerReferenceSummaries(refs []metav1.OwnerReference) []string {
-	summaries := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		summaries = append(summaries, fmt.Sprintf("%s/%s(%s)", ref.Kind, ref.Name, ref.UID))
-	}
-	return summaries
 }
