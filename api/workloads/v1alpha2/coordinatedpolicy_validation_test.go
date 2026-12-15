@@ -18,6 +18,7 @@ package v1alpha2
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -226,6 +227,123 @@ func TestValidateCoordinatedPolicyScaling(t *testing.T) {
 			assert.ErrorContains(t, err, "spec.policies[name=scaling].strategy.scaling.maxSkew")
 		})
 	}
+}
+
+func rollingPolicy(maxSkew, maxUnavailable *intstr.IntOrString) *CoordinatedPolicy {
+	return &CoordinatedPolicy{
+		Spec: CoordinatedPolicySpec{
+			Policies: []CoordinatedPolicyRule{
+				{
+					Name:  "rolling",
+					Roles: []string{"prefill", "decode"},
+					Strategy: CoordinatedPolicyStrategy{
+						RollingUpdate: &RollingUpdateCoordinationStrategy{
+							MaxSkew:        maxSkew,
+							MaxUnavailable: maxUnavailable,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestValidateCoordinatedPolicyRollingUpdate(t *testing.T) {
+	tests := []struct {
+		name        string
+		policy      *CoordinatedPolicy
+		errContains string
+	}{
+		{
+			name:   "no rolling update strategy",
+			policy: &CoordinatedPolicy{Spec: CoordinatedPolicySpec{Policies: []CoordinatedPolicyRule{{Roles: []string{"prefill"}}}}},
+		},
+		{
+			name:   "both values unset keep their defaults",
+			policy: rollingPolicy(nil, nil),
+		},
+		{
+			name:   "integer count",
+			policy: rollingPolicy(skewInt(2), skewInt(1)),
+		},
+		{
+			name:   "quoted count is a count",
+			policy: rollingPolicy(skewString("2"), skewString("1")),
+		},
+		{
+			name:   "percentage",
+			policy: rollingPolicy(skewString("50%"), skewString("10%")),
+		},
+		{
+			name:        "negative integer is rejected",
+			policy:      rollingPolicy(skewInt(-1), nil),
+			errContains: "must not be negative",
+		},
+		{
+			name:        "negative quoted count is rejected",
+			policy:      rollingPolicy(skewString("-2"), nil),
+			errContains: "must not be negative",
+		},
+		{
+			name:        "unparseable string is rejected",
+			policy:      rollingPolicy(skewString("abc"), nil),
+			errContains: "neither a replica count nor a percentage",
+		},
+		{
+			name:        "whitespace-padded count is rejected",
+			policy:      rollingPolicy(skewString(" 5"), nil),
+			errContains: "neither a replica count nor a percentage",
+		},
+		{
+			name:        "whitespace-padded maxUnavailable is rejected",
+			policy:      rollingPolicy(nil, skewString(" 5")),
+			errContains: "spec.policies[name=rolling].strategy.rollingUpdate.maxUnavailable",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateCoordinatedPolicyRollingUpdate(tt.policy)
+			if tt.errContains == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.errContains)
+			if !strings.Contains(tt.errContains, "spec.policies") {
+				assert.ErrorContains(t, err, "spec.policies[name=rolling].strategy.rollingUpdate.maxSkew")
+			}
+		})
+	}
+}
+
+func TestCoordinatedPolicyValidatorRatchetsStoredRollingUpdateViolations(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+
+	// A policy written before this webhook validated rolling update values.
+	stored := rollingPolicy(skewString("abc"), nil)
+	stored.Name = "rbg"
+	stored.Namespace = "default"
+
+	t.Run("label-only update of a stored violation is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Labels = map[string]string{"team": "inference"}
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("repairing the stored violation is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew = skewString("2")
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("a newly introduced rolling violation is rejected on create", func(t *testing.T) {
+		_, err := v.ValidateCreate(context.Background(), rollingPolicy(skewString("-2"), nil))
+		assert.ErrorContains(t, err, "must not be negative")
+	})
 }
 
 func TestCoordinatedPolicyValidatorRejectsAbsoluteScalingMaxSkew(t *testing.T) {

@@ -133,6 +133,77 @@ func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
 	return utilerrors.NewAggregate(allErrs)
 }
 
+// ValidateCoordinatedPolicyRollingUpdate validates every rolling update strategy in the policy.
+//
+// A rolling update value is a replica count or a percentage. The reconciler canonicalises both
+// again at reconcile time as a fail-safe: a value it cannot read holds the rule and emits a
+// Warning. The repo convention is to reject the value where it is written and keep the
+// controller as the backstop, so a policy carrying maxSkew: "abc" or -5 fails admission instead
+// of surfacing later as a held rule.
+//
+// The grammar is the reconciler's canonicalCountOrPercent exactly, including its refusal of
+// whitespace padding. The child parses the raw string it is rendered with and does not trim, so
+// a lenient check here would admit " 5" and still leave the child at a budget of zero.
+func ValidateCoordinatedPolicyRollingUpdate(policy *CoordinatedPolicy) error {
+	var allErrs []error
+
+	for i := range policy.Spec.Policies {
+		rule := &policy.Spec.Policies[i]
+		rolling := rule.Strategy.RollingUpdate
+		if rolling == nil {
+			continue
+		}
+
+		for _, field := range []struct {
+			name  string
+			value *intstr.IntOrString
+		}{
+			{name: "maxSkew", value: rolling.MaxSkew},
+			{name: "maxUnavailable", value: rolling.MaxUnavailable},
+		} {
+			if field.value == nil {
+				continue
+			}
+			path := fmt.Sprintf("spec.policies[name=%s].strategy.rollingUpdate.%s", rule.Name, field.name)
+			if err := validateCountOrPercent(*field.value); err != nil {
+				allErrs = append(allErrs, fmt.Errorf("%s: %s", path, err))
+			}
+		}
+	}
+
+	return utilerrors.NewAggregate(allErrs)
+}
+
+// validateCountOrPercent rejects any rolling update value the reconciler would treat as
+// unreadable, in the same grammar and with the same messages.
+func validateCountOrPercent(value intstr.IntOrString) error {
+	if value.Type != intstr.String {
+		if value.IntVal < 0 {
+			return fmt.Errorf("%q must not be negative", value.String())
+		}
+		return nil
+	}
+
+	raw := value.StrVal
+	if parsed, err := strconv.ParseInt(raw, 10, 32); err == nil {
+		if parsed < 0 {
+			return fmt.Errorf("%q must not be negative", raw)
+		}
+		return nil
+	}
+	if strings.HasSuffix(raw, "%") {
+		percent, err := strconv.ParseInt(strings.TrimSuffix(raw, "%"), 10, 32)
+		if err != nil {
+			return fmt.Errorf("%q is not a percentage", raw)
+		}
+		if percent < 0 {
+			return fmt.Errorf("%q must not be negative", raw)
+		}
+		return nil
+	}
+	return fmt.Errorf("%q is neither a replica count nor a percentage", raw)
+}
+
 // validateScalingPercentage rejects any maxSkew the scaling scaler would refuse at
 // reconcile time.
 func validateScalingPercentage(maxSkew *intstr.IntOrString) error {

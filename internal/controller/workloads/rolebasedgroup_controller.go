@@ -429,6 +429,11 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	}
 	if gangErr != nil {
 		result, incompatibleErr := r.handleIncompatibleGangConfig(ctx, rbg, entryBlocker, gangErr)
+		if plan.requeue {
+			// A conflicted aggregate write asks for an immediate retry; the gang result carries
+			// only its own RequeueAfter, which would delay that retry.
+			result.Requeue = true
+		}
 		return result, stderrors.Join(incompatibleErr, plan.statusErr)
 	}
 
@@ -2564,9 +2569,9 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 
 	// A rule's maxUnavailable is the budget every role in it rolls with, and it also feeds the
 	// aggregate recorded in status. An unreadable or negative value has to fail the rule and hold
-	// its roles: the child ignores the resolution error and falls back to its own default, so the
-	// rollout would freeze with no warning while the aggregate skipped the role and reported a
-	// smaller blast radius than the child uses.
+	// its roles: the stateless child resolves an unreadable value to 0 and rolls with no budget at
+	// all, and the stateful child fails its reconcile, so without the hold the rollout would
+	// freeze or stall with no warning while the aggregate counted a number the child never uses.
 	if maxUnavailable := policyRule.Strategy.RollingUpdate.MaxUnavailable; maxUnavailable != nil {
 		if _, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable"); err != nil {
 			heldStrategies, holdErr := heldStrategiesForRules(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, nil, roleStatuses, scalingTargets)
@@ -2938,7 +2943,9 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 // keeps the default contributes nothing. A role resolves against the count it renders with, and
 // a role that sets no maxUnavailable anywhere resolves to the RoleInstanceSet default the child
 // itself would use, so the number matches what the children actually roll with. An unreadable
-// maxUnavailable is left out rather than counted as zero pods.
+// maxUnavailable resolves to that default here rather than being left out: the reconciler holds
+// the rule before it renders, so this is only read for a policy whose values it can parse, and
+// counting the default keeps the sum consistent with resolvedMaxUnavailable.
 //
 // mergedStrategies is the map CalculateRollingUpdateForAllCoordination returns, so the reported
 // number reads the same merge the renderer applies. Deriving it here from the rules instead was a
@@ -3121,6 +3128,12 @@ func canonicalMaxSkew(maxSkew intstr.IntOrString) (intstr.IntOrString, error) {
 // percentage path rejects a string without a percent sign, so without this the value silently
 // resolved to zero. A quoted percentage stays a percentage, and anything else, including a
 // negative count, is an error rather than a silent zero.
+//
+// The value is parsed exactly as written, with no trimming. The raw string is what gets
+// rendered into the child, and the child does not trim either: the stateless child drops the
+// parse error and rolls with a budget of 0, and the stateful child fails its reconcile. A
+// padded value such as " 5" therefore has to fail here, where the rule is held and the warning
+// names it, rather than pass a lenient check and freeze the rollout silently.
 func canonicalCountOrPercent(value intstr.IntOrString, field string) (intstr.IntOrString, error) {
 	if value.Type != intstr.String {
 		if value.Type == intstr.Int && value.IntVal < 0 {
@@ -3128,7 +3141,7 @@ func canonicalCountOrPercent(value intstr.IntOrString, field string) (intstr.Int
 		}
 		return value, nil
 	}
-	raw := strings.TrimSpace(value.StrVal)
+	raw := value.StrVal
 	if parsed, err := strconv.ParseInt(raw, 10, 32); err == nil {
 		if parsed < 0 {
 			return value, fmt.Errorf("%s %q must not be negative", field, value.StrVal)

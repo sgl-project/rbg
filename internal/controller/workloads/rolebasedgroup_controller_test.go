@@ -4131,6 +4131,10 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerStillReleas
 		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
 			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
 				MaxSkew: &maxSkew,
+				// The follower only keeps a planned target above its observed count when the
+				// rule lets it advance in the same round as the slowest role, which is what the
+				// partition ceiling in the release decision is there to handle.
+				ParallelAdvance: true,
 			},
 		},
 	}
@@ -5541,8 +5545,11 @@ func Test_CalculateNextRollingTarget_ParallelConvergesWithinSkew(t *testing.T) {
 
 // Test_CalculateNextRollingTarget_SequentialAdvanceMovesOnlyTheSlowestRole pins the default.
 // Without the parallelAdvance opt-in a round moves the slowest role and nothing else, which is
-// what every release before this one did, so an existing CoordinatedPolicy keeps its pacing
-// across an upgrade. The same state with the opt-in advances the follower in that round.
+// the rule every release before this one followed, so a policy that never sets the opt-in still
+// moves one role per round. The interpretation changes recorded in test/e2e/upgrade/profile.go
+// do change how far that one role moves (a numeric maxSkew band, the rendered-replica basis), so
+// what this pins is the one-role-per-round rule, not an unchanged overall pace. The same state
+// with the opt-in advances the follower in that round.
 func Test_CalculateNextRollingTarget_SequentialAdvanceMovesOnlyTheSlowestRole(t *testing.T) {
 	roles := sets.New[string]("a", "b")
 	desiredReplicas := map[string]int32{"a": 2, "b": 2}

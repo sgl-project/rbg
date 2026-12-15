@@ -1809,10 +1809,11 @@ func prepareCoordinatedMidRollout(
 	rbgs []*workloadsv1alpha2.RoleBasedGroup,
 	mutated *[]string,
 ) (before, at map[string]map[string]PodFacts) {
-	// The second half-rolled fixture is held by its CoordinatedPolicy rather than by
-	// a partition of its own, which is the state the maxSkew rewrite has to be
-	// exercised in: the object whose interpretation changed is the one the halted
-	// rollout is running under. One update carries both roles' new template and the
+	// The second half-rolled fixture is halted by coordRoleA's own role-level partition
+	// while it rolls under its CoordinatedPolicy, which is the state the maxSkew rewrite
+	// has to be exercised in: the object whose interpretation changed is the one the halted
+	// rollout is running under, and the halt itself comes from the partition rather than
+	// from the policy. One update carries both roles' new template and the
 	// partition that pins coordRoleA, because written separately the old controller
 	// could observe the new template while the partition was still zero and roll
 	// every instance before it arrived.
@@ -1879,8 +1880,9 @@ func assertCoordinatedMidRolloutHeld(
 	before, at map[string]map[string]PodFacts,
 ) {
 	target := findFixture(rbgs, fxCoordinated)
-	// The mid-rollout fixture above is held by its own partition. This one is held by
-	// a CoordinatedPolicy, the object whose maxSkew interpretation changed: the hop
+	// The mid-rollout fixture above is pinned by a partition alone. This one is pinned by
+	// coordRoleA's role-level partition while it rolls under a CoordinatedPolicy, the object
+	// whose maxSkew interpretation changed: the hop
 	// must not restart the instances that already moved, must not roll the ones the
 	// partition pinned, and must still be able to finish the rollout the old
 	// controller started.

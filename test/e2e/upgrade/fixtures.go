@@ -71,9 +71,9 @@ const (
 	fxPending = "up-pend"
 	fxMidRoll = "up-mid"
 	// fxCoordinated is a two-role group under a CoordinatedPolicy, half-rolled when the
-	// upgrade lands. fxMidRoll above is held by its own partition; this one is held by a
-	// coordinated rollout, which is the state a hop that changes how maxSkew and partitions
-	// are interpreted has to be exercised in.
+	// upgrade lands. fxMidRoll above is held by its own partition; this one is halted by
+	// coordRoleA's role-level partition while it rolls under the policy, which is the state
+	// a hop that changes how maxSkew and partitions are interpreted has to be exercised in.
 	fxCoordinated = "up-coord"
 	// fxFrozen still carries a deprecated StatefulSet role. It is created under
 	// the from-release, which reconciles it normally, so the upgrade meets a
