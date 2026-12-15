@@ -415,24 +415,29 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// has to happen before the rolling update strategies are computed, because a role is
 	// rendered with its scaling target rather than its spec replicas.
 	ctx, gangStrategy, gangErr := gangcommon.ResolveGangStrategy(ctx, r.client, rbg)
-	scalingTargets, rollingUpdateStrategies, coordinationRequeue, coordinationStatusErr, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, gangStrategy)
+	plan, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, gangStrategy)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	scalingTargets, rollingUpdateStrategies := plan.scalingTargets, plan.strategies
 
 	// Step 6: Reconcile PodGroup for gang scheduling.
 	if gangErr == nil {
 		gangErr = r.reconcilePodGroup(ctx, rbg, gangStrategy)
 	}
+	// The two gang-failure returns below leave before Step 7, so each joins the carried status
+	// error into its own: the aggregate write must not be dropped just because the reconcile
+	// stopped early, and the joined error still requeues.
 	if gangErr != nil && !gangcommon.IsIncompatibleGangConfig(gangErr) {
 		r.recorder.Event(rbg, corev1.EventTypeWarning, FailedReconcilePodGroup, gangErr.Error())
-		return ctrl.Result{}, gangErr
+		return ctrl.Result{}, stderrors.Join(gangErr, plan.statusErr)
 	}
 	if err := r.setGangConfiguredCondition(ctx, rbg, gangStrategy, gangErr); err != nil {
 		return reconcileStatusError(ctx, err)
 	}
 	if gangErr != nil {
-		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlocker, gangErr)
+		result, incompatibleErr := r.handleIncompatibleGangConfig(ctx, rbg, entryBlocker, gangErr)
+		return result, stderrors.Join(incompatibleErr, plan.statusErr)
 	}
 
 	// Step 7: Reconcile roles. Even a failed role must not prevent cleanup of
@@ -446,14 +451,14 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// A coordination status write that failed is reported here rather than from Step 5, so an
 	// informational field cannot stop role rendering, gang scheduling or cleanup. finishReconcile
 	// joins it the way it joins Step 3's status error.
-	statusErr := stderrors.Join(coordinationStatusErr, r.reportRoleReconcileOutcome(
+	statusErr := stderrors.Join(plan.statusErr, r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
 		roleStatuses, expectedRolesRevisionHash, entryBlocker,
 	))
 
 	// Step 8: Cleanup orphaned resources.
 	operationErr := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr)
-	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr, coordinationRequeue)
+	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr, plan.requeue)
 }
 
 func (r *RoleBasedGroupReconciler) handleIncompatibleGangConfig(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, entryBlocker *metav1.Condition, cause error) (ctrl.Result, error) {
@@ -2079,17 +2084,25 @@ func (r *RoleBasedGroupReconciler) clearCoordinationState(
 
 // handleCoordinationStrategies calculates coordination scaling targets and rolling update strategies.
 // It fetches CoordinatedPolicy CR with the same name and namespace as the RBG.
+// coordinationPlan is what evaluating the CoordinatedPolicy hands the rest of the reconcile: the
+// per-role scaling targets and rolling update strategies to render with, whether a status
+// conflict asks for a requeue, and the error a status write produced. The status error is
+// carried in the plan rather than returned, because the aggregate it belongs to is an
+// informational field and failing to persist it must not abort before role rendering, gang
+// scheduling and orphan cleanup. Only a failure that has to stop the reconcile is returned.
+type coordinationPlan struct {
+	scalingTargets map[string]int32
+	strategies     map[string]workloadsv1alpha2.RollingUpdate
+	requeue        bool
+	statusErr      error
+}
+
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
 	gangStrategy *gangcommon.GangStrategy,
-) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, bool, error, error) {
-	// The returns are the scaling targets, the rolling update strategies, whether a status
-	// conflict asks for a requeue, the error a status write produced, and the error that has to
-	// stop the reconcile. The status error is carried rather than returned: the aggregate is an
-	// informational field, and failing to persist it must not abort before role rendering, gang
-	// scheduling and orphan cleanup.
+) (coordinationPlan, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
 	err := r.client.Get(ctx, types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}, coordinatedPolicy)
@@ -2100,9 +2113,9 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			// healthy RBG writes that field, and a stale non-zero value would contradict the
 			// field's contract that it is zero when no policy applies.
 			clearResult, clearErr := reconcileStatusError(ctx, r.clearCoordinationState(ctx, rbg))
-			return nil, nil, statusConflictRequeue(clearResult), clearErr, nil
+			return coordinationPlan{requeue: statusConflictRequeue(clearResult), statusErr: clearErr}, nil
 		}
-		return nil, nil, false, nil, err
+		return coordinationPlan{}, err
 	}
 
 	// Calculate target replicas for coordination scaling
@@ -2122,7 +2135,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			// again, so a conflict here must not hide the original cause.
 			ctrl.LoggerFrom(ctx).V(1).Info("Could not clear the recorded coordination aggregate", "error", clearErr.Error())
 		}
-		return nil, nil, false, nil, err
+		return coordinationPlan{}, err
 	}
 
 	// Raise the scaling targets to the gang minimum before the rolling update strategies
@@ -2153,7 +2166,12 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	// and cleanup, so the reconcile continues and carries the requeue to the caller. Without
 	// that requeue nothing retries the write and the recorded value stays stale. A real write
 	// error is carried the same way, and finishReconcile reports it after the roles are done.
-	return scalingTargets, rollingUpdateStrategies, statusConflictRequeue(aggregateResult), aggregateErr, nil
+	return coordinationPlan{
+		scalingTargets: scalingTargets,
+		strategies:     rollingUpdateStrategies,
+		requeue:        statusConflictRequeue(aggregateResult),
+		statusErr:      aggregateErr,
+	}, nil
 }
 
 // CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
@@ -2374,8 +2392,9 @@ func holdPartition(replicas, updatedReplicas int32) int32 {
 // A role whose observed updated count is above the count it now renders with cannot be held:
 // the partition that freezes it would have to be negative, and holdPartition's clamp to zero
 // would let the child update every remaining old instance instead of freezing the rule. That
-// case fails closed, so the caller reports the rule and leaves the role out of the strategies
-// rather than rendering it as if it had been pinned.
+// case is reported by the caller, which leaves the role out of the strategies: the role then
+// falls back to its own rolling update strategy and the rule reports why, rather than rendering
+// as if it had been pinned.
 func holdStrategy(
 	roleName string,
 	strategy workloadsv1alpha2.RollingUpdate,
