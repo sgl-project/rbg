@@ -185,6 +185,10 @@ func v080Profile() *releaseProfile {
 //
 // A hop changes how an existing CoordinatedPolicy is read, for objects nobody edited:
 //
+//   - a maxUnavailable written as a quoted count ("1") was copied into the child as the raw
+//     string, which the child's parser rejects: the stateless child dropped the error and rolled
+//     with a budget of 0, and the stateful child failed its reconcile. It now renders the count,
+//     which is the same budget without restarting an instance;
 //   - a numeric maxSkew ("2", or 2) was resolved as a percentage, so the band was zero
 //     width and only the slowest role ever moved; it is now a band of that many replicas;
 //   - a percentage partition is resolved with CalculatePartitionReplicas against the
