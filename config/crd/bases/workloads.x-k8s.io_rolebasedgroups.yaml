@@ -40870,9 +40870,8 @@ spec:
                 x-kubernetes-list-type: map
               coordinationMaxUnavailablePods:
                 description: |-
-                  CoordinationMaxUnavailablePods is the number of pods that can be unavailable at once
-                  across the roles coordinated by a rule that enables parallelAdvance: the sum of each
-                  role's resolved...
+                  CoordinationMaxUnavailablePods sums each covered role's resolved unavailable-instance
+                  budget times its Pods per replica. It is zero when no rule enables parallelAdvance.
                 format: int32
                 type: integer
               observedGeneration:

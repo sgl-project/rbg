@@ -89,8 +89,8 @@ spec:
                               x-kubernetes-int-or-string: true
                             parallelAdvance:
                               description: |-
-                                ParallelAdvance lets every coordinated role advance in the same round, up to the count
-                                maxSkew still allows.
+                                ParallelAdvance lets roles advance together within maxSkew. Off by default. The aggregate
+                                Pod budget sums each covered role's resolved unavailable-instance limit times its Pods per replica.
                               type: boolean
                             partition:
                               anyOf:

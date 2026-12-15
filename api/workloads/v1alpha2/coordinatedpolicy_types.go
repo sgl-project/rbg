@@ -160,14 +160,11 @@ type RollingUpdateCoordinationStrategy struct {
 	// +kubebuilder:validation:XIntOrString
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 
-	// ParallelAdvance lets every coordinated role advance in the same round, up to the count
-	// maxSkew still allows. It is off by default, which keeps the behaviour of earlier
-	// releases: only the slowest role advances in a round.
+	// ParallelAdvance lets roles advance together within maxSkew. Off by default. The aggregate
+	// Pod budget sums each covered role's resolved unavailable-instance limit times its Pods per replica.
 	//
-	// Because parallel advance rolls the roles at the same time, the pods that can be
-	// unavailable at once are the sum of each role's resolved maxUnavailable rather than one
-	// budget for the coordination. The resolved sum is reported in the RoleBasedGroup's
-	// status.coordinationMaxUnavailablePods.
+	// Without parallel advance, only the slowest role advances in each round. The aggregate
+	// is reported in the RoleBasedGroup's status.coordinationMaxUnavailablePods.
 	// +optional
 	ParallelAdvance bool `json:"parallelAdvance,omitempty"`
 }

@@ -153,7 +153,7 @@ When the RoleBasedGroup is updated, the CoordinatedPolicy ensures:
 - Without `parallelAdvance` on the rule, as in this example, the roles do not advance together: only the slowest role moves per round
 - A follower role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding; the slowest role's own step is bounded against the fastest role and never moves below what that role already reached, though a partition the user raises mid-rollout can still cap that role below its observed count. The bound applies per role and is not a cap on the spread between roles
 - By default only the slowest role advances in a round, which is the pacing every earlier release had. Setting `parallelAdvance: true` on the rule lets the followers advance in the same round as the slowest role holds, so the spread can exceed `maxSkew`, and it can exceed it further once no other role can advance in a round and the release lets the last role finish
-- At most `maxUnavailable` pods per coordinated role can be unavailable during update. `maxUnavailable` applies to each role separately, so with `parallelAdvance: true`, where the coordinated roles roll in parallel, the aggregate that can be unavailable at once is the sum of each role's resolved `maxUnavailable`, not one budget for the coordination: roles with 100, 10 and 1 replicas at `10%` resolve to 10, 1 and 1 pods, so up to 12 pods can be unavailable together. Without the opt-in only one role moves per round, so the aggregate stays one role's `maxUnavailable`
+- `maxUnavailable` sets a budget in instances for each role. When `parallelAdvance: true`, each role can roll in the same round, so the aggregate Pod budget adds each role's resolved `maxUnavailable` multiplied by the Pods each replica renders. For single-Pod replicas, roles with 100, 10 and 1 replicas at `10%` contribute 10, 1 and 1 Pods, for 12 total. Without the opt-in, only one role advances per round.
 
 Because `parallelAdvance` lets every role roll in the same round, the total disruption during
 an update can rise even though each role's own limiter is unchanged. The numbers above are the
@@ -190,8 +190,8 @@ is in flight when the controller is upgraded.
 The parallel advance is not one of them: it is opt-in through `parallelAdvance: true`, so an
 object that does not set it keeps moving one role per round. Setting it on a rule that is
 already rolling makes every coordinated role advance in the same round instead of one role at
-a time, so the aggregate that can be unavailable at once becomes the sum of each role's
-resolved `maxUnavailable`. Enable it deliberately: a percentage `maxSkew` rollout that moved a
+a time, so the aggregate that can be unavailable at once is the sum of each role's resolved `maxUnavailable` multiplied by its Pods per replica.
+Enable it deliberately: a percentage `maxSkew` rollout that moved a
 single role per round can then move all of them, which raises the peak disruption of a rollout
 in flight.
 
