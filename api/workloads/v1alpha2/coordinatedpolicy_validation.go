@@ -169,9 +169,33 @@ func ValidateCoordinatedPolicyRollingUpdate(policy *CoordinatedPolicy) error {
 				allErrs = append(allErrs, fmt.Errorf("%s: %s", path, err))
 			}
 		}
+		if rolling.Partition != nil {
+			path := fmt.Sprintf("spec.policies[name=%s].strategy.rollingUpdate.partition", rule.Name)
+			if err := validateRollingUpdatePartition(rolling.Partition); err != nil {
+				allErrs = append(allErrs, fmt.Errorf("%s: %w", path, err))
+			}
+		}
 	}
 
 	return utilerrors.NewAggregate(allErrs)
+}
+
+// validateRollingUpdatePartition follows CalculatePartitionReplicas' input grammar
+// but checks the sign before its scaling and clamp. That parser accepts integer
+// fields and percent strings, not quoted counts.
+func validateRollingUpdatePartition(partition *intstr.IntOrString) error {
+	if _, err := intstr.GetScaledValueFromIntOrPercent(partition, 0, true); err != nil {
+		return err
+	}
+	value := int(partition.IntVal)
+	if partition.Type == intstr.String {
+		// The shared parser has already confirmed the suffix and the integer.
+		value, _ = strconv.Atoi(strings.TrimSuffix(partition.StrVal, "%"))
+	}
+	if value < 0 {
+		return fmt.Errorf("%q must not be negative", partition.String())
+	}
+	return nil
 }
 
 // validateCountOrPercent rejects any rolling update value the reconciler would treat as

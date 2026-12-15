@@ -346,6 +346,35 @@ func TestCoordinatedPolicyValidatorRatchetsStoredRollingUpdateViolations(t *test
 	})
 }
 
+func TestCoordinatedPolicyValidatorValidatesAndRatchetsPartition(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+	withPartition := func(partition *intstr.IntOrString) *CoordinatedPolicy {
+		p := rollingPolicy(nil, nil)
+		p.Name = "rbg"
+		p.Namespace = "default"
+		p.Spec.Policies[0].Strategy.RollingUpdate.Partition = partition
+		return p
+	}
+	ctx := context.Background()
+	for _, partition := range []*intstr.IntOrString{nil, skewInt(0), skewInt(2), skewString("90%"), skewString("100%"), skewString("110%")} {
+		_, err := v.ValidateCreate(ctx, withPartition(partition))
+		assert.NoError(t, err)
+	}
+	for _, partition := range []*intstr.IntOrString{skewInt(-1), skewString("-1%"), skewString("abc"), skewString("2"), skewString(" 10%")} {
+		_, err := v.ValidateCreate(ctx, withPartition(partition))
+		assert.ErrorContains(t, err, "spec.policies[name=rolling].strategy.rollingUpdate.partition")
+	}
+	stored := withPartition(skewString("abc"))
+	updated := stored.DeepCopy()
+	updated.Labels = map[string]string{"team": "inference"}
+	_, err := v.ValidateUpdate(ctx, stored, updated)
+	assert.NoError(t, err)
+	_, err = v.ValidateUpdate(ctx, stored, withPartition(skewString("90%")))
+	assert.NoError(t, err)
+	_, err = v.ValidateUpdate(ctx, stored, withPartition(skewInt(-1)))
+	assert.ErrorContains(t, err, "must not be negative")
+}
+
 func TestCoordinatedPolicyValidatorRejectsAbsoluteScalingMaxSkew(t *testing.T) {
 	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
 	_, err := v.ValidateCreate(context.Background(), scalingPolicy(skewInt(5)))
