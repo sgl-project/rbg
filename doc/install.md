@@ -86,6 +86,10 @@ kubectl annotate secret rbgs-webhook-cert -n rbgs-system \
   meta.helm.sh/release-name=rbgs meta.helm.sh/release-namespace=rbgs-system --overwrite
 ```
 
+If the hook fails, Helm's error names only the Job. The reason, including the refusal for a Secret
+that belongs to another release, is in the Job's pod log:
+`kubectl -n rbgs-system logs job/rbgs-webhook-cert-adopt`.
+
 #### CRD Upgrader Configuration
 
 | Parameter | Description | Default |

@@ -208,6 +208,10 @@ bash test/stress/scripts/setup-kwok.sh
 
 ### 步骤 2：部署 Controller
 
+**如果从早于本 Chart 版本的发行版升级**，请先执行 [doc/install.md](../../install.md) 中的手动接管步骤。
+`--no-hooks` 同样会跳过把已有 `rbgs-webhook-cert` 纳入 release 的 Hook，升级会因 Helm 对该 Secret 的
+归属检查而失败。
+
 ```bash
 # 获取当前镜像 tag，避免覆盖为 latest；--reuse-values 保留其他 release 配置；--no-hooks 跳过 CRD 升级（KWOK 节点无法运行 hook job）
 IMAGE_TAG=$(kubectl get deploy -n rbgs-system rbgs-controller-manager \
@@ -228,10 +232,6 @@ helm upgrade rbgs deploy/helm/rbgs -n rbgs-system \
 pkill -f "port-forward.*6060" 2>/dev/null; sleep 1
 kubectl port-forward -n rbgs-system deploy/rbgs-controller-manager 6060:6060 &
 ```
-
-**如果从早于本 Chart 版本的发行版升级**，请先执行 [doc/install.md](../../install.md) 中的手动接管步骤。
-`--no-hooks` 同样会跳过把已有 `rbgs-webhook-cert` 纳入 release 的 Hook，升级会因 Helm 对该 Secret 的
-归属检查而失败。
 
 该命令会：
 
@@ -454,6 +454,7 @@ UNINSTALL_KWOK=true bash test/stress/scripts/teardown-kwok.sh
     $ FAKE_NODE_COUNT=10 bash test/stress/scripts/setup-kwok.sh
     $ IMAGE_TAG=$(kubectl get deploy -n rbgs-system rbgs-controller-manager \
       -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's/.*://')
+    # 早于本 Chart 版本的发行版：先按 doc/install.md 手动接管 rbgs-webhook-cert，--no-hooks 会跳过接管 Hook
     $ helm upgrade rbgs deploy/helm/rbgs -n rbgs-system \
       --set controller.image.tag=${IMAGE_TAG} \
       --set controller.resources.limits.cpu=8 \
@@ -478,6 +479,7 @@ UNINSTALL_KWOK=true bash test/stress/scripts/teardown-kwok.sh
     $ cat /tmp/rbg-stress-results/summary.json
 
 步骤 3: 根据分析结果调整 Controller 配置
+    # 早于本 Chart 版本的发行版：先按 doc/install.md 手动接管 rbgs-webhook-cert，--no-hooks 会跳过接管 Hook
     $ helm upgrade rbgs deploy/helm/rbgs -n rbgs-system \
       --set controller.image.tag=${IMAGE_TAG} \
       --set controller.resources.limits.cpu=16 \

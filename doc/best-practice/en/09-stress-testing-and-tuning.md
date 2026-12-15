@@ -211,6 +211,11 @@ bash test/stress/scripts/setup-kwok.sh
 
 ### Step 2: Deploy Controller
 
+**If you are upgrading from a release that predates this chart version**, run the manual adoption
+step in [doc/install.md](../../install.md) first. `--no-hooks` also skips the hook that adopts the
+existing `rbgs-webhook-cert` into the release, so the upgrade fails on Helm's ownership check for
+that Secret.
+
 ```bash
 # Get current image tag to avoid overwriting with latest; --reuse-values preserves other release settings; --no-hooks skips CRD upgrade (KWOK nodes cannot run hook jobs)
 IMAGE_TAG=$(kubectl get deploy -n rbgs-system rbgs-controller-manager \
@@ -231,11 +236,6 @@ helm upgrade rbgs deploy/helm/rbgs -n rbgs-system \
 pkill -f "port-forward.*6060" 2>/dev/null; sleep 1
 kubectl port-forward -n rbgs-system deploy/rbgs-controller-manager 6060:6060 &
 ```
-
-**If you are upgrading from a release that predates this chart version**, run the manual adoption
-step in [doc/install.md](../../install.md) first. `--no-hooks` also skips the hook that adopts the
-existing `rbgs-webhook-cert` into the release, so the upgrade fails on Helm's ownership check for
-that Secret.
 
 This command will:
 
@@ -463,6 +463,7 @@ Step 1: Set up environment and run stress test
     $ FAKE_NODE_COUNT=10 bash test/stress/scripts/setup-kwok.sh
     $ IMAGE_TAG=$(kubectl get deploy -n rbgs-system rbgs-controller-manager \
       -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's/.*://')
+    # pre-adoption release: adopt rbgs-webhook-cert first (doc/install.md), --no-hooks skips the adoption hook
     $ helm upgrade rbgs deploy/helm/rbgs -n rbgs-system \
       --set controller.image.tag=${IMAGE_TAG} \
       --set controller.resources.limits.cpu=8 \
@@ -487,6 +488,7 @@ Step 2: View report
     $ cat /tmp/rbg-stress-results/summary.json
 
 Step 3: Adjust Controller configuration based on analysis
+    # pre-adoption release: adopt rbgs-webhook-cert first (doc/install.md), --no-hooks skips the adoption hook
     $ helm upgrade rbgs deploy/helm/rbgs -n rbgs-system \
       --set controller.image.tag=${IMAGE_TAG} \
       --set controller.resources.limits.cpu=16 \

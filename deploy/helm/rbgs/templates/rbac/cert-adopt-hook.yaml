@@ -37,7 +37,7 @@ metadata:
     "helm.sh/hook-weight": "-6"
     "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
 spec:
-{{- if .Values.crdUpgrade.ttlSecondsAfterFinished }}
+{{- if hasKey .Values.crdUpgrade "ttlSecondsAfterFinished" }}
   ttlSecondsAfterFinished: {{ .Values.crdUpgrade.ttlSecondsAfterFinished }}
 {{- end }}
 {{- if hasKey .Values.crdUpgrade "backoffLimit" }}

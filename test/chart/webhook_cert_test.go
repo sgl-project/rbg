@@ -257,3 +257,16 @@ exit 1
 		})
 	}
 }
+
+// TestWebhookCertAdoptionHookKeepsZeroTTL pins the hasKey check on the adoption Job's TTL. A
+// truthiness check drops an explicitly configured 0, which means "delete the Job immediately",
+// so the Job would keep the chart's multi-day default instead.
+func TestWebhookCertAdoptionHookKeepsZeroTTL(t *testing.T) {
+	objs := splitObjects(t, renderChart(t, "--is-upgrade", "--namespace", "rbgs-system",
+		"--set", "crdUpgrade.ttlSecondsAfterFinished=0"))
+
+	var job batchv1.Job
+	require.NoError(t, yaml.Unmarshal([]byte(objs["Job/rbgs-webhook-cert-adopt"].raw), &job))
+	require.NotNil(t, job.Spec.TTLSecondsAfterFinished, "an explicit 0 must render, not be dropped")
+	require.Equal(t, int32(0), *job.Spec.TTLSecondsAfterFinished)
+}

@@ -92,6 +92,11 @@ bash test/stress/scripts/setup-kwok.sh
 
 ### Step 1: Deploy Controller and Configure Resource Parameters
 
+**If you are upgrading from a release that predates this chart version**, run the manual adoption
+step in [doc/install.md](../../install.md) first. `--no-hooks` also skips the hook that adopts the
+existing `rbgs-webhook-cert` into the release, so the upgrade fails on Helm's ownership check for
+that Secret.
+
 ```bash
 # Get current image tag to avoid overwriting with latest; --reuse-values preserves other release settings; --no-hooks skips CRD upgrade (KWOK nodes cannot run hook jobs)
 IMAGE_TAG=$(kubectl get deploy -n rbgs-system rbgs-controller-manager \
@@ -112,11 +117,6 @@ helm upgrade rbgs deploy/helm/rbgs -n rbgs-system \
 pkill -f "port-forward.*6060" 2>/dev/null; sleep 1
 kubectl port-forward -n rbgs-system deploy/rbgs-controller-manager 6060:6060 &
 ```
-
-**If you are upgrading from a release that predates this chart version**, run the manual adoption
-step in [doc/install.md](../../install.md) first. `--no-hooks` also skips the hook that adopts the
-existing `rbgs-webhook-cert` into the release, so the upgrade fails on Helm's ownership check for
-that Secret.
 
 > **Note**:
 >
@@ -406,7 +406,7 @@ cat /tmp/rbg-stress-results/goroutine-create-top.txt
 ### Step 1: Adjust Configuration Based on Analysis
 
 ```bash
-# Get current image tag to avoid overwriting with latest; --reuse-values preserves other release settings; --no-hooks skips CRD upgrade (KWOK nodes cannot run hook jobs)
+# Get current image tag to avoid overwriting with latest; --reuse-values preserves other release settings; --no-hooks skips CRD upgrade (KWOK nodes cannot run hook jobs; if you are upgrading from a release that predates this chart version, adopt rbgs-webhook-cert first (doc/install.md), because --no-hooks skips the adoption hook too)
 IMAGE_TAG=$(kubectl get deploy -n rbgs-system rbgs-controller-manager \
     -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's/.*://')
 
