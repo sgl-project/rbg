@@ -116,7 +116,7 @@ podLabelMigration:
   activeDeadlineSeconds: 300
   ttlSecondsAfterFinished: 259200
 
-# Webhook certificate Secret adoption. The pre-upgrade hook adds the Helm ownership metadata to
+# Webhook certificate Secret adoption. The pre-install,pre-upgrade hook adds the ownership metadata to
 # an rbgs-webhook-cert that an earlier release's controller created, so the upgrade can take the
 # Secret over instead of failing on it.
 #

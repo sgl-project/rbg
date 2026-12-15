@@ -76,7 +76,7 @@ between the old and the new manifest, so the merge does not put it back on an ob
 it. The same policy means `helm uninstall` leaves the Secret behind: delete it by hand
 if the namespace is reused.
 
-The chart adopts a Secret an earlier release left untracked through a pre-upgrade hook that adds
+The chart adopts a Secret an earlier release left untracked through a pre-install,pre-upgrade hook that adds
 the Helm ownership metadata. `helm upgrade --no-hooks` skips that hook, and the upgrade then
 fails on the existing Secret; adopt it by hand first:
 
@@ -90,7 +90,7 @@ kubectl annotate secret rbgs-webhook-cert -n rbgs-system \
 
 | Parameter | Description | Default |
 |-----------|-------------|------|
-| `webhookCertAdoption.enabled` | Enable the pre-upgrade hook that adopts a Secret left by an earlier release. It runs from the CRD Upgrader image, so with `crdUpgrade.enabled=false` and no mirror of that image set this to `false` and adopt the Secret by hand as described above | `true` |
+| `webhookCertAdoption.enabled` | Enable the pre-install,pre-upgrade hook that adopts a Secret left by an earlier release. It runs from the CRD Upgrader image, so with `crdUpgrade.enabled=false` and no mirror of that image set this to `false` and adopt the Secret by hand as described above | `true` |
 | `crdUpgrade.enabled` | Enable CRD Upgrader Job | `true` |
 | `crdUpgrade.image.repository` | CRD Upgrader image repository | `rolebasedgroup/rbgs-upgrade-crd` |
 | `crdUpgrade.image.tag` | CRD Upgrader image tag | Same as `controller.image.tag` |
