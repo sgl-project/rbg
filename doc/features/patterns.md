@@ -286,7 +286,6 @@ does not restart Pods under either strategy, except for sets that still use the
 legacy `spec.lifecycle` protocol: those keep the object-replacement route, which
 rebuilds the RoleInstance and its Pods.
 
-
 *This annotation is only meaningful within `CustomComponentsPattern` roles. It is ignored on `StandalonePattern` and `LeaderWorkerPattern`.*
 
 #### Cycle Detection
