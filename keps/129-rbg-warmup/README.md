@@ -372,7 +372,7 @@ Warmup Pods use `generateName: "<warmup-name>-"` (random suffix) rather than det
 
 On every reconciliation, the controller lists Pods by these labels and classifies them into active, succeeded, and failed sets. **No in-memory state is maintained** — the controller fully reconstructs its view from existing Pod objects on each reconcile, making it safe across controller restarts.
 
-**Retry counting** relies on the persistence of failed Pod objects (`restartPolicy: Never` ensures failed Pods are not restarted or garbage-collected by the kubelet). The count of failed Pods for a given `node-name` label IS the attempt count. No separate attempt index or counter is stored.
+**Retry counting** relies on the persistence of failed Pod objects (`restartPolicy: Never` ensures failed Pods are not restarted or garbage-collected by the kubelet). The count of failed Pods for a given tracked Node IS the attempt count. The tracked Node is read from the `workloads.x-k8s.io/node-name` annotation, falling back to the label for Pods created before the annotation existed; the label alone is not the key, since it holds a hash form for Node names over 63 characters. No separate attempt index or counter is stored.
 
 **Deterministic order** (referenced in Step 2) refers to the processing order of pending nodes (`sort.Strings` on node names), not Pod naming. This ensures that under a parallelism limit, the same set of nodes gets Pods first, regardless of controller restarts.
 

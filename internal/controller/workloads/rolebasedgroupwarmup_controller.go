@@ -217,16 +217,27 @@ func (r *RoleBasedGroupWarmupReconciler) reconcileUnfinished(ctx context.Context
 		!warmup.Status.StartTime.IsZero()
 	target := targetObservation{observedStatus: warmup.Status.DeepCopy()}
 
+	// The legacy-pod migration does not depend on a valid spec, so it runs first: the
+	// InvalidWarmupSpec failure path must not count or keep wrong-bound legacy Pods either.
+	activePods, succeededPods, failedPods, migrated, err := r.replaceLegacyHostnamePinnedPods(ctx, warmup,
+		activePods, succeededPods, failedPods)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if err := validateWarmupSpec(warmup.Spec); err != nil {
 		logger.Error(err, "invalid warmup specification")
 		return ctrl.Result{}, r.failWarmupJob(ctx, warmup, activePods, succeededPods, failedPods, nil,
 			"InvalidWarmupSpec", err.Error())
 	}
 
-	activePods, succeededPods, failedPods, err = r.replaceLegacyHostnamePinnedPods(ctx, warmup,
-		activePods, succeededPods, failedPods)
-	if err != nil {
-		return ctrl.Result{}, err
+	if migrated {
+		// The Pod watch requeues on the deletions issued above. Creating the
+		// replacements from that later reconcile, against a cache that has observed
+		// the deletes, keeps a reconcile that runs before the replacement's create
+		// event is seen from treating the Node as unoccupied and creating a second one.
+		logger.V(1).Info("Deleted legacy hostname-pinned warmup Pods; replacements are created on the next reconcile")
+		return ctrl.Result{}, nil
 	}
 
 	// Fetch the target RoleBasedGroup and its Pods once. Desired nodes and target
@@ -1269,10 +1280,13 @@ func wrongBoundLegacyPod(pod *corev1.Pod) bool {
 // mark the tracked Node warmed nor count against backoffLimitPerNode. The delete is
 // conditioned on the observed resourceVersion, so a reconcile against a stale cache
 // does not delete the same Pod again, and ReplacedLegacyPod is recorded only for a
-// delete that took effect.
+// delete that took effect. A Conflict only proves the observation is stale (often a
+// kubelet status write), not that the Pod is being deleted, so it is returned and
+// the delete is retried with a fresh observation; NotFound is the benign case.
+// deleted reports whether a delete took effect in this call.
 func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx context.Context,
 	warmup *workloadsv1alpha2.RoleBasedGroupWarmup, activePods, succeededPods, failedPods []*corev1.Pod,
-) (active, succeeded, failed []*corev1.Pod, err error) {
+) (active, succeeded, failed []*corev1.Pod, deleted bool, err error) {
 	logger := log.FromContext(ctx)
 	migrate := func(pods []*corev1.Pod) ([]*corev1.Pod, error) {
 		kept := pods[:0:0]
@@ -1290,12 +1304,12 @@ func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx con
 			err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
 			switch {
 			case err == nil:
+				deleted = true
 				r.Recorder.Eventf(warmup, corev1.EventTypeNormal, "ReplacedLegacyPod",
 					"Deleted warmup Pod %s for node %s pinned by the legacy kubernetes.io/hostname selector; it will be recreated pinned by Node name",
 					pod.Name, nodeName)
-			case apierrors.IsNotFound(err), apierrors.IsConflict(err):
-				// Already deleted or changed since this observation (for example
-				// marked for deletion by an earlier reconcile); nothing to report.
+			case apierrors.IsNotFound(err):
+				// Already deleted; nothing to report.
 			default:
 				return nil, fmt.Errorf("delete legacy hostname-pinned warmup Pod %s: %w", pod.Name, err)
 			}
@@ -1303,15 +1317,15 @@ func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx con
 		return kept, nil
 	}
 	if active, err = migrate(activePods); err != nil {
-		return activePods, succeededPods, failedPods, err
+		return activePods, succeededPods, failedPods, deleted, err
 	}
 	if succeeded, err = migrate(succeededPods); err != nil {
-		return activePods, succeededPods, failedPods, err
+		return activePods, succeededPods, failedPods, deleted, err
 	}
 	if failed, err = migrate(failedPods); err != nil {
-		return activePods, succeededPods, failedPods, err
+		return activePods, succeededPods, failedPods, deleted, err
 	}
-	return active, succeeded, failed, nil
+	return active, succeeded, failed, deleted, nil
 }
 
 // buildWarmupPod constructs a Pod specification for warming up images on a specific node.
