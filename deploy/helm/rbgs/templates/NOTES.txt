@@ -12,40 +12,13 @@ Check the controller:
   kubectl -n {{ .Release.Namespace }} get deploy rbgs-controller-manager
   kubectl -n {{ .Release.Namespace }} get pods -l control-plane=rbgs-controller
 
-{{- $deprecatedWorkloadTypes := .Values.controller.deprecatedWorkloadTypes | default dict }}
-{{- $deprecatedEnabled := or (not (hasKey $deprecatedWorkloadTypes "enabled")) $deprecatedWorkloadTypes.enabled }}
-{{- if not $deprecatedEnabled }}
-NOTE: the deprecated workload types are DISABLED
-(controller.deprecatedWorkloadTypes.enabled=false).
-Only RoleInstanceSet is accepted; no RBAC or watches exist for Deployment,
-StatefulSet, or LeaderWorkerSet. If this cluster was upgraded and still has roles
-on those types, set controller.deprecatedWorkloadTypes.enabled=true, migrate
-them, wait for reconciliation and old-workload deletion, then switch back.
-{{- else }}
-NOTE: compatibility for existing deprecated workload types is ENABLED
-(controller.deprecatedWorkloadTypes.enabled=true).
-Existing Deployment, StatefulSet, and LeaderWorkerSet roles keep their own
-deprecated workload type and continue to reconcile, while new uses — including
-switching between deprecated types — are rejected. v1alpha1 InstanceSet roles
-are not covered by compatibility mode; migrate them to RoleInstanceSet. When
-coming from v0.6.0 or earlier, do this right after the upgrade:
-RoleInstanceSet first ships in v0.7.0.
-Every v1alpha1 request returns a deprecation warning; v1alpha1
-will be removed in 0.10.0.
-{{- if .Release.IsInstall }}
-For a new installation, prefer controller.deprecatedWorkloadTypes.enabled=false.
-{{- else }}
-Take the deprecated-role inventory (see the chart README) and switch to
-controller.deprecatedWorkloadTypes.enabled=false only after reconciliation
-has completed and the old RBG-owned Deployment, StatefulSet, and
-LeaderWorkerSet workloads are gone.
-{{- end }}
-{{- end }}
-
-WARNING: the v1alpha1 schema defaults spec.roles[].workload to apps/v1 StatefulSet,
-so a new v1alpha1 object is rejected even if it never sets `workload`. To keep using
-v1alpha1, every role must set workload.apiVersion=workloads.x-k8s.io/v1alpha2 and
-workload.kind=RoleInstanceSet; submitting the object as v1alpha2 does this by default.
+NOTE: v0.10.0 removed the v1alpha1 API and the deprecated workload types.
+Only the workloads.x-k8s.io/v1alpha2 API surface is served, and every role must
+use RoleInstanceSet. On clusters upgraded from v0.9 or earlier, the stale
+v1alpha1-only Instance/InstanceSet CRDs may still serve v1alpha1 until they are
+removed manually (see the migration guide). Complete the migration guide before
+upgrading; the controller only reconciles the v0.10 API surface. See
+doc/migration-v1alpha1-to-v1alpha2.md.
 
 NOTE: chart v0.8.0 introduced a BREAKING CHANGE: values were regrouped under
 `global`, `controller`, and `crdUpgrade`. Old top-level keys (e.g. `image.*`,

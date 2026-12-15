@@ -92,10 +92,16 @@ func TestPodLabelMigrationHook(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal([]byte(objs["Deployment/"+managerDeploymentName].raw), &manager))
 	require.Equal(t, manager.Spec.Template.Spec.ServiceAccountName, job.Spec.Template.Spec.ServiceAccountName)
 	require.Contains(t, objs, "ServiceAccount/"+job.Spec.Template.Spec.ServiceAccountName)
+	hookObjects := map[string]bool{
+		"Job/rbgs-pod-label-migration-1": true,
+	}
 	for key := range objs {
 		if strings.Contains(key, "pod-label-migration") {
-			require.Equal(t, "Job/rbgs-pod-label-migration-1", key)
+			require.Contains(t, hookObjects, key, "unexpected pod-label-migration object")
 		}
+	}
+	for key := range hookObjects {
+		require.Contains(t, objs, key, "missing pod-label-migration object %s", key)
 	}
 	require.True(t, *job.Spec.Template.Spec.SecurityContext.RunAsNonRoot)
 	require.Len(t, job.Spec.Template.Spec.Containers, 1)

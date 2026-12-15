@@ -26,7 +26,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	metaapplyv1 "k8s.io/client-go/applyconfigurations/meta/v1"
@@ -63,8 +62,7 @@ func NewRoleInstanceSetReconciler(scheme *runtime.Scheme, client client.Client) 
 	}
 }
 
-// SetAPIReader supplies uncached reads for conditional membership commitment and for the orphan
-// cleanup's headless Service handoff check.
+// SetAPIReader supplies uncached reads for conditional membership commitment.
 func (r *RoleInstanceSetReconciler) SetAPIReader(reader client.Reader) {
 	if reader != nil {
 		r.apiReader = reader
@@ -678,10 +676,7 @@ func (r *RoleInstanceSetReconciler) CheckWorkloadReady(
 func (r *RoleInstanceSetReconciler) CleanupOrphanedWorkloads(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup,
 ) error {
-	return CleanupOrphanedObjs(ctx, r.client, r.apiReader, rbg, schema.GroupVersionKind{
-		Group:   "workloads.x-k8s.io",
-		Version: "v1alpha2",
-		Kind:    "RoleInstanceSet"})
+	return CleanupOrphanedRoleInstanceSets(ctx, r.client, rbg)
 }
 
 // allocateRoleScopedPortAnnotations allocates or copies RoleScoped port annotations for all components.

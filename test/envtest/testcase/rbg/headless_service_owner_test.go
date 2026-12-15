@@ -58,10 +58,8 @@ var _ = Describe("RoleBasedGroup headless Service ownership", func() {
 	// setUp creates an RBG with one RoleInstanceSet role, waits for its headless
 	// Service, and creates a StatefulSet whose only job is to donate an owner UID for
 	// the workload the role used before a migration from a StatefulSet. It carries
-	// neither the group-name label nor an RBG owner reference, so the orphan cleanup
-	// never lists or deletes it: these cases cover the Service owner handoff only.
-	// The cleanup's deferral decision, including a Service read that lags the apply,
-	// is covered by the CleanupOrphanedObjs unit tests in pkg/reconciler.
+	// neither the group-name label nor an RBG owner reference, so the controller
+	// never touches it: these cases cover the Service owner handoff only.
 	setUp := func(name string) (*workloadsv1alpha2.RoleBasedGroup, *workloadsv1alpha2.RoleInstanceSet, *appsv1.StatefulSet, types.NamespacedName) {
 		rbg := wrappersv2.BuildBasicRoleBasedGroup(name, testNs).
 			WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").WithReplicas(0).Obj()}).Obj()
@@ -126,7 +124,7 @@ var _ = Describe("RoleBasedGroup headless Service ownership", func() {
 	// with the old StatefulSet as owner, so the "rbg" field manager owns that entry.
 	// After the role becomes a RoleInstanceSet, the controller's apply has to replace
 	// it, leaving the RoleInstanceSet as the only owner; otherwise garbage collection
-	// removes the Service when the orphan cleanup deletes the StatefulSet.
+	// removes the Service when the old StatefulSet is deleted.
 	It("hands a Service applied with the old workload as owner over to the RoleInstanceSet", func() {
 		rbg, ris, sts, svcKey := setUp("svc-owner-ssa")
 

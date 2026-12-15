@@ -207,7 +207,7 @@ func (r *RoleBasedGroupSetReconciler) claimGroupSetOrphan(
 		return err
 	}
 	child.Annotations = withChildDiscoveryConfigVersion(
-		child.Annotations, child.Spec.Roles, set.Spec.GroupTemplate.Annotations)
+		child.Annotations, set.Spec.GroupTemplate.Annotations)
 	return nil
 }
 
@@ -373,9 +373,7 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 // convergeTemplateOwnedAnnotations converges revision-independent,
 // template-owned annotations (currently discovery-config-version) on one
 // child: the live template value wins, and a template without the key keeps
-// the historical v1alpha1 content. A v1 template never overwrites a child
-// whose current roles cannot serialize compact content; that child keeps
-// v1alpha1 until its spec rolls forward.
+// the historical v1alpha1 content.
 func convergeTemplateOwnedAnnotations(
 	set *workloadsv1alpha2.RoleBasedGroupSet,
 	child *workloadsv1alpha2.RoleBasedGroup,
@@ -389,7 +387,7 @@ func convergeTemplateOwnedAnnotations(
 		if !templatePresent && !childPresent {
 			continue
 		}
-		desired := desiredDiscoveryConfigVersion(set.Spec.GroupTemplate.Annotations, child.Spec.Roles)
+		desired := desiredDiscoveryConfigVersion(set.Spec.GroupTemplate.Annotations)
 		old, present := child.Annotations[key]
 		if present && old == desired {
 			continue

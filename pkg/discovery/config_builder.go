@@ -124,10 +124,6 @@ func (b *ConfigBuilder) Build(ctx context.Context) ([]byte, error) {
 // BuildCompact serializes the KEP-576 v1 content. The controller must pass an
 // RBG whose roles are already filtered to stateful RoleInstanceSet roles.
 func (b *ConfigBuilder) BuildCompact(ctx context.Context) ([]byte, error) {
-	if !b.SupportsCompactContent() {
-		return nil, fmt.Errorf("compact discovery content requires stateful RoleInstanceSet roles")
-	}
-
 	roles := make([]CompactRole, 0, len(b.rbg.Spec.Roles))
 	for i := range b.rbg.Spec.Roles {
 		role := &b.rbg.Spec.Roles[i]
@@ -146,22 +142,6 @@ func (b *ConfigBuilder) BuildCompact(ctx context.Context) ([]byte, error) {
 		Group:      b.rbg.Name,
 		Roles:      roles,
 	})
-}
-
-// SupportsCompactContent reports whether every role can be represented by the
-// compact format. Deprecated stateful backends keep the v1alpha1 enumeration,
-// even when admission is bypassed.
-func (b *ConfigBuilder) SupportsCompactContent() bool {
-	for i := range b.rbg.Spec.Roles {
-		role := &b.rbg.Spec.Roles[i]
-		if !workloadsv1alpha2.IsStatefulRole(role) {
-			continue
-		}
-		if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType {
-			return false
-		}
-	}
-	return true
 }
 
 func (b *ConfigBuilder) buildCompactRole(ctx context.Context, role *workloadsv1alpha2.RoleSpec) (*CompactRole, error) {
@@ -393,19 +373,9 @@ func memberAddresses(
 		if lwp.Size != nil {
 			size = int64(*lwp.Size)
 		}
-		if role.GetWorkloadType() == constants.LeaderWorkerSetWorkloadType {
-			// Use int64 so a high instance ordinal multiplied by a large group
-			// size cannot wrap before formatting.
-			groupStart := int64(i) * size
-			addresses = append(addresses, fmt.Sprintf("%s-%d.%s", workloadName, groupStart, serviceName))
-			for j := int64(0); j < size-1; j++ {
-				addresses = append(addresses, fmt.Sprintf("%s-%d.%s", workloadName, groupStart+j+1, serviceName))
-			}
-		} else {
-			addresses = append(addresses, fmt.Sprintf("%s-%d-0.%s", workloadName, i, serviceName))
-			for j := int64(0); j < size-1; j++ {
-				addresses = append(addresses, fmt.Sprintf("%s-%d-%d.%s", workloadName, i, j+1, serviceName))
-			}
+		addresses = append(addresses, fmt.Sprintf("%s-%d-0.%s", workloadName, i, serviceName))
+		for j := int64(0); j < size-1; j++ {
+			addresses = append(addresses, fmt.Sprintf("%s-%d-%d.%s", workloadName, i, j+1, serviceName))
 		}
 	default:
 		addresses = append(addresses, fmt.Sprintf("%s-%d.%s", workloadName, i, serviceName))
@@ -454,19 +424,6 @@ func legacyAddressMetrics(
 		size := int64(ptr.Deref(lwp.Size, 1))
 		if size < 1 {
 			size = 1
-		}
-		if role.GetWorkloadType() == constants.LeaderWorkerSetWorkloadType {
-			// Worker ordinals continue through the end of the final group, not
-			// just its start. Pricing the final ordinal keeps the estimate an
-			// upper bound when a group crosses a decimal-width boundary.
-			finalGroupOrdinal := saturatingAdd(
-				saturatingMul(maxOrdinal, size), size-1,
-			)
-			groupOrdinalDigits := int64(decimalWidth(finalGroupOrdinal))
-			return size, saturatingMul(size, saturatingAdd(
-				int64(len(workloadName)+len(serviceName))+groupOrdinalDigits+2+int64(legacyInstanceLineOverhead),
-				portBytes,
-			))
 		}
 		return size, saturatingMul(size, saturatingAdd(
 			int64(len(workloadName)+len(serviceName))+ordinalDigits+componentDigits+3+int64(legacyInstanceLineOverhead),
@@ -658,10 +615,10 @@ func semanticallyEqualConfigmap(old, new *corev1.ConfigMap) (bool, string) {
 func (b *ConfigBuilder) memberOrdinals(ctx context.Context, role *workloadsv1alpha2.RoleSpec) ([]int, error) {
 	dense := func() ([]int, error) { return (ordinals.Ranges{}).Members(int(*role.Replicas)) }
 	invalidInput := workloadsv1alpha2.ValidateRoleExcludedOrdinals(b.rbg, role) != nil
-	if invalidInput && role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType {
-		return nil, nil
-	}
-	if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType || !workloadsv1alpha2.IsStatefulRole(role) {
+	// v0.10.0 reconciles only RoleInstanceSet, so membership planning needs no
+	// workload-kind branch: every role here is native, and only stateful ones
+	// carry committed sparse membership.
+	if !workloadsv1alpha2.IsStatefulRole(role) {
 		return dense()
 	}
 	set := &workloadsv1alpha2.RoleInstanceSet{}
@@ -709,10 +666,8 @@ func (b *ConfigBuilder) memberSummary(ctx context.Context, role *workloadsv1alph
 	replicas := int(*role.Replicas)
 	dense := func() (int, string, error) { return replicas, "", nil }
 	invalidInput := workloadsv1alpha2.ValidateRoleExcludedOrdinals(b.rbg, role) != nil
-	if invalidInput && role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType {
-		return 0, "", nil
-	}
-	if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType || !workloadsv1alpha2.IsStatefulRole(role) {
+	// Same decision as memberOrdinals, minus materializing the member list.
+	if !workloadsv1alpha2.IsStatefulRole(role) {
 		return dense()
 	}
 	set := &workloadsv1alpha2.RoleInstanceSet{}

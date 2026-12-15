@@ -22,12 +22,13 @@ import (
 	"fmt"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -50,6 +51,48 @@ func ConstructRoleStatue(rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv
 		}
 	}
 	return status
+}
+
+func keyOfRbg(rbg *workloadsv1alpha2.RoleBasedGroup) string {
+	return fmt.Sprintf("%s/%s", rbg.Namespace, rbg.Name)
+}
+
+func validateRolloutStrategy(
+	rollingStrategy *workloadsv1alpha2.RolloutStrategy, replicas int,
+) (*workloadsv1alpha2.RolloutStrategy, error) {
+	if rollingStrategy == nil || rollingStrategy.RollingUpdate == nil {
+		return &workloadsv1alpha2.RolloutStrategy{
+			Type: workloadsv1alpha2.RollingUpdateStrategyType,
+			RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+				MaxSurge:       ptr.To(intstr.FromInt32(0)),
+				Partition:      ptr.To(intstr.FromInt32(0)),
+			},
+		}, nil
+	}
+
+	if rollingStrategy.RollingUpdate.Partition == nil {
+		rollingStrategy.RollingUpdate.Partition = ptr.To(intstr.FromInt32(0))
+	}
+
+	maxSurge, err := intstr.GetScaledValueFromIntOrPercent(rollingStrategy.RollingUpdate.MaxSurge, replicas, true)
+	if err != nil {
+		return nil, err
+	}
+	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(
+		rollingStrategy.RollingUpdate.MaxUnavailable, replicas, maxSurge == 0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if replicas > 0 && maxUnavailable == 0 && maxSurge == 0 {
+		return nil, fmt.Errorf(
+			"RollingUpdate is invalid: " +
+				"rolloutStrategy.rollingUpdate.maxUnavailable may not be 0 when maxSurge is 0",
+		)
+	}
+
+	return rollingStrategy, nil
 }
 
 // ConstructWorkloadRoleStatus handles the common pattern of constructing a role status
@@ -84,136 +127,51 @@ func ConstructWorkloadRoleStatus(
 	return ConstructRoleStatue(rbg, role, replicas, readyReplicas, updatedReplicas)
 }
 
-// CleanupOrphanedObjs deletes the objects of gvk that the RoleBasedGroup controls but no role
-// claims. reader serves the headless Service reads that decide whether a deletion must wait for
-// the Service handoff (see deferForHeadlessServiceHandoff); pass an uncached reader so a Service
-// re-pointed earlier in the same reconcile pass is seen. A nil reader falls back to c.
-func CleanupOrphanedObjs(
-	ctx context.Context, c client.Client, reader client.Reader,
-	rbg *workloadsv1alpha2.RoleBasedGroup, gvk schema.GroupVersionKind,
+// CleanupOrphanedRoleInstanceSets deletes the RoleInstanceSets the RBG owns whose
+// name no longer maps to any role in the spec — the resources left behind when a
+// role is removed or renamed. It lists through the typed scheme, so the read is
+// served from the RoleInstanceSet informer cache instead of hitting the apiserver
+// on every reconcile. v0.10 reconciles only RoleInstanceSets, so there is exactly
+// one kind to sweep and no generic unstructured dispatch.
+func CleanupOrphanedRoleInstanceSets(
+	ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup,
 ) error {
 	logger := log.FromContext(ctx)
-	if reader == nil {
-		reader = c
+
+	expected := sets.New[string]()
+	for i := range rbg.Spec.Roles {
+		expected.Insert(rbg.GetWorkloadName(&rbg.Spec.Roles[i]))
 	}
 
-	objList := &unstructured.UnstructuredList{}
-	objList.SetGroupVersionKind(gvk)
-	// list obj managed by rbg
+	objList := &workloadsv1alpha2.RoleInstanceSetList{}
 	if err := c.List(
 		ctx, objList, client.InNamespace(rbg.Namespace),
-		client.MatchingLabels(
-			map[string]string{
-				constants.GroupNameLabelKey: rbg.Name,
-			},
-		),
+		client.MatchingLabels{constants.GroupNameLabelKey: rbg.Name},
 	); err != nil {
 		return err
 	}
 
-	for _, obj := range objList.Items {
-		if !v1.IsControlledBy(&obj, rbg) {
+	for i := range objList.Items {
+		obj := &objList.Items[i]
+		// The label pre-filter selects candidates; the controller reference is
+		// the authoritative ownership check.
+		if !v1.IsControlledBy(obj, rbg) {
 			continue
 		}
-		found := false
-		for _, role := range rbg.Spec.Roles {
-			if role.GetWorkloadSpec().Kind == obj.GetObjectKind().GroupVersionKind().Kind && rbg.GetWorkloadName(&role) == obj.GetName() {
-				found = true
-				break
-			}
+		if expected.Has(obj.GetName()) {
+			continue
 		}
-		if !found {
-			deferred, err := deferForHeadlessServiceHandoff(ctx, reader, rbg, &obj)
-			if err != nil {
-				return err
-			}
-			if deferred {
-				logger.Info("defer deleting old-kind workload until its headless service names the new workload",
-					"gvk", obj.GetObjectKind().GroupVersionKind().String(),
-					"namespace", obj.GetNamespace(),
-					"obj", obj.GetName())
-				continue
-			}
-			if err := c.Delete(ctx, &obj); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
-			}
-			// The deletion of headless services depends on its own reference
-			logger.Info("delete obj",
-				"gvk", obj.GetObjectKind().GroupVersionKind().String(),
-				"namespace", obj.GetNamespace(),
-				"obj", obj.GetName())
+		if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
 		}
+		// The deletion of headless services depends on its own reference
+		logger.Info("delete obj",
+			"gvk", "workloads.x-k8s.io/v1alpha2, Kind=RoleInstanceSet",
+			"namespace", obj.GetNamespace(),
+			"obj", obj.GetName())
 	}
 
 	return nil
-}
-
-// headlessServiceWorkloadKinds are the workload kinds whose reconcilers apply the role's headless
-// Service (see StatefulSetReconciler and RoleInstanceSetReconciler).
-var headlessServiceWorkloadKinds = map[string]bool{
-	"StatefulSet":     true,
-	"RoleInstanceSet": true,
-}
-
-// deferForHeadlessServiceHandoff reports whether deleting obj, a workload no role claims under
-// its kind, must wait because a role still uses the same workload name under another kind that
-// reconciles a headless Service, and that role's Service is still owned only by obj. Deleting obj
-// then would garbage collect the Service; for a legacy Service named after the workload, the
-// recreated Service would also move to the s-prefixed name.
-//
-// The Service is read through reader, which must be uncached: the role's workload reconcile
-// re-points the Service with server-side apply earlier in the same pass, and the informer cache
-// usually still shows the old owner set at this point. The Service's owner is the workload, not
-// the RoleBasedGroup, so its update does not requeue the group; an uncached read lets the
-// deletion happen in the pass that re-pointed the Service. The deferral then only holds on a pass
-// where the role's reconcile did not reach the Service apply, and every such pass returns an
-// error from the role reconcile (failed workload or Service apply, unmet dependencies), so the
-// group is requeued with backoff until the handoff completes.
-func deferForHeadlessServiceHandoff(
-	ctx context.Context, reader client.Reader, rbg *workloadsv1alpha2.RoleBasedGroup, obj *unstructured.Unstructured,
-) (bool, error) {
-	var role *workloadsv1alpha2.RoleSpec
-	for i := range rbg.Spec.Roles {
-		r := &rbg.Spec.Roles[i]
-		if rbg.GetWorkloadName(r) == obj.GetName() && headlessServiceWorkloadKinds[r.GetWorkloadSpec().Kind] {
-			role = r
-			break
-		}
-	}
-	if role == nil {
-		return false, nil
-	}
-	names := []string{rbg.GetWorkloadName(role)}
-	if svcName := rbg.GetServiceName(role); svcName != names[0] {
-		names = append(names, svcName)
-	}
-	for _, name := range names {
-		svc := &corev1.Service{}
-		if err := reader.Get(ctx, types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}, svc); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return false, fmt.Errorf("get headless service %s error: %w", name, err)
-		}
-		if ownedOnlyBy(svc.OwnerReferences, obj.GetUID()) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// ownedOnlyBy reports whether every owner reference names uid, so deleting that owner lets the
-// garbage collector delete the dependent.
-func ownedOnlyBy(refs []v1.OwnerReference, uid types.UID) bool {
-	if len(refs) == 0 {
-		return false
-	}
-	for _, ref := range refs {
-		if ref.UID != uid {
-			return false
-		}
-	}
-	return true
 }
 
 // ErrWorkloadNotClaimable reports that a role's workload exists under its name but the

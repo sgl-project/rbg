@@ -29,16 +29,11 @@ import (
 // +kubebuilder:webhook:path=/validate-workloads-x-k8s-io-v1alpha2-rolebasedgroup,mutating=false,failurePolicy=fail,sideEffects=None,groups=workloads.x-k8s.io,resources=rolebasedgroups,verbs=create;update,versions=v1alpha2,name=vrolebasedgroup.kb.io,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/mutate-workloads-x-k8s-io-v1alpha2-rolebasedgroup,mutating=true,failurePolicy=fail,sideEffects=None,groups=workloads.x-k8s.io,resources=rolebasedgroups,verbs=create;update,versions=v1alpha2,name=mrolebasedgroup.kb.io,admissionReviewVersions=v1
 
-func (r *RoleBasedGroup) SetupWebhookWithManager(
-	mgr ctrl.Manager,
-	enableDeprecatedWorkloadTypes bool,
-) error {
+func (r *RoleBasedGroup) SetupWebhookWithManager(mgr ctrl.Manager) error {
 	if err := ctrl.NewWebhookManagedBy(mgr).
 		For(r).
 		WithValidator(&RoleBasedGroupValidator{
-			Client:                        mgr.GetClient(),
-			APIReader:                     mgr.GetAPIReader(),
-			EnableDeprecatedWorkloadTypes: enableDeprecatedWorkloadTypes,
+			Client: mgr.GetClient(),
 		}).
 		Complete(); err != nil {
 		return err
@@ -97,12 +92,10 @@ func (r *ClusterEngineRuntimeProfile) SetupWebhookWithManager(mgr ctrl.Manager) 
 // +kubebuilder:webhook:path=/validate-workloads-x-k8s-io-v1alpha2-rolebasedgroupset,mutating=false,failurePolicy=fail,sideEffects=None,groups=workloads.x-k8s.io,resources=rolebasedgroupsets,verbs=create;update,versions=v1alpha2,name=vrolebasedgroupset.kb.io,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/mutate-workloads-x-k8s-io-v1alpha2-rolebasedgroupset,mutating=true,failurePolicy=fail,sideEffects=None,groups=workloads.x-k8s.io,resources=rolebasedgroupsets,verbs=create;update,versions=v1alpha2,name=mrolebasedgroupset.kb.io,admissionReviewVersions=v1
 
-func (r *RoleBasedGroupSet) SetupWebhookWithManager(mgr ctrl.Manager, enableDeprecatedWorkloadTypes bool) error {
+func (r *RoleBasedGroupSet) SetupWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr).
 		For(r).
-		WithValidator(&RoleBasedGroupSetValidator{
-			EnableDeprecatedWorkloadTypes: enableDeprecatedWorkloadTypes,
-		}).
+		WithValidator(&RoleBasedGroupSetValidator{}).
 		WithDefaulter(&RoleBasedGroupSetDefaulter{}).
 		Complete()
 }
