@@ -196,9 +196,9 @@ func v080Profile() *releaseProfile {
 //     with an unset side counted as the RoleInstanceSet default of 10% rather than zero, so the
 //     budget that survives the merge, and the role's blast radius, can change;
 //   - the slowest role is released once no other role can advance in a round, which a role
-//     pinned by its own partition needs in either mode, and skew alone never lowers a target below the
-//     role's observed count. A raised partition can still lower the target. Both skew changes the pacing of a default-mode rollout that never sets
-//     parallelAdvance, and both are accepted here as fixes rather than as new behavior.
+//     pinned by its own partition needs in either mode. Skew alone never lowers a target
+//     below the role's observed count, but a raised partition can still lower the target.
+//     These changes affect default-mode rollouts that do not set parallelAdvance.
 //
 // These are accepted as fixes that restore the documented semantics rather than as new
 // behavior: parallelAdvance is the only field the new pacing is gated behind, and it is
@@ -209,7 +209,7 @@ func v080Profile() *releaseProfile {
 // CoordinatedPolicy, rolled to a halt at a role partition before helm runs, then required to
 // keep every pod it had and still finish its rollout afterwards. Its maxSkew is a percentage
 // and its partition a whole number, which resolve identically in both supported
-// from-releases, so the fixture's own hop carries none of the three changes above; it exists
+// from-releases, so the fixture's own hop does not exercise those interpretation changes; it exists
 // to prove the new controller neither restarts nor rolls a coordinated rollout it inherits.
 //
 // fxChangedInputs is the fixture for the changes themselves: an integer maxSkew and a "90%"
@@ -219,6 +219,7 @@ func v080Profile() *releaseProfile {
 // instance of headroom where the from-release left none, the integer maxSkew bounds how far the
 // unpinned role may run ahead of the pinned one, no instance the from-release already replaced
 // is restarted, and lifting the partition still finishes the rollout.
+
 // strategyHealRewrites is what every supported hop has in common: neither v0.7.0
 // nor v0.8.0 normalized the legacy update strategy spellings, so both store them
 // verbatim and the upgraded controller heals them the same way.
