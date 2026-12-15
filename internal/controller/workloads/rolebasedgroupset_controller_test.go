@@ -2478,3 +2478,128 @@ func TestRoleBasedGroupSetReconciler_FrozenNonRollingSetKeepsTheRolloutCountersZ
 	assert.Zero(t, got.Status.UpdatedReadyReplicas)
 	assert.Zero(t, got.Status.ExpectedUpdatedReplicas)
 }
+
+func TestRoleBasedGroupSetReconciler_FrozenSetKeepsChildWithWrongParsableIndex(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(2))
+
+	// The name says ordinal 0, which is in range; the label parses to 5, which is not. Filing the
+	// child under the label would hand it to the scale-down loop, and admission would refuse to
+	// recreate it while frozen, so the ordinal the name was built from has to decide.
+	child := frozenTestChild(set, "frozen-0")
+	child.Labels[constants.GroupSetIndexLabelKey] = "5"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-0", Namespace: "default"}, got),
+		"a frozen set must not delete a child whose name places it in range")
+	assert.Nil(t, got.DeletionTimestamp)
+	assert.Equal(t, "5", got.Labels[constants.GroupSetIndexLabelKey],
+		"a frozen set does not repair the label it cannot rewrite")
+
+	setGot := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, setGot))
+	assert.Equal(t, int32(1), setGot.Status.Replicas, "the preserved child is still counted")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenRollingSetPreservesABrokenIndexLabelChild(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(2))
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: workloadsv1alpha2.RecreateStrategyType}
+
+	// An in-range child with no index label. The frozen rolling path reaches
+	// deleteOutOfRangeGroupSetChildren with repairIdentity=false, which has to preserve it: the
+	// label cannot be restored while frozen, and a delete would be permanent.
+	child := frozenTestChild(set, "frozen-0")
+	delete(child.Labels, constants.GroupSetIndexLabelKey)
+
+	patches := 0
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok {
+					patches++
+					return fmt.Errorf("unexpected child patch")
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+	require.Zero(t, patches, "a frozen rolling set must not rewrite a child's labels")
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-0", Namespace: "default"}, got),
+		"a frozen rolling set must not delete a child it cannot recreate")
+	assert.Nil(t, got.DeletionTimestamp)
+	_, labelled := got.Labels[constants.GroupSetIndexLabelKey]
+	assert.False(t, labelled, "the broken label is left as it is while frozen")
+
+	setGot := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, setGot))
+	assert.Equal(t, int32(1), setGot.Status.Replicas, "the preserved child is still counted")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenSetResumesWhenTheTemplateIsFixed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+	child := frozenTestChild(set, "frozen-0")
+	child.Labels[constants.GroupSetIndexLabelKey] = "0"
+	child.Spec.Roles[0].Name = "unchanged"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	key := types.NamespacedName{Name: "frozen", Namespace: "default"}
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	frozenSet := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, frozenSet))
+	ready := meta.FindStatusCondition(frozenSet.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	require.NotNil(t, ready)
+	require.Equal(t, constants.ProgressingReasonInvalidSpec, ready.Reason)
+
+	// Repair the template to a workload type that exists, the way the KEP's resume path expects.
+	repaired := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, repaired))
+	repaired.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
+		constants.RoleInstanceSetWorkloadType
+	repaired.Generation = set.Generation + 1
+	require.NoError(t, fc.Update(ctx, repaired))
+
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	resumed := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, resumed))
+	ready = meta.FindStatusCondition(resumed.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	require.NotNil(t, ready)
+	assert.NotEqual(t, constants.ProgressingReasonInvalidSpec, ready.Reason,
+		"the blocker has to clear once the template names a supported workload type")
+	assert.Nil(t, meta.FindStatusCondition(resumed.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling)),
+		"the non-rolling path leaves no Rolling condition behind")
+
+	// The resume converges children again: the template write reaches the child.
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-0", Namespace: "default"}, got))
+	assert.Equal(t, "worker", got.Spec.Roles[0].Name, "the child follows the repaired template again")
+	assert.Equal(t, constants.RoleInstanceSetWorkloadType,
+		got.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey])
+}

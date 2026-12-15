@@ -119,7 +119,7 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	// 3. Calculate the difference between the desired state and the current state to determine which RBGs to create or delete.
-	existingRBGs, rbgsToDelete, err := r.indexChildren(ctx, rbgset, rbglist.Items, !frozen)
+	existingRBGs, rbgsToDelete, err := r.indexChildren(ctx, rbgset, rbglist.Items, frozen)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -270,16 +270,7 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 	// reconcile can start before the set informer applies this write, and the cached copy would
 	// then emit the once-per-generation warning a second time.
 	warn := false
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
-		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), latest); err != nil {
-			return err
-		}
-		// A replaced set or one whose generation advanced must not receive this reconcile's
-		// blocker: it would stamp a stale InvalidSpec condition onto a different object.
-		if latest.UID != rbgset.UID || latest.Generation != rbgset.Generation {
-			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", rbgset.Name)
-		}
+	if err := r.writeFrozenStatus(ctx, rbgset, func(latest *workloadsv1alpha2.RoleBasedGroupSet) {
 		if current := meta.FindStatusCondition(latest.Status.Conditions, condition.Type); current == nil ||
 			current.Status != condition.Status || current.Reason != condition.Reason ||
 			current.Message != condition.Message || current.ObservedGeneration != condition.ObservedGeneration {
@@ -287,12 +278,6 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		}
 		meta.SetStatusCondition(&latest.Status.Conditions, condition)
 		latest.Status.ObservedGeneration = latest.Generation
-		if err := r.client.Status().Update(ctx, latest); err != nil {
-			return err
-		}
-		rbgset.Status = latest.Status
-		rbgset.ResourceVersion = latest.ResourceVersion
-		return nil
 	}); err != nil {
 		return true, err
 	}
@@ -383,6 +368,26 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		rbgset.Status.ExpectedUpdatedReplicas == expectedUpdatedReplicas {
 		return nil
 	}
+	return r.writeFrozenStatus(ctx, rbgset, func(latest *workloadsv1alpha2.RoleBasedGroupSet) {
+		latest.Status.Replicas = replicas
+		latest.Status.ReadyReplicas = readyReplicas
+		latest.Status.CurrentReplicas = currentReplicas
+		latest.Status.UpdatedReplicas = updatedReplicas
+		latest.Status.UpdatedReadyReplicas = updatedReadyReplicas
+		latest.Status.ExpectedUpdatedReplicas = expectedUpdatedReplicas
+		latest.Status.ObservedGeneration = latest.Generation
+	})
+}
+
+// writeFrozenStatus applies mutate to a fresh read of the set under the guard every frozen status
+// write shares: the object must still be the one this reconcile read, so a replaced set or one
+// whose generation advanced never receives this reconcile's status. A conflict retries against a
+// new read, and the caller's copy is refreshed from the write so a later write in the same
+// reconcile does not start from a stale resource version.
+func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
+	mutate func(latest *workloadsv1alpha2.RoleBasedGroupSet),
+) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
 		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), latest); err != nil {
@@ -391,13 +396,7 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		if latest.UID != rbgset.UID || latest.Generation != rbgset.Generation {
 			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", rbgset.Name)
 		}
-		latest.Status.Replicas = replicas
-		latest.Status.ReadyReplicas = readyReplicas
-		latest.Status.CurrentReplicas = currentReplicas
-		latest.Status.UpdatedReplicas = updatedReplicas
-		latest.Status.UpdatedReadyReplicas = updatedReadyReplicas
-		latest.Status.ExpectedUpdatedReplicas = expectedUpdatedReplicas
-		latest.Status.ObservedGeneration = latest.Generation
+		mutate(latest)
 		if err := r.client.Status().Update(ctx, latest); err != nil {
 			return err
 		}
@@ -412,46 +411,58 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 // cascade=orphan deletion is adopted only when the template is valid. A frozen set
 // must neither write nor delete orphans while scaling down its owned children.
 func (r *RoleBasedGroupSetReconciler) indexChildren(
-	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, items []workloadsv1alpha2.RoleBasedGroup, adoptOrphans bool,
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, items []workloadsv1alpha2.RoleBasedGroup, frozen bool,
 ) (map[int]*workloadsv1alpha2.RoleBasedGroup, []*workloadsv1alpha2.RoleBasedGroup, error) {
 	logger := log.FromContext(ctx)
 	existingRBGs := make(map[int]*workloadsv1alpha2.RoleBasedGroup)
 	var rbgsToDelete []*workloadsv1alpha2.RoleBasedGroup
+	// A frozen set cannot converge a child, because admission rejects the Create that would
+	// rebuild one, so it must not delete a child it cannot recreate. It must still be able to
+	// shrink, so a child stays only when an ordinal inside the replica range can be found for it.
+	// The name decides first: a label that parses to a value the name disagrees with would
+	// otherwise file an in-range child at an out-of-range index, where the scale-down in Reconcile
+	// deletes it. The label is the fallback, for a child whose name does not follow the pattern.
+	// This is the rule deleteOutOfRangeGroupSetChildren applies with repairIdentity=false, against
+	// the non-rolling bound: that helper allows replicas+maxSurge, which this path has no rollout
+	// budget for.
+	frozenIndex := func(rbg *workloadsv1alpha2.RoleBasedGroup) (int, bool) {
+		limit := int(*rbgset.Spec.Replicas)
+		if index, named := groupSetNameOrdinal(rbgset, rbg); named && index < limit {
+			return index, true
+		}
+		if index, err := strconv.Atoi(rbg.Labels[constants.GroupSetIndexLabelKey]); err == nil &&
+			index >= 0 && index < limit {
+			return index, true
+		}
+		logger.Info("Frozen set drops a child neither its name nor its label places in range", "rbgName", rbg.Name)
+		rbgsToDelete = append(rbgsToDelete, rbg)
+		return 0, false
+	}
 	for i := range items {
 		rbg := &items[i]
-		if !r.isOwnedOrAdoptable(rbgset, rbg) || (!adoptOrphans && !metav1.IsControlledBy(rbg, rbgset)) {
+		if !r.isOwnedOrAdoptable(rbgset, rbg) || (frozen && !metav1.IsControlledBy(rbg, rbgset)) {
+			continue
+		}
+		if frozen {
+			// The frozen paths never adopt, repair or patch a child, so only the filing ordinal
+			// matters here.
+			if index, keep := frozenIndex(rbg); keep {
+				existingRBGs[index] = rbg
+			}
 			continue
 		}
 		indexStr, ok := rbg.Labels[constants.GroupSetIndexLabelKey]
 		if !ok {
-			// A frozen set must not delete a child it cannot converge, but it must still be able
-			// to shrink: preserve only a child whose name maps inside the replica range. This is
-			// analogous to deleteOutOfRangeGroupSetChildren with repairIdentity=false, with the
-			// non-rolling bound: that helper allows replicas+maxSurge, which this path has no
-			// rollout budget for.
-			if adoptOrphans {
-				logger.Info("Found RoleBasedGroup with missing index label, marking for deletion", "rbgName", rbg.Name)
-				rbgsToDelete = append(rbgsToDelete, rbg)
-			} else if index, named := groupSetNameOrdinal(rbgset, rbg); !named || index >= int(*rbgset.Spec.Replicas) {
-				logger.Info("Frozen set drops a child its name cannot place in range", "rbgName", rbg.Name)
-				rbgsToDelete = append(rbgsToDelete, rbg)
-			}
+			logger.Info("Found RoleBasedGroup with missing index label, marking for deletion", "rbgName", rbg.Name)
+			rbgsToDelete = append(rbgsToDelete, rbg)
 			continue
 		}
 		index, err := strconv.Atoi(indexStr)
 		if err != nil {
-			// Same rule as the missing label: a frozen set must not delete a child it cannot
-			// converge. Admission rejects Create for a removed workload type, so deleting a
-			// serving child here would leave it permanently gone.
-			if adoptOrphans {
-				logger.Error(
-					err, "Failed to parse index label for RoleBasedGroup, marking for deletion", "rbgName", rbg.Name,
-				)
-				rbgsToDelete = append(rbgsToDelete, rbg)
-			} else if named, ok := groupSetNameOrdinal(rbgset, rbg); !ok || named >= int(*rbgset.Spec.Replicas) {
-				logger.Info("Frozen set drops a child its name cannot place in range", "rbgName", rbg.Name)
-				rbgsToDelete = append(rbgsToDelete, rbg)
-			}
+			logger.Error(
+				err, "Failed to parse index label for RoleBasedGroup, marking for deletion", "rbgName", rbg.Name,
+			)
+			rbgsToDelete = append(rbgsToDelete, rbg)
 			continue
 		}
 		if metav1.GetControllerOfNoCopy(rbg) == nil {

@@ -781,28 +781,12 @@ func (r *RoleBasedGroupSetReconciler) markFrozenRollingCondition(
 		existing.Message == frozen.Message && existing.ObservedGeneration == frozen.ObservedGeneration {
 		return nil
 	}
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
-		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(set), latest); err != nil {
-			return err
-		}
-		// The frozen scale-down deletes children before this write, so the set can be replaced or
-		// have its generation advanced in between; stamping this condition then would contradict
-		// the newer object.
-		if latest.UID != set.UID || latest.Generation != set.Generation {
-			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", set.Name)
-		}
+	// The frozen scale-down deletes children before this write, so the set can be replaced or have
+	// its generation advanced in between; writeFrozenStatus refuses to stamp the condition onto
+	// the newer object.
+	return r.writeFrozenStatus(ctx, set, func(latest *workloadsv1alpha2.RoleBasedGroupSet) {
 		meta.SetStatusCondition(&latest.Status.Conditions, frozen)
-		if err := r.client.Status().Update(ctx, latest); err != nil {
-			return err
-		}
-		set.Status = latest.Status
-		set.ResourceVersion = latest.ResourceVersion
-		return nil
-	}); err != nil {
-		return err
-	}
-	return nil
+	})
 }
 
 func (r *RoleBasedGroupSetReconciler) updateRollingGroupSetStatus(
