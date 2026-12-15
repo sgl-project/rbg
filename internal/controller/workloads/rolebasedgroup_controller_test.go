@@ -4327,6 +4327,21 @@ func Test_CalculateRollingUpdateForPolicyRule_QuotedCountBudgetReachesTheChild(t
 		}
 	})
 
+	t.Run("held strategies for a rule another rule holds", func(t *testing.T) {
+		// The second assignment site: heldStrategiesForRules canonicalizes the budget it
+		// renders while the rule is held, so dropping that copy must fail here.
+		held, err := heldStrategiesForRules(newRBG(), []workloadsv1alpha2.CoordinatedPolicyRule{*ruleWith(maxSkew)}, nil, roleStatuses, nil)
+		require.NoError(t, err)
+
+		for _, role := range []string{"prefill", "decode"} {
+			strategy, ok := held[role]
+			require.True(t, ok, "role %s has no held strategy", role)
+			require.NotNil(t, strategy.MaxUnavailable, "role %s renders no maxUnavailable while held", role)
+			require.Equal(t, aggregate, *strategy.MaxUnavailable,
+				"the held strategy for %s must carry the canonical budget", role)
+		}
+	})
+
 	t.Run("held path", func(t *testing.T) {
 		// An unreadable maxSkew holds the rule; the held strategy still has to carry the
 		// canonical budget, since it is what the roles roll with while they are held.
