@@ -117,43 +117,9 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	// 3. Calculate the difference between the desired state and the current state to determine which RBGs to create or delete.
-	// Map existing RBGs by their index label for efficient lookup.
-	existingRBGs := make(map[int]*workloadsv1alpha2.RoleBasedGroup)
-	var rbgsToDelete []*workloadsv1alpha2.RoleBasedGroup
-	for i := range rbglist.Items {
-		rbg := &rbglist.Items[i]
-		if !r.isOwnedOrAdoptable(rbgset, rbg) {
-			continue
-		}
-		indexStr, ok := rbg.Labels[constants.GroupSetIndexLabelKey]
-		if !ok {
-			logger.Info("Found RoleBasedGroup with missing index label, marking for deletion", "rbgName", rbg.Name)
-			rbgsToDelete = append(rbgsToDelete, rbg)
-			continue
-		}
-		index, err := strconv.Atoi(indexStr)
-		if err != nil {
-			logger.Error(
-				err, "Failed to parse index label for RoleBasedGroup, marking for deletion", "rbgName", rbg.Name,
-			)
-			rbgsToDelete = append(rbgsToDelete, rbg)
-			continue
-		}
-		if metav1.GetControllerOfNoCopy(rbg) == nil {
-			// Adopt the orphan (e.g. left behind by a cascade=orphan deletion) so
-			// that it is garbage-collected together with the Set.
-			if err := r.claimGroupSetOrphan(rbgset, rbg); err != nil {
-				return ctrl.Result{}, err
-			}
-			if err := r.client.Update(ctx, rbg); err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return ctrl.Result{}, err
-			}
-			logger.Info("Adopted orphaned RoleBasedGroup", "rbgName", rbg.Name)
-		}
-		existingRBGs[index] = rbg
+	existingRBGs, rbgsToDelete, err := r.indexChildren(ctx, rbgset, rbglist.Items)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	desiredReplicas := int(*rbgset.Spec.Replicas)
@@ -296,6 +262,53 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		"reason", validationErr.Error(),
 	)
 	return true, nil
+}
+
+// indexChildren maps the set's children by their ordinal label and collects the ones that have
+// to be deleted because the label is missing or unparsable. An orphan left behind by a
+// cascade=orphan deletion is adopted first, so it is garbage-collected with the set.
+func (r *RoleBasedGroupSetReconciler) indexChildren(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, items []workloadsv1alpha2.RoleBasedGroup,
+) (map[int]*workloadsv1alpha2.RoleBasedGroup, []*workloadsv1alpha2.RoleBasedGroup, error) {
+	logger := log.FromContext(ctx)
+	existingRBGs := make(map[int]*workloadsv1alpha2.RoleBasedGroup)
+	var rbgsToDelete []*workloadsv1alpha2.RoleBasedGroup
+	for i := range items {
+		rbg := &items[i]
+		if !r.isOwnedOrAdoptable(rbgset, rbg) {
+			continue
+		}
+		indexStr, ok := rbg.Labels[constants.GroupSetIndexLabelKey]
+		if !ok {
+			logger.Info("Found RoleBasedGroup with missing index label, marking for deletion", "rbgName", rbg.Name)
+			rbgsToDelete = append(rbgsToDelete, rbg)
+			continue
+		}
+		index, err := strconv.Atoi(indexStr)
+		if err != nil {
+			logger.Error(
+				err, "Failed to parse index label for RoleBasedGroup, marking for deletion", "rbgName", rbg.Name,
+			)
+			rbgsToDelete = append(rbgsToDelete, rbg)
+			continue
+		}
+		if metav1.GetControllerOfNoCopy(rbg) == nil {
+			// Adopt the orphan (e.g. left behind by a cascade=orphan deletion) so
+			// that it is garbage-collected together with the Set.
+			if err := r.claimGroupSetOrphan(rbgset, rbg); err != nil {
+				return nil, nil, err
+			}
+			if err := r.client.Update(ctx, rbg); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return nil, nil, err
+			}
+			logger.Info("Adopted orphaned RoleBasedGroup", "rbgName", rbg.Name)
+		}
+		existingRBGs[index] = rbg
+	}
+	return existingRBGs, rbgsToDelete, nil
 }
 
 // isOwnedOrAdoptable returns true if the child RBG is controlled by the given
