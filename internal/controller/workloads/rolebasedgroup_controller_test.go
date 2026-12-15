@@ -6006,6 +6006,9 @@ func Test_coordinationWarningDoesNotSuppressReplacementRBG(t *testing.T) {
 	// An in-flight reconcile can re-store the old warning after the delete handler runs.
 	r.recordCoordinationWarning(context.Background(), old, policy, failure)
 	r.recordCoordinationWarning(context.Background(), replacement, policy, failure)
+	// The replacement's first warning must land here, before any delayed delete: the
+	// same-name signature the old code stored would suppress it.
+	require.Len(t, recorder.Events, 2, "the replacement's first warning must not be suppressed by the old entry")
 	// A delayed notification about the old UID cannot erase the replacement's signature.
 	r.forgetDeletedRBG(old)
 	r.recordCoordinationWarning(context.Background(), replacement, policy, failure)
