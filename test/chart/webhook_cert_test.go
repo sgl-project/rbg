@@ -17,6 +17,9 @@ limitations under the License.
 package chart
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -139,5 +142,118 @@ func TestWebhookCertAdoptionIndependentOfCRDUpgrader(t *testing.T) {
 		require.NoError(t, yaml.Unmarshal([]byte(objs[key].raw), &meta))
 		require.Equal(t, want, meta.Metadata.Annotations["helm.sh/hook-weight"],
 			"%s must run before the CRD upgrader's -5 and -4", key)
+	}
+}
+
+// TestWebhookCertAdoptionHookRefusesForeignRelease runs the rendered hook script against a fake
+// kubectl. The script's guards are what keep an upgrade from taking over another release's
+// Secret, and none of them is exercised by the upgrade e2e, which starts from an untracked
+// Secret: without this test the refusal branch could be deleted and every other check would stay
+// green.
+func TestWebhookCertAdoptionHookRefusesForeignRelease(t *testing.T) {
+	objs := splitObjects(t, renderChart(t, "--is-upgrade", "--namespace", "rbgs-system"))
+	var job batchv1.Job
+	require.NoError(t, yaml.Unmarshal([]byte(objs["Job/rbgs-webhook-cert-adopt"].raw), &job))
+	require.Len(t, job.Spec.Template.Spec.Containers, 1)
+	script := strings.Join(job.Spec.Template.Spec.Containers[0].Args, "\n")
+
+	// The fake kubectl answers the existence check and the ownership read from the environment,
+	// and records the label and annotate calls so the test can assert they did not happen.
+	const fakeKubectl = `#!/bin/bash
+case "$1 $2" in
+  "get secret")
+    if [ -n "${FAKE_MISSING:-}" ]; then
+      echo "Error from server (NotFound): secrets \"$3\" not found" >&2
+      exit 1
+    fi
+    case "$*" in
+      *jsonpath*)
+        printf '%s' "${FAKE_OWNER_OUT:-}"
+        exit "${FAKE_OWNER_EXIT:-0}"
+        ;;
+    esac
+    echo "apiVersion: v1"
+    exit 0
+    ;;
+  "label secret"|"annotate secret")
+    echo "$*" >> "${FAKE_CALLS}"
+    exit 0
+    ;;
+esac
+echo "unexpected kubectl call: $*" >&2
+exit 1
+`
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "kubectl"), []byte(fakeKubectl), 0o755))
+
+	tests := []struct {
+		name      string
+		env       []string
+		wantExit  int
+		wantCalls bool
+	}{
+		{
+			name:      "unowned Secret is adopted",
+			env:       []string{"FAKE_OWNER_OUT=|"},
+			wantCalls: true,
+		},
+		{
+			name:      "Secret already owned by this release is adopted",
+			env:       []string{"FAKE_OWNER_OUT=rbgs|rbgs-system"},
+			wantCalls: true,
+		},
+		{
+			name:     "Secret owned by another release is refused",
+			env:      []string{"FAKE_OWNER_OUT=other|other-namespace"},
+			wantExit: 1,
+		},
+		{
+			// The regression this guards: a swallowed read error used to look exactly like an
+			// unowned Secret, so the guard was skipped and --overwrite re-parented the Secret.
+			name:     "a failed ownership read fails the hook",
+			env:      []string{"FAKE_OWNER_OUT=", "FAKE_OWNER_EXIT=1"},
+			wantExit: 1,
+		},
+		{
+			name:     "a missing Secret is not an error",
+			env:      []string{"FAKE_MISSING=1"},
+			wantExit: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := filepath.Join(t.TempDir(), "calls")
+			require.NoError(t, os.WriteFile(calls, nil, 0o600))
+
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Env = append(os.Environ(),
+				"PATH="+dir+":"+os.Getenv("PATH"),
+				"SECRET_NAME=rbgs-webhook-cert",
+				"SECRET_NAMESPACE=rbgs-system",
+				"RELEASE_NAME=rbgs",
+				"FAKE_CALLS="+calls,
+			)
+			cmd.Env = append(cmd.Env, tt.env...)
+			out, err := cmd.CombinedOutput()
+
+			exitCode := 0
+			if err != nil {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr, "output: %s", out)
+				exitCode = exitErr.ExitCode()
+			}
+			require.Equal(t, tt.wantExit, exitCode, "output: %s", out)
+
+			recorded, readErr := os.ReadFile(calls)
+			require.NoError(t, readErr)
+			if tt.wantCalls {
+				require.Contains(t, string(recorded), "label secret", "output: %s", out)
+				require.Contains(t, string(recorded), "annotate secret", "output: %s", out)
+				return
+			}
+			require.Empty(t, string(recorded),
+				"the hook must not label or annotate a Secret it did not adopt; output: %s", out)
+		})
 	}
 }

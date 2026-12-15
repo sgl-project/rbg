@@ -77,8 +77,8 @@ it. The same policy means `helm uninstall` leaves the Secret behind: delete it b
 if the namespace is reused.
 
 The chart adopts a Secret an earlier release left untracked through a pre-install,pre-upgrade hook that adds
-the Helm ownership metadata. `helm upgrade --no-hooks` skips that hook, and the upgrade then
-fails on the existing Secret; adopt it by hand first:
+the Helm ownership metadata. `helm upgrade --no-hooks` and `helm install --no-hooks` skip that
+hook, and the upgrade then fails on the existing Secret; adopt it by hand first:
 
 ```bash
 kubectl label secret rbgs-webhook-cert -n rbgs-system app.kubernetes.io/managed-by=Helm --overwrite
@@ -117,6 +117,10 @@ helm upgrade --install rbgs deploy/helm/rbgs \
     --set crdUpgrade.enabled=false \
     --wait
 ```
+
+The adoption hook runs from the CRD Upgrader image even with `crdUpgrade.enabled=false`. Where
+that image cannot be pulled and there is no Secret to adopt, add
+`--set webhookCertAdoption.enabled=false` and adopt by hand as described above.
 
 #### Webhook Certificate Secret (kubectl install)
 

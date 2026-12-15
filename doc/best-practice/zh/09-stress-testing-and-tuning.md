@@ -233,7 +233,6 @@ kubectl port-forward -n rbgs-system deploy/rbgs-controller-manager 6060:6060 &
 `--no-hooks` 同样会跳过把已有 `rbgs-webhook-cert` 纳入 release 的 Hook，升级会因 Helm 对该 Secret 的
 归属检查而失败。
 
-
 该命令会：
 
 1. 通过 Helm 升级已有 release（`--reuse-values` 保留其他 release 配置），设置资源限制和运行时参数

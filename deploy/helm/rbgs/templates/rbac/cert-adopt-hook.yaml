@@ -2,15 +2,15 @@
 Every release before this one let the controller create rbgs-webhook-cert through the API, so
 an existing cluster has that Secret untracked by the Helm release and without ownership
 metadata. This chart puts the Secret into the release manifest for the first time, and a plain
-`helm upgrade` refuses to take over an object it does not own. This pre-upgrade hook adds the
-ownership metadata first, so the upgrade adopts the Secret and keeps its certificate instead
-of failing on it.
+`helm upgrade` refuses to take over an object it does not own. This pre-install,pre-upgrade hook
+adds the ownership metadata first, so the upgrade adopts the Secret and keeps its certificate
+instead of failing on it.
 
-The template itself stays a plain Secret with no conditional rendering: a lookup would make
+cert-secret.yaml stays a plain Secret with no conditional rendering: a lookup would make
 `helm template` depend on a live cluster, which breaks GitOps pipelines that render offline.
 
-The hook does not run under `helm upgrade --no-hooks`, so that path needs the manual adoption
-step in doc/install.md. For the kubectl-apply path, render with `--no-hooks` as the chart README
+The hook does not run under `helm upgrade --no-hooks` or `helm install --no-hooks`, so both paths
+need the manual adoption step in doc/install.md. For the kubectl-apply path, render with `--no-hooks` as the chart README
 already says: helm template renders hook resources as ordinary ones, and applying this Job that
 way would stamp ownership metadata for a release Helm never performed.
 
@@ -91,10 +91,17 @@ spec:
               # Refuse to re-parent a Secret that already belongs to a different release: silently
               # overwriting the ownership annotations would move another release's certificate
               # under this one, and that release would lose an object it still manages.
-              owner_release=$(kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
-                -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}' 2>/dev/null || true)
-              owner_namespace=$(kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
-                -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-namespace}' 2>/dev/null || true)
+              # Both annotations are read in one call, and a failed read fails the hook: an empty
+              # value from a swallowed error is indistinguishable from an unowned Secret, which
+              # would skip the guard below. A missing annotation is not an error, it yields an
+              # empty string with status 0.
+              if ! ownership=$(kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+                -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{"|"}{.metadata.annotations.meta\.helm\.sh/release-namespace}'); then
+                echo "could not read the ownership annotations of ${SECRET_NAME} in ${SECRET_NAMESPACE}"
+                exit 1
+              fi
+              owner_release=${ownership%%|*}
+              owner_namespace=${ownership#*|}
               if [ -n "${owner_release}" ] && { [ "${owner_release}" != "${RELEASE_NAME}" ] || [ "${owner_namespace}" != "${SECRET_NAMESPACE}" ]; }; then
                 echo "refusing to adopt ${SECRET_NAME}: it belongs to release ${owner_release} in ${owner_namespace}"
                 exit 1

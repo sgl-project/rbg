@@ -237,7 +237,6 @@ step in [doc/install.md](../../install.md) first. `--no-hooks` also skips the ho
 existing `rbgs-webhook-cert` into the release, so the upgrade fails on Helm's ownership check for
 that Secret.
 
-
 This command will:
 
 1. Upgrade the existing release via Helm (`--reuse-values` preserves other release settings), setting resource limits and runtime parameters
