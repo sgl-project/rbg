@@ -5921,6 +5921,25 @@ func Test_coordinationMaxUnavailablePods_FloorsStatefulBudgetWithoutSurge(t *tes
 		"only the no-surge stateful role floors its budget to one instance (three Pods)")
 }
 
+func Test_coordinationMaxUnavailablePods_NegativeSurgeIsNoSurge(t *testing.T) {
+	// The stateful child clamps a negative maxSurge to zero, so it rounds the budget up and
+	// floors it to one instance. Deriving no-surge from the raw negative value reported 0.
+	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+		Roles: []workloadsv1alpha2.RoleSpec{{Name: "stateful", Replicas: ptr.To(int32(4))}},
+	}}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"stateful", "other"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
+		}}},
+	}}
+	tenPercent, negativeSurge := intstr.FromString("10%"), intstr.FromInt32(-1)
+	strategies := map[string]workloadsv1alpha2.RollingUpdate{
+		"stateful": {MaxUnavailable: &tenPercent, MaxSurge: &negativeSurge},
+	}
+	require.EqualValues(t, 1, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
+		"a negative maxSurge is a no-surge rollout, so the child rolls with one instance")
+}
+
 // Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules covers a role that sits
 // in two rules that both opt in. The rendered strategy for such a role is the merged one, which
 // keeps the smaller maxUnavailable, so summing per rule would report 30 for a set the children can

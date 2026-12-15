@@ -3032,7 +3032,9 @@ func coordinationMaxUnavailablePods(
 		if strategy.MaxSurge != nil {
 			surge, surgeErr := intstr.GetScaledValueFromIntOrPercent(strategy.MaxSurge, int(replicas), true)
 			if surgeErr == nil {
-				roundUp = surge == 0
+				// A negative allowance is a no-surge rollout in the child too: it clamps the
+				// resolved surge at zero before choosing its rounding and its floor of one.
+				roundUp = surge <= 0
 			}
 		}
 		value, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, int(replicas), roundUp)
