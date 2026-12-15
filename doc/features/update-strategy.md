@@ -87,10 +87,8 @@ rollingUpdate:
   maxUnavailable: "10%"    # Percentage of replicas
 ```
 
-With `maxSurge: 0`, a role that runs as a RoleInstanceSet (the default) rounds the
-percentage up, so `"10%"` of 3 replicas allows one unavailable instance. StatefulSet and
-LeaderWorkerSet roles round it down, and a percentage that resolves to 0 there is rejected
-together with `maxSurge: 0`.
+With `maxSurge: 0` the percentage is rounded up, so `"10%"` of 3 replicas allows one
+unavailable instance.
 
 ### maxSurge
 

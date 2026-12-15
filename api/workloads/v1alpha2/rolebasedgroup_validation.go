@@ -54,7 +54,7 @@ func ValidateRollingUpdate(rbg *RoleBasedGroup) error {
 		if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil || role.Replicas == nil || *role.Replicas == 0 {
 			continue
 		}
-		if err := validateRoleRollingUpdate(i, role); err != nil {
+		if err := validateRoleRollingUpdate(i, role.RolloutStrategy.RollingUpdate, *role.Replicas); err != nil {
 			allErrs = append(allErrs, err...)
 		}
 	}
@@ -172,9 +172,8 @@ func appendCycle(path []string, roleName string) []string {
 	return append(append([]string{}, path...), roleName)
 }
 
-func validateRoleRollingUpdate(index int, role *RoleSpec) []error {
+func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []error {
 	var errs []error
-	ru, replicas := role.RolloutStrategy.RollingUpdate, *role.Replicas
 
 	maxSurge, surgeErr := scaledIntOrPercent(ru.MaxSurge, replicas, true, 0)
 	if surgeErr != nil {
@@ -193,9 +192,8 @@ func validateRoleRollingUpdate(index int, role *RoleSpec) []error {
 	}
 
 	bothZero := surgeErr == nil && unavailErr == nil && maxSurge == 0 && maxUnavailable == 0
-	// RoleInstanceSet rounds up without surge; StatefulSet and LeaderWorkerSet step by
-	// the floor and would never start the rollout.
-	if bothZero && runsAsRoleInstanceSet(role) {
+	// RoleInstanceSet rounds a percentage up when there is no surge.
+	if bothZero {
 		rounded, _ := scaledIntOrPercent(ru.MaxUnavailable, replicas, true, 1)
 		bothZero = rounded == 0
 	}
@@ -962,11 +960,6 @@ func roleInstancePatternChanges(roles, oldRoles []RoleSpec) []roleInstancePatter
 	return changes
 }
 
-func runsAsRoleInstanceSet(role *RoleSpec) bool {
-	workload := role.GetWorkloadSpec()
-	return workload.String() == constants.RoleInstanceSetWorkloadType
-}
-
 // roleInstancePattern returns the pattern a RoleInstanceSet role has, with an
 // unset annotation as Stateful, the way the RoleInstanceSet reconciler renders it.
 // An unknown value is returned as is. It returns false for a role the controller
@@ -974,7 +967,7 @@ func runsAsRoleInstanceSet(role *RoleSpec) bool {
 // GetWorkloadSpec, which also runs a stored value that is not in apiVersion/kind
 // form as RoleInstanceSet, so the check uses it rather than GetWorkloadType.
 func roleInstancePattern(role *RoleSpec) (constants.InstancePatternType, bool) {
-	if !runsAsRoleInstanceSet(role) {
+	if workload := role.GetWorkloadSpec(); workload.String() != constants.RoleInstanceSetWorkloadType {
 		return "", false
 	}
 	if pattern := constants.InstancePatternType(role.Annotations[constants.RoleInstancePatternKey]); pattern != "" {

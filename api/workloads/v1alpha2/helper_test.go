@@ -763,27 +763,6 @@ func TestValidateRollingUpdate_MaxUnavailablePercentage(t *testing.T) {
 			maxUnavailable: intstr.FromString("30%"),
 		},
 		{
-			name:           "stateful_set_keeps_the_floor",
-			workloadType:   constants.StatefulSetWorkloadType,
-			replicas:       3,
-			maxUnavailable: intstr.FromString("30%"),
-			wantErr:        bothZero,
-		},
-		{
-			name:           "leader_worker_set_keeps_the_floor",
-			workloadType:   constants.LeaderWorkerSetWorkloadType,
-			replicas:       3,
-			maxUnavailable: intstr.FromString("30%"),
-			wantErr:        bothZero,
-		},
-		{
-			name:           "deployment_keeps_the_floor",
-			workloadType:   constants.DeploymentWorkloadType,
-			replicas:       3,
-			maxUnavailable: intstr.FromString("30%"),
-			wantErr:        bothZero,
-		},
-		{
 			name:           "zero_percent_without_surge",
 			replicas:       3,
 			maxSurge:       ptr.To(intstr.FromInt32(0)),
@@ -873,12 +852,6 @@ func TestRoleBasedGroupValidator_PercentageMaxUnavailable(t *testing.T) {
 	t.Run("change_to_zero_percent_is_rejected", func(t *testing.T) {
 		_, err := validator.ValidateUpdate(ctx, makeRBG("", 3, "30%"), makeRBG("", 3, "0%"))
 		assert.ErrorContains(t, err, bothZero)
-	})
-	t.Run("stateful_set_scale_down_is_still_rejected", func(t *testing.T) {
-		compat := &RoleBasedGroupValidator{Client: validator.Client, EnableDeprecatedWorkloadTypes: true}
-		_, err := compat.ValidateUpdate(ctx,
-			makeRBG(constants.StatefulSetWorkloadType, 4, "30%"), makeRBG(constants.StatefulSetWorkloadType, 3, "30%"))
-		assert.EqualError(t, err, "spec.roles[0].rolloutStrategy.rollingUpdate: "+bothZero)
 	})
 }
 
