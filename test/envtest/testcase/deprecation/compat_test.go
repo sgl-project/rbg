@@ -109,15 +109,14 @@ func newReplacementChild(name string, uid types.UID) *workloadsv1alpha2.RoleBase
 	return child
 }
 
-var _ = Describe("Deprecated workload compatibility gate", func() {
-	It("admits the set controller's replacement child for an un-migrated legacy template", func() {
+var _ = Describe("Deprecated workload cutoff gate", func() {
+	It("rejects the set controller's replacement child for an un-migrated legacy template", func() {
 		set := getSeededSet()
 		child := newReplacementChild("legacy-set-1", set.UID)
 
-		// The readiness barrier proved the gate is active, and the webhook reads
-		// the parent through the uncached API reader, so no informer warmup is
-		// needed: this create must succeed deterministically.
-		Expect(testutil.K8sClient.Create(testutil.Ctx, child)).To(Succeed())
+		err := testutil.K8sClient.Create(testutil.Ctx, child)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("deprecated workload types were removed in v0.10.0"))
 	})
 
 	It("still rejects an unrelated new deprecated workload use", func() {
@@ -127,7 +126,7 @@ var _ = Describe("Deprecated workload compatibility gate", func() {
 		}
 		err := testutil.K8sClient.Create(testutil.Ctx, rbg)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("new uses are not accepted"))
+		Expect(err.Error()).To(ContainSubstring("deprecated workload types were removed in v0.10.0"))
 	})
 
 	It("rejects a child whose controller reference does not match the parent", func() {
@@ -135,7 +134,7 @@ var _ = Describe("Deprecated workload compatibility gate", func() {
 		child := newReplacementChild("legacy-set-foreign", set.UID+"forged")
 		err := testutil.K8sClient.Create(testutil.Ctx, child)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("new uses are not accepted"))
+		Expect(err.Error()).To(ContainSubstring("deprecated workload types were removed in v0.10.0"))
 	})
 
 	It("rejects creating a new RoleBasedGroupSet with a deprecated workload template", func() {
@@ -143,13 +142,15 @@ var _ = Describe("Deprecated workload compatibility gate", func() {
 		set.Name = "new-legacy-set"
 		err := testutil.K8sClient.Create(testutil.Ctx, set)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("new uses are not accepted"))
+		Expect(err.Error()).To(ContainSubstring("deprecated workload types were removed in v0.10.0"))
 	})
 
-	It("keeps the seeded set writable for migration updates", func() {
+	It("rejects updates to the seeded set until migration is complete", func() {
 		set := getSeededSet()
 		updated := set.DeepCopy()
 		updated.Spec.Replicas = ptr.To(int32(1))
-		Expect(testutil.K8sClient.Update(testutil.Ctx, updated)).To(Succeed())
+		err := testutil.K8sClient.Update(testutil.Ctx, updated)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("deprecated workload types were removed in v0.10.0"))
 	})
 })

@@ -263,10 +263,21 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	entryBlocker *metav1.Condition,
 	reason, message string,
 ) error {
-	if !allRolesUseRoleInstanceSet(rbg) {
-		// Mixed-backend RBGs keep the legacy status behavior.
-		return nil
-	}
+	// No allRolesUseRoleInstanceSet guard here: in v0.10 a mixed-backend RBG is
+	// exactly the object preCheck freezes, and this is the only status path that
+	// runs for it. Skipping the write would leave a frozen object looking healthy
+	// in status, violating the generation-write contract above. Both the
+	// Progressing blocker and the Degraded condition below are therefore
+	// intentionally written on this blocker path even for a mixed-backend RBG,
+	// which never carried a KEP-502 condition pair in v0.9. The guard on the
+	// normal-path condition computation (updateRBGWorkloadConditions and friends)
+	// still keeps the KEP-502 family to the all-RoleInstanceSet reconcile.
+	// Ready is the exception: updateRBGStatus owns Ready for all-RoleInstanceSet
+	// RBGs with the KEP-502 compatibility semantics (all-replicas-ready plus the
+	// InvalidExcludedOrdinals reason), so this path must not rewrite it. A
+	// mixed-backend RBG never reaches updateRBGStatus in v0.10, so its historical
+	// Ready=True is rewritten here to keep a frozen object from looking healthy to
+	// consumers such as RoleBasedGroupSet child aggregation.
 	reason, message = retainRBGBlockerFamily(rbg, entryBlocker, reason, message)
 	condition := metav1.Condition{
 		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
@@ -290,6 +301,15 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 		condition.Reason, condition.Message = selected, detail
 	}
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, condition)
+	if !allRolesUseRoleInstanceSet(rbg) {
+		apimeta.SetStatusCondition(&rbg.Status.Conditions, metav1.Condition{
+			Type:               string(workloadsv1alpha2.RoleBasedGroupReady),
+			Status:             metav1.ConditionFalse,
+			Reason:             condition.Reason,
+			Message:            fmt.Sprintf("reconciliation is blocked: %s", condition.Message),
+			ObservedGeneration: rbg.Generation,
+		})
+	}
 	rbg.Status.ObservedGeneration = rbg.Generation
 	return r.applyGroupStatus(ctx, rbg, warnOnDegraded)
 }

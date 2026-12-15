@@ -640,7 +640,7 @@ func (r *RoleBasedGroupSetReconciler) needsTemplateAnnotationUpdate(
 		if !templatePresent && !childPresent {
 			continue
 		}
-		if rbg.Annotations[key] != desiredDiscoveryConfigVersion(templateAnnotations, rbg.Spec.Roles) {
+		if rbg.Annotations[key] != desiredDiscoveryConfigVersion(templateAnnotations) {
 			return true
 		}
 	}
@@ -742,7 +742,7 @@ func (r *RoleBasedGroupSetReconciler) syncRBGMetadata(
 		// Keep the implicit v1alpha1 content implicit for legacy children;
 		// converge only when the template or the child already carries the key.
 		if templatePresent || childPresent {
-			newAnnotations[key] = desiredDiscoveryConfigVersion(rbgset.Spec.GroupTemplate.Annotations, rbg.Spec.Roles)
+			newAnnotations[key] = desiredDiscoveryConfigVersion(rbgset.Spec.GroupTemplate.Annotations)
 		}
 	}
 	if len(newAnnotations) == 0 {
@@ -779,7 +779,7 @@ func newRBGForSet(rbgset *workloadsv1alpha2.RoleBasedGroupSet, index int) *workl
 	// Materialize the effective discovery version before Create so the child
 	// does not fall back to the webhook's v1 default when the set predates
 	// KEP-576 or explicitly opted out.
-	rbgAnnotations = withChildDiscoveryConfigVersion(rbgAnnotations, spec.Roles, rbgset.Spec.GroupTemplate.Annotations)
+	rbgAnnotations = withChildDiscoveryConfigVersion(rbgAnnotations, rbgset.Spec.GroupTemplate.Annotations)
 	rbg := &workloadsv1alpha2.RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:   rbgset.Namespace,
@@ -802,14 +802,11 @@ func newRBGForSet(rbgset *workloadsv1alpha2.RoleBasedGroupSet, index int) *workl
 // withChildDiscoveryConfigVersion returns child annotations carrying the
 // template-owned discovery-config-version. The template value wins; a set
 // without the key keeps its children on the historical v1alpha1 content.
-// A v1 template never reaches a child whose roles cannot serialize compact
-// content, so the resulting object cannot be rejected by admission.
 func withChildDiscoveryConfigVersion(
 	annotations map[string]string,
-	roles []workloadsv1alpha2.RoleSpec,
 	templateAnnotations map[string]string,
 ) map[string]string {
-	version := desiredDiscoveryConfigVersion(templateAnnotations, roles)
+	version := desiredDiscoveryConfigVersion(templateAnnotations)
 	if annotations == nil {
 		annotations = make(map[string]string, 1)
 	}
@@ -819,22 +816,12 @@ func withChildDiscoveryConfigVersion(
 
 // desiredDiscoveryConfigVersion returns the child value for the
 // template-owned discovery-config-version key: the template value, or the
-// historical v1alpha1 default when the template does not set it. A v1 value
-// is downgraded when the child roles cannot serialize compact content, so a
-// held deprecated revision never receives an admission-invalid combination.
-func desiredDiscoveryConfigVersion(
-	templateAnnotations map[string]string,
-	roles []workloadsv1alpha2.RoleSpec,
-) string {
-	version := templateAnnotations[constants.DiscoveryConfigVersionAnnotationKey]
-	if version == "" {
-		version = string(constants.DiscoveryConfigVersionV1Alpha1)
+// historical v1alpha1 default when the template does not set it.
+func desiredDiscoveryConfigVersion(templateAnnotations map[string]string) string {
+	if version := templateAnnotations[constants.DiscoveryConfigVersionAnnotationKey]; version != "" {
+		return version
 	}
-	if version == string(constants.DiscoveryConfigVersionV1) &&
-		!workloadsv1alpha2.SupportsCompactDiscoveryContent(roles) {
-		version = string(constants.DiscoveryConfigVersionV1Alpha1)
-	}
-	return version
+	return string(constants.DiscoveryConfigVersionV1Alpha1)
 }
 
 func groupSetForOrphanRBG(_ context.Context, obj client.Object) []reconcile.Request {

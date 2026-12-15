@@ -369,7 +369,7 @@ UNINSTALL_KWOK=true bash test/stress/scripts/teardown-kwok.sh
 | API 限流 | `Throttling request took Xs` | `kube-api-qps` 过低 | 增大 `kube-api-qps` 和 `kube-api-burst` |
 | 乐观锁冲突 | `the object has been modified` | 并发 Reconcile 竞争同一对象 | < 1% 正常；> 5% 需降低 `max-concurrent-reconciles` |
 | 超时 | `context deadline exceeded` | 单次 Reconcile 耗时过长 | 增大超时时间或减少单次 Reconcile 工作量 |
-| 工作负载类型 | `unsupported workload type` | 角色缺少 `role-workload-type` 注解 | 压测模板需包含正确注解 |
+| 工作负载类型 | `unsupported workload type` | 角色携带了非 RoleInstanceSet 的工作负载选择器 | 删除 `role-workload-type` 注解，或将其设为 `workloads.x-k8s.io/v1alpha2/RoleInstanceSet` |
 | Panic | `panic` / `runtime error` | Controller 内部错误 | 严重问题，需要排查代码 |
 
 **错误率参考**：< 1% 可接受（瞬时冲突），> 5% 说明存在系统性问题。

@@ -14,18 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package apicompat is a standalone e2e suite for a cluster where the rbgs chart was
-// installed with controller.deprecatedWorkloadTypes.enabled=false.
+// Package apicompat is a standalone e2e suite for the v0.10.0 v1alpha1 cutoff.
 //
-// It cannot live in the main test/e2e suite: most of those specs create Deployment /
-// StatefulSet / LeaderWorkerSet workloads, which this configuration deliberately
-// rejects. So this is its own go-test entrypoint with its own Kind cluster in CI.
+// It cannot live in the main test/e2e suite: the historical v1alpha1-labelled specs
+// cannot run against an unserved v1alpha1 endpoint. So this is its own go-test
+// entrypoint with its own Kind cluster in CI.
 //
-// Because the toggle is a process-wide controller flag plus a cluster-scoped
-// validating webhook (both un-namespaced), the assertions only make sense against a
-// release actually installed with the toggle off. A BeforeSuite preflight fails fast
-// with setup instructions when that precondition does not hold, rather than letting
-// every spec fail with a confusing "webhook accepted a Deployment" error.
+// Because the validating webhook is cluster-scoped, the assertions only make sense
+// against a release actually enforcing the cutoff. A BeforeSuite preflight fails fast
+// with setup instructions when the four dual-version CRDs still serve v1alpha1,
+// rather than letting every spec fail with a confusing "webhook accepted a
+// Deployment" error.
 package apicompat
 
 import (
@@ -37,23 +36,24 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	appsv1 "k8s.io/api/apps/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/rbgs/test/e2e/framework"
 )
 
 const (
 	managerDeploymentName = "rbgs-controller-manager"
-	// disabledFlag is the arg the chart renders when the toggle is off.
-	disabledFlag = "--enable-deprecated-workload-types=false"
+	// removedFlag was the v0.9 compatibility flag; v0.10.0 deletes it, and the
+	// manager rejects it on startup, so the rendered Deployment must not carry it.
+	removedFlag = "--enable-deprecated-workload-types"
 	// deprecatedRejectionSubstring is the stable part of the validator's error for a
 	// role that uses a deprecated workload type (see
 	// api/workloads/v1alpha2/rolebasedgroup_validation.go).
-	deprecatedRejectionSubstring = "is deprecated and not enabled on this cluster"
+	deprecatedRejectionSubstring = "was removed in v0.10.0"
 )
 
-// f is the shared framework for the suite, wired up in TestDeprecatedWorkloadTypesDisabled.
+// f is the shared framework for the suite, wired up in TestV1Alpha1Cutoff.
 var f *framework.Framework
 
 // controllerNamespace is where the chart installed the controller. Defaults to the
@@ -65,13 +65,13 @@ func controllerNamespace() string {
 	return "rbgs-system"
 }
 
-func TestDeprecatedWorkloadTypesDisabled(t *testing.T) {
+func TestV1Alpha1Cutoff(t *testing.T) {
 	gomega.RegisterFailHandler(ginkgo.Fail)
 
 	f = framework.NewFramework(true)
 
 	ginkgo.BeforeSuite(func() {
-		preflightRequireToggleDisabled(f)
+		preflightRequireCutoff(f)
 		f.BeforeAll()
 	})
 	ginkgo.AfterSuite(func() {
@@ -82,61 +82,77 @@ func TestDeprecatedWorkloadTypesDisabled(t *testing.T) {
 	})
 
 	ginkgo.Describe(
-		"[deprecated-disabled] deprecated workload types disabled via Helm toggle",
+		"[deprecated-disabled] v0.10.0 deprecated workload cutoff",
 		func() {
 			RunDeprecatedDisabledTestCases(f)
 		},
 	)
 
-	ginkgo.RunSpecs(t, "run rbg deprecated-workload-types-disabled e2e test")
+	ginkgo.RunSpecs(t, "run rbg v1alpha1-cutoff e2e test")
 }
 
-// preflightRequireToggleDisabled verifies the release under test really runs with the
-// toggle off. On any mismatch it aborts the whole suite with instructions for
-// preparing a conforming environment, so a run against an ordinary (enabled) cluster
-// produces one actionable message instead of a wall of misleading spec failures.
-func preflightRequireToggleDisabled(f *framework.Framework) {
-	ns := controllerNamespace()
-	deploy, err := f.Clientset.AppsV1().Deployments(ns).Get(f.Ctx, managerDeploymentName, metav1.GetOptions{})
-	if err != nil {
-		ginkgo.Fail(prepInstructions(fmt.Sprintf(
-			"could not read Deployment %s/%s: %v", ns, managerDeploymentName, err)))
-		return
-	}
-
-	if !managerHasDisabledFlag(deploy) {
-		ginkgo.Fail(prepInstructions(fmt.Sprintf(
-			"Deployment %s/%s does not run with %q; the release appears to have the deprecated "+
-				"workload types ENABLED", ns, managerDeploymentName, disabledFlag)))
-		return
-	}
-}
-
-func managerHasDisabledFlag(deploy *appsv1.Deployment) bool {
-	for _, c := range deploy.Spec.Template.Spec.Containers {
-		for _, arg := range c.Args {
-			if arg == disabledFlag {
-				return true
+// preflightRequireCutoff verifies the release under test really enforces the
+// v0.10.0 cutoff by checking the four dual-version CRDs directly: their
+// v1alpha1 endpoints must stop serving while v1alpha2 serves and stores. The
+// v1alpha1-only Instance and InstanceSet CRDs intentionally outlive an upgrade
+// and keep serving v1alpha1 until they are removed manually, so group-wide
+// discovery cannot be the preflight assertion here. On any mismatch it aborts
+// the whole suite with instructions for preparing a conforming environment, so
+// a run against an older release produces one actionable message instead of a
+// wall of misleading spec failures.
+func preflightRequireCutoff(f *framework.Framework) {
+	for _, name := range []string{
+		"rolebasedgroups.workloads.x-k8s.io",
+		"rolebasedgroupsets.workloads.x-k8s.io",
+		"rolebasedgroupscalingadapters.workloads.x-k8s.io",
+		"clusterengineruntimeprofiles.workloads.x-k8s.io",
+	} {
+		crd := &apiextv1.CustomResourceDefinition{}
+		if err := f.Client.Get(f.Ctx, client.ObjectKey{Name: name}, crd); err != nil {
+			ginkgo.Fail(prepInstructions(fmt.Sprintf("could not read CRD %s: %v", name, err)))
+			return
+		}
+		findVersion := func(version string) *apiextv1.CustomResourceDefinitionVersion {
+			for i := range crd.Spec.Versions {
+				if crd.Spec.Versions[i].Name == version {
+					return &crd.Spec.Versions[i]
+				}
 			}
+			return nil
+		}
+		v1alpha1 := findVersion("v1alpha1")
+		if v1alpha1 == nil {
+			ginkgo.Fail(prepInstructions(
+				fmt.Sprintf("CRD %s lost its v1alpha1 version; is this a v0.10.0 bundle?", name)))
+			return
+		}
+		if v1alpha1.Served {
+			ginkgo.Fail(prepInstructions(fmt.Sprintf(
+				"CRD %s still serves v1alpha1; the release predates the v0.10.0 cutoff", name)))
+			return
+		}
+		v1alpha2 := findVersion("v1alpha2")
+		if v1alpha2 == nil || !v1alpha2.Served {
+			ginkgo.Fail(prepInstructions(fmt.Sprintf(
+				"CRD %s does not serve v1alpha2; is RBG installed?", name)))
+			return
 		}
 	}
-	return false
 }
 
 // prepInstructions wraps a diagnosis with the steps to prepare a conforming cluster.
 func prepInstructions(reason string) string {
-	return fmt.Sprintf(`this suite requires a cluster where the rbgs chart is installed with the
-deprecated workload types DISABLED, but the precondition was not met:
+	return fmt.Sprintf(`this suite requires a v0.10.0 cluster where the rbgs chart no longer serves
+workloads.x-k8s.io/v1alpha1, but the precondition was not met:
 
   %s
 
 Prepare the environment before running this suite (adjust names/tags as needed):
 
   # 1. a cluster with the RBG CRDs + LeaderWorkerSet CRDs installed
-  # 2. install the chart with the toggle OFF:
+  # 2. install the chart (v0.10.0 serves only v1alpha2):
   helm upgrade --install rbgs deploy/helm/rbgs \
     --create-namespace --namespace %s \
-    --set controller.deprecatedWorkloadTypes.enabled=false \
     --wait
 
   # 3. point KUBECONFIG at that cluster and run:
@@ -144,8 +160,7 @@ Prepare the environment before running this suite (adjust names/tags as needed):
 
 If the controller runs in a different namespace, set RBGS_NAMESPACE to it.
 
-NOTE: this is a fresh-install-only configuration. Do NOT flip an existing enabled
-release to disabled just to run this suite — use a throwaway cluster.`,
+NOTE: v0.10.0 serves only workloads.x-k8s.io/v1alpha2. Use a throwaway cluster.`,
 		reason, controllerNamespace())
 }
 
