@@ -165,10 +165,13 @@ func (c *realControl) UpdateRoleInstanceLifecycleWithHandler(instance *workloads
 		for _, v := range inPlaceUpdateHandler.FinalizersHandler {
 			finalizersHandler = fmt.Sprintf(`%s,"%s"`, finalizersHandler, v)
 		}
-		finalizersHandler = fmt.Sprintf(`[%s]`, strings.TrimLeft(finalizersHandler, ","))
+		// A merge patch replaces the list, so a hook without finalizers must not send one.
+		if finalizersHandler != "" {
+			finalizersHandler = fmt.Sprintf(`,"finalizers":[%s]`, strings.TrimLeft(finalizersHandler, ","))
+		}
 
 		body := fmt.Sprintf(
-			`{"metadata":{"labels":{"%s":"%s"%s},"annotations":{"%s":"%s"},"finalizers":%s}}`,
+			`{"metadata":{"labels":{"%s":"%s"%s},"annotations":{"%s":"%s"}%s}}`,
 			constants.RoleInstanceSetLifecycleStateKey,
 			string(state),
 			labelsHandler,
