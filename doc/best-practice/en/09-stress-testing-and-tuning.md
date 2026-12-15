@@ -232,6 +232,12 @@ pkill -f "port-forward.*6060" 2>/dev/null; sleep 1
 kubectl port-forward -n rbgs-system deploy/rbgs-controller-manager 6060:6060 &
 ```
 
+> **If you are upgrading from a release that predates this chart version**, run the manual
+> adoption step in [doc/install.md](../../install.md) first. `--no-hooks` also skips the hook that
+> adopts the existing `rbgs-webhook-cert` into the release, so the upgrade fails on Helm's
+> ownership check for that Secret.
+
+
 This command will:
 
 1. Upgrade the existing release via Helm (`--reuse-values` preserves other release settings), setting resource limits and runtime parameters

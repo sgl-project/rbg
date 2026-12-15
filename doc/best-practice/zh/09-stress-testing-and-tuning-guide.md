@@ -113,6 +113,11 @@ pkill -f "port-forward.*6060" 2>/dev/null; sleep 1
 kubectl port-forward -n rbgs-system deploy/rbgs-controller-manager 6060:6060 &
 ```
 
+> **如果从早于本 Chart 版本的发行版升级**，请先执行 [doc/install.md](../../install.md) 中的手动接管步骤。
+> `--no-hooks` 同样会跳过把已有 `rbgs-webhook-cert` 纳入 release 的 Hook，升级会因 Helm 对该 Secret 的
+> 归属检查而失败。
+
+
 > **说明**：
 >
 > - `controller.pprof.containerPort` 仅设置 Pod spec 中暴露的端口；pprof 服务实际绑定地址由 `controller.pprof.bindAddress`（默认 `:6060`）决定。此处两者一致（均为 6060）——如需修改端口，需同时设置这两个键并相应调整端口转发目标，否则新端口上无法访问 pprof。

@@ -74,7 +74,8 @@ func TestWebhookCertAdoptionHook(t *testing.T) {
 		require.NoError(t, yaml.Unmarshal([]byte(objs[key].raw), &meta))
 		require.Equal(t, "pre-install,pre-upgrade", meta.Metadata.Annotations["helm.sh/hook"],
 			"%s must be a hook, not a release resource", key)
-		require.NotEmpty(t, meta.Metadata.Annotations["helm.sh/hook-weight"], key)
+		require.Contains(t, []string{"-8", "-7"}, meta.Metadata.Annotations["helm.sh/hook-weight"],
+			"%s must run before the CRD upgrader's -5 and -4", key)
 	}
 
 	var binding rbacv1.RoleBinding
@@ -102,15 +103,41 @@ func TestWebhookCertAdoptionHook(t *testing.T) {
 // objects, which is what a cluster that disables the CRD upgrader and does not mirror its image
 // needs, while the Secret itself still ships.
 func TestWebhookCertAdoptionDisabled(t *testing.T) {
-	for name, flags := range map[string][]string{
-		"toggle off": {"--set", "webhookCertAdoption.enabled=false"},
+	objs := splitObjects(t, renderChart(t, "--is-upgrade", "--set", "webhookCertAdoption.enabled=false"))
+	for key := range objs {
+		require.NotContains(t, key, "webhook-cert-adopt", "the disabled toggle must render no hook objects")
+	}
+	require.Contains(t, objs, "Secret/rbgs-webhook-cert")
+}
+
+// TestWebhookCertAdoptionIndependentOfCRDUpgrader pins the default the chart guideline asks for:
+// turning the CRD upgrader off is how manual CRD management is done, and the first upgrade still
+// needs the Secret adopted, so the hook renders anyway. A regression back to a coupled default
+// would leave that documented upgrade path with no adoption at all.
+func TestWebhookCertAdoptionIndependentOfCRDUpgrader(t *testing.T) {
+	objs := splitObjects(t, renderChart(t, "--is-upgrade", "--set", "crdUpgrade.enabled=false"))
+	for _, key := range []string{
+		"ServiceAccount/rbgs-webhook-cert-adopt",
+		"Role/rbgs-webhook-cert-adopt",
+		"RoleBinding/rbgs-webhook-cert-adopt",
+		"Job/rbgs-webhook-cert-adopt",
+		"Secret/rbgs-webhook-cert",
 	} {
-		t.Run(name, func(t *testing.T) {
-			objs := splitObjects(t, renderChart(t, append([]string{"--is-upgrade"}, flags...)...))
-			for key := range objs {
-				require.NotContains(t, key, "webhook-cert-adopt", "the disabled toggle must render no hook objects")
-			}
-			require.Contains(t, objs, "Secret/rbgs-webhook-cert")
-		})
+		require.Contains(t, objs, key, "the adoption hook must render %s with the CRD upgrader off", key)
+	}
+	for key, want := range map[string]string{
+		"ServiceAccount/rbgs-webhook-cert-adopt": "-8",
+		"Role/rbgs-webhook-cert-adopt":           "-8",
+		"RoleBinding/rbgs-webhook-cert-adopt":    "-7",
+		"Job/rbgs-webhook-cert-adopt":            "-6",
+	} {
+		var meta struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(objs[key].raw), &meta))
+		require.Equal(t, want, meta.Metadata.Annotations["helm.sh/hook-weight"],
+			"%s must run before the CRD upgrader's -5 and -4", key)
 	}
 }

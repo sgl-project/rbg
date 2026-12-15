@@ -88,6 +88,18 @@ spec:
                 echo "could not read ${SECRET_NAME} in ${SECRET_NAMESPACE}: ${get_out}"
                 exit 1
               fi
+              # Refuse to re-parent a Secret that already belongs to a different release: silently
+              # overwriting the ownership annotations would move another release's certificate
+              # under this one, and that release would lose an object it still manages.
+              owner_release=$(kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+                -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}' 2>/dev/null || true)
+              owner_namespace=$(kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+                -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-namespace}' 2>/dev/null || true)
+              if [ -n "${owner_release}" ] && { [ "${owner_release}" != "${RELEASE_NAME}" ] || [ "${owner_namespace}" != "${SECRET_NAMESPACE}" ]; }; then
+                echo "refusing to adopt ${SECRET_NAME}: it belongs to release ${owner_release} in ${owner_namespace}"
+                exit 1
+              fi
+
               # The three marks Helm checks before it takes over an existing object.
               kubectl label secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
                 app.kubernetes.io/managed-by=Helm --overwrite
