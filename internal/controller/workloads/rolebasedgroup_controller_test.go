@@ -6866,4 +6866,21 @@ func Test_coordinationMaxUnavailablePods_ClampsToTheRenderedPods(t *testing.T) {
 	}
 	require.EqualValues(t, 8, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
 		"the clamped instance budget still multiplies by the three Pods a replica renders")
+
+	// Two billion instances on a two-Pod replica is four billion Pods: the product has to be
+	// computed in int64 and saturated, not multiplied in int32 where it wraps negative.
+	rbg.Spec.Roles = []workloadsv1alpha2.RoleSpec{
+		{
+			Name: "prefill", Replicas: ptr.To(int32(2000000000)),
+			Pattern: workloadsv1alpha2.Pattern{LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{Size: ptr.To(int32(2))}},
+		},
+	}
+	single := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"prefill", "other"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
+		}}},
+	}}
+	require.EqualValues(t, math.MaxInt32,
+		coordinationMaxUnavailablePods(rbg, single, map[string]workloadsv1alpha2.RollingUpdate{"prefill": {MaxUnavailable: &huge}}, nil),
+		"four billion Pods saturates the field instead of wrapping negative")
 }

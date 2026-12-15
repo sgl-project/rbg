@@ -3054,7 +3054,7 @@ func coordinationMaxUnavailablePods(
 		// roles. The sum is accumulated in int64 and clamped on the way out: two roles at
 		// maxUnavailable 2000000000 would otherwise wrap the field to a wrong or negative number.
 		instances := int32(min(value, int(replicas)))
-		total += int64(coordinationRolePodBudget(rbg, roleName, instances, roundUp))
+		total += coordinationRolePodBudget(rbg, roleName, instances, roundUp)
 	}
 	if total > math.MaxInt32 {
 		return math.MaxInt32
@@ -3076,7 +3076,7 @@ func roleIsStateful(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) bool
 // coordinationRolePodBudget applies the stateful child's no-surge floor, then
 // converts the resolved instance budget to Pods. Stateless roles keep their
 // resolved budget, including zero.
-func coordinationRolePodBudget(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string, instances int32, noSurge bool) int32 {
+func coordinationRolePodBudget(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string, instances int32, noSurge bool) int64 {
 	for i := range rbg.Spec.Roles {
 		role := &rbg.Spec.Roles[i]
 		if role.Name != roleName {
@@ -3085,9 +3085,12 @@ func coordinationRolePodBudget(rbg *workloadsv1alpha2.RoleBasedGroup, roleName s
 		if noSurge && workloadsv1alpha2.IsStatefulRole(role) {
 			instances = max(instances, 1)
 		}
-		return instances * max(workloadsv1alpha2.ComputeSubGroupSize(role), 1)
+		// The product is computed in int64: a schema-valid role can render two billion
+		// instances, and multiplying that by a leader-worker size in int32 wraps negative
+		// before the caller's clamp can see it.
+		return int64(instances) * int64(max(workloadsv1alpha2.ComputeSubGroupSize(role), 1))
 	}
-	return instances
+	return int64(instances)
 }
 
 // roleRollingUpdate returns a copy of the role's own rolling update strategy, which is what
