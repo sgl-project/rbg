@@ -84,9 +84,9 @@ allowance is what the test pins; it is not a guarantee of the API.
 
 A count band can be unreachable from the current state, for example a 1000 replica role
 against a 10 replica role with a skew of 50 replicas: once the 10 replica role is at its
-desired count, the larger role can only finish by running past the band. The controller
-never moves a target backwards, and it releases the hold once no other coordinated role
-advances in that round, which counts a role already at its desired replicas and a role held
+desired count, the larger role can only finish by running past the band. The skew step
+never moves a target backwards, but raising a role's partition can lower its target. The
+controller releases the hold once no other coordinated role advances in that round, which counts a role already at its desired replicas and a role held
 by its own ceiling as not advancing. With three roles that distinction matters: prefill at
 100 of 1000, encoder at 200 of 400 and decode at 9 of 10 leaves prefill held by its band
 from decode and encoder held by its ceiling from prefill's observed count, and once decode
@@ -182,8 +182,8 @@ is in flight when the controller is upgraded.
   every coordinated rollout, including one that never set the field. When no other coordinated
   role advances in a round, the slowest role is let through instead of waiting for a role that
   cannot move: a rule whose follower is pinned by its own partition used to stop there for good.
-  The floor is one replica step per round, capped by the role's own partition, and a role is
-  never moved backwards. A default-mode rollout that was stuck can therefore finish after the
+  The floor is one replica step per round, capped by the role's own partition. The skew step does not move a role backwards,
+  but raising the partition can lower its target. A default-mode rollout that was stuck can therefore finish after the
   upgrade, and the instances it moves are new progress rather than a restart of what already
   rolled.
 

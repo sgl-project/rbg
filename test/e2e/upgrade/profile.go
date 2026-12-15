@@ -193,8 +193,8 @@ func v080Profile() *releaseProfile {
 //   - a partition or ceiling resolves against the rendered replica count, which includes
 //     the coordinated scaling target and the gang minimum, not spec.replicas;
 //   - the slowest role is released once no other role can advance in a round, which a role
-//     pinned by its own partition needs in either mode, and a target is never moved below the
-//     role's observed count. Both change the pacing of a default-mode rollout that never sets
+//     pinned by its own partition needs in either mode, and skew alone never lowers a target below the
+//     role's observed count. A raised partition can still lower the target. Both skew changes the pacing of a default-mode rollout that never sets
 //     parallelAdvance, and both are accepted here as fixes rather than as new behavior.
 //
 // These are accepted as fixes that restore the documented semantics rather than as new
