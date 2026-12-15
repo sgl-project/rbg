@@ -164,8 +164,8 @@ the object instead of derived by hand. It is `0` for a rule that keeps the defau
 
 ### Upgrade Notes
 
-Three things an existing `CoordinatedPolicy` may already do resolve differently on this
-controller. None needs an edit to the object, and all three change the pacing of a rollout that
+Four things an existing `CoordinatedPolicy` may already do resolve differently on this
+controller. None needs an edit to the object, and all four change the pacing of a rollout that
 is in flight when the controller is upgraded.
 
 - A numeric `maxSkew`, written `maxSkew: 2` or `maxSkew: "2"`, is a band of two replicas
@@ -178,6 +178,12 @@ is in flight when the controller is upgraded.
   that a coordinated rule also covers, resolves through the same helper as the
   policy-level partition. At 4 replicas `"90%"` is 3 rather than 4, so the pin leaves one
   replica of headroom where earlier releases held the whole role. `"100%"` is unchanged.
+- When two rules cover the same role, the budget that survives their merge is the smaller of
+  the two resolved `maxUnavailable` values, resolved against the replica count the role renders
+  with, and an unset side now counts as the RoleInstanceSet default of `10%` rather than zero.
+  Earlier releases compared the raw fields against `spec.replicas`, so an unset side read as
+  zero and won, which kept the child's default. A role that two rules overlap on can therefore
+  roll with a different budget, and a different blast radius, after the upgrade.
 - The release that lets a rollout finish is not gated on `parallelAdvance`, so it applies to
   every coordinated rollout, including one that never set the field. When no other coordinated
   role advances in a round, the slowest role is let through instead of waiting for a role that

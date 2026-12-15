@@ -192,6 +192,9 @@ func v080Profile() *releaseProfile {
 //     rather than four;
 //   - a partition or ceiling resolves against the rendered replica count, which includes
 //     the coordinated scaling target and the gang minimum, not spec.replicas;
+//   - two rules that cover the same role merge their budgets against that same rendered count,
+//     with an unset side counted as the RoleInstanceSet default of 10% rather than zero, so the
+//     budget that survives the merge, and the role's blast radius, can change;
 //   - the slowest role is released once no other role can advance in a round, which a role
 //     pinned by its own partition needs in either mode, and skew alone never lowers a target below the
 //     role's observed count. A raised partition can still lower the target. Both skew changes the pacing of a default-mode rollout that never sets

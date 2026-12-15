@@ -234,7 +234,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `spec.policies[].name` | string | 是 | - | 策略名称，在 CoordinatedPolicy 内唯一 |
 | `spec.policies[].roles` | []string | 是 | - | 需要协作的角色名称列表 |
-| `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | 否 | `"100%"` | 以最慢角色的实际进度为参照，允许跟随角色下一步推进的幅度（百分比）。值越小，协作越紧密 |
+| `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | 否 | `"100%"` | 以最慢角色的实际进度为参照，允许跟随角色下一步推进的幅度。百分比按角色实际渲染的副本数换算；整数（如 `2` 或 `"2"`）表示对应的副本数。值越小，协作越紧密 |
 | `spec.policies[].strategy.rollingUpdate.maxUnavailable` | string | 否 | - | 协作更新过程中允许不可用的最大实例比例 |
 
 ### 协作升级的工作原理
