@@ -142,7 +142,7 @@ from a release that predates this key still adopts the Secret; only an explicit
 | `crdUpgrade.image.tag` | CRD Upgrader image tag | pinned per release in `values.yaml` (falls back to `.Chart.AppVersion` if unset) |
 | `crdUpgrade.image.pullPolicy` | CRD Upgrader image pull policy | `IfNotPresent` |
 | `crdUpgrade.imagePullSecrets` | Overrides `global.imagePullSecrets` for the Job when set | `[]` |
-| `crdUpgrade.ttlSecondsAfterFinished` | Job TTL after completion | `259200` (3 days) |
+| `crdUpgrade.ttlSecondsAfterFinished` | Job TTL after completion, for both hook Jobs (the CRD upgrader and the certificate adoption hook). An explicit `0` is honored and deletes the Job as soon as it completes, a failure included, so its logs are gone; leave the default if you may need them | `259200` (3 days) |
 | `crdUpgrade.backoffLimit` | Job retry limit before marking failed | `3` |
 | `crdUpgrade.tolerations` | Job pod tolerations | `[{operator: Exists}]` |
 | `crdUpgrade.nodeSelector` | Job pod node selector | `{}` |
