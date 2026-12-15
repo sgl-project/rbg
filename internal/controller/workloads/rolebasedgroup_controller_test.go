@@ -4791,6 +4791,35 @@ func Test_CalculateRollingUpdateForAllCoordination_ScalingTargetBelowSpecUsesThe
 		"b is unpinned, so its whole rendered role advances")
 }
 
+func Test_CalculateRollingUpdateForAllCoordination_OverlapUsesRenderedBudget(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+		Roles: []workloadsv1alpha2.RoleSpec{
+			{Name: "a", Replicas: ptr.To(int32(100))},
+			{Name: "b", Replicas: ptr.To(int32(10))},
+			{Name: "c", Replicas: ptr.To(int32(10))},
+		},
+	}}
+	percent, count := intstr.FromString("10%"), intstr.FromInt32(2)
+	rule := func(name, other string, budget intstr.IntOrString) workloadsv1alpha2.CoordinatedPolicyRule {
+		return workloadsv1alpha2.CoordinatedPolicyRule{
+			Name: name, Roles: []string{"a", other},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+					MaxSkew: ptr.To(intstr.FromString("10%")), MaxUnavailable: &budget,
+				},
+			},
+		}
+	}
+	policies := []workloadsv1alpha2.CoordinatedPolicyRule{rule("percent", "b", percent), rule("count", "c", count)}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{Policies: policies}}
+	statuses := []workloadsv1alpha2.RoleStatus{{Name: "a", Replicas: 10}, {Name: "b", Replicas: 10}, {Name: "c", Replicas: 10}}
+	r := &RoleBasedGroupReconciler{}
+	merged, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, statuses, map[string]int32{"a": 10})
+	require.NoError(t, err)
+	require.Equal(t, &percent, merged["a"].MaxUnavailable,
+		"10%% resolves to 1 at the rendered count of 10, so it is stricter than 2")
+}
+
 // Test_EffectiveRolePartitions_PercentagePartitionMatchesCalculatePartitionReplicas pins the
 // partition a percentage resolves to. Earlier releases resolved a role's own percentage with
 // the raw GetScaledValueFromIntOrPercent, so "90%" at 4 replicas was 4 and the role had no
