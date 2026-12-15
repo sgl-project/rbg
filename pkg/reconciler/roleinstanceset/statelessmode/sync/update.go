@@ -31,7 +31,6 @@ import (
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/specifieddelete"
-	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
@@ -262,17 +261,8 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 			// spec replacement. The controller-owned snapshot is re-stamped from
 			// the set-level strategy, so a template value cannot silently
 			// change the rollout behavior. A default strategy still renders nil
-			// (upgrading does not rewrite existing objects). The RoleInstance
-			// controller consumes the snapshot for both Pod rebuilding and
-			// in-place grace periods.
-			policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
-			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
-				updated.Spec.UpdatePolicy = policy.DeepCopy()
-				instancepolicy.SyncUpdatePolicyAnnotation(updated, policy)
-				instancepolicy.SyncSetOwnedAnnotations(updated, set)
-				instancepolicy.SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
-				return portallocator.EnsurePortsForInstance(updated, set)
-			})
+			// (upgrading does not rewrite existing objects).
+			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 			res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 			if res.InPlaceUpdate {
 				if res.UpdateErr == nil {
@@ -402,14 +392,7 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 		opts.AdditionalFuncs = append(opts.AdditionalFuncs,
 			lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStateNormal))
 	}
-	policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
-	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
-		updated.Spec.UpdatePolicy = policy.DeepCopy()
-		instancepolicy.SyncUpdatePolicyAnnotation(updated, policy)
-		instancepolicy.SyncSetOwnedAnnotations(updated, set)
-		instancepolicy.SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
-		return portallocator.EnsurePortsForInstance(updated, set)
-	})
+	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
 		return false, nil
 	}

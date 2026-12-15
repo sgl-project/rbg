@@ -29,6 +29,7 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 )
 
 // StripTemplateUpdatePolicy removes the controller-owned updatePolicy
@@ -124,6 +125,23 @@ func EffectiveUpdatePolicy(instance *workloadsv1alpha2.RoleInstance) workloadsv1
 		}
 	}
 	return workloadsv1alpha2.RoleInstanceUpdatePolicy{}
+}
+
+// PropagateControllerState returns a post-patch callback for propagated
+// spec moves. It re-stamps the controller-owned update-policy snapshot and
+// set-owned annotations and fills missing or stale port annotations, so an
+// instance that keeps its identity never carries controller state from an
+// older set revision. An unfillable port allocation aborts the move before
+// the half-moved spec is persisted.
+func PropagateControllerState(set *workloadsv1alpha2.RoleInstanceSet) func(*workloadsv1alpha2.RoleInstance) error {
+	policy := RenderUpdatePolicy(&set.Spec.UpdateStrategy)
+	return func(updated *workloadsv1alpha2.RoleInstance) error {
+		updated.Spec.UpdatePolicy = policy.DeepCopy()
+		SyncUpdatePolicyAnnotation(updated, policy)
+		SyncSetOwnedAnnotations(updated, set)
+		SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
+		return portallocator.EnsurePortsForInstance(updated, set)
+	}
 }
 
 // setOwnedAnnotations are the annotations the RoleInstanceSet controller

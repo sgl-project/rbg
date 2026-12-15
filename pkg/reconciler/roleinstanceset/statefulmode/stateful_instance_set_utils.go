@@ -34,7 +34,6 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/ordinals"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
-	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	instancepolicy "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/utils"
@@ -227,22 +226,6 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 	portallocator.AllocatePortsForInstance(instance, currentSet)
 
 	return instance
-}
-
-// revisionChangesComponentShape reports whether moving from oldRevision to
-// newRevision changes the component set or a component's replica count.
-func revisionChangesComponentShape(oldRevision, newRevision *apps.ControllerRevision) bool {
-	if oldRevision == nil || newRevision == nil {
-		return false
-	}
-	oldTemplate, oldErr := instanceinplace.GetTemplateFromRevision(oldRevision)
-	newTemplate, newErr := instanceinplace.GetTemplateFromRevision(newRevision)
-	if oldErr != nil || newErr != nil || oldTemplate == nil || newTemplate == nil {
-		// An unparsable revision cannot be compared; let the normal update
-		// machinery reject it instead of guessing a shape change.
-		return false
-	}
-	return instanceinplace.ComponentShapeChanges(newTemplate.Components, oldTemplate.Components)
 }
 
 // topology captures all the rolling-update sizing decisions for a single

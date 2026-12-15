@@ -622,9 +622,18 @@ func TestApplyTargetUpdateShapeChangeFallsBackToReplacement(t *testing.T) {
 		Data:       runtime.RawExtension{Raw: updatePatch},
 	}
 
+	// The production in-place contract rejects a component-shape change inside
+	// CalculateSpec, which is what CanUpdateInPlace derives its answer from;
+	// the fake below mirrors that answer. Shape detection is therefore owned
+	// by the in-place control contract, not duplicated at this call site.
+	opts := &instanceinplace.UpdateOptions{}
+	opts = instanceinplace.SetOptionsDefaults(opts)
+	require.Nil(t, opts.CalculateSpec(currentRevision, updateRevision, opts),
+		"the in-place contract must reject a component-shape change")
+
 	target := buildInst("shape-fallback", 0, testOldRev, true, true)
 	objectManager := &fakeInstanceObjectManager{}
-	inplaceControl := &fakeInplaceControl{canUpdateInPlace: true}
+	inplaceControl := &fakeInplaceControl{canUpdateInPlace: false}
 	control := &defaultStatefulInstanceSetControl{
 		instanceControl: NewStatefulInstanceControlFromManager(objectManager, record.NewFakeRecorder(10)),
 		inplaceControl:  inplaceControl,

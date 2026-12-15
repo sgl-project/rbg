@@ -141,16 +141,16 @@ func defaultCheckInPlaceUpdateCompleted(instance *workloadsv1alpha2.RoleInstance
 }
 
 func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanceTemplate) bool {
-	return ComponentShapeChanges(newTemplate.Components, oldTemplate.Components)
+	return componentShapeChanges(newTemplate.Components, oldTemplate.Components)
 }
 
-// ComponentShapeChanges reports whether the component topology changes between
+// componentShapeChanges reports whether the component topology changes between
 // two component lists: the set of component names, their sizes, or the
 // validity of the topology itself (a duplicated name on either side is not a
 // valid topology). A zero size is a real size, so a rename between two
 // zero-size components must be detected through key membership rather than
 // comparing against the map's zero value.
-func ComponentShapeChanges(newComponents, oldComponents []workloadsv1alpha2.RoleInstanceComponent) bool {
+func componentShapeChanges(newComponents, oldComponents []workloadsv1alpha2.RoleInstanceComponent) bool {
 	oldSizes := componentSizeMap(oldComponents)
 	newSizes := componentSizeMap(newComponents)
 	if len(oldSizes) != len(oldComponents) || len(newSizes) != len(newComponents) {

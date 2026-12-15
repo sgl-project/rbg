@@ -40,7 +40,6 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	instancelifecycle "sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
-	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/utils"
@@ -969,13 +968,8 @@ func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(
 	}
 	var inplacing bool
 	var err error
-	if set.Spec.Lifecycle == nil {
-		inplacing, err = ssc.inPlaceUpdateInstance(set, target, updateRevision, revisions, true)
-		if err != nil {
-			return false, err
-		}
-	} else if set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType {
-		inplacing, err = ssc.inPlaceUpdateInstance(set, target, updateRevision, revisions, false)
+	if set.Spec.Lifecycle == nil || set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType {
+		inplacing, err = ssc.inPlaceUpdateInstance(set, target, updateRevision, revisions)
 		if err != nil {
 			return false, err
 		}
@@ -1359,13 +1353,11 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	instance *workloadsv1alpha2.RoleInstance,
 	updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision,
-	moveSpec bool,
 ) (bool, error) {
 	// The spec replacement below always re-stamps the controller-owned policy
 	// snapshot and set-owned annotations, and fills missing port annotations
-	// through the same PostPatchSpecFuncs for both the moveSpec and legacy
-	// in-place paths. The revision shape check below and the component-size
-	// check in CalculateSpec keep topology revisions on the replacement path.
+	// through the same PostPatchSpecFuncs. The component-shape check inside
+	// CanUpdateInPlace keeps topology revisions on the replacement path.
 	opts := &instanceinplace.UpdateOptions{}
 	opts = instanceinplace.SetOptionsDefaults(opts)
 
@@ -1389,37 +1381,24 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// path, whose template replacement would otherwise silently drop the
 	// snapshot. Every propagated spec replacement fills ports whose
 	// annotations are missing or stale relative to the set (for example after
-	// a same-shape revision changed the port-allocator configuration), on both
-	// the moveSpec path and the legacy in-place path, without disturbing
-	// pod-scoped ports already assigned to running Pods; an unfillable
-	// allocation aborts the move before the half-moved spec is persisted.
-	policy := instancepolicy.RenderUpdatePolicy(&set.Spec.UpdateStrategy)
-	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, func(updated *workloadsv1alpha2.RoleInstance) error {
-		updated.Spec.UpdatePolicy = policy.DeepCopy()
-		instancepolicy.SyncUpdatePolicyAnnotation(updated, policy)
-		// The instance keeps its identity, so controller-owned annotations
-		// propagated from the set at creation time must be refreshed here
-		// rather than surviving until the object is replaced.
-		instancepolicy.SyncSetOwnedAnnotations(updated, set)
-		instancepolicy.SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
-		return portallocator.EnsurePortsForInstance(updated, set)
-	})
+	// a same-shape revision changed the port-allocator configuration), without
+	// disturbing pod-scoped ports already assigned to running Pods; an
+	// unfillable allocation aborts the move before the half-moved spec is
+	// persisted.
+	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 
 	if currentRevision == nil {
 		// If no current revision found, cannot perform in-place update
 		return false, nil
 	}
 
-	if moveSpec && revisionChangesComponentShape(currentRevision, updateRevision) {
-		// A topology revision keeps the replacement path. A fresh RoleInstance
-		// carries fresh per-group restart budgets and rebuilt member Pods, and
-		// per-pod template state derived from group size — such as the
-		// LeaderWorkerPattern group-size env — must not survive a topology
-		// revision inside old containers.
-		return false, nil
-	}
-
-	// Check if can update in place
+	// Check if can update in place. This also rejects topology revisions
+	// (a changed component set or replica count) through the component-shape
+	// comparison in CalculateSpec: a fresh RoleInstance carries fresh
+	// per-group restart budgets and rebuilt member Pods, and per-pod template
+	// state derived from group size — such as the LeaderWorkerPattern
+	// group-size env — must not survive a topology revision inside old
+	// containers.
 	if !ssc.inplaceControl.CanUpdateInPlace(currentRevision, updateRevision, opts) {
 		return false, nil
 	}

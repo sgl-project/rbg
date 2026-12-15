@@ -480,9 +480,9 @@ func TestComponentSizeChanges(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ComponentShapeChanges(tt.newComponents, tt.oldComponents)
+			result := componentShapeChanges(tt.newComponents, tt.oldComponents)
 			if result != tt.expected {
-				t.Errorf("ComponentShapeChanges() = %v, want %v", result, tt.expected)
+				t.Errorf("componentShapeChanges() = %v, want %v", result, tt.expected)
 			}
 		})
 	}
