@@ -157,9 +157,13 @@ func TestBuildWarmupPod_ImagePreload(t *testing.T) {
 	if len(pod.Spec.Tolerations) != 1 || pod.Spec.Tolerations[0].Key != "nvidia.com/gpu" {
 		t.Errorf("unexpected tolerations: %v", pod.Spec.Tolerations)
 	}
-	// Verify the Pod is pinned to node-1
+	// Verify the Pod is pinned to node-1: it fits node-1 and no other Node
 	if !warmupPodFitsNode(t, pod, makeWarmupNode("node-1", "node-1")) {
 		t.Errorf("warmup Pod does not select node-1: nodeSelector %v, affinity %v",
+			pod.Spec.NodeSelector, pod.Spec.Affinity)
+	}
+	if warmupPodFitsNode(t, pod, makeWarmupNode("node-2", "node-2")) {
+		t.Errorf("warmup Pod built for node-1 also fits node-2: nodeSelector %v, affinity %v",
 			pod.Spec.NodeSelector, pod.Spec.Affinity)
 	}
 	// Verify restartPolicy
@@ -1062,7 +1066,11 @@ func TestReconcile_InvalidTargetNodeNameFailsWarmup(t *testing.T) {
 	}{
 		{name: "empty", nodeName: ""},
 		{name: "underscore and uppercase", nodeName: "Node_1"},
+		// Valid DNS-1123 subdomain, but too long for the LabelNodeName label value.
+		{name: "longer than 63 characters", nodeName: strings.Repeat("a", 64)},
 		{name: "longer than 253 characters", nodeName: strings.Repeat("a", 254)},
+		// The echoed value is truncated so the condition message stays bounded.
+		{name: "very long", nodeName: strings.Repeat("A", 40000)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1095,6 +1103,9 @@ func TestReconcile_InvalidTargetNodeNameFailsWarmup(t *testing.T) {
 				!strings.Contains(cond.Message, "spec.targetNodes.nodeNames[1]") {
 				t.Fatalf("expected Failed condition with reason InvalidWarmupSpec naming nodeNames[1], got %#v", updated.Status.Conditions)
 			}
+			if cond := apimeta.FindStatusCondition(updated.Status.Conditions, "Failed"); len(cond.Message) > 1024 {
+				t.Fatalf("Failed condition message should echo a bounded prefix of the Node name, got %d bytes", len(cond.Message))
+			}
 
 			pods := &corev1.PodList{}
 			if err := r.List(ctx, pods); err != nil {
@@ -1110,7 +1121,7 @@ func TestReconcile_InvalidTargetNodeNameFailsWarmup(t *testing.T) {
 func TestValidateWarmupSpecAcceptsValidTargetNodeNames(t *testing.T) {
 	spec := workloadsv1alpha2.RoleBasedGroupWarmupSpec{
 		TargetNodes: &workloadsv1alpha2.TargetNodes{
-			NodeNames: []string{"node-1", "ip-10-0-1-23.ec2.internal", strings.Repeat("a", 253)},
+			NodeNames: []string{"node-1", "ip-10-0-1-23.ec2.internal", strings.Repeat("a", 63)},
 			WarmupActions: workloadsv1alpha2.WarmupActions{
 				ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
 			},

@@ -659,19 +659,38 @@ func validateWarmupActions(target string, action workloadsv1alpha2.WarmupActions
 	return nil
 }
 
+// maxEchoedNodeNameLen bounds how much of an invalid Node name is echoed into the
+// Failed condition message, so an oversized entry cannot push the status update past
+// the condition message limit and leave the job non-terminal.
+const maxEchoedNodeNameLen = 64
+
+// truncatedQuote quotes s, keeping at most n bytes of it followed by "..." when longer.
+func truncatedQuote(s string, n int) string {
+	if len(s) <= n {
+		return fmt.Sprintf("%q", s)
+	}
+	return fmt.Sprintf("%q...", s[:n])
+}
+
 func validateWarmupSpec(spec workloadsv1alpha2.RoleBasedGroupWarmupSpec) error {
 	if spec.TargetNodes != nil {
 		if err := validateWarmupActions("spec.targetNodes", spec.TargetNodes.WarmupActions); err != nil {
 			return err
 		}
 		// Warmup Pods match their Node through a metadata.name field selector, which
-		// the API server validates as a Node name. The CRD accepts any string here, so
-		// reject invalid names up front instead of letting one bad entry fail every
-		// Pod Create and block the valid nodes on each retry.
+		// the API server validates as a Node name, and carry the Node name in the
+		// LabelNodeName tracking label, whose value is capped at 63 characters. The CRD
+		// accepts any string here, so reject names that would fail Pod Create up front
+		// instead of letting one bad entry fail every Pod Create and block the valid
+		// nodes on each retry.
 		for i, nodeName := range spec.TargetNodes.NodeNames {
-			if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
-				return fmt.Errorf("spec.targetNodes.nodeNames[%d]: invalid Node name %q: %s",
-					i, nodeName, strings.Join(errs, "; "))
+			errs := validation.IsDNS1123Subdomain(nodeName)
+			if len(errs) == 0 {
+				errs = validation.IsValidLabelValue(nodeName)
+			}
+			if len(errs) > 0 {
+				return fmt.Errorf("spec.targetNodes.nodeNames[%d]: invalid Node name %s (length %d): %s",
+					i, truncatedQuote(nodeName, maxEchoedNodeNameLen), len(nodeName), strings.Join(errs, "; "))
 			}
 		}
 	}
