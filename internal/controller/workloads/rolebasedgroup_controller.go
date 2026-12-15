@@ -429,12 +429,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	}
 	if gangErr != nil {
 		result, incompatibleErr := r.handleIncompatibleGangConfig(ctx, rbg, entryBlocker, gangErr)
-		if plan.requeue {
-			// A conflicted aggregate write asks for an immediate retry; the gang result carries
-			// only its own RequeueAfter, which would delay that retry.
-			result.Requeue = true //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
-		}
-		return result, stderrors.Join(incompatibleErr, plan.statusErr)
+		return preferCoordinationRetry(result, plan.requeue), stderrors.Join(incompatibleErr, plan.statusErr)
 	}
 
 	// Step 7: Reconcile roles. Even a failed role must not prevent cleanup of
@@ -456,6 +451,15 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// Step 8: Cleanup orphaned resources.
 	operationErr := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr)
 	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr, plan.requeue)
+}
+
+// preferCoordinationRetry prevents the delayed gang retry from masking a status
+// conflict's workqueue retry: controller-runtime gives RequeueAfter precedence.
+func preferCoordinationRetry(gangResult ctrl.Result, statusConflict bool) ctrl.Result {
+	if statusConflict {
+		return ctrl.Result{Requeue: true} //nolint:staticcheck // Use the workqueue's backoff.
+	}
+	return gangResult
 }
 
 func (r *RoleBasedGroupReconciler) handleIncompatibleGangConfig(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, entryBlocker *metav1.Condition, cause error) (ctrl.Result, error) {

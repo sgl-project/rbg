@@ -6447,6 +6447,14 @@ func Test_handleCoordinationStrategies_RaisesTheGangMinimumBeforeTheHold(t *test
 		"role b is outside the gang and still renders at its 4 spec replicas")
 }
 
+func Test_preferCoordinationRetry(t *testing.T) {
+	delayed := ctrl.Result{RequeueAfter: incompatibleGangConfigRequeue}
+	require.Equal(t, delayed, preferCoordinationRetry(delayed, false))
+	got := preferCoordinationRetry(delayed, true)
+	require.Zero(t, got.RequeueAfter, "the delayed gang retry must not mask the workqueue retry")
+	require.True(t, got.Requeue) //nolint:staticcheck // Use the workqueue's backoff.
+}
+
 // Test_Reconcile_CoordinationConflictRequeues covers the requeue's whole path. RBGPredicate only
 // enqueues spec and annotation changes, so a requeue lost between the coordination step and the
 // returned ctrl.Result would leave status.coordinationMaxUnavailablePods stale until the next spec
