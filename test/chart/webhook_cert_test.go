@@ -210,6 +210,11 @@ exit 1
 			wantExit: 1,
 		},
 		{
+			name:     "Secret with a namespace annotation but no release name is refused",
+			env:      []string{"FAKE_OWNER_OUT=|other-namespace"},
+			wantExit: 1,
+		},
+		{
 			name:     "Secret owned by another release is refused",
 			env:      []string{"FAKE_OWNER_OUT=other|other-namespace"},
 			wantExit: 1,

@@ -6,8 +6,10 @@ metadata. This chart puts the Secret into the release manifest for the first tim
 adds the ownership metadata first, so the upgrade adopts the Secret and keeps its certificate
 instead of failing on it.
 
-cert-secret.yaml stays a plain Secret with no conditional rendering: a lookup would make
-`helm template` depend on a live cluster, which breaks GitOps pipelines that render offline.
+cert-secret.yaml stays unconditional so offline GitOps renders and live upgrades produce the
+same Secret manifest. Offline `helm template` does not query the cluster, so `lookup` would
+return no object there; during a live upgrade it could find the existing Secret and omit the
+manifest if rendering were conditional.
 
 The hook does not run under `helm upgrade --no-hooks` or `helm install --no-hooks`, so both paths
 need the manual adoption step in doc/install.md. For the kubectl-apply path, render with `--no-hooks` as the chart README
@@ -93,17 +95,15 @@ spec:
               # under this one, and that release would lose an object it still manages.
               # Both annotations are read in one call, and a failed read fails the hook: an empty
               # value from a swallowed error is indistinguishable from an unowned Secret, which
-              # would skip the guard below. A missing annotation is not an error, it yields an
-              # empty string with status 0.
+              # would skip the guard below. With both annotations absent, jsonpath returns only
+              # the delimiter. Otherwise require the exact release name and namespace pair.
               if ! ownership=$(kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
                 -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{"|"}{.metadata.annotations.meta\.helm\.sh/release-namespace}'); then
                 echo "could not read the ownership annotations of ${SECRET_NAME} in ${SECRET_NAMESPACE}"
                 exit 1
               fi
-              owner_release=${ownership%%|*}
-              owner_namespace=${ownership#*|}
-              if [ -n "${owner_release}" ] && { [ "${owner_release}" != "${RELEASE_NAME}" ] || [ "${owner_namespace}" != "${SECRET_NAMESPACE}" ]; }; then
-                echo "refusing to adopt ${SECRET_NAME}: it belongs to release ${owner_release} in ${owner_namespace}"
+              if [ "${ownership}" != "|" ] && [ "${ownership}" != "${RELEASE_NAME}|${SECRET_NAMESPACE}" ]; then
+                echo "refusing to adopt ${SECRET_NAME}: expected no owner or ${RELEASE_NAME}|${SECRET_NAMESPACE}, got ${ownership}"
                 exit 1
               fi
 
