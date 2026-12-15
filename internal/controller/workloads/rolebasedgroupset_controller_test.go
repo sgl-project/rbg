@@ -1971,3 +1971,58 @@ func TestRoleBasedGroupSetReconciler_FreezesTemplateWithDeprecatedWorkloadType(t
 	require.NoError(t, fakeClient.List(ctx, &children, client.InNamespace("default")))
 	assert.Empty(t, children.Items, "a frozen set must not create child RoleBasedGroups")
 }
+
+func TestRoleBasedGroupSetReconciler_FrozenSetDoesNotPatchExistingChild(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(testScheme)
+	_ = workloadsv1alpha2.AddToScheme(testScheme)
+
+	rbgset := wrappersv2.BuildBasicRoleBasedGroupSet("test-set", "default").Obj()
+	rbgset.UID = "test-uid"
+	rbgset.Generation = 5
+	rbgset.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{
+		{
+			Name: "worker",
+			Annotations: map[string]string{
+				constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType,
+			},
+		},
+	}
+
+	// An existing child that has drifted from the template: a converging reconcile would patch it.
+	child := newRBGForSet(rbgset, 0)
+	child.UID = "child-uid"
+	child.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "workloads.x-k8s.io/v1alpha2",
+		Kind:       "RoleBasedGroupSet",
+		Name:       rbgset.Name,
+		UID:        rbgset.UID,
+		Controller: ptr.To(true),
+	}}
+	require.NotEmpty(t, child.Spec.Roles)
+	child.Spec.Roles[0].Name = "stale-role-name"
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbgset, child).
+		WithStatusSubresource(rbgset).
+		Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupSetReconciler{
+		client:    fakeClient,
+		apiReader: fakeClient,
+		scheme:    testScheme,
+		recorder:  recorder,
+	}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-set", Namespace: "default"}}
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: child.Name, Namespace: "default"}, got))
+	require.NotEmpty(t, got.Spec.Roles)
+	assert.Equal(t, "stale-role-name", got.Spec.Roles[0].Name,
+		"a frozen set must not patch an existing child for that generation")
+}
