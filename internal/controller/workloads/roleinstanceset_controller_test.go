@@ -784,7 +784,7 @@ func TestReconcile_HeadlessServiceConflictKeepsOldPatternInstances(t *testing.T)
 		},
 	}
 	gvk := workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")
-	var objs []client.Object
+	objs := make([]client.Object, 0, 4)
 	for _, name := range []string{"set-0", "set-1"} {
 		objs = append(objs, &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: "default", Labels: map[string]string{"app": "x"},
