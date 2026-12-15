@@ -453,8 +453,8 @@ type LeaderWorkerPattern struct {
 	// +kubebuilder:validation:Schemaless
 	WorkerTemplatePatch *runtime.RawExtension `json:"workerTemplatePatch,omitempty"`
 
-	// SharedServiceSelection indicates the service policy of the role. When unset, a RoleInstanceSet
-	// role resolves to LeaderOnly and any other workload type resolves to All. Switching the policy
+	// SharedServiceSelection indicates the service policy of the role. When unset, the role
+	// resolves to LeaderOnly under leaderWorkerPattern and All without it. Switching the policy
 	// changes pod hostname/subdomain, which are immutable fields, so it triggers a rolling
 	// replacement of the role instances.
 	//

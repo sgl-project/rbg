@@ -34877,8 +34877,8 @@ spec:
                               && self.type != ''None'')'
                         sharedServiceSelection:
                           description: |-
-                            SharedServiceSelection indicates the service policy of the role. When unset, a RoleInstanceSet
-                            role resolves to LeaderOnly and any other workload type resolves to All.
+                            SharedServiceSelection indicates the service policy of the role. When unset, the role
+                            resolves to LeaderOnly under leaderWorkerPattern and All without it.
                           enum:
                           - All
                           - LeaderOnly
@@ -76529,8 +76529,8 @@ spec:
                                       && self.type != ''None'')'
                                 sharedServiceSelection:
                                   description: |-
-                                    SharedServiceSelection indicates the service policy of the role. When unset, a RoleInstanceSet
-                                    role resolves to LeaderOnly and any other workload type resolves to All.
+                                    SharedServiceSelection indicates the service policy of the role. When unset, the role
+                                    resolves to LeaderOnly under leaderWorkerPattern and All without it.
                                   enum:
                                   - All
                                   - LeaderOnly

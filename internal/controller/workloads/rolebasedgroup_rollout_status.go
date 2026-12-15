@@ -64,7 +64,7 @@ func (r *RoleBasedGroupReconciler) finalizeRolloutStatus(
 // previous revision even after the RBG has observed a new generation.
 //
 // v0.10.0 reconciles only RoleInstanceSet; preCheck rejects every other workload
-// kind before the status path runs. The default branch stays as a fail-safe for
+// kind before the status path runs. The kind guard below stays as a fail-safe for
 // a hypothetical caller that skips preCheck, rather than silently reporting an
 // unknown workload as complete.
 func (r *RoleBasedGroupReconciler) targetRoleInstanceSet(

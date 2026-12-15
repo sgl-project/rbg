@@ -594,12 +594,14 @@ func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *wor
 	return expectedRolesRevisionHash, nil
 }
 
-// recordPreCheckEventf emits a preCheck warning only on the first failure for
-// a given generation. A permanently invalid object returns an error from every
-// reconcile, so an ungated event would repeat the same warning on each retry.
-// The gate keys on the generation, matching the edge-triggered
-// InvalidExcludedOrdinals event: a repair or a new generation re-enqueues the
-// object and emits again.
+// recordPreCheckEventf emits a workload-declaration preCheck warning only on
+// the first failure for a given generation. A permanently invalid object
+// returns an error from every reconcile, so an ungated event would repeat the
+// same warning on each retry. The gate keys on the generation, matching the
+// edge-triggered InvalidExcludedOrdinals event: a repair or a new generation
+// re-enqueues the object and emits again. The other preCheck branches still
+// emit their events directly; routing them through this gate is tracked in
+// issue #716.
 func (r *RoleBasedGroupReconciler) recordPreCheckEventf(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	reason string, message string,
