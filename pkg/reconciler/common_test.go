@@ -888,9 +888,12 @@ func TestWorkloadReconcilers_CheckWorkloadReady_MaxSkewCoordination(t *testing.T
 // On a migration pass where the new workload's reconcile fails, the Service is not
 // re-pointed, but the cleanup still runs. Deleting the StatefulSet then would let the
 // garbage collector delete the Service it solely owns, so the cleanup keeps it until the
-// Service carries another owner, and keeps its existing behavior otherwise.
+// Service carries another owner, and keeps its existing behavior otherwise. The same holds in
+// the reverse direction, a role pinned back to a StatefulSet while the orphaned RoleInstanceSet
+// still solely owns the Service.
 func TestCleanupOrphanedObjs_DefersOldKindWorkloadUntilServiceHandoff(t *testing.T) {
 	stsGVK := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "StatefulSet"}
+	risGVK := schema.GroupVersionKind{Group: "workloads.x-k8s.io", Version: "v1alpha2", Kind: "RoleInstanceSet"}
 	rbgOwner := metav1.OwnerReference{
 		APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleBasedGroup",
 		Name: "test-rbg", UID: "rbg-uid", Controller: ptr.To(true),
@@ -907,7 +910,10 @@ func TestCleanupOrphanedObjs_DefersOldKindWorkloadUntilServiceHandoff(t *testing
 		workloadType string
 		svcName      string
 		svcOwners    []metav1.OwnerReference
-		wantKept     bool
+		// oldIsRIS makes the orphaned workload a RoleInstanceSet (role pinned back to a
+		// StatefulSet) instead of a StatefulSet.
+		oldIsRIS bool
+		wantKept bool
 	}{
 		{
 			name:         "legacy service owned only by the old statefulset keeps it",
@@ -942,6 +948,30 @@ func TestCleanupOrphanedObjs_DefersOldKindWorkloadUntilServiceHandoff(t *testing
 			svcOwners:    []metav1.OwnerReference{stsOwner},
 			wantKept:     false,
 		},
+		{
+			name:         "legacy service owned only by the old roleinstanceset keeps it",
+			workloadType: constants.StatefulSetWorkloadType,
+			svcName:      "test-rbg-worker",
+			svcOwners:    []metav1.OwnerReference{risOwner},
+			oldIsRIS:     true,
+			wantKept:     true,
+		},
+		{
+			name:         "s-prefixed service owned only by the old roleinstanceset keeps it",
+			workloadType: constants.StatefulSetWorkloadType,
+			svcName:      "s-test-rbg-worker",
+			svcOwners:    []metav1.OwnerReference{risOwner},
+			oldIsRIS:     true,
+			wantKept:     true,
+		},
+		{
+			name:         "service already handed over to the statefulset deletes the roleinstanceset",
+			workloadType: constants.StatefulSetWorkloadType,
+			svcName:      "s-test-rbg-worker",
+			svcOwners:    []metav1.OwnerReference{risOwner, stsOwner},
+			oldIsRIS:     true,
+			wantKept:     false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -957,14 +987,18 @@ func TestCleanupOrphanedObjs_DefersOldKindWorkloadUntilServiceHandoff(t *testing
 			}
 			require.Equal(t, "s-test-rbg-worker", rbg.GetServiceName(&rbg.Spec.Roles[0]))
 
-			sts := &unstructured.Unstructured{}
-			sts.SetGroupVersionKind(stsGVK)
-			sts.SetName("test-rbg-worker")
-			sts.SetNamespace("default")
-			sts.SetUID("sts-uid")
-			sts.SetOwnerReferences([]metav1.OwnerReference{rbgOwner})
-			sts.SetLabels(map[string]string{constants.GroupNameLabelKey: "test-rbg"})
-			objs := []client.Object{sts}
+			oldGVK, oldUID := stsGVK, types.UID("sts-uid")
+			if tt.oldIsRIS {
+				oldGVK, oldUID = risGVK, types.UID("ris-uid")
+			}
+			old := &unstructured.Unstructured{}
+			old.SetGroupVersionKind(oldGVK)
+			old.SetName("test-rbg-worker")
+			old.SetNamespace("default")
+			old.SetUID(oldUID)
+			old.SetOwnerReferences([]metav1.OwnerReference{rbgOwner})
+			old.SetLabels(map[string]string{constants.GroupNameLabelKey: "test-rbg"})
+			objs := []client.Object{old}
 			if tt.svcName != "" {
 				objs = append(objs, &corev1.Service{ObjectMeta: metav1.ObjectMeta{
 					Name: tt.svcName, Namespace: "default", OwnerReferences: tt.svcOwners,
@@ -977,14 +1011,15 @@ func TestCleanupOrphanedObjs_DefersOldKindWorkloadUntilServiceHandoff(t *testing
 			require.NoError(t, corev1.AddToScheme(s))
 			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
 
-			require.NoError(t, CleanupOrphanedObjs(context.Background(), c, nil, rbg, stsGVK))
+			require.NoError(t, CleanupOrphanedObjs(context.Background(), c, nil, rbg, oldGVK))
 
-			got := &appsv1.StatefulSet{}
+			got := &unstructured.Unstructured{}
+			got.SetGroupVersionKind(oldGVK)
 			err := c.Get(context.Background(), client.ObjectKey{Name: "test-rbg-worker", Namespace: "default"}, got)
 			if tt.wantKept {
 				assert.NoError(t, err)
 			} else {
-				assert.True(t, apierrors.IsNotFound(err), "expected the statefulset to be deleted, got %v", err)
+				assert.True(t, apierrors.IsNotFound(err), "expected the old %s to be deleted, got %v", oldGVK.Kind, err)
 			}
 		})
 	}
