@@ -169,6 +169,9 @@ case "$1 $2" in
     case "$*" in
       *jsonpath*)
         printf '%s' "${FAKE_OWNER_OUT:-}"
+        case "$*" in
+          *managed-by*) printf '|%s' "${FAKE_MANAGED_BY:-}" ;;
+        esac
         exit "${FAKE_OWNER_EXIT:-0}"
         ;;
     esac
@@ -193,9 +196,19 @@ exit 1
 		wantCalls bool
 	}{
 		{
-			name:      "unowned Secret is adopted",
-			env:       []string{"FAKE_OWNER_OUT=|"},
+			name:      "unowned Secret with no managed-by label is adopted",
+			env:       []string{"FAKE_OWNER_OUT=|", "FAKE_MANAGED_BY="},
 			wantCalls: true,
+		},
+		{
+			name:      "unowned Secret already labeled for Helm is adopted",
+			env:       []string{"FAKE_OWNER_OUT=|", "FAKE_MANAGED_BY=Helm"},
+			wantCalls: true,
+		},
+		{
+			name:     "Secret managed by another tool is refused even without release annotations",
+			env:      []string{"FAKE_OWNER_OUT=|", "FAKE_MANAGED_BY=kustomize"},
+			wantExit: 1,
 		},
 		{
 			name:      "Secret already owned by this release is adopted",

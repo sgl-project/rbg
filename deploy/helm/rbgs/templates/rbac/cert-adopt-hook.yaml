@@ -90,20 +90,22 @@ spec:
                 echo "could not read ${SECRET_NAME} in ${SECRET_NAMESPACE}: ${get_out}"
                 exit 1
               fi
-              # Refuse to re-parent a Secret that already belongs to a different release: silently
-              # overwriting the ownership annotations would move another release's certificate
-              # under this one, and that release would lose an object it still manages.
-              # Both annotations are read in one call, and a failed read fails the hook: an empty
-              # value from a swallowed error is indistinguishable from an unowned Secret, which
-              # would skip the guard below. With both annotations absent, jsonpath returns only
-              # the delimiter. Otherwise require the exact release name and namespace pair.
+              # Read all three ownership marks together. A failed read is not proof that the
+              # Secret is unowned. Either both release annotations are absent or they match this
+              # release, and the manager label must be absent or Helm before any overwrite.
               if ! ownership=$(kubectl get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
-                -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{"|"}{.metadata.annotations.meta\.helm\.sh/release-namespace}'); then
-                echo "could not read the ownership annotations of ${SECRET_NAME} in ${SECRET_NAMESPACE}"
+                -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{"|"}{.metadata.annotations.meta\.helm\.sh/release-namespace}{"|"}{.metadata.labels.app\.kubernetes\.io/managed-by}'); then
+                echo "could not read the ownership metadata of ${SECRET_NAME} in ${SECRET_NAMESPACE}"
                 exit 1
               fi
-              if [ "${ownership}" != "|" ] && [ "${ownership}" != "${RELEASE_NAME}|${SECRET_NAMESPACE}" ]; then
-                echo "refusing to adopt ${SECRET_NAME}: expected no owner or ${RELEASE_NAME}|${SECRET_NAMESPACE}, got ${ownership}"
+              release_owner=${ownership%|*}
+              managed_by=${ownership##*|}
+              if [ "${release_owner}" != "|" ] && [ "${release_owner}" != "${RELEASE_NAME}|${SECRET_NAMESPACE}" ]; then
+                echo "refusing to adopt ${SECRET_NAME}: expected no owner or ${RELEASE_NAME}|${SECRET_NAMESPACE}, got ${release_owner}"
+                exit 1
+              fi
+              if [ -n "${managed_by}" ] && [ "${managed_by}" != "Helm" ]; then
+                echo "refusing to adopt ${SECRET_NAME}: managed by ${managed_by}, not Helm"
                 exit 1
               fi
 

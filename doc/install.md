@@ -89,6 +89,11 @@ between the old and the new manifest, so the merge does not put it back on an ob
 it. The same policy means `helm uninstall` leaves the Secret behind: delete it by hand
 if the namespace is reused.
 
+During the controller rollout, an old Pod that restarts and regenerates an invalid or expiring
+certificate can still overwrite the Secret without carrying its labels and annotations over.
+Only the new controller preserves them. The adoption hook can restore Helm ownership, but it
+cannot restore `helm.sh/resource-policy: keep`; check that annotation after such a restart.
+
 The chart adopts a Secret an earlier release left untracked through a pre-install,pre-upgrade hook that adds
 the Helm ownership metadata. `helm upgrade --no-hooks` and `helm install --no-hooks` skip that
 hook. If an untracked Secret already exists, adopt it by hand before upgrading.
