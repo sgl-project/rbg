@@ -4320,6 +4320,30 @@ func Test_heldStrategiesForRules_LeavesSoloRulesAlone(t *testing.T) {
 	require.Contains(t, held, "b")
 }
 
+func Test_heldStrategiesForRules_MergesOverlappingBudgetsAtRenderedCount(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+		Roles: []workloadsv1alpha2.RoleSpec{{Name: "a", Replicas: ptr.To(int32(100))}},
+	}}
+	rule := func(name, other string, budget intstr.IntOrString) workloadsv1alpha2.CoordinatedPolicyRule {
+		return workloadsv1alpha2.CoordinatedPolicyRule{
+			Name: name, Roles: []string{"a", other},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxUnavailable: &budget},
+			},
+		}
+	}
+	percent, count := intstr.FromString("10%"), intstr.FromInt32(2)
+	rules := []workloadsv1alpha2.CoordinatedPolicyRule{rule("percent", "b", percent), rule("count", "c", count)}
+	for range 2 {
+		held, err := heldStrategiesForRules(rbg, rules, nil,
+			[]workloadsv1alpha2.RoleStatus{{Name: "a", UpdatedReplicas: 4}}, map[string]int32{"a": 10, "b": 10, "c": 10})
+		require.NoError(t, err)
+		require.Equal(t, &percent, held["a"].MaxUnavailable, "at 10 rendered replicas, 10% resolves to 1 and must beat 2")
+		require.Equal(t, int32(6), held["a"].Partition.IntVal, "the merged hold must still freeze the observed mix")
+		rules[0], rules[1] = rules[1], rules[0]
+	}
+}
+
 // Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling covers the wiring the
 // per-rule hold depends on. CalculateRollingUpdateForAllCoordination can return usable
 // strategies alongside an error for a rule whose maxSkew cannot be read, and

@@ -2428,6 +2428,7 @@ func heldStrategiesForRules(
 		if len(rule.Roles) <= 1 {
 			continue
 		}
+		heldForRule := make(map[string]workloadsv1alpha2.RollingUpdate, len(rule.Roles))
 		for _, roleName := range rule.Roles {
 			replicas := renderedReplicas(rbg, roleName, scalingTargets)
 			if replicas <= 0 {
@@ -2448,8 +2449,9 @@ func heldStrategiesForRules(
 				holdErrs = append(holdErrs, holdErr)
 				continue
 			}
-			held[roleName] = heldStrategy
+			heldForRule[roleName] = heldStrategy
 		}
+		held = mergeStrategyRollingUpdate(rbg, heldForRule, held, scalingTargets)
 	}
 	return held, stderrors.Join(holdErrs...)
 }
