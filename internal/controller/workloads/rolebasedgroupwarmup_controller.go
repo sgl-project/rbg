@@ -1306,7 +1306,7 @@ func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx con
 			case err == nil:
 				deleted = true
 				r.Recorder.Eventf(warmup, corev1.EventTypeNormal, "ReplacedLegacyPod",
-					"Deleted warmup Pod %s for node %s pinned by the legacy kubernetes.io/hostname selector; it will be recreated pinned by Node name",
+					"Deleted warmup Pod %s for node %s pinned by the legacy kubernetes.io/hostname selector; if the node is still desired, the next reconcile creates a replacement pinned by Node name",
 					pod.Name, nodeName)
 			case apierrors.IsNotFound(err):
 				// Already deleted; nothing to report.
