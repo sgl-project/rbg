@@ -454,7 +454,7 @@ Future work may integrate warmup as an automatic pre-upgrade step in the RBG coo
 
 #### Unit Tests
 
-- `buildWarmupPod`: verify Pod spec construction (containers, image deduplication, pull secrets, tolerations, node selector, labels).
+- `buildWarmupPod`: verify Pod spec construction (containers, image deduplication, pull secrets, tolerations, required node affinity on the target Node name, labels).
 - `getDesiredNodesToWarmup`: verify node discovery from `targetNodes` (nodeNames, nodeSelector) and `targetRoleBasedGroup` (role-to-node mapping, deduplication).
 - `updateStatus`: verify phase transitions (None → Running → Completed/Failed), status counter accuracy, startTime/completionTime setting, and condition-only updates.
 - Target readiness: verify mid-run unscheduled gaps, replacement-node discovery, timeout behavior, target deletion after success or failure, terminal target Pods, and target condition persistence.

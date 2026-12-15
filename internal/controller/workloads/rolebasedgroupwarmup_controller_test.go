@@ -1055,6 +1055,72 @@ func TestReconcile_InvalidImageFailsWarmup(t *testing.T) {
 	}
 }
 
+func TestReconcile_InvalidTargetNodeNameFailsWarmup(t *testing.T) {
+	tests := []struct {
+		name     string
+		nodeName string
+	}{
+		{name: "empty", nodeName: ""},
+		{name: "underscore and uppercase", nodeName: "Node_1"},
+		{name: "longer than 253 characters", nodeName: strings.Repeat("a", 254)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+			warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid-node-name", Namespace: "default", UID: "uid-invalid-node-name"},
+				Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+					TargetNodes: &workloadsv1alpha2.TargetNodes{
+						NodeNames: []string{"node-1", tt.nodeName},
+						WarmupActions: workloadsv1alpha2.WarmupActions{
+							ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
+						},
+					},
+				},
+			}
+			r := newWarmupReconciler(warmup)
+
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: warmup.Name, Namespace: warmup.Namespace}}); err != nil {
+				t.Fatalf("unexpected reconcile error: %v", err)
+			}
+
+			updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+			if err := r.Get(ctx, types.NamespacedName{Name: warmup.Name, Namespace: warmup.Namespace}, updated); err != nil {
+				t.Fatalf("failed to get warmup: %v", err)
+			}
+			if updated.Status.Phase != workloadsv1alpha2.WarmupJobPhaseFailed {
+				t.Fatalf("expected Failed phase, got %q", updated.Status.Phase)
+			}
+			if len(updated.Status.Conditions) == 0 || updated.Status.Conditions[0].Reason != "InvalidWarmupSpec" ||
+				!strings.Contains(updated.Status.Conditions[0].Message, "spec.targetNodes.nodeNames[1]") {
+				t.Fatalf("expected InvalidWarmupSpec condition naming nodeNames[1], got %#v", updated.Status.Conditions)
+			}
+
+			pods := &corev1.PodList{}
+			if err := r.List(ctx, pods); err != nil {
+				t.Fatalf("failed to list pods: %v", err)
+			}
+			if len(pods.Items) != 0 {
+				t.Fatalf("invalid warmup should not create pods, got %d", len(pods.Items))
+			}
+		})
+	}
+}
+
+func TestValidateWarmupSpecAcceptsValidTargetNodeNames(t *testing.T) {
+	spec := workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+		TargetNodes: &workloadsv1alpha2.TargetNodes{
+			NodeNames: []string{"node-1", "ip-10-0-1-23.ec2.internal", strings.Repeat("a", 253)},
+			WarmupActions: workloadsv1alpha2.WarmupActions{
+				ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
+			},
+		},
+	}
+	if err := validateWarmupSpec(spec); err != nil {
+		t.Fatalf("valid Node names should pass validation: %v", err)
+	}
+}
+
 func TestReconcile_InvalidCustomizedContainerImageFailsWarmup(t *testing.T) {
 	tests := []struct {
 		name  string

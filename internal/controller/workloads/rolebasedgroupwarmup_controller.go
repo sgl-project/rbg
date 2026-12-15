@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -663,6 +664,16 @@ func validateWarmupSpec(spec workloadsv1alpha2.RoleBasedGroupWarmupSpec) error {
 		if err := validateWarmupActions("spec.targetNodes", spec.TargetNodes.WarmupActions); err != nil {
 			return err
 		}
+		// Warmup Pods match their Node through a metadata.name field selector, which
+		// the API server validates as a Node name. The CRD accepts any string here, so
+		// reject invalid names up front instead of letting one bad entry fail every
+		// Pod Create and block the valid nodes on each retry.
+		for i, nodeName := range spec.TargetNodes.NodeNames {
+			if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
+				return fmt.Errorf("spec.targetNodes.nodeNames[%d]: invalid Node name %q: %s",
+					i, nodeName, strings.Join(errs, "; "))
+			}
+		}
 	}
 	if spec.TargetRoleBasedGroup != nil {
 		roleNames := make([]string, 0, len(spec.TargetRoleBasedGroup.Roles))
@@ -1140,8 +1151,10 @@ func (r *RoleBasedGroupWarmupReconciler) listWarmupPods(ctx context.Context, war
 // spec.targetNodes. The kubernetes.io/hostname label carries the kubelet's hostname
 // instead, which differs from the Node name whenever the kubelet runs with
 // --hostname-override or the cloud provider names Nodes after something other than
-// the host. Selecting on that label would leave the Pod Pending until the warmup
-// times out, so match the Node by metadata.name, as the DaemonSet controller does.
+// the host. Selecting on that label could then leave the Pod unschedulable (Pending
+// until the global timeout, if one is set) or, when another Node carries that
+// hostname label, run it on the wrong Node. Match the Node by metadata.name instead,
+// as the DaemonSet controller does.
 func warmupNodeAffinity(nodeName string) *corev1.Affinity {
 	return &corev1.Affinity{
 		NodeAffinity: &corev1.NodeAffinity{
