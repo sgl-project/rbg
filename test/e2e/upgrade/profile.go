@@ -188,10 +188,11 @@ func v080Profile() *releaseProfile {
 // rolled nor patched for that generation; the counts still follow them.
 //
 // It is recorded here rather than as a fixture because the phase-3 assertions are pod-shaped:
-// they watch a role's pods for churn, and a set's freeze has no pods of its own to watch. No
-// fixture in this suite carries a removed workload type on a RoleBasedGroupSet, so nothing here
-// would fail if a future controller rolled or rewrote such a set's children; this record is the
-// statement of intent that a new set-level fixture would have to pin.
+// they watch a role's pods for churn, and a set's freeze has no pods of its own to watch. This
+// record is documentation only: no fixture in this suite carries a removed workload type on a
+// RoleBasedGroupSet, so nothing in the suite would fail if a future controller rolled, patched or
+// un-froze such a set's children. Adding that fixture is what would turn this record into a
+// check.
 
 // strategyHealRewrites is what every supported hop has in common: neither v0.7.0
 // nor v0.8.0 normalized the legacy update strategy spellings, so both store them

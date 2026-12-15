@@ -340,6 +340,11 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	// The counters are child-derived observations too (KEP 455), so a frozen scale-down has to
 	// keep them consistent with the children that survive it, not only the totals: a set that
 	// shrinks from three replicas to two must not keep reporting three expected updates.
+	// The rollout counters only exist for a set that has a stored rollout. updateStatus zeroes
+	// them and clears both stored revisions on the non-rolling path, so a set with an empty
+	// status.updateRevision never had one and must keep reporting zeros rather than a pending
+	// rollout; a set that did store one keeps the per-revision classification below.
+	rolloutTracked := rbgset.Status.UpdateRevision != ""
 	updateRevision := rbgset.Status.UpdateRevision
 	var readyReplicas, currentReplicas, updatedReplicas, updatedReadyReplicas int32
 	for i := range owned {
@@ -350,13 +355,16 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		if ready {
 			readyReplicas++
 		}
+		if !rolloutTracked {
+			continue
+		}
 		index, valid := groupSetOrdinal(rbgset, child)
 		if !valid || index >= int(*rbgset.Spec.Replicas) || !child.DeletionTimestamp.IsZero() {
 			continue
 		}
 		// The revision labels identify the applied template; the stored revisions stay untouched
 		// while frozen, so the classification reads them as they are.
-		if updateRevision != "" && child.Labels[constants.GroupSetRevisionLabelKey] == updateRevision {
+		if child.Labels[constants.GroupSetRevisionLabelKey] == updateRevision {
 			updatedReplicas++
 			if ready {
 				updatedReadyReplicas++
@@ -365,7 +373,10 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		}
 		currentReplicas++
 	}
-	expectedUpdatedReplicas := max(int32(0), *rbgset.Spec.Replicas-partition)
+	expectedUpdatedReplicas := int32(0)
+	if rolloutTracked {
+		expectedUpdatedReplicas = max(int32(0), *rbgset.Spec.Replicas-partition)
+	}
 	if rbgset.Status.Replicas == replicas && rbgset.Status.ReadyReplicas == readyReplicas &&
 		rbgset.Status.CurrentReplicas == currentReplicas && rbgset.Status.UpdatedReplicas == updatedReplicas &&
 		rbgset.Status.UpdatedReadyReplicas == updatedReadyReplicas &&

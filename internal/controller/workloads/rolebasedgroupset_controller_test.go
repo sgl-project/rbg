@@ -2446,3 +2446,35 @@ func TestRoleBasedGroupSetReconciler_FrozenSetCountersFollowSurvivingChildren(t 
 	assert.Equal(t, int32(2), got.Status.CurrentReplicas+got.Status.UpdatedReplicas,
 		"the per-revision counters cannot exceed the surviving children")
 }
+
+func TestRoleBasedGroupSetReconciler_FrozenNonRollingSetKeepsTheRolloutCountersZero(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(2))
+
+	// A set with no rollout strategy and no stored update revision: updateStatus zeroes the
+	// rollout counters on the normal path, so the frozen path must not publish them either.
+	child := frozenTestChild(set, "frozen-0")
+	child.Labels[constants.GroupSetIndexLabelKey] = "0"
+	child.Labels[constants.GroupSetRevisionLabelKey] = "some-revision"
+	meta.SetStatusCondition(&child.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupReady), Status: metav1.ConditionTrue, Reason: "AllReplicasReady",
+	})
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	assert.Equal(t, int32(1), got.Status.Replicas, "the totals still follow the children")
+	assert.Equal(t, int32(1), got.Status.ReadyReplicas)
+	assert.Zero(t, got.Status.CurrentReplicas, "a set with no stored rollout reports no rollout counters")
+	assert.Zero(t, got.Status.UpdatedReplicas)
+	assert.Zero(t, got.Status.UpdatedReadyReplicas)
+	assert.Zero(t, got.Status.ExpectedUpdatedReplicas)
+}
