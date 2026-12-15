@@ -215,6 +215,11 @@ exit 1
 			wantExit: 1,
 		},
 		{
+			name:     "Secret with a release name but no namespace annotation is refused",
+			env:      []string{"FAKE_OWNER_OUT=rbgs|"},
+			wantExit: 1,
+		},
+		{
 			name:     "Secret owned by another release is refused",
 			env:      []string{"FAKE_OWNER_OUT=other|other-namespace"},
 			wantExit: 1,

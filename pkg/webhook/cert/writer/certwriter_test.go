@@ -270,6 +270,9 @@ var _ = Describe("CertWriter", func() {
 				}
 				valid := validCert(artifacts, testDNSName)
 				Expect(valid).To(BeFalse())
+				err := certRejection(artifacts, testDNSName)
+				Expect(err).To(MatchError(ContainSubstring("the stored certificate and key are not a valid pair")))
+				Expect(errors.Unwrap(err)).To(HaveOccurred())
 			})
 
 			It("should return false when CA cert is invalid PEM", func() {

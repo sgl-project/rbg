@@ -119,7 +119,7 @@ func certRejection(certs *generator.Artifacts, dnsName string) error {
 		return errors.New("the secret holds no certificate, key or CA")
 	}
 	if _, err := tls.X509KeyPair(certs.Cert, certs.Key); err != nil {
-		return errors.New("the stored certificate and key are not a valid pair")
+		return fmt.Errorf("the stored certificate and key are not a valid pair: %w", err)
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(certs.CACert) {
@@ -131,7 +131,7 @@ func certRejection(certs *generator.Artifacts, dnsName string) error {
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return errors.New("the stored certificate does not parse")
+		return fmt.Errorf("the stored certificate does not parse: %w", err)
 	}
 	// Verify cert is good for desired DNS name and signed by CA and will be valid for desired period of time.
 	if _, err := cert.Verify(x509.VerifyOptions{
