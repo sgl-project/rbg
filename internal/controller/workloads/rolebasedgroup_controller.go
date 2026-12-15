@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -336,8 +337,17 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// Step 0: Pre-check validations. Per KEP-502, preflight failures must not skip the
 	// generation write: record observedGeneration together with the configuration-family
 	// blocker before returning.
-	if err := r.preCheck(ctx, rbg); err != nil {
+	if events, err := r.preCheck(ctx, rbg); err != nil {
+		// Snapshot the persisted condition before the write below replaces it: the gate
+		// compares each buffered warning against what the previous reconcile recorded.
+		previous := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+		if previous != nil {
+			previous = previous.DeepCopy()
+		}
 		statusErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlockers, constants.ProgressingReasonInvalidSpec, err.Error())
+		if statusErr == nil {
+			r.emitPreCheckEvents(rbg, previous, events)
+		}
 		// Leave roles untouched — the spec is invalid — but still free the
 		// resources of roles already removed from the spec, mirroring
 		// handleIncompatibleGangConfig. A frozen invalid object must not strand
@@ -594,28 +604,59 @@ func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *wor
 	return expectedRolesRevisionHash, nil
 }
 
-// recordPreCheckEvent suppresses a retry only when the same preflight failure is
-// already reported for this generation. The condition reason is always InvalidSpec,
-// so compare the full blocker message (including the validation step's context),
-// not the condition reason alone. Annotation edits can expose another failure
-// without changing the generation.
-func (r *RoleBasedGroupReconciler) recordPreCheckEvent(
-	rbg *workloadsv1alpha2.RoleBasedGroup,
-	reason, message, blockerMessage string,
-) {
-	previous := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
-	if previous != nil &&
-		previous.Status == metav1.ConditionTrue &&
-		previous.Reason == constants.ProgressingReasonInvalidSpec &&
-		previous.ObservedGeneration == rbg.Generation &&
-		previous.Message == blockerMessage {
-		return
-	}
-	r.recorder.Event(rbg, corev1.EventTypeWarning, reason, message)
+// preCheckEvent is one warning preCheck buffered, together with the blocker message the
+// Progressing condition persists for the validation step that produced it.
+type preCheckEvent struct {
+	reason  string
+	message string
+	blocker string
 }
 
-func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
+// emitPreCheckEvents emits the warnings preCheck buffered, once per validation failure
+// per generation. It runs only after reportRBGProgressingBlocker recorded the blocker
+// durably, so a failed status write retries the condition and its warning together
+// instead of re-emitting warnings whose condition never landed.
+func (r *RoleBasedGroupReconciler) emitPreCheckEvents(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	previous *metav1.Condition,
+	events []preCheckEvent,
+) {
+	for _, event := range events {
+		if preCheckBlockerReported(previous, rbg.Generation, event.blocker) {
+			continue
+		}
+		r.recorder.Event(rbg, corev1.EventTypeWarning, event.reason, event.message)
+	}
+}
+
+// preCheckBlockerReported reports whether the persisted condition already reports this
+// preflight failure for this generation. The status writer does not always store the
+// controller's own message verbatim: when a RoleInstanceSet reports a current
+// configuration-family blocker, the aggregated message becomes
+// "<family> affects roles <roles>; <own message>", so the message has to be recognised
+// as the embedded suffix as well. Comparing only the reason would suppress a different
+// failure that an annotation edit exposes without a generation change.
+func preCheckBlockerReported(previous *metav1.Condition, generation int64, blockerMessage string) bool {
+	if previous == nil ||
+		previous.Status != metav1.ConditionTrue ||
+		previous.Reason != constants.ProgressingReasonInvalidSpec ||
+		previous.ObservedGeneration != generation {
+		return false
+	}
+	return previous.Message == blockerMessage ||
+		strings.HasSuffix(previous.Message, rbgBlockerOwnMessageSeparator+blockerMessage)
+}
+
+// preCheck validates the parts of the spec the reconciler cannot act on. Warnings are
+// buffered rather than emitted here: the caller emits them only after the blocker it
+// records has been written, so a failed status write cannot turn one failure into a
+// stream of repeats.
+func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) ([]preCheckEvent, error) {
 	logger := log.FromContext(ctx)
+	var events []preCheckEvent
+	record := func(reason, message, blockerMessage string) {
+		events = append(events, preCheckEvent{reason: reason, message: message, blocker: blockerMessage})
+	}
 
 	// Validate that group-gang-scheduling and role-instance-gang-scheduling are not both set
 	// on the RBG metadata.annotations, as they are mutually exclusive at the RBG level.
@@ -629,22 +670,22 @@ func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv
 			constants.GangSchedulingAnnotationKey,
 			constants.RoleInstanceGangSchedulingAnnotationKey,
 		)
-		r.recordPreCheckEvent(rbg, InvalidGangSchedulingAnnotations, err.Error(), err.Error())
-		return err
+		record(InvalidGangSchedulingAnnotations, err.Error(), err.Error())
+		return events, err
 	}
 
 	// Validate RoleTemplates
 	if err := workloadsv1alpha2.ValidateRoleTemplates(rbg); err != nil {
 		blocker := errors.Wrap(err, "invalid role templates")
-		r.recordPreCheckEvent(rbg, InvalidRoleTemplates, err.Error(), blocker.Error())
-		return blocker
+		record(InvalidRoleTemplates, err.Error(), blocker.Error())
+		return events, blocker
 	}
 
 	// Validate template references in roles
 	if err := workloadsv1alpha2.ValidateRoleTemplateReferences(rbg); err != nil {
 		blocker := errors.Wrap(err, "invalid template references")
-		r.recordPreCheckEvent(rbg, InvalidTemplateRef, err.Error(), blocker.Error())
-		return blocker
+		record(InvalidTemplateRef, err.Error(), blocker.Error())
+		return events, blocker
 	}
 
 	// Validate role workload declarations. Status stores one aggregate for this
@@ -671,10 +712,10 @@ func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv
 	blocker := errors.Wrap(kerrors.NewAggregate(errs), "invalid role workload declarations")
 	if blocker != nil {
 		for _, message := range warnings {
-			r.recordPreCheckEvent(rbg, FailedReconcileWorkload, message, blocker.Error())
+			record(FailedReconcileWorkload, message, blocker.Error())
 		}
 	}
-	return blocker
+	return events, blocker
 }
 
 // discoveryConfigKey is the only data key written to the RBG discovery

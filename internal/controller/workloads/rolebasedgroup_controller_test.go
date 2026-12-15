@@ -4021,3 +4021,78 @@ func TestReconcileRequeuesConflictClearingRoleBlocker(t *testing.T) {
 	require.NoError(t, c.Get(ctx, req.NamespacedName, stored))
 	require.NotEqual(t, constants.ProgressingReasonPermissionDenied, apimeta.FindStatusCondition(stored.Status.Conditions, progressingType).Reason)
 }
+
+func TestRoleBasedGroupReconciler_PreCheckWarningWithChildBlocker(t *testing.T) {
+	group := newProgressingRBG()
+	group.Namespace, group.UID = "default", "group-uid"
+	group.Annotations = map[string]string{
+		constants.GangSchedulingAnnotationKey:             "true",
+		constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+	}
+	child := exhaustedRoleSet(group, &group.Spec.Roles[0])
+	child.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+		Reason: constants.ProgressingReasonInvalidSpec, ObservedGeneration: child.Generation,
+	}}
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(group, child).Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: recorder}
+	ctx := context.Background()
+	key := client.ObjectKeyFromObject(group)
+	for range 2 {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.ErrorContains(t, err, "cannot be set simultaneously")
+	}
+	require.NoError(t, fc.Get(ctx, key, group))
+	condition := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, condition)
+	require.Contains(t, condition.Message, "InvalidSpec affects roles prefill; annotations")
+	require.Len(t, recorder.Events, 1, "the persisted child+own blocker must suppress a duplicate warning")
+	require.Contains(t, <-recorder.Events, InvalidGangSchedulingAnnotations)
+}
+
+func TestRoleBasedGroupReconciler_PreCheckWarningsWaitForStatusWrite(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	group := wrappersv2.BuildBasicRoleBasedGroup("invalid", "default").WithRoles([]workloadsv1alpha2.RoleSpec{
+		wrappersv2.BuildStandaloneRole("prefill").WithWorkload("apps/v1", "StatefulSet").Obj(),
+		wrappersv2.BuildStandaloneRole("decode").WithWorkload("apps/v1", "StatefulSet").Obj(),
+	}).Obj()
+	group.Generation = 7
+	var statusPatches int
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(group).WithInterceptorFuncs(interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if subresource == "status" {
+				statusPatches++
+				if statusPatches == 1 {
+					return apierrors.NewServiceUnavailable("status API unavailable")
+				}
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: recorder,
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler)}
+	ctx := context.Background()
+	key := client.ObjectKeyFromObject(group)
+	req := reconcile.Request{NamespacedName: key}
+	_, err := r.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "status API unavailable")
+	require.Empty(t, recorder.Events, "a failed status write must not emit any buffered warnings")
+	for range 2 {
+		_, err := r.Reconcile(ctx, req)
+		require.ErrorContains(t, err, "invalid role workload declarations")
+	}
+	require.NoError(t, fc.Get(ctx, key, group))
+	condition := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, condition)
+	require.Equal(t, constants.ProgressingReasonInvalidSpec, condition.Reason)
+	require.Len(t, recorder.Events, 2, "one warning per failing role after the first successful write, none on retry")
+	require.Contains(t, <-recorder.Events, "Failed to validate role prefill")
+	require.Contains(t, <-recorder.Events, "Failed to validate role decode")
+}

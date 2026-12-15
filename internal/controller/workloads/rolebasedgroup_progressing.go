@@ -1164,13 +1164,18 @@ func rbgCurrentBlocker(
 			}
 			message := rbgBlockerMessage(family, roles)
 			if own := ownMessages[family]; own != "" {
-				return family, boundConditionMessage(fmt.Sprintf("%s; %s", message, own))
+				return family, boundConditionMessage(message + rbgBlockerOwnMessageSeparator + own)
 			}
 			return family, message
 		}
 	}
 	return "", ""
 }
+
+// rbgBlockerOwnMessageSeparator joins the aggregated child blocker to the controller's
+// own message. A reader comparing a stored message with an own message has to accept the
+// joined form as well as the bare one.
+const rbgBlockerOwnMessageSeparator = "; "
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
 // reconcile. Unlike the entry blocker it is a current fact, so it needs no
