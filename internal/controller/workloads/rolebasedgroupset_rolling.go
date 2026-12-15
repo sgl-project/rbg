@@ -429,6 +429,11 @@ func convergeTemplateOwnedAnnotations(
 // ordinal below replicas+maxSurge, removes the other children with a broken ordinal label or an
 // ordinal at or above replicas+maxSurge, and returns the remaining children by ordinal plus the
 // ready count the delete budget below is measured against.
+//
+// repairIdentity is false when the set is frozen: a frozen set must not write a child, so a broken
+// label is left alone rather than repaired, and a child whose name still maps to an in-range
+// ordinal is preserved even though its label is unusable. Only a child the name cannot place in
+// range is still deleted, because admission would refuse to recreate it and the set can shrink.
 func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
 	replicas int, limits groupSetRolloutLimits, repairIdentity bool,
