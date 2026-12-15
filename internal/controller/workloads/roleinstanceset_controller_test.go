@@ -677,3 +677,47 @@ func TestReconcileHeadlessService_ConflictEventsOnTransition(t *testing.T) {
 	require.Error(t, r.reconcileHeadlessService(ctx, set))
 	require.Equal(t, 1, events(), "a conflict that returns after clearing is a new transition")
 }
+
+// A headless Service conflict is polled at a fixed interval rather than returned
+// as an error: nothing watches the conflicting Service, and the error backoff
+// would grow to its cap while the conflict persists. Once the conflicting Service
+// is gone, the next reconcile creates the set's own Service.
+func TestReconcile_HeadlessServiceConflictRequeuesAfterInterval(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "set", Namespace: "default", UID: "ris-uid",
+			Annotations: map[string]string{
+				constants.HeadlessServiceAnnotationKey: `{"name":"svc","selector":{"app":"x"}}`,
+				constants.RoleInstancePatternKey:       "unknown-pattern",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}},
+	}
+	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: "svc", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: "sts-1", Controller: ptr.To(true),
+		}},
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, foreign).Build()
+	r := &RoleInstanceSetReconciler{client: c, apiReader: c, recorder: record.NewFakeRecorder(10)}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+
+	for range 2 {
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, headlessServiceConflictRequeueAfter, res.RequeueAfter)
+	}
+
+	require.NoError(t, c.Delete(ctx, foreign))
+	// The unknown pattern stops the reconcile right after the headless Service step.
+	_, err := r.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "unknown role instance pattern")
+	own := &corev1.Service{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "svc", Namespace: "default"}, own))
+	require.Equal(t, types.UID("ris-uid"), metav1.GetControllerOf(own).UID)
+}

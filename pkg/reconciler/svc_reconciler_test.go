@@ -500,20 +500,46 @@ func TestHeadlessServiceTemplateOf_RejectsEmptySelector(t *testing.T) {
 	}
 }
 
-// Name resolution and the RoleInstanceSet controller read the same annotation, so
-// an invalid one fails both instead of name resolution silently falling back.
-func TestGetCompatibleHeadlessServiceName_InvalidAnnotation(t *testing.T) {
+// An unparseable recorded template is treated like a missing one, so the RBG
+// render, which rewrites the annotation, can repair it instead of failing on it.
+// The name the set's components use still wins, then an existing legacy Service.
+func TestGetCompatibleHeadlessServiceName_InvalidAnnotationFallsBack(t *testing.T) {
+	ctx := context.Background()
 	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
 		WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").Obj()}).Obj()
 	role := &rbg.Spec.Roles[0]
-	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
-		Name: rbg.GetWorkloadName(role), Namespace: "default",
-		Annotations: map[string]string{constants.HeadlessServiceAnnotationKey: "{not json"},
-	}}
-	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set).Build()
-	_, err := utils.GetCompatibleHeadlessServiceName(context.Background(), cl, rbg, role)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), constants.HeadlessServiceAnnotationKey)
+	legacyService := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: rbg.GetWorkloadName(role), Namespace: "default"}}
+	tests := []struct {
+		name          string
+		raw           string
+		componentName string
+		legacyExists  bool
+		want          string
+	}{
+		{name: "bad json, component uses legacy name", raw: "{not json", componentName: rbg.GetWorkloadName(role), want: rbg.GetWorkloadName(role)},
+		{name: "empty selector, component uses s- name", raw: `{"name":"x"}`, componentName: rbg.GetServiceName(role), want: rbg.GetServiceName(role)},
+		{name: "bad json, legacy Service exists", raw: "{not json", legacyExists: true, want: rbg.GetWorkloadName(role)},
+		{name: "bad json, nothing else", raw: "{not json", want: rbg.GetServiceName(role)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+				Name: rbg.GetWorkloadName(role), Namespace: "default",
+				Annotations: map[string]string{constants.HeadlessServiceAnnotationKey: tt.raw},
+			}}
+			set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "worker", ServiceName: tt.componentName},
+			}
+			objs := []client.Object{set}
+			if tt.legacyExists {
+				objs = append(objs, legacyService.DeepCopy())
+			}
+			cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(objs...).Build()
+			name, err := utils.GetCompatibleHeadlessServiceName(ctx, cl, rbg, role)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, name)
+		})
+	}
 }
 
 // A set written before the RoleInstanceSet controller owned the Service carries no

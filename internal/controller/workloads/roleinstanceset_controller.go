@@ -108,6 +108,13 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 	// The headless Service comes before the instances: pods created without it
 	// would have no resolvable DNS names.
 	if err := r.reconcileHeadlessService(ctx, set); err != nil {
+		if stderrors.Is(err, reconciler.ErrHeadlessServiceConflict) {
+			// Nothing watches the conflicting Service (it is often outside the
+			// filtered Service cache), so poll at a fixed interval instead of
+			// relying on the error backoff, which grows to its 1000s cap while a
+			// conflict persists and would delay recovery once it is cleared.
+			return reconcile.Result{RequeueAfter: headlessServiceConflictRequeueAfter}, nil
+		}
 		return reconcile.Result{}, err
 	}
 
@@ -131,10 +138,15 @@ const (
 	headlessServiceConflictReason  = "HeadlessServiceConflict"
 )
 
+// headlessServiceConflictRequeueAfter is how often a set whose headless Service
+// name is taken by a Service it does not control checks whether the conflict
+// has cleared.
+const headlessServiceConflictRequeueAfter = 10 * time.Second
+
 // reconcileHeadlessService creates the set's headless Service and keeps it
 // controlled by the set. A same-name Service owned by something else is
-// reported with a warning event when the conflict starts or changes, and retried
-// with backoff; it is never modified.
+// reported with a warning event when the conflict starts or changes, and Reconcile
+// retries it every headlessServiceConflictRequeueAfter; it is never modified.
 func (r *RoleInstanceSetReconciler) reconcileHeadlessService(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {
 	if set.DeletionTimestamp != nil {
 		r.headlessServiceConflicts.Delete(set.UID)

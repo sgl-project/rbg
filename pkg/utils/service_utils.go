@@ -80,7 +80,8 @@ func HeadlessServiceTemplateOf(set *workloadsv1alpha2.RoleInstanceSet) (tpl Head
 // collection removed it). A live set without a recorded name, which is how a set
 // written before the RoleInstanceSet controller owned the Service looks on the
 // first reconcile after an upgrade, keeps the name its components already use, so
-// the upgrade does not change the pods' subdomain and roll them. Without either,
+// the upgrade does not change the pods' subdomain and roll them; an invalid
+// recorded template is handled the same way. Without either,
 // an existing Service under the legacy name selects it, and otherwise the
 // s-<rbg>-<role> name is used.
 func GetCompatibleHeadlessServiceName(
@@ -90,11 +91,11 @@ func GetCompatibleHeadlessServiceName(
 	err := kclient.Get(ctx, types.NamespacedName{Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace}, set)
 	switch {
 	case err == nil:
-		tpl, ok, tplErr := HeadlessServiceTemplateOf(set)
-		if tplErr != nil {
-			return "", tplErr
-		}
-		if ok {
+		// An unparseable annotation (for example a hand edit) is treated like a
+		// missing one: the RBG render that calls this rewrites the annotation, so
+		// failing here would leave both controllers blocked until it is fixed by
+		// hand.
+		if tpl, ok, tplErr := HeadlessServiceTemplateOf(set); tplErr == nil && ok {
 			return tpl.Name, nil
 		}
 		if name, found := componentHeadlessServiceName(set, rbg, role); found {
