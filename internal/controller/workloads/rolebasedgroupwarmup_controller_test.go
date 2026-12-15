@@ -1091,9 +1091,9 @@ func TestReconcile_InvalidTargetNodeNameFailsWarmup(t *testing.T) {
 			if updated.Status.Phase != workloadsv1alpha2.WarmupJobPhaseFailed {
 				t.Fatalf("expected Failed phase, got %q", updated.Status.Phase)
 			}
-			if len(updated.Status.Conditions) == 0 || updated.Status.Conditions[0].Reason != "InvalidWarmupSpec" ||
-				!strings.Contains(updated.Status.Conditions[0].Message, "spec.targetNodes.nodeNames[1]") {
-				t.Fatalf("expected InvalidWarmupSpec condition naming nodeNames[1], got %#v", updated.Status.Conditions)
+			if cond := apimeta.FindStatusCondition(updated.Status.Conditions, "Failed"); cond == nil || cond.Reason != "InvalidWarmupSpec" ||
+				!strings.Contains(cond.Message, "spec.targetNodes.nodeNames[1]") {
+				t.Fatalf("expected Failed condition with reason InvalidWarmupSpec naming nodeNames[1], got %#v", updated.Status.Conditions)
 			}
 
 			pods := &corev1.PodList{}

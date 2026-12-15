@@ -95536,9 +95536,8 @@ spec:
                     type: object
                   nodeNames:
                     description: |-
-                      NodeNames is an explicit list of node names to warm up.
-                      Entries are Node object names (metadata.name) and must be valid DNS-1123 subdomains;
-                      an invalid entry fails the Warmup with reason InvalidWarmupSpec.
+                      NodeNames lists the Node object names to warm up. Each entry must be a valid
+                      DNS-1123 subdomain or the Warmup fails with reason InvalidWarmupSpec.
                       Mutually exclusive with NodeSelector.
                     items:
                       type: string
