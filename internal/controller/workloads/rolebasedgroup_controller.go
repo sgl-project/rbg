@@ -3041,23 +3041,26 @@ func coordinationMaxUnavailablePods(
 		}
 		// The field is a Pod count, and a leader-worker or custom-components replica renders
 		// several Pods, so an instance count under-reports the blast radius of those roles.
-		total += int32(value) * podsPerReplica(rbg, roleName)
+		total += coordinationRolePodBudget(rbg, roleName, int32(value), roundUp)
 	}
 	return total
 }
 
-// podsPerReplica is how many Pods one replica of a role renders. A leader-worker or
-// custom-components replica renders several, so an instance count under-reports those roles.
-func podsPerReplica(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) int32 {
+// coordinationRolePodBudget applies the stateful child's no-surge floor, then
+// converts the resolved instance budget to Pods. Stateless roles keep their
+// resolved budget, including zero.
+func coordinationRolePodBudget(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string, instances int32, noSurge bool) int32 {
 	for i := range rbg.Spec.Roles {
-		if rbg.Spec.Roles[i].Name == roleName {
-			if pods := workloadsv1alpha2.ComputeSubGroupSize(&rbg.Spec.Roles[i]); pods > 0 {
-				return pods
-			}
-			return 1
+		role := &rbg.Spec.Roles[i]
+		if role.Name != roleName {
+			continue
 		}
+		if noSurge && workloadsv1alpha2.IsStatefulRole(role) {
+			instances = max(instances, 1)
+		}
+		return instances * max(workloadsv1alpha2.ComputeSubGroupSize(role), 1)
 	}
-	return 1
+	return instances
 }
 
 // roleRollingUpdate returns a copy of the role's own rolling update strategy, which is what

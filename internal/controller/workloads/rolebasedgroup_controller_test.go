@@ -5885,6 +5885,27 @@ func Test_coordinationMaxUnavailablePods_RoundsLikeTheChild(t *testing.T) {
 		"a role with maxSurge 1 rounds 10%% of 15 down to 1, and the other role still rounds up to 2")
 }
 
+func Test_coordinationMaxUnavailablePods_FloorsStatefulBudgetWithoutSurge(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+		Roles: []workloadsv1alpha2.RoleSpec{
+			{Name: "stateful", Replicas: ptr.To(int32(4)), Pattern: workloadsv1alpha2.Pattern{LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{Size: ptr.To(int32(3))}}},
+			{Name: "surge", Replicas: ptr.To(int32(4))},
+			{Name: "stateless", Replicas: ptr.To(int32(4)), Annotations: map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}},
+		},
+	}}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"stateful", "surge", "stateless"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
+		}}},
+	}}
+	zero, surge := intstr.FromInt32(0), intstr.FromInt32(1)
+	strategies := map[string]workloadsv1alpha2.RollingUpdate{
+		"stateful": {MaxUnavailable: &zero}, "surge": {MaxUnavailable: &zero, MaxSurge: &surge}, "stateless": {MaxUnavailable: &zero},
+	}
+	require.EqualValues(t, 3, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
+		"only the no-surge stateful role floors its budget to one instance (three Pods)")
+}
+
 // Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules covers a role that sits
 // in two rules that both opt in. The rendered strategy for such a role is the merged one, which
 // keeps the smaller maxUnavailable, so summing per rule would report 30 for a set the children can
