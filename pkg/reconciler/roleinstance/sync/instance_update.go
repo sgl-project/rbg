@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"sort"
 	"time"
 
@@ -393,7 +392,14 @@ func dropInPlaceUpdateBaseline(newStatus *workloadsv1alpha2.RoleInstanceStatus, 
 // value) keeps the legacy behavior, and names with no observed Pod are left to
 // the creation-time drop.
 func dropForeignInPlaceBaselines(newStatus *workloadsv1alpha2.RoleInstanceStatus, pods, inactivePods []*v1.Pod) {
-	if newStatus == nil || len(newStatus.InPlaceUpdateContainerBaselines) == 0 {
+	if newStatus == nil {
+		return
+	}
+	// Read through the getter: RestartContainerBaselines is authoritative when
+	// populated, and the legacy InPlaceUpdateContainerBaselines mirror may be
+	// stale or absent for objects written by newer controllers.
+	baselineView := newStatus.GetRestartContainerBaselines()
+	if len(baselineView) == 0 {
 		return
 	}
 	podUIDs := make(map[string]types.UID, len(pods)+len(inactivePods))
@@ -403,7 +409,7 @@ func dropForeignInPlaceBaselines(newStatus *workloadsv1alpha2.RoleInstanceStatus
 	for i := range inactivePods {
 		podUIDs[inactivePods[i].Name] = inactivePods[i].UID
 	}
-	for podName, baselines := range newStatus.InPlaceUpdateContainerBaselines {
+	for podName, baselines := range baselineView {
 		observedUID, observed := podUIDs[podName]
 		if !observed {
 			continue

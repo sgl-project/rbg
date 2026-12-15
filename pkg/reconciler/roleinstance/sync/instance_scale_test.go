@@ -4626,7 +4626,7 @@ func TestScaleRecreatesInstanceForUnobservedMemberLoss(t *testing.T) {
 	t.Cleanup(func() { control.ClearRestarting(instance) })
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil)
+	scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil, &instance.Status)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.Zero(t, requeue)
@@ -4642,7 +4642,7 @@ func TestScaleRecreatesInstanceForUnobservedMemberLoss(t *testing.T) {
 	persistRestartStatus(t, c, instance)
 
 	// The group is gone: the wave completes and the replacement group is created.
-	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil, &instance.Status)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.False(t, isInstanceRestarting(instance))
@@ -4663,7 +4663,7 @@ func TestScaleRecreatesInstanceForUnobservedMemberLoss(t *testing.T) {
 	persistRestartStatus(t, c, instance)
 	seen := &corev1.Pod{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), seen))
-	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{seen}, nil)
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, []*corev1.Pod{seen}, nil, &instance.Status)
 	require.NoError(t, err)
 	require.False(t, scaled)
 	require.Equal(t, int32(1), instance.Status.RestartCount)
@@ -4693,14 +4693,14 @@ func TestScaleKeepsLostMemberSlotEmptyDuringBackoff(t *testing.T) {
 	terminating.Finalizers = []string{"test.rbg.io/hold"}
 	_, control := restartScaleClient(t, instance, []*corev1.Pod{pods[0], terminating}, interceptor.Funcs{})
 	t.Cleanup(func() { control.ClearRestarting(instance) })
-	scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], []*corev1.Pod{terminating})
+	scaled, requeue, err := control.Scale(ctx, instance, revision, revision, nil, pods[:1], []*corev1.Pod{terminating}, &instance.Status)
 	require.NoError(t, err)
 	require.False(t, scaled)
 	require.Positive(t, requeue)
 
 	// The Pod object is gone before the backoff expires. Its slot stays empty.
 	c, control := restartScaleClient(t, instance, pods[:1], interceptor.Funcs{})
-	scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil)
+	scaled, requeue, err = control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil, &instance.Status)
 	require.NoError(t, err)
 	require.False(t, scaled)
 	require.Positive(t, requeue, "the backoff must still be honored")
@@ -4712,7 +4712,7 @@ func TestScaleKeepsLostMemberSlotEmptyDuringBackoff(t *testing.T) {
 	expired := metav1.NewTime(time.Now().Add(-10 * time.Minute))
 	instance.Status.LastRestartTime = &expired
 	persistRestartStatus(t, c, instance)
-	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil)
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, pods[:1], nil, &instance.Status)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.Equal(t, int32(2), instance.Status.RestartCount)
@@ -4734,14 +4734,14 @@ func TestScaleRebuildsInstanceWhoseWholeGroupIsGone(t *testing.T) {
 	t.Cleanup(func() { control.ClearRestarting(instance) })
 	revision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
 
-	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaled, _, err := control.Scale(ctx, instance, revision, revision, nil, nil, nil, &instance.Status)
 	require.NoError(t, err)
 	require.True(t, scaled, "a started wave is handled even with nothing to delete")
 	require.Equal(t, int32(1), instance.Status.RestartCount)
 	require.True(t, isInstanceRestarting(instance))
 	persistRestartStatus(t, c, instance)
 
-	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil)
+	scaled, _, err = control.Scale(ctx, instance, revision, revision, nil, nil, nil, &instance.Status)
 	require.NoError(t, err)
 	require.True(t, scaled)
 	require.False(t, isInstanceRestarting(instance))
