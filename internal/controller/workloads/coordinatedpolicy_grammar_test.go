@@ -48,6 +48,8 @@ func rollingUpdateGrammarCorpus() []intstr.IntOrString {
 func rollingPolicyWith(field string, value intstr.IntOrString) *workloadsv1alpha2.CoordinatedPolicy {
 	rolling := &workloadsv1alpha2.RollingUpdateCoordinationStrategy{}
 	switch field {
+	case "maxSkew":
+		rolling.MaxSkew = &value
 	case "maxUnavailable":
 		rolling.MaxUnavailable = &value
 	case "partition":
@@ -76,6 +78,15 @@ func isNegativeValue(value intstr.IntOrString) bool {
 // way; without this test only a matching edit keeps that true.
 func TestRollingUpdateGrammar_AdmissionMatchesTheReconciler(t *testing.T) {
 	for _, value := range rollingUpdateGrammarCorpus() {
+		// maxSkew, maxUnavailable and partition all read the same count grammar in the
+		// validator, so each one gets the whole corpus.
+		t.Run("maxSkew/"+value.String(), func(t *testing.T) {
+			admissionErr := workloadsv1alpha2.ValidateCoordinatedPolicyRollingUpdate(rollingPolicyWith("maxSkew", value))
+			_, canonicalErr := canonicalCountOrPercent(value, "maxSkew")
+			require.Equal(t, canonicalErr == nil, admissionErr == nil,
+				"admission and canonicalCountOrPercent must agree: admission=%v reconciler=%v", admissionErr, canonicalErr)
+		})
+
 		t.Run("maxUnavailable/"+value.String(), func(t *testing.T) {
 			admissionErr := workloadsv1alpha2.ValidateCoordinatedPolicyRollingUpdate(rollingPolicyWith("maxUnavailable", value))
 			_, canonicalErr := canonicalCountOrPercent(value, "maxUnavailable")
