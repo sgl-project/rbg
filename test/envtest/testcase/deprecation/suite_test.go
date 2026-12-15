@@ -25,12 +25,12 @@ import (
 )
 
 // TestDeprecatedWorkloadGate runs against an envtest environment that first
-// seeds a pre-0.9.0 RoleBasedGroupSet with a deprecated workload template, then
-// installs the 0.9.0 compatibility-mode validating webhooks. This mirrors the
-// production upgrade order: legacy objects exist before the gate is admitted.
+// seeds a legacy RoleBasedGroupSet with a deprecated workload template, then
+// installs the v0.10.0 cutoff validating webhooks. This mirrors the production
+// upgrade order: legacy objects exist before the gate is admitted.
 func TestDeprecatedWorkloadGate(t *testing.T) {
 	RegisterFailHandler(Fail)
-	RunSpecs(t, "Deprecated Workload Compatibility Gate Suite")
+	RunSpecs(t, "Deprecated Workload Cutoff Gate Suite")
 }
 
 var _ = BeforeSuite(func() {

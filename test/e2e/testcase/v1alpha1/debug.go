@@ -72,8 +72,6 @@ func dumpDebugInfo(f *framework.Framework, rbg *workloadsv1alpha1.RoleBasedGroup
 			dumpLWSWorkload(f, rbg.Namespace, workloadName)
 		case role.Workload.Kind == "Deployment":
 			dumpDeploymentWorkload(f, rbg.Namespace, workloadName)
-		case role.Workload.Kind == "InstanceSet":
-			dumpInstanceSetWorkload(f, rbg.Namespace, workloadName, role.Name)
 		default: // StatefulSet is default
 			dumpStatefulSetWorkload(f, rbg.Namespace, workloadName)
 		}
@@ -203,42 +201,6 @@ func dumpStatefulSetWorkload(f *framework.Framework, namespace, stsName string) 
 		for _, cond := range sts.Status.Conditions {
 			fmt.Printf("  - Type=%s, Status=%s, Reason=%s, Message=%s\n",
 				cond.Type, cond.Status, cond.Reason, cond.Message)
-		}
-	}
-}
-
-func dumpInstanceSetWorkload(f *framework.Framework, namespace, instanceSetName, roleName string) {
-	// Get InstanceSet status
-	instanceSet := &workloadsv1alpha1.InstanceSet{}
-	if err := f.Client.Get(f.Ctx, client.ObjectKey{Name: instanceSetName, Namespace: namespace}, instanceSet); err != nil {
-		fmt.Printf("[InstanceSet] Failed to get InstanceSet for role %s: %v\n", roleName, err)
-	} else {
-		fmt.Printf("[InstanceSet] Status: Replicas=%d, ReadyReplicas=%d, AvailableReplicas=%d, UpdatedReplicas=%d\n",
-			instanceSet.Status.Replicas, instanceSet.Status.ReadyReplicas, instanceSet.Status.AvailableReplicas, instanceSet.Status.UpdatedReplicas)
-		fmt.Printf("[InstanceSet] Conditions:\n")
-		for _, cond := range instanceSet.Status.Conditions {
-			fmt.Printf("  - Type=%s, Status=%s, Reason=%s, Message=%s\n",
-				cond.Type, cond.Status, cond.Reason, cond.Message)
-		}
-	}
-
-	// List Instances
-	instanceList := &workloadsv1alpha1.InstanceList{}
-	if err := f.Client.List(f.Ctx, instanceList, client.InNamespace(namespace),
-		client.MatchingLabels{workloadsv1alpha1.SetInstanceNameLabelKey: instanceSetName}); err != nil {
-		fmt.Printf("[Instance] Failed to list Instances: %v\n", err)
-	} else {
-		fmt.Printf("[Instance] Found %d Instances\n", len(instanceList.Items))
-		for _, inst := range instanceList.Items {
-			// Check InstanceReady condition
-			ready := false
-			for _, cond := range inst.Status.Conditions {
-				if cond.Type == workloadsv1alpha1.InstanceReady && cond.Status == corev1.ConditionTrue {
-					ready = true
-					break
-				}
-			}
-			fmt.Printf("  - Name=%s, Ready=%v\n", inst.Name, ready)
 		}
 	}
 }

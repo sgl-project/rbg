@@ -17,6 +17,8 @@ limitations under the License.
 package immutability
 
 import (
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -77,7 +79,8 @@ var _ = Describe("workload-type annotation flip to a deprecated surface", func()
 		err := testutil.K8sClient.Update(testutil.Ctx, stored)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring(
-			"component and targetContainers are only defined for the RoleInstanceSet render path"))
+			fmt.Sprintf("workload type %q was removed in v0.10.0", constants.DeploymentWorkloadType)))
+
 	})
 
 	It("rejects the flipped shape at create too (no write-then-flip needed)", func() {
@@ -88,6 +91,7 @@ var _ = Describe("workload-type annotation flip to a deprecated surface", func()
 		err := testutil.K8sClient.Create(testutil.Ctx, rbg)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring(
-			"component and targetContainers are only defined for the RoleInstanceSet render path"))
+			fmt.Sprintf("workload type %q was removed in v0.10.0", constants.LeaderWorkerSetWorkloadType)))
+
 	})
 })

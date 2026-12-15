@@ -35,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/e2e/framework"
 )
@@ -201,9 +200,11 @@ func verifyPodLabelMigrationHook(f *framework.Framework, beforeJobs map[string]b
 //     caBundle. The chart ships both with an empty caBundle and failurePolicy:
 //     Fail, so until the controller patches them every RBG create and update is
 //     rejected.
-//  5. Conversion actually round-trips. A caBundle that is present but wrong is a
-//     real failure mode that step 3 cannot see, because it only checks the field
-//     is non-empty.
+//  5. A stored object is readable through v1alpha2. A caBundle that is present
+//     but wrong is a real failure mode that step 3 cannot see, because it only
+//     checks the field is non-empty. The read no longer exercises v1alpha1
+//     conversion (unserved after the cutoff); the conversion contract itself is
+//     covered by the v1alpha1 conversion unit tests.
 func waitForUpgradeReady(f *framework.Framework, conversionProbeName string) {
 	ginkgo.By("waiting for the new CRD bundle to be applied")
 	waitCRDsUpgraded(f)
@@ -220,8 +221,8 @@ func waitForUpgradeReady(f *framework.Framework, conversionProbeName string) {
 	ginkgo.By("waiting for the mutating webhook caBundle to be injected")
 	waitMutatingWebhookCABundle(f)
 
-	ginkgo.By("verifying conversion actually round-trips")
-	waitConversionActuallyWorks(f, conversionProbeName)
+	ginkgo.By("verifying a stored object is readable through v1alpha2")
+	waitV1Alpha2Readable(f, conversionProbeName)
 }
 
 // waitCRDsUpgraded uses the from-release profile's marker for the new bundle:
@@ -303,19 +304,15 @@ func waitMutatingWebhookCABundle(f *framework.Framework) {
 	}, gateTimeout, gateInterval).Should(gomega.Succeed())
 }
 
-// waitConversionActuallyWorks reads one object through both served versions. Reading
-// through v1alpha1 goes via the conversion webhook, so this exercises the whole
-// path: correct CA, reachable service, working handler.
-func waitConversionActuallyWorks(f *framework.Framework, name string) {
+// waitV1Alpha2Readable reads one stored object through the only served version.
+// v0.10.0 no longer exposes v1alpha1, so upgrade readiness cannot use a v1alpha1
+// read as a conversion probe.
+func waitV1Alpha2Readable(f *framework.Framework, name string) {
 	key := client.ObjectKey{Namespace: f.Namespace, Name: name}
 	gomega.Eventually(func(g gomega.Gomega) {
 		v2 := &workloadsv1alpha2.RoleBasedGroup{}
 		g.Expect(f.Client.Get(f.Ctx, key, v2)).To(gomega.Succeed(), "reading %s as v1alpha2 failed", name)
-
-		v1 := &workloadsv1alpha1.RoleBasedGroup{}
-		g.Expect(f.Client.Get(f.Ctx, key, v1)).To(gomega.Succeed(),
-			"reading %s as v1alpha1 failed, so the conversion webhook is not usable", name)
-		g.Expect(v1.Spec.Roles).ToNot(gomega.BeEmpty(), "conversion returned %s with no roles", name)
+		g.Expect(v2.Spec.Roles).ToNot(gomega.BeEmpty(), "%s has no roles after the upgrade", name)
 	}, gateTimeout, gateInterval).Should(gomega.Succeed())
 }
 
@@ -330,8 +327,10 @@ func waitConversionActuallyWorks(f *framework.Framework, name string) {
 // The certificate gates are the same ones the upgrade waits on, and for the same reason:
 // the new process mints its own certificate, so until it has patched the webhook
 // configurations and the conversion CRDs, the caBundle out there belongs to a key
-// nobody holds any more. conversionProbeName is the object the round-trip is read through,
-// which is what separates a caBundle that is present from one that works.
+// nobody holds any more. conversionProbeName is the object read through
+// v1alpha2, the only served version: the read proves a stored object is
+// readable after the bundle and webhook patches, not that conversion ran
+// (v1alpha1 is unserved after the cutoff).
 func restartController(f *framework.Framework, conversionProbeName string) {
 	ns := controllerNamespace()
 	old, err := managerPodNames(f)
@@ -364,7 +363,7 @@ func restartController(f *framework.Framework, conversionProbeName string) {
 	waitValidatingWebhookCABundle(f)
 	waitMutatingWebhookCABundle(f)
 	waitCRDConversionCABundle(f)
-	waitConversionActuallyWorks(f, conversionProbeName)
+	waitV1Alpha2Readable(f, conversionProbeName)
 }
 
 // managerPodNames returns the sorted names of the live controller pods, selected through
