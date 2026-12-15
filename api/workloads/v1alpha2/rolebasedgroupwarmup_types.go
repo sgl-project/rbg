@@ -168,6 +168,8 @@ type WarmupActions struct {
 // TargetNodes specifies a set of nodes and the warmup actions to perform on them.
 type TargetNodes struct {
 	// NodeNames is an explicit list of node names to warm up.
+	// Entries are Node object names (metadata.name) and must be valid DNS-1123 subdomains;
+	// an invalid entry fails the Warmup with reason InvalidWarmupSpec.
 	// Mutually exclusive with NodeSelector.
 	// +optional
 	// +kubebuilder:validation:MinItems=1
