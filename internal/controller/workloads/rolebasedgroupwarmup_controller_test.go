@@ -3537,3 +3537,201 @@ func TestReconcile_InvalidSpecMigratesWrongBoundLegacyPods(t *testing.T) {
 		t.Fatalf("the wrong-bound legacy Pod must be deleted, got err=%v", err)
 	}
 }
+
+// makeLongNodeWarmupPod builds a warmup Pod the current controller would create for a
+// Node whose name does not fit a label value: the label holds the hashed form and the
+// annotation the full name.
+func makeLongNodeWarmupPod(name string, warmup *workloadsv1alpha2.RoleBasedGroupWarmup, nodeName string,
+	phase corev1.PodPhase, attempt string) *corev1.Pod {
+	pod := makeWarmupPod(name, warmup.Namespace, warmup.Name, string(warmup.UID), nodeNameLabelValue(nodeName), phase)
+	pod.Annotations = map[string]string{AnnotationNodeName: nodeName}
+	pod.Labels[LabelWarmupAttempt] = attempt
+	pod.Spec.Affinity = warmupNodeAffinity(nodeName)
+	pod.Spec.NodeName = nodeName
+	return pod
+}
+
+// Retry and terminal accounting must key on the full Node name from the annotation,
+// not on the hashed label value, for a Node name longer than 63 characters.
+func TestReconcile_LongNodeNameRetryAndCompletionKeyOnFullName(t *testing.T) {
+	longName := strings.Repeat("n", 60) + ".long-node.compute.internal"
+	if nodeNameLabelValue(longName) == longName {
+		t.Fatalf("test Node name %q must not fit a label value", longName)
+	}
+	newWarmup := func(name string) *workloadsv1alpha2.RoleBasedGroupWarmup {
+		return &workloadsv1alpha2.RoleBasedGroupWarmup{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID("uid-" + name)},
+			Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+				Policies: &workloadsv1alpha2.WarmupPolicies{BackoffLimitPerNode: ptr.To(int32(2))},
+				TargetNodes: &workloadsv1alpha2.TargetNodes{
+					NodeNames: []string{longName},
+					WarmupActions: workloadsv1alpha2.WarmupActions{
+						ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
+					},
+				},
+			},
+			Status: workloadsv1alpha2.RoleBasedGroupWarmupStatus{Phase: workloadsv1alpha2.WarmupJobPhaseRunning},
+		}
+	}
+
+	t.Run("failed pod is retried as attempt 2 on the full Node", func(t *testing.T) {
+		ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+		warmup := newWarmup("long-retry")
+		failed := makeLongNodeWarmupPod("long-retry-1", warmup, longName, corev1.PodFailed, "1")
+		r := newWarmupReconciler(warmup, failed)
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}
+		for i := 0; i < 2; i++ {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("reconcile %d: %v", i, err)
+			}
+		}
+
+		pods := &corev1.PodList{}
+		if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+			t.Fatalf("list warmup pods: %v", err)
+		}
+		var retries []*corev1.Pod
+		for i := range pods.Items {
+			if pods.Items[i].Name != failed.Name {
+				retries = append(retries, &pods.Items[i])
+			}
+		}
+		if len(retries) != 1 {
+			t.Fatalf("expected exactly 1 retry Pod across two reconciles, got %d", len(retries))
+		}
+		retry := retries[0]
+		if got := retry.Labels[LabelWarmupAttempt]; got != "2" {
+			t.Fatalf("expected retry attempt 2 for the full Node name, got %q", got)
+		}
+		if got := warmupPodNodeName(retry); got != longName {
+			t.Fatalf("retry Pod tracks Node %q, want %q", got, longName)
+		}
+		if !warmupPodFitsNode(t, retry, makeWarmupNode(longName, "other-host")) {
+			t.Fatalf("retry Pod is not pinned to Node %q: affinity %v", longName, retry.Spec.Affinity)
+		}
+		updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+		if err := r.Get(ctx, req.NamespacedName, updated); err != nil {
+			t.Fatalf("get warmup: %v", err)
+		}
+		if updated.Status.Phase != workloadsv1alpha2.WarmupJobPhaseRunning {
+			t.Fatalf("a retryable failure must keep the Warmup Running, got %s", updated.Status.Phase)
+		}
+	})
+
+	t.Run("succeeded pod completes the Warmup for the full Node", func(t *testing.T) {
+		ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+		warmup := newWarmup("long-done")
+		succeeded := makeLongNodeWarmupPod("long-done-1", warmup, longName, corev1.PodSucceeded, "1")
+		r := newWarmupReconciler(warmup, succeeded)
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}
+		for i := 0; i < 2; i++ {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("reconcile %d: %v", i, err)
+			}
+		}
+
+		updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+		if err := r.Get(ctx, req.NamespacedName, updated); err != nil {
+			t.Fatalf("get warmup: %v", err)
+		}
+		if updated.Status.Phase != workloadsv1alpha2.WarmupJobPhaseCompleted {
+			t.Fatalf("expected Completed, got %s (%#v)", updated.Status.Phase, updated.Status.Conditions)
+		}
+		if updated.Status.Succeeded != 1 || updated.Status.Failed != 0 || updated.Status.Active != 0 {
+			t.Fatalf("expected succeeded=1 failed=0 active=0, got succeeded=%d failed=%d active=%d",
+				updated.Status.Succeeded, updated.Status.Failed, updated.Status.Active)
+		}
+		pods := &corev1.PodList{}
+		if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+			t.Fatalf("list warmup pods: %v", err)
+		}
+		if len(pods.Items) != 1 {
+			t.Fatalf("a warmed Node must not get another Pod, got %d Pods", len(pods.Items))
+		}
+	})
+}
+
+// nodeNames validation and the legacy-Pod migration only run for a non-terminal,
+// unpaused Warmup: a Paused Warmup with an invalid entry fails once resumed, and a
+// Completed or Failed Warmup is neither re-validated nor has its Pods migrated.
+func TestReconcile_InvalidNodeNameValidationRespectsPhaseGating(t *testing.T) {
+	tests := []struct {
+		name  string
+		phase workloadsv1alpha2.WarmupJobPhase
+		pause bool
+	}{
+		{name: "paused fails after resume", phase: workloadsv1alpha2.WarmupJobPhaseRunning, pause: true},
+		{name: "completed stays terminal", phase: workloadsv1alpha2.WarmupJobPhaseCompleted},
+		{name: "failed stays terminal", phase: workloadsv1alpha2.WarmupJobPhaseFailed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+			warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+				ObjectMeta: metav1.ObjectMeta{Name: "gated", Namespace: "default", UID: "uid-gated"},
+				Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+					Paused: ptr.To(tt.pause),
+					TargetNodes: &workloadsv1alpha2.TargetNodes{
+						NodeNames: []string{"node-a", "Node_1"},
+						WarmupActions: workloadsv1alpha2.WarmupActions{
+							ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
+						},
+					},
+				},
+				Status: workloadsv1alpha2.RoleBasedGroupWarmupStatus{Phase: tt.phase},
+			}
+			// A wrong-bound legacy Pod the migration would delete on a live Warmup.
+			legacy := makeWarmupPod("gated-legacy", "default", warmup.Name, string(warmup.UID), "node-a", corev1.PodSucceeded)
+			legacy.Spec.NodeSelector = map[string]string{corev1.LabelHostname: "node-a"}
+			legacy.Spec.NodeName = "node-other"
+			r := newWarmupReconciler(warmup, legacy)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}
+
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+			if err := r.Get(ctx, req.NamespacedName, updated); err != nil {
+				t.Fatalf("get warmup: %v", err)
+			}
+			want := tt.phase
+			if tt.pause {
+				want = workloadsv1alpha2.WarmupJobPhasePaused
+			}
+			if updated.Status.Phase != want {
+				t.Fatalf("expected phase %s, got %s (%#v)", want, updated.Status.Phase, updated.Status.Conditions)
+			}
+			if cond := apimeta.FindStatusCondition(updated.Status.Conditions, "Failed"); cond != nil {
+				t.Fatalf("the invalid entry must not be reported in phase %s, got %#v", want, cond)
+			}
+			if err := r.Get(ctx, client.ObjectKeyFromObject(legacy), &corev1.Pod{}); err != nil {
+				t.Fatalf("the legacy Pod must be left alone in phase %s: %v", want, err)
+			}
+			if !tt.pause {
+				return
+			}
+
+			updated.Spec.Paused = ptr.To(false)
+			if err := r.Update(ctx, updated); err != nil {
+				t.Fatalf("unpause: %v", err)
+			}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("reconcile after resume: %v", err)
+			}
+			if err := r.Get(ctx, req.NamespacedName, updated); err != nil {
+				t.Fatalf("get warmup: %v", err)
+			}
+			if updated.Status.Phase != workloadsv1alpha2.WarmupJobPhaseFailed {
+				t.Fatalf("expected Failed after resume, got %s", updated.Status.Phase)
+			}
+			if cond := apimeta.FindStatusCondition(updated.Status.Conditions, "Failed"); cond == nil ||
+				cond.Reason != "InvalidWarmupSpec" || !strings.Contains(cond.Message, "spec.targetNodes.nodeNames[1]") {
+				t.Fatalf("expected Failed/InvalidWarmupSpec naming nodeNames[1], got %#v", updated.Status.Conditions)
+			}
+			err := r.Get(ctx, client.ObjectKeyFromObject(legacy), &corev1.Pod{})
+			if !apierrors.IsNotFound(err) {
+				t.Fatalf("the wrong-bound legacy Pod must be deleted once resumed, got err=%v", err)
+			}
+		})
+	}
+}

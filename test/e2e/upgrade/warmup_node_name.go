@@ -81,9 +81,13 @@ func expectInvalidNodeNameWarmupFailed(f *framework.Framework, legacyPod types.U
 		cond := apimeta.FindStatusCondition(live.Status.Conditions, "Failed")
 		g.Expect(cond).ToNot(gomega.BeNil())
 		g.Expect(cond.Reason).To(gomega.Equal("InvalidWarmupSpec"))
-		for _, pod := range listWarmupPods(g, f, fxWarmupInvalidNodeName) {
-			g.Expect(pod.UID).ToNot(gomega.Equal(legacyPod), "the legacy warmup Pod was not deleted")
+		// The failure path creates no Pods, so once the legacy Pod's deletion
+		// completes the Warmup owns none at all, terminating ones included.
+		pods := listAllWarmupPods(g, f, fxWarmupInvalidNodeName)
+		for _, pod := range pods {
+			g.Expect(pod.UID).To(gomega.Equal(legacyPod), "the InvalidWarmupSpec path created warmup Pod %s", pod.Name)
 		}
+		g.Expect(pods).To(gomega.BeEmpty(), "the legacy warmup Pod was not deleted")
 	}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 }
 
@@ -110,12 +114,19 @@ func expectLegacyPinnedPodReplaced(f *framework.Framework, legacyPod types.UID) 
 	}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 }
 
-func listWarmupPods(g gomega.Gomega, f *framework.Framework, warmupName string) []corev1.Pod {
+// listAllWarmupPods returns every Pod of the Warmup, terminating ones included.
+func listAllWarmupPods(g gomega.Gomega, f *framework.Framework, warmupName string) []corev1.Pod {
 	pods := &corev1.PodList{}
 	g.Expect(f.Client.List(f.Ctx, pods, client.InNamespace(f.Namespace),
 		client.MatchingLabels{constants.WarmupNameLabelKey: warmupName})).To(gomega.Succeed())
-	live := make([]corev1.Pod, 0, len(pods.Items))
-	for _, pod := range pods.Items {
+	return pods.Items
+}
+
+// listWarmupPods returns the Warmup's Pods that are not terminating.
+func listWarmupPods(g gomega.Gomega, f *framework.Framework, warmupName string) []corev1.Pod {
+	all := listAllWarmupPods(g, f, warmupName)
+	live := make([]corev1.Pod, 0, len(all))
+	for _, pod := range all {
 		if pod.DeletionTimestamp.IsZero() {
 			live = append(live, pod)
 		}

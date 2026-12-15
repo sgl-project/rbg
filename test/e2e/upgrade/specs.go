@@ -90,9 +90,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// preUpgradeMark bounds the event search: only pod-removal events recorded
 		// after this point can have been caused by the upgrade.
 		preUpgradeMark metav1.Time
-		// mutated collects RBGs whose churn a spec asked for -- phase 2's mid-rollout
-		// fixture and the objects phase 4 disturbs -- so the "everything else is still
-		// untouched" checks can exclude them.
+		// mutated collects the fixtures whose churn a spec asked for -- phase 2's
+		// mid-rollout fixture, the objects phase 4 disturbs, and the Warmup fixtures
+		// whose legacy Pods the upgrade deletes -- so the "everything else is still
+		// untouched" checks can exclude them. RBG names feed both the snapshot
+		// exclude() and the pod-removal event filter; Warmup names only matter to the
+		// event filter, where ownedByAny's name-prefix match covers the warmup Pods
+		// they own (exclude() ignores them since no RBG carries those names).
 		mutated []string
 		// midRollPodsBefore are the mid-rollout fixture's pods as they were before phase 2
 		// started rolling it. Every one of them must be gone once the partition is lifted
