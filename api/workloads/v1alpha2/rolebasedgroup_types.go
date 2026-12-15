@@ -387,16 +387,9 @@ func (r *RoleSpec) GetWorkloadSpec() WorkloadSpec {
 			Kind:       wt[idx+1:],
 		}
 	}
-	// Fallback: derive default from the canonical constant to avoid drift.
-	defaultWT := constants.RoleInstanceSetWorkloadType
-	idx = strings.LastIndex(defaultWT, "/")
-	if idx > 0 {
-		return WorkloadSpec{
-			APIVersion: defaultWT[:idx],
-			Kind:       defaultWT[idx+1:],
-		}
-	}
-	// Defensive fallback if the default constant is ever malformed.
+	// A value that is not in that form is not a canonical selector: return an
+	// empty spec so admission and the reconciler factory reject it instead of
+	// silently treating it as the default workload type.
 	return WorkloadSpec{}
 }
 
@@ -460,8 +453,8 @@ type LeaderWorkerPattern struct {
 	// +kubebuilder:validation:Schemaless
 	WorkerTemplatePatch *runtime.RawExtension `json:"workerTemplatePatch,omitempty"`
 
-	// SharedServiceSelection indicates the service policy of the role. When unset, a RoleInstanceSet
-	// role resolves to LeaderOnly and any other workload type resolves to All. Switching the policy
+	// SharedServiceSelection indicates the service policy of the role. When unset, the role
+	// resolves to LeaderOnly under leaderWorkerPattern and All without it. Switching the policy
 	// changes pod hostname/subdomain, which are immutable fields, so it triggers a rolling
 	// replacement of the role instances.
 	//

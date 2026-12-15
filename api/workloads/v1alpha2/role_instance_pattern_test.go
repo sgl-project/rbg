@@ -56,18 +56,6 @@ func roleWithPattern(name, pattern string) RoleSpec {
 	return role
 }
 
-// roleWithMalformedSelector returns a role whose workload type annotation is the
-// bare "RoleInstanceSet". Admission rejects that value on new roles but keeps it
-// on stored ones, and the controller runs it as RoleInstanceSet.
-func roleWithMalformedSelector(name, pattern string) RoleSpec {
-	role := roleWithPattern(name, pattern)
-	if role.Annotations == nil {
-		role.Annotations = map[string]string{}
-	}
-	role.Annotations[constants.RoleWorkloadTypeAnnotationKey] = "RoleInstanceSet"
-	return role
-}
-
 const (
 	stateful  = string(constants.StatefulPattern)
 	stateless = string(constants.StatelessPattern)
@@ -94,18 +82,6 @@ var patternChangeCases = []struct {
 	{name: "Stateful to Stateless", oldRole: roleWithPattern("worker", stateful), newRole: roleWithPattern("worker", stateless), effect: switchEffect(stateful, stateless)},
 	{name: "Stateless to Stateful", oldRole: roleWithPattern("worker", stateless), newRole: roleWithPattern("worker", stateful), effect: switchEffect(stateless, stateful)},
 	{name: "Stateless to unset", oldRole: roleWithPattern("worker", stateless), newRole: roleWithPattern("worker", ""), effect: switchEffect(stateless, stateful)},
-	{
-		name:    "a stored malformed RoleInstanceSet selector on both sides",
-		oldRole: roleWithMalformedSelector("worker", ""),
-		newRole: roleWithMalformedSelector("worker", stateless),
-		effect:  switchEffect(stateful, stateless),
-	},
-	{
-		name:    "a malformed selector fixed in the same update",
-		oldRole: roleWithMalformedSelector("worker", stateless),
-		newRole: roleWithPattern("worker", ""),
-		effect:  switchEffect(stateless, stateful),
-	},
 	{name: "unknown to Stateless", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", stateless), effect: repairEffect(stateless)},
 	{name: "unknown to unset", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", ""), effect: repairEffect(stateful)},
 	{name: "unset to Stateful keeps the pattern", oldRole: roleWithPattern("worker", ""), newRole: roleWithPattern("worker", stateful)},
@@ -115,11 +91,6 @@ var patternChangeCases = []struct {
 		oldRole: roleWithPattern("worker", stateless),
 		newRole: func() RoleSpec { r := roleWithPattern("worker", stateless); r.Replicas = ptr.To(int32(5)); return r }(),
 	},
-	{
-		name:    "a role migrated from a Deployment that picks Stateless",
-		oldRole: roleWithWorkloadType("worker", constants.DeploymentWorkloadType),
-		newRole: roleWithPattern("worker", stateless),
-	},
 	{name: "unset to an unknown pattern", oldRole: roleWithPattern("worker", ""), newRole: roleWithPattern("worker", "stateless")},
 	{name: "one unknown pattern to another", oldRole: roleWithPattern("worker", "stateless"), newRole: roleWithPattern("worker", "STATELESS")},
 }
@@ -128,7 +99,7 @@ func TestRoleBasedGroupValidator_WarnsOnRoleInstancePatternChange(t *testing.T) 
 	ctx := context.Background()
 	for _, tc := range patternChangeCases {
 		t.Run(tc.name, func(t *testing.T) {
-			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
+			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 			warnings, err := v.ValidateUpdate(ctx, rbgWithRoles(tc.oldRole), rbgWithRoles(tc.newRole))
 			require.NoError(t, err, "the switch is still accepted")
 			if tc.effect == "" {
@@ -144,7 +115,7 @@ func TestRoleBasedGroupValidator_WarnsOnRoleInstancePatternChange(t *testing.T) 
 	}
 
 	t.Run("only the role that switches is named", func(t *testing.T) {
-		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		oldRBG := rbgWithRoles(roleWithPattern("prefill", ""), roleWithPattern("decode", ""))
 		newRBG := rbgWithRoles(roleWithPattern("prefill", ""), roleWithPattern("decode", stateless), roleWithPattern("router", stateless))
 		warnings, err := v.ValidateUpdate(ctx, oldRBG, newRBG)
@@ -154,7 +125,7 @@ func TestRoleBasedGroupValidator_WarnsOnRoleInstancePatternChange(t *testing.T) 
 	})
 
 	t.Run("a deleting group is not warned about", func(t *testing.T) {
-		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		oldRBG := rbgWithRoles(roleWithPattern("worker", ""))
 		newRBG := rbgWithRoles(roleWithPattern("worker", stateless))
 		newRBG.DeletionTimestamp = ptr.To(metav1.Now())
@@ -164,7 +135,7 @@ func TestRoleBasedGroupValidator_WarnsOnRoleInstancePatternChange(t *testing.T) 
 	})
 
 	t.Run("the warning comes with a rejection of the same update", func(t *testing.T) {
-		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 		oldRBG := rbgWithRoles(roleWithPattern("worker", ""))
 		newRBG := rbgWithRoles(roleWithPattern("worker", stateless))
 		newRBG.Spec.Roles[0].Dependencies = []string{"ghost"}
@@ -178,7 +149,7 @@ func TestRoleBasedGroupSetValidator_WarnsOnRoleInstancePatternChange(t *testing.
 	ctx := context.Background()
 	for _, tc := range patternChangeCases {
 		t.Run(tc.name, func(t *testing.T) {
-			v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+			v := &RoleBasedGroupSetValidator{}
 			warnings, err := v.ValidateUpdate(ctx, rbgSetWithRoles(tc.oldRole), rbgSetWithRoles(tc.newRole))
 			require.NoError(t, err, "the switch is still accepted")
 			if tc.effect == "" {
@@ -205,7 +176,7 @@ func TestRoleBasedGroupSetValidator_WarnsOnRoleInstancePatternChange(t *testing.
 		{name: "Recreate", strategy: RecreateStrategyType, warns: false},
 	} {
 		t.Run("rollout strategy "+tc.name, func(t *testing.T) {
-			v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+			v := &RoleBasedGroupSetValidator{}
 			oldRBGS := rbgSetWithRoles(roleWithPattern("worker", ""))
 			newRBGS := rbgSetWithRoles(roleWithPattern("worker", stateless))
 			newRBGS.Spec.RolloutStrategy = &GroupSetRolloutStrategy{Type: tc.strategy}
@@ -220,7 +191,7 @@ func TestRoleBasedGroupSetValidator_WarnsOnRoleInstancePatternChange(t *testing.
 	}
 
 	t.Run("a deleting set is not warned about", func(t *testing.T) {
-		v := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+		v := &RoleBasedGroupSetValidator{}
 		oldRBGS := rbgSetWithRoles(roleWithPattern("worker", ""))
 		newRBGS := rbgSetWithRoles(roleWithPattern("worker", stateless))
 		newRBGS.DeletionTimestamp = ptr.To(metav1.Now())
@@ -254,14 +225,14 @@ func TestRoleInstancePatternChangeWarnings_FitTheWarningLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			oldRoles, newRoles := rolesWith(roleWithPattern(name, tc.from)), rolesWith(roleWithPattern(name, tc.to))
 
-			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t), EnableDeprecatedWorkloadTypes: true}
+			v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
 			warnings, err := v.ValidateUpdate(ctx, rbgWithRoles(oldRoles...), rbgWithRoles(newRoles...))
 			require.NoError(t, err)
 			require.Len(t, warnings, 1)
 			assert.Contains(t, warnings[0], `spec.roles[10] (role "`+name+`")`)
 			assert.LessOrEqual(t, utf8.RuneCountInString(warnings[0]), 256, warnings[0])
 
-			sv := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+			sv := &RoleBasedGroupSetValidator{}
 			warnings, err = sv.ValidateUpdate(ctx, rbgSetWithRoles(oldRoles...), rbgSetWithRoles(newRoles...))
 			require.NoError(t, err)
 			require.Len(t, warnings, 1)

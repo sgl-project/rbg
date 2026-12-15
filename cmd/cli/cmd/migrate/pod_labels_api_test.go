@@ -29,14 +29,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
@@ -64,29 +62,6 @@ func TestPodLabelsCommandAPI(t *testing.T) {
 	}}, Spec: pod.Spec}
 	falsePod, err = kube.CoreV1().Pods("migration").Create(ctx, falsePod, metav1.CreateOptions{})
 	require.NoError(t, err)
-	legacyLabels := map[string]string{constants.GroupNameLabelKey: "g"}
-	v06Labels := map[string]string{v06GroupLabel: "g"}
-	selector := &metav1.LabelSelector{MatchLabels: legacyLabels}
-	template := corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: legacyLabels}, Spec: pod.Spec}
-	deployment, err := kube.AppsV1().Deployments("migration").Create(ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "migration", Labels: map[string]string{constants.GroupNameLabelKey: "g", v06GroupLabel: "g"}}, Spec: appsv1.DeploymentSpec{
-		Selector: selector, Template: template,
-	}}, metav1.CreateOptions{})
-	require.NoError(t, err)
-	statefulSet, err := kube.AppsV1().StatefulSets("migration").Create(ctx, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "migration", Labels: v06Labels}, Spec: appsv1.StatefulSetSpec{
-		ServiceName: "s",
-		Selector:    &metav1.LabelSelector{MatchLabels: v06Labels},
-		Template:    corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: v06Labels}, Spec: pod.Spec},
-	}}, metav1.CreateOptions{})
-	require.NoError(t, err)
-	markedTemplate := deployment.DeepCopy()
-	markedTemplate.ObjectMeta = metav1.ObjectMeta{Name: "marked-template", Namespace: deployment.Namespace, Labels: legacyLabels}
-	markedTemplate.Spec.Template.Labels[constants.ManagedLabelKey] = constants.ManagedLabelValue
-	_, err = kube.AppsV1().Deployments(deployment.Namespace).Create(ctx, markedTemplate, metav1.CreateOptions{})
-	require.NoError(t, err)
-	unrelated := deployment.DeepCopy()
-	unrelated.ObjectMeta = metav1.ObjectMeta{Name: "unrelated-deployment", Namespace: deployment.Namespace}
-	_, err = kube.AppsV1().Deployments(deployment.Namespace).Create(ctx, unrelated, metav1.CreateOptions{})
-	require.NoError(t, err)
 	run := func(config *rest.Config, args ...string) (string, error) {
 		cf := genericclioptions.NewConfigFlags(false)
 		// Supply only the isolated API server; never resolve the user's kubeconfig.
@@ -108,13 +83,11 @@ func TestPodLabelsCommandAPI(t *testing.T) {
 	out, err := run(cfg, "--dry-run")
 	require.NoError(t, err)
 	require.Contains(t, out, "candidates=1 patched=0")
-	require.NotContains(t, out, "unmarked template")
 	unchanged, err := kube.CoreV1().Pods("migration").Get(ctx, "p", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, pod.ResourceVersion, unchanged.ResourceVersion)
-	out, err = run(cfg, "check")
+	_, err = run(cfg, "check")
 	require.ErrorContains(t, err, "migration incomplete: 1 unmarked Pods")
-	require.Contains(t, out, "unmarked template Deployment migration/d (spec.template)")
 	out, err = run(cfg)
 	require.NoError(t, err)
 	require.Contains(t, out, "patched=1")
@@ -129,63 +102,13 @@ func TestPodLabelsCommandAPI(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out, "candidates=0")
 	out, err = run(cfg, "check")
-	require.NoError(t, err, "unmarked legacy templates must not prevent a clean check: %s", out)
+	require.NoError(t, err)
 	require.Contains(t, out, "candidates=0 patched=0 failed=0 dry-run=false check=true")
 	require.NotContains(t, out, "explicit-false")
-	require.Equal(t, 1, strings.Count(out, "unmarked template Deployment migration/d (spec.template)"))
-	require.Contains(t, out, "unmarked template StatefulSet migration/s (spec.template)")
-	require.Contains(t, out, "Legacy workload templates: unmarked=2 (informational)\nWARNING: The reported workloads can still create Pods without managed=true.")
-	require.Contains(t, out, "Plan to migrate the affected roles to RoleInstanceSet using the v1alpha2 API.")
-	require.NotContains(t, out, "WARNING: legacy workload template report")
-	t.Run("uses the command rate limiter for both clients", func(t *testing.T) {
-		limitedConfig := rest.CopyConfig(cfg)
-		limitedConfig.RateLimiter = flowcontrol.NewFakeNeverRateLimiter()
-		out, err := run(limitedConfig, "check")
-		require.NoError(t, err)
-		require.Contains(t, out, "candidates=0 patched=0 failed=0 dry-run=false check=true")
-		require.Contains(t, out, "Legacy workload templates: unmarked=2 (informational)")
-		require.NotContains(t, out, "WARNING: legacy workload template report")
-	})
-	t.Run("skips templates when the Pod scan times out", func(t *testing.T) {
-		out, err := run(cfg, "check", "--timeout=1ns")
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.NotContains(t, out, "legacy workload template report")
-		require.NotContains(t, out, "Legacy workload templates:")
-	})
-	t.Run("no migration advice without unmarked templates", func(t *testing.T) {
-		out, err := run(cfg, "check", "--all-namespaces=false")
-		require.NoError(t, err)
-		require.Contains(t, out, "Legacy workload templates: unmarked=0 (informational)")
-		require.NotContains(t, out, "Plan to migrate the affected roles")
-	})
-	t.Run("template list failure is informational", func(t *testing.T) {
-		failingConfig := rest.CopyConfig(cfg)
-		failingConfig.Wrap(func(next http.RoundTripper) http.RoundTripper {
-			return migrationRoundTripper(func(req *http.Request) (*http.Response, error) {
-				if req.Method == http.MethodGet && req.URL.Path == "/apis/apps/v1/deployments" {
-					return nil, fmt.Errorf("test deployment list failure")
-				}
-				return next.RoundTrip(req)
-			})
-		})
-		out, err := run(failingConfig, "check")
-		require.NoError(t, err)
-		require.Contains(t, out, "WARNING: legacy workload template report is incomplete")
-		require.Contains(t, out, "test deployment list failure")
-		require.Contains(t, out, "unmarked template StatefulSet migration/s (spec.template)")
-	})
 	afterFalse, err := kube.CoreV1().Pods("migration").Get(ctx, falsePod.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, falsePod.ResourceVersion, afterFalse.ResourceVersion)
 	require.Equal(t, "false", afterFalse.Labels[constants.ManagedLabelKey])
-	after, err := kube.AppsV1().Deployments("migration").Get(ctx, "d", metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Equal(t, deployment.Spec, after.Spec)
-	require.Equal(t, deployment.ResourceVersion, after.ResourceVersion)
-	afterStatefulSet, err := kube.AppsV1().StatefulSets("migration").Get(ctx, "s", metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Equal(t, statefulSet.Spec, afterStatefulSet.Spec)
-	require.Equal(t, statefulSet.ResourceVersion, afterStatefulSet.ResourceVersion)
 	// A stale candidate must not label a same-name replacement, even on its first patch attempt.
 	zero := int64(0)
 	require.NoError(t, kube.CoreV1().Pods("migration").Delete(ctx, "p", metav1.DeleteOptions{GracePeriodSeconds: &zero}))

@@ -28,9 +28,9 @@ import (
 	"gomodules.xyz/jsonpatch/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	metaapplyv1 "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -166,7 +166,7 @@ func (r *RoleBasedGroupScalingAdapterReconciler) Reconcile(ctx context.Context, 
 			return ctrl.Result{}, err
 		}
 
-		selector, err := r.extractLabelSelectorDefault(rbg, targetRole)
+		selector, err := r.extractLabelSelectorDefault(ctx, rbg, targetRole)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -526,56 +526,32 @@ func (r *RoleBasedGroupScalingAdapterReconciler) updateRoleReplicas(
 	return r.client.Patch(ctx, rbg, client.RawPatch(types.JSONPatchType, patch))
 }
 
-// extractLabelSelectorDefault extracts a LabelSelector string from the given role's scale subresource.
 func (r *RoleBasedGroupScalingAdapterReconciler) extractLabelSelectorDefault(
-	rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
 ) (string, error) {
-	workloadSpec := role.GetWorkloadSpec()
-	apiVersion, kind := workloadSpec.APIVersion, workloadSpec.Kind
-
-	targetGV, err := schema.ParseGroupVersion(apiVersion)
+	// v0.10 reconciles only RoleInstanceSet, so the adapter's scale selector is
+	// the selector of that current-version workload. A role still naming a
+	// deprecated kind is frozen by preCheck, so its RoleInstanceSet is never
+	// created: an adapter that has not bound yet fails this lookup and requeues
+	// with the reconcile error, while an adapter that was already Bound keeps
+	// its phase, keeps syncing readyReplicas from the frozen RBG's stale role
+	// status, and fails every scale attempt when the admission webhook rejects
+	// the spec patch.
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
+	if err := r.client.Get(ctx, key, set); err != nil {
+		return "", err
+	}
+	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
 		return "", err
 	}
-
-	gvk := schema.GroupVersionKind{
-		Group:   targetGV.Group,
-		Version: targetGV.Version,
-		Kind:    kind,
+	if role.IsLeaderWorkerPattern() {
+		requirement, reqErr := labels.NewRequirement(constants.ComponentIndexLabelKey, selection.Equals, []string{"0"})
+		if reqErr != nil {
+			return "", reqErr
+		}
+		selector = selector.Add(*requirement)
 	}
-
-	// Get the scale subresource
-	scaleObj := &unstructured.Unstructured{}
-	scaleObj.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   gvk.Group,
-		Version: gvk.Version,
-		Kind:    kind,
-	})
-	scaleObj.SetNamespace(rbg.Namespace)
-	scaleObj.SetName(rbg.GetWorkloadName(role))
-
-	if err := r.client.Get(
-		context.TODO(),
-		client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}, scaleObj,
-	); err != nil {
-		return "", fmt.Errorf("failed to get workload: %v", err)
-	}
-
-	// Try to get selector from status
-	// For LeaderWorkerSet: use status.hpaPodSelector
-	// For InstanceSet/StatefulSet/Deployment: use status.labelSelector
-	selectorField := "labelSelector"
-	if kind == "LeaderWorkerSet" {
-		selectorField = "hpaPodSelector"
-	}
-	selectorStr, _, err := unstructured.NestedString(scaleObj.Object, "status", selectorField)
-	if err != nil {
-		return "", fmt.Errorf("failed to get selectore field in status: %v", err)
-	}
-
-	if kind == "RoleInstanceSet" && role.IsLeaderWorkerPattern() {
-		selectorStr += fmt.Sprintf(",%s=0", constants.ComponentIndexLabelKey)
-	}
-
-	return selectorStr, nil
+	return selector.String(), nil
 }

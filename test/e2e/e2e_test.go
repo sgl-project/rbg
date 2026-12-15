@@ -52,8 +52,9 @@ func TestE2E(t *testing.T) {
 		},
 	)
 
-	// v1alpha1 tests are kept for reference but skipped by default.
-	// Run explicitly with: ginkgo --label-filter=v1alpha1
+	// Historical v1alpha1 tests are excluded by the default label filter because
+	// v0.10.0 no longer serves that endpoint. They remain useful only when running
+	// against an older release that still serves v1alpha1.
 	ginkgo.Describe(
 		"[v1alpha1] Run role based controller e2e tests",
 		ginkgo.Label("v1alpha1", "compat"),

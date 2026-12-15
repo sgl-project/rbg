@@ -624,13 +624,6 @@ func TestRoleInstanceSetReconciler_ValidateRoleTemplateReferences(t *testing.T) 
 			expectError:      false,
 		},
 		{
-			name:           "LeaderWorkerSet with templateRef should fail",
-			workloadKind:   "LeaderWorkerSet",
-			useTemplateRef: true,
-			expectError:    true,
-			errorMsg:       "not supported for LeaderWorkerSet workloads",
-		},
-		{
 			name:           "RoleInstanceSet with inline template should succeed",
 			workloadKind:   "RoleInstanceSet",
 			useTemplateRef: false,

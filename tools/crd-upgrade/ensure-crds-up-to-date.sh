@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # CRDs that require a conversion webhook clientConfig.
 # After install/replace, spec.conversion is patched with the correct service
@@ -9,10 +9,12 @@ CONVERSION_CRDS=(
   "rolebasedgroupsets.workloads.x-k8s.io"
 )
 
+
 # Namespace and service name for the conversion webhook.
 # Override via environment variables when invoking this script.
 WEBHOOK_NAMESPACE="${WEBHOOK_NAMESPACE:-rbgs-system}"
 WEBHOOK_SERVICE="${WEBHOOK_SERVICE:-rbgs-webhook-service}"
+
 
 while IFS= read -r -d '' crdfile; do
   cat "$crdfile"

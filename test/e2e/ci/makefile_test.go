@@ -76,7 +76,7 @@ func TestMakeTestE2EForwardsFlagsIntact(t *testing.T) {
 	// and they must select the suite the matrix coverage check compares against.
 	cases = append(cases, makeTestE2ECase{
 		name:     "defaults",
-		filter:   legacyDefaultFilter,
+		filter:   defaultFilter,
 		timeout:  "45m",
 		failFast: "true",
 	})
