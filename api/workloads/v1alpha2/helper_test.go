@@ -715,6 +715,173 @@ func TestValidateRollingUpdate_PartitionBelowReplicas(t *testing.T) {
 	}
 }
 
+func TestValidateRollingUpdate_MaxUnavailablePercentage(t *testing.T) {
+	const bothZero = "spec.roles[0].rolloutStrategy.rollingUpdate: maxSurge and maxUnavailable cannot both be 0"
+
+	tests := []struct {
+		name           string
+		workloadType   string
+		pattern        constants.InstancePatternType
+		replicas       int32
+		maxSurge       *intstr.IntOrString
+		maxUnavailable intstr.IntOrString
+		wantErr        string
+	}{
+		{
+			name:           "percentage_below_one_replica_without_surge",
+			replicas:       3,
+			maxSurge:       ptr.To(intstr.FromInt32(0)),
+			maxUnavailable: intstr.FromString("30%"),
+		},
+		{
+			name:           "percentage_below_one_replica_with_surge_unset",
+			replicas:       3,
+			maxUnavailable: intstr.FromString("30%"),
+		},
+		{
+			name:           "one_percent_of_one_replica_without_surge",
+			replicas:       1,
+			maxSurge:       ptr.To(intstr.FromString("0%")),
+			maxUnavailable: intstr.FromString("1%"),
+		},
+		{
+			name:           "explicit_role_instance_set_type",
+			workloadType:   constants.RoleInstanceSetWorkloadType,
+			replicas:       3,
+			maxUnavailable: intstr.FromString("30%"),
+		},
+		{
+			name:           "stored_type_the_controller_runs_as_role_instance_set",
+			workloadType:   "RoleInstanceSet",
+			replicas:       3,
+			maxUnavailable: intstr.FromString("30%"),
+		},
+		{
+			name:           "stateless_role_instance_set",
+			pattern:        constants.StatelessPattern,
+			replicas:       3,
+			maxUnavailable: intstr.FromString("30%"),
+		},
+		{
+			name:           "stateful_set_keeps_the_floor",
+			workloadType:   constants.StatefulSetWorkloadType,
+			replicas:       3,
+			maxUnavailable: intstr.FromString("30%"),
+			wantErr:        bothZero,
+		},
+		{
+			name:           "leader_worker_set_keeps_the_floor",
+			workloadType:   constants.LeaderWorkerSetWorkloadType,
+			replicas:       3,
+			maxUnavailable: intstr.FromString("30%"),
+			wantErr:        bothZero,
+		},
+		{
+			name:           "deployment_keeps_the_floor",
+			workloadType:   constants.DeploymentWorkloadType,
+			replicas:       3,
+			maxUnavailable: intstr.FromString("30%"),
+			wantErr:        bothZero,
+		},
+		{
+			name:           "zero_percent_without_surge",
+			replicas:       3,
+			maxSurge:       ptr.To(intstr.FromInt32(0)),
+			maxUnavailable: intstr.FromString("0%"),
+			wantErr:        bothZero,
+		},
+		{
+			name:           "absolute_zero_without_surge",
+			replicas:       3,
+			maxSurge:       ptr.To(intstr.FromInt32(0)),
+			maxUnavailable: intstr.FromInt32(0),
+			wantErr:        bothZero,
+		},
+		{
+			name:           "percentage_below_one_replica_with_surge",
+			replicas:       3,
+			maxSurge:       ptr.To(intstr.FromInt32(1)),
+			maxUnavailable: intstr.FromString("30%"),
+		},
+		{
+			name:           "invalid_percentage",
+			replicas:       3,
+			maxUnavailable: intstr.FromString("thirty"),
+			wantErr:        `spec.roles[0].rolloutStrategy.rollingUpdate.maxUnavailable: invalid value "thirty"`,
+		},
+		{
+			name:           "negative_percentage_is_validated_as_before",
+			replicas:       3,
+			maxUnavailable: intstr.FromString("-30%"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			role := roleWithWorkloadType("worker", tt.workloadType)
+			if tt.pattern != "" {
+				role.Annotations = map[string]string{constants.RoleInstancePatternKey: string(tt.pattern)}
+			}
+			role.Replicas = ptr.To(tt.replicas)
+			role.RolloutStrategy = &RolloutStrategy{
+				Type: RollingUpdateStrategyType,
+				RollingUpdate: &RollingUpdate{
+					MaxSurge:       tt.maxSurge,
+					MaxUnavailable: ptr.To(tt.maxUnavailable),
+				},
+			}
+
+			err := ValidateRollingUpdate(rbgWithRoles(role))
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestRoleBasedGroupValidator_PercentageMaxUnavailable(t *testing.T) {
+	const bothZero = "maxSurge and maxUnavailable cannot both be 0"
+
+	makeRBG := func(workloadType string, replicas int32, maxUnavailable string) *RoleBasedGroup {
+		role := roleWithWorkloadType("engine", workloadType)
+		role.Replicas = ptr.To(replicas)
+		role.RolloutStrategy = &RolloutStrategy{
+			Type: RollingUpdateStrategyType,
+			RollingUpdate: &RollingUpdate{
+				MaxSurge:       ptr.To(intstr.FromInt32(0)),
+				MaxUnavailable: ptr.To(intstr.FromString(maxUnavailable)),
+			},
+		}
+		return rbgWithRoles(role)
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, AddToScheme(scheme))
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().WithScheme(scheme).Build()}
+	ctx := context.Background()
+
+	t.Run("create_at_three_replicas", func(t *testing.T) {
+		_, err := validator.ValidateCreate(ctx, makeRBG("", 3, "30%"))
+		assert.NoError(t, err)
+	})
+	t.Run("scale_down_from_four_to_three", func(t *testing.T) {
+		_, err := validator.ValidateUpdate(ctx, makeRBG("", 4, "30%"), makeRBG("", 3, "30%"))
+		assert.NoError(t, err)
+	})
+	t.Run("change_to_zero_percent_is_rejected", func(t *testing.T) {
+		_, err := validator.ValidateUpdate(ctx, makeRBG("", 3, "30%"), makeRBG("", 3, "0%"))
+		assert.ErrorContains(t, err, bothZero)
+	})
+	t.Run("stateful_set_scale_down_is_still_rejected", func(t *testing.T) {
+		compat := &RoleBasedGroupValidator{Client: validator.Client, EnableDeprecatedWorkloadTypes: true}
+		_, err := compat.ValidateUpdate(ctx,
+			makeRBG(constants.StatefulSetWorkloadType, 4, "30%"), makeRBG(constants.StatefulSetWorkloadType, 3, "30%"))
+		assert.EqualError(t, err, "spec.roles[0].rolloutStrategy.rollingUpdate: "+bothZero)
+	})
+}
+
 // TestValidateRollingUpdate_SuggestedPercentageIsAccepted checks that the percentage the
 // partition error suggests is accepted and that the next percentage up is rejected.
 func TestValidateRollingUpdate_SuggestedPercentageIsAccepted(t *testing.T) {
