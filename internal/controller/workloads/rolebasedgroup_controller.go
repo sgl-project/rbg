@@ -432,7 +432,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 		if plan.requeue {
 			// A conflicted aggregate write asks for an immediate retry; the gang result carries
 			// only its own RequeueAfter, which would delay that retry.
-			result.Requeue = true
+			result.Requeue = true //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
 		}
 		return result, stderrors.Join(incompatibleErr, plan.statusErr)
 	}
