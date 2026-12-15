@@ -3444,6 +3444,80 @@ func TestReplaceLegacyHostnamePinnedPods_StaleCacheRecordsOneEvent(t *testing.T)
 	}
 }
 
+// A stale cache can list a wrong-bound legacy Pod the API server has already
+// deleted, so the migration delete returns NotFound while the Pod's DELETE event is
+// still pending. That reconcile must not create the replacement: the reconcile the
+// pending event enqueues could run before the replacement's create is observed and
+// create a second Pod for the Node. No ReplacedLegacyPod event is recorded, since
+// nothing was deleted here; once the cache catches up the replacement is created.
+func TestReconcile_LegacyPodDeleteNotFoundDefersReplacement(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-notfound", Namespace: "default", UID: "uid-legacy-notfound"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetNodes: &workloadsv1alpha2.TargetNodes{
+				NodeNames: []string{"node-a"},
+				WarmupActions: workloadsv1alpha2.WarmupActions{
+					ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
+				},
+			},
+		},
+		Status: workloadsv1alpha2.RoleBasedGroupWarmupStatus{Phase: workloadsv1alpha2.WarmupJobPhaseRunning},
+	}
+	pod := makeWarmupPod("legacy", "default", warmup.Name, string(warmup.UID), "node-a", corev1.PodRunning)
+	pod.Spec.NodeSelector = map[string]string{corev1.LabelHostname: "node-a"}
+	pod.Spec.NodeName = "node-other"
+	cacheCaughtUp := false
+	scheme := newWarmupTestScheme()
+	// The fake client stands in for the stale cache: the Pod is still listed, but
+	// the API server answers its delete with NotFound.
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRuntimeObjects(warmup, pod).
+		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroupWarmup{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == pod.Name && !cacheCaughtUp {
+					return apierrors.NewNotFound(corev1.Resource("pods"), pod.Name)
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	recorder := record.NewFakeRecorder(10)
+	r := &RoleBasedGroupWarmupReconciler{Client: fakeClient, Scheme: scheme, Recorder: recorder}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+		t.Fatalf("list warmup pods: %v", err)
+	}
+	if len(pods.Items) != 1 || pods.Items[0].Name != pod.Name {
+		t.Fatalf("a NotFound migration delete must not create a replacement in the same reconcile, got %d Pods", len(pods.Items))
+	}
+	if n := len(recorder.Events); n != 0 {
+		t.Fatalf("expected no ReplacedLegacyPod event for a Pod this reconcile did not delete, got %d", n)
+	}
+
+	// The DELETE event arrives: the cache no longer lists the Pod.
+	cacheCaughtUp = true
+	if err := fakeClient.Delete(ctx, pod); err != nil {
+		t.Fatalf("remove pod from the cache: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	pods = &corev1.PodList{}
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+		t.Fatalf("list warmup pods: %v", err)
+	}
+	if len(pods.Items) != 1 || legacyHostnamePinned(&pods.Items[0]) || warmupPodNodeName(&pods.Items[0]) != "node-a" {
+		t.Fatalf("expected one replacement Pod for node-a after the cache caught up, got %d Pods", len(pods.Items))
+	}
+}
+
 // A Conflict on the migration delete (for example after a kubelet status write)
 // does not drop a live wrong-bound Pod: the reconcile returns the error, the Pod
 // is kept, and no replacement is created until the delete is retried.

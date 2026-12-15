@@ -1191,8 +1191,11 @@ func (r *RoleBasedGroupWarmupReconciler) listWarmupPods(ctx context.Context, war
 // A Node name that is a valid label value is used as is, which keeps the label of
 // every Node name of up to 63 characters unchanged. A longer name (Node names may be
 // up to 253 characters) keeps a prefix of the name followed by a hash of the whole
-// name, so the label stays unique per Node and Pod Create cannot fail on the
-// label-value limit. The full name is recorded in AnnotationNodeName.
+// name, so Pod Create cannot fail on the label-value limit. The result is a
+// deterministic label-safe representation of the name, not a unique Node identity:
+// a short Node may be named exactly the value generated for a long one. The full
+// name is recorded in AnnotationNodeName, which all accounting treats as
+// authoritative.
 func nodeNameLabelValue(nodeName string) string {
 	if len(validation.IsValidLabelValue(nodeName)) == 0 {
 		return nodeName
@@ -1282,8 +1285,10 @@ func wrongBoundLegacyPod(pod *corev1.Pod) bool {
 // does not delete the same Pod again, and ReplacedLegacyPod is recorded only for a
 // delete that took effect. A Conflict only proves the observation is stale (often a
 // kubelet status write), not that the Pod is being deleted, so it is returned and
-// the delete is retried with a fresh observation; NotFound is the benign case.
-// deleted reports whether a delete took effect in this call.
+// the delete is retried with a fresh observation. NotFound means the cache is
+// stale and the Pod's DELETE event is still pending.
+// deleted reports whether a delete took effect in this call or found the Pod
+// already gone; either way replacements wait for the next reconcile.
 func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx context.Context,
 	warmup *workloadsv1alpha2.RoleBasedGroupWarmup, activePods, succeededPods, failedPods []*corev1.Pod,
 ) (active, succeeded, failed []*corev1.Pod, deleted bool, err error) {
@@ -1309,7 +1314,12 @@ func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx con
 					"Deleted warmup Pod %s for node %s pinned by the legacy kubernetes.io/hostname selector; if the node is still desired, the next reconcile creates a replacement pinned by Node name",
 					pod.Name, nodeName)
 			case apierrors.IsNotFound(err):
-				// Already deleted; nothing to report.
+				// The cache still lists a Pod the API server no longer has, so its
+				// DELETE event is pending. Gate replacement creation on the reconcile
+				// that event enqueues, as for a delete issued here (the replacement
+				// uses GenerateName, so AlreadyExists cannot deduplicate a second
+				// one), but record no event: this call deleted nothing.
+				deleted = true
 			default:
 				return nil, fmt.Errorf("delete legacy hostname-pinned warmup Pod %s: %w", pod.Name, err)
 			}
