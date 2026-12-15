@@ -91,7 +91,7 @@ if the namespace is reused.
 
 The chart adopts a Secret an earlier release left untracked through a pre-install,pre-upgrade hook that adds
 the Helm ownership metadata. `helm upgrade --no-hooks` and `helm install --no-hooks` skip that
-hook, and the upgrade then fails on the existing Secret; adopt it by hand first.
+hook. If an untracked Secret already exists, adopt it by hand before upgrading.
 
 Check who owns the Secret before you adopt it. A `rbgs-webhook-cert` that carries another
 release's ownership annotations belongs to that release, and re-parenting it would leave that
@@ -102,9 +102,11 @@ kubectl get secret rbgs-webhook-cert -n rbgs-system \
   -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.annotations.meta\.helm\.sh/release-namespace}{"\n"}'
 ```
 
-Adopt only when that prints nothing (the Secret is untracked) or prints this release's name and
-namespace. The two commands below deliberately have no `--overwrite`: on a Secret owned by another
-release they fail instead of taking it over.
+If the output is a blank line, both ownership annotations are absent. Run the commands below
+only in that case. If the output matches this release (for example, `rbgs rbgs-system`),
+skip manual adoption. If just one annotation is set or either value points to a different
+release or namespace, stop and check the ownership before proceeding. The commands below
+deliberately omit `--overwrite`.
 
 ```bash
 kubectl label secret rbgs-webhook-cert -n rbgs-system app.kubernetes.io/managed-by=Helm
@@ -112,9 +114,21 @@ kubectl annotate secret rbgs-webhook-cert -n rbgs-system \
   meta.helm.sh/release-name=rbgs meta.helm.sh/release-namespace=rbgs-system
 ```
 
-If the hook fails, Helm's error names only the Job. The reason, including the refusal for a Secret
-that belongs to another release, is in the Job's pod log:
-`kubectl -n rbgs-system logs job/rbgs-webhook-cert-adopt`.
+If the hook fails after the container starts, check its log. It includes the reason when the
+hook refuses to adopt a Secret:
+
+```bash
+kubectl -n rbgs-system logs job/rbgs-webhook-cert-adopt
+```
+
+If there is no container log, describe the Job and check its events. If the Job created a Pod,
+replace `POD_NAME` with its name to check its events for scheduling or image-pull errors:
+
+```bash
+kubectl -n rbgs-system describe job/rbgs-webhook-cert-adopt
+kubectl -n rbgs-system get pods -l job-name=rbgs-webhook-cert-adopt
+kubectl -n rbgs-system describe pod POD_NAME
+```
 
 #### CRD Upgrader Configuration
 
