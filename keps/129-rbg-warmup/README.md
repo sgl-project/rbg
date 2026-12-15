@@ -368,7 +368,7 @@ Warmup Pods use `generateName: "<warmup-name>-"` (random suffix) rather than det
 |----------------------------------|-----------------------------------------------------------------------|
 | `workloads.x-k8s.io/warmup-name` | Name of the owning RoleBasedGroupWarmup CR                            |
 | `workloads.x-k8s.io/warmup-uid`  | UID of the owning CR (distinguishes recreated CRs with the same name) |
-| `workloads.x-k8s.io/node-name`   | Target node this Pod is warming up                                    |
+| `workloads.x-k8s.io/node-name`   | Target node this Pod is warming up; a name over 63 characters is stored as a prefix plus a hash of the full name, which is kept in the `workloads.x-k8s.io/node-name` annotation |
 
 On every reconciliation, the controller lists Pods by these labels and classifies them into active, succeeded, and failed sets. **No in-memory state is maintained** — the controller fully reconstructs its view from existing Pod objects on each reconcile, making it safe across controller restarts.
 
