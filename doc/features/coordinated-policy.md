@@ -164,8 +164,8 @@ the object instead of derived by hand. It is `0` for a rule that keeps the defau
 
 ### Upgrade Notes
 
-Two things an existing `CoordinatedPolicy` may already do resolve differently on this
-controller. Neither needs an edit to the object, and both change the pacing of a rollout that
+Three things an existing `CoordinatedPolicy` may already do resolve differently on this
+controller. None needs an edit to the object, and all three change the pacing of a rollout that
 is in flight when the controller is upgraded.
 
 - A numeric `maxSkew`, written `maxSkew: 2` or `maxSkew: "2"`, is a band of two replicas
@@ -178,6 +178,14 @@ is in flight when the controller is upgraded.
   that a coordinated rule also covers, resolves through the same helper as the
   policy-level partition. At 4 replicas `"90%"` is 3 rather than 4, so the pin leaves one
   replica of headroom where earlier releases held the whole role. `"100%"` is unchanged.
+- The release that lets a rollout finish is not gated on `parallelAdvance`, so it applies to
+  every coordinated rollout, including one that never set the field. When no other coordinated
+  role advances in a round, the slowest role is let through instead of waiting for a role that
+  cannot move: a rule whose follower is pinned by its own partition used to stop there for good.
+  The floor is one replica step per round, capped by the role's own partition, and a role is
+  never moved backwards. A default-mode rollout that was stuck can therefore finish after the
+  upgrade, and the instances it moves are new progress rather than a restart of what already
+  rolled.
 
 The parallel advance is not one of them: it is opt-in through `parallelAdvance: true`, so an
 object that does not set it keeps moving one role per round. Setting it on a rule that is

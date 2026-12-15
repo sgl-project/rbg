@@ -75,6 +75,12 @@ const (
 	// coordRoleA's role-level partition while it rolls under the policy, which is the state
 	// a hop that changes how maxSkew and partitions are interpreted has to be exercised in.
 	fxCoordinated = "up-coord"
+	// fxChangedInputs rolls under a policy that uses the three inputs whose interpretation
+	// changed: an integer maxSkew, which earlier releases stringified and parsed to zero, and a
+	// role-level percentage partition on a four-replica role, which earlier releases resolved up
+	// to the role's full count. Both roles roll under the rule in the default mode, so the hop
+	// also meets the release that lets a rollout pinned by its own partition finish.
+	fxChangedInputs = "up-changed"
 	// fxFrozen still carries a deprecated StatefulSet role. It is created under
 	// the from-release, which reconciles it normally, so the upgrade meets a
 	// running legacy workload -- the population v0.10.0 freezes instead of
@@ -116,7 +122,27 @@ const (
 	coordRoleB     = "dec"
 	coordReplicas  = 2
 	coordPartition = 1
-	coordMaxSkew   = "50%"
+
+	// chgPinned and chgPlain are the roles of the fxChangedInputs fixture. chgPinned carries
+	// the percentage partition and four replicas, so the same "90%" is four under the
+	// from-releases and three after the upgrade; chgPlain sets no partition, so only the
+	// numeric maxSkew bounds its progress.
+	chgPinned = "pin"
+	chgPlain  = "plain"
+
+	chgPinnedReplicas = 4
+	chgPlainReplicas  = 2
+
+	// chgPartitionPercent is the role-level partition written as a percentage, and
+	// chgPinnedFloor is what it resolves to after the upgrade: three of four, leaving one
+	// instance of headroom. The from-releases resolved it to the full four.
+	chgPartitionPercent = "90%"
+	chgPinnedFloor      = 3
+
+	// chgMaxSkew is the integer maxSkew. Earlier releases dropped the parse error and read it
+	// as zero, which collapsed the band; after the upgrade it is a band of two replicas.
+	chgMaxSkew   = 2
+	coordMaxSkew = "50%"
 
 	// roleA and roleB are the two roles of the fxDeps fixture. Phase 4 mutates roleB
 	// and requires that only roleB's pods move.
@@ -169,6 +195,7 @@ func buildFixtures(ns string) []*workloadsv1alpha2.RoleBasedGroup {
 		buildCustomComponentsFixture(ns),
 		buildMidRolloutFixture(ns),
 		buildCoordinatedFixture(ns),
+		buildChangedInputsFixture(ns),
 		buildLegacyStrategyFixture(ns),
 		buildFrozenDeprecatedFixture(ns),
 	}
@@ -421,6 +448,55 @@ func buildCoordinatedPolicy(ns string) *workloadsv1alpha2.CoordinatedPolicy {
 					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
 						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
 							MaxSkew:        ptr.To(intstr.FromString(coordMaxSkew)),
+							MaxUnavailable: ptr.To(intstr.FromString("25%")),
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// buildChangedInputsFixture is the group buildChangedInputsPolicy applies to. Both roles roll
+// together in the default mode: no rule sets parallelAdvance, so one role advances per round.
+func buildChangedInputsFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
+	template := wrappersv2.BuildBasicPodTemplateSpec()
+	partition := intstr.FromString(chgPartitionPercent)
+
+	// The percentage partition lives on the role, not on the rule: a rule-level partition is
+	// newer than v0.7.0 and would be pruned from the stored object.
+	pinned := wrappersv2.BuildStandaloneRole(chgPinned).
+		WithReplicas(chgPinnedReplicas).
+		WithRollingUpdate(wrappersv2.BuildRollingUpdate(1, 0)).
+		WithTemplate(&template).
+		Obj()
+	pinned.RolloutStrategy.RollingUpdate.Partition = &partition
+
+	return wrappersv2.BuildBasicRoleBasedGroup(fxChangedInputs, ns).
+		WithRoles([]workloadsv1alpha2.RoleSpec{
+			pinned,
+			wrappersv2.BuildStandaloneRole(chgPlain).
+				WithReplicas(chgPlainReplicas).
+				WithRollingUpdate(wrappersv2.BuildRollingUpdate(1, 0)).
+				WithTemplate(&template).
+				Obj(),
+		}).Obj()
+}
+
+// buildChangedInputsPolicy is the policy bound to buildChangedInputsFixture: an integer maxSkew
+// and no parallelAdvance, so the rule runs in the default mode the interpretation changes apply
+// to.
+func buildChangedInputsPolicy(ns string) *workloadsv1alpha2.CoordinatedPolicy {
+	return &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: fxChangedInputs, Namespace: ns},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  chgPinned + "-" + chgPlain,
+					Roles: []string{chgPinned, chgPlain},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+							MaxSkew:        ptr.To(intstr.FromInt32(chgMaxSkew)),
 							MaxUnavailable: ptr.To(intstr.FromString("25%")),
 						},
 					},

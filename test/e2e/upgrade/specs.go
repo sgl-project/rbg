@@ -115,6 +115,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		coordinatedPodsAtPartition map[string]map[string]PodFacts
 
 		coordinatedPolicy *workloadsv1alpha2.CoordinatedPolicy
+		// changedPolicy is the policy bound to fxChangedInputs, which uses the three
+		// inputs whose interpretation changed: an integer maxSkew and a percentage
+		// role partition.
+		changedPolicy *workloadsv1alpha2.CoordinatedPolicy
+		// changedPodsBefore is fxChangedInputs' pods before its rollout, and
+		// changedPodsAtHalt once the from-release brought the rollout to a stop.
+		changedPodsBefore, changedPodsAtHalt map[string]map[string]PodFacts
 
 		exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
 		exclusiveBefore exclusiveTopologySnapshot
@@ -128,6 +135,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			rbgs = buildFixtures(f.Namespace)
 			rbgSet = buildSetFixture(f.Namespace)
 			coordinatedPolicy = buildCoordinatedPolicy(f.Namespace)
+			changedPolicy = buildChangedInputsPolicy(f.Namespace)
 			engineRuntimeSet = buildEngineRuntimeSetFixture(f.Namespace)
 			legacy = buildV1alpha1Fixture(f.Namespace)
 			pending = buildPendingFixture(f.Namespace)
@@ -206,6 +214,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(f.Client.Create(f.Ctx, pending)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, legacyDiscovery)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, coordinatedPolicy)).To(gomega.Succeed())
+			gomega.Expect(f.Client.Create(f.Ctx, changedPolicy)).To(gomega.Succeed())
 
 			for _, rbg := range rbgs {
 				ginkgo.By("waiting for " + rbg.Name + " to be ready")
@@ -330,6 +339,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			midRollPodsAtPartition = listPodFactsForRole(gomega.Default, f, target, midRollRole)
 
 			coordinatedPodsBefore, coordinatedPodsAtPartition = prepareCoordinatedMidRollout(f, rbgs, &mutated)
+			changedPodsBefore, changedPodsAtHalt = prepareChangedInputsRollout(f, rbgs, &mutated)
 
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
@@ -714,6 +724,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	ginkgo.It(
 		"[phase 3] leaves the coordinated half-rolled group alone and still finishes its rollout", func() {
 			assertCoordinatedMidRolloutHeld(f, rbgs, coordinatedPolicy, coordinatedPodsBefore, coordinatedPodsAtPartition)
+			assertChangedInputsHeld(f, rbgs, changedPolicy, changedPodsBefore, changedPodsAtHalt)
 		},
 	)
 
@@ -1798,6 +1809,195 @@ func applyCoordinatedRollout(role *workloadsv1alpha2.RoleSpec, env corev1.EnvVar
 	gomega.Expect(role.RolloutStrategy).ToNot(gomega.BeNil())
 	gomega.Expect(role.RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 	role.RolloutStrategy.RollingUpdate.Partition = partition
+}
+
+// prepareChangedInputsRollout starts a rollout of the fxChangedInputs fixture under a policy that
+// carries an integer maxSkew and a percentage role partition, and records its pods before the
+// rollout and once the from-release has taken it as far as it goes. Both inputs are read by the
+// from-release with the older interpretation, so what this records is the pre-upgrade state the
+// hop has to move from.
+func prepareChangedInputsRollout(
+	f *framework.Framework,
+	rbgs []*workloadsv1alpha2.RoleBasedGroup,
+	mutated *[]string,
+) (before, at map[string]map[string]PodFacts) {
+	target := findFixture(rbgs, fxChangedInputs)
+	*mutated = append(*mutated, target.Name)
+
+	before = map[string]map[string]PodFacts{
+		chgPinned: listPodFactsForRole(gomega.Default, f, target, chgPinned),
+		chgPlain:  listPodFactsForRole(gomega.Default, f, target, chgPlain),
+	}
+	gomega.Expect(before[chgPinned]).To(gomega.HaveLen(chgPinnedReplicas))
+	gomega.Expect(before[chgPlain]).To(gomega.HaveLen(chgPlainReplicas))
+
+	ginkgo.By("starting a rollout of " + target.Name + " under its integer maxSkew and percentage partition")
+	startChangedInputsRollout(f, target)
+
+	// The from-releases resolve "90%" of four up to the full four, so chgPinned cannot move, and
+	// they read the integer maxSkew as zero, so the band collapses. Which role the release then
+	// lets through depends on the release, so this waits for every pod to be Running rather than
+	// for a particular split; the split is recorded below and every later bound is written
+	// against what was actually observed.
+	gomega.Eventually(
+		func(g gomega.Gomega) {
+			for _, role := range []string{chgPinned, chgPlain} {
+				pods := listPodFactsForRole(g, f, target, role)
+				g.Expect(pods).ToNot(gomega.BeEmpty())
+				for name, facts := range pods {
+					g.Expect(facts.Phase).To(gomega.Equal(corev1.PodRunning), "pod %s/%s is %s", role, name, facts.Phase)
+				}
+			}
+		}, utils.Timeout, utils.Interval,
+	).Should(gomega.Succeed())
+
+	// Sampled like the coordinated fixture, so a replacement in flight is not recorded as churn
+	// the upgrade caused.
+	at = map[string]map[string]PodFacts{}
+	for _, role := range []string{chgPinned, chgPlain} {
+		gomega.Consistently(
+			func(g gomega.Gomega) {
+				g.Expect(listPodFactsForRole(g, f, target, role)).ToNot(gomega.BeEmpty())
+			}, 5*time.Second, time.Second,
+		).Should(gomega.Succeed())
+		at[role] = listPodFactsForRole(gomega.Default, f, target, role)
+	}
+
+	return before, at
+}
+
+// startChangedInputsRollout changes both roles' pod templates in one update so the rule sees a
+// single rollout, and leaves the percentage partition where the fixture put it.
+func startChangedInputsRollout(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup) {
+	env := corev1.EnvVar{Name: "UPGRADE_E2E_CHANGED_INPUTS", Value: "1"}
+
+	gomega.Expect(
+		retry.RetryOnConflict(
+			retry.DefaultRetry, func() error {
+				live := &workloadsv1alpha2.RoleBasedGroup{}
+				if err := f.Client.Get(f.Ctx, client.ObjectKeyFromObject(rbg), live); err != nil {
+					return err
+				}
+				for i := range live.Spec.Roles {
+					applyChangedInputsRollout(&live.Spec.Roles[i], env)
+				}
+				return f.Client.Update(f.Ctx, live)
+			},
+		),
+	).To(gomega.Succeed())
+}
+
+// applyChangedInputsRollout appends the marker env var to a role's template without touching its
+// partition.
+func applyChangedInputsRollout(role *workloadsv1alpha2.RoleSpec, env corev1.EnvVar) {
+	gomega.Expect(role.StandalonePattern).ToNot(gomega.BeNil())
+	gomega.Expect(role.StandalonePattern.Template).ToNot(gomega.BeNil())
+	gomega.Expect(role.StandalonePattern.Template.Spec.Containers).ToNot(gomega.BeEmpty())
+	containers := role.StandalonePattern.Template.Spec.Containers
+	containers[0].Env = append(containers[0].Env, env)
+}
+
+// releaseChangedInputsRollout lifts chgPinned's percentage partition so the halted rollout can
+// finish.
+func releaseChangedInputsRollout(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup) {
+	released := ptr.To(intstr.FromInt32(0))
+
+	gomega.Expect(
+		retry.RetryOnConflict(
+			retry.DefaultRetry, func() error {
+				live := &workloadsv1alpha2.RoleBasedGroup{}
+				if err := f.Client.Get(f.Ctx, client.ObjectKeyFromObject(rbg), live); err != nil {
+					return err
+				}
+				for i := range live.Spec.Roles {
+					if live.Spec.Roles[i].Name == chgPinned {
+						live.Spec.Roles[i].RolloutStrategy.RollingUpdate.Partition = released
+					}
+				}
+				return f.Client.Update(f.Ctx, live)
+			},
+		),
+	).To(gomega.Succeed())
+
+	for i := range rbg.Spec.Roles {
+		if rbg.Spec.Roles[i].Name == chgPinned {
+			rbg.Spec.Roles[i].RolloutStrategy.RollingUpdate.Partition = released
+		}
+	}
+}
+
+// assertChangedInputsHeld checks the hop against the three inputs whose interpretation changed.
+// It pins bounds rather than an exact split, because the split the from-release reaches depends
+// on the release: the percentage partition may now let exactly the headroom it leaves move, the
+// integer maxSkew bounds how far the free role may run ahead, and nothing the from-release
+// already replaced is restarted.
+func assertChangedInputsHeld(
+	f *framework.Framework,
+	rbgs []*workloadsv1alpha2.RoleBasedGroup,
+	policy *workloadsv1alpha2.CoordinatedPolicy,
+	before, at map[string]map[string]PodFacts,
+) {
+	target := findFixture(rbgs, fxChangedInputs)
+
+	ginkgo.By("checking the hop left " + target.Name + " where the from-release stopped it")
+	for _, role := range []string{chgPinned, chgPlain} {
+		pods := listPodFactsForRole(gomega.Default, f, target, role)
+		gomega.Expect(countSurvivors(at[role], pods)).To(gomega.Equal(len(at[role])),
+			"the hop replaced instances of %s that the from-release had already replaced", role)
+	}
+
+	ginkgo.By("checking the upgraded controller reads the integer maxSkew it was given")
+	live := &workloadsv1alpha2.CoordinatedPolicy{}
+	gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(policy), live)).To(gomega.Succeed())
+	gomega.Expect(live.Spec.Policies).To(gomega.HaveLen(1))
+	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate).ToNot(gomega.BeNil())
+	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew).ToNot(gomega.BeNil())
+	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew.IntValue()).To(gomega.Equal(int(chgMaxSkew)))
+
+	// The from-releases pinned all four instances of chgPinned, so the headroom the upgraded
+	// reading of "90%" leaves is the only movement this partition can allow.
+	ginkgo.By(fmt.Sprintf(
+		"checking the percentage partition lets at most %d instance of %s move while the rule holds",
+		chgPinnedReplicas-chgPinnedFloor, chgPinned,
+	))
+	gomega.Consistently(
+		func(g gomega.Gomega) {
+			pods := listPodFactsForRole(g, f, target, chgPinned)
+			g.Expect(pods).To(gomega.HaveLen(chgPinnedReplicas))
+			g.Expect(countSurvivors(before[chgPinned], pods)).To(
+				gomega.BeNumerically(">=", chgPinnedFloor),
+				"the percentage partition let more than %d instance of %s update",
+				chgPinnedReplicas-chgPinnedFloor, chgPinned,
+			)
+
+			// The integer maxSkew is a band of two replicas against the slowest role's observed
+			// count, so the unpinned role may not get further than that ahead of the pinned one.
+			plainPods := listPodFactsForRole(g, f, target, chgPlain)
+			plainUpdated := len(before[chgPlain]) - countSurvivors(before[chgPlain], plainPods)
+			pinnedUpdated := chgPinnedReplicas - countSurvivors(before[chgPinned], pods)
+			g.Expect(plainUpdated-pinnedUpdated).To(
+				gomega.BeNumerically("<=", chgMaxSkew),
+				"the integer maxSkew of %d did not bound %s against %s", chgMaxSkew, chgPlain, chgPinned,
+			)
+		}, 10*time.Second, time.Second,
+	).Should(gomega.Succeed())
+
+	ginkgo.By("lifting the percentage partition so the rollout can finish")
+	releaseChangedInputsRollout(f, target)
+	gomega.Eventually(
+		func(g gomega.Gomega) {
+			for _, role := range []string{chgPinned, chgPlain} {
+				pods := listPodFactsForRole(g, f, target, role)
+				g.Expect(countSurvivors(before[role], pods)).To(
+					gomega.BeZero(), "the rollout of %s is stuck part-way through", role,
+				)
+				for name, facts := range pods {
+					g.Expect(facts.Phase).To(gomega.Equal(corev1.PodRunning), "pod %s/%s is %s", role, name, facts.Phase)
+				}
+			}
+		}, utils.Timeout, utils.Interval,
+	).Should(gomega.Succeed())
+	f.ExpectRbgV2Equal(target)
 }
 
 // prepareCoordinatedMidRollout rolls the fxCoordinated fixture to a halt under its

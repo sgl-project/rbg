@@ -208,8 +208,14 @@ func v080Profile() *releaseProfile {
 // and its partition a whole number, which resolve identically in both supported
 // from-releases, so the fixture's own hop carries none of the three changes above; it exists
 // to prove the new controller neither restarts nor rolls a coordinated rollout it inherits.
-// A fixture for the changed interpretations themselves would have to tolerate the churn they
-// cause, and the suite has no per-pod churn allowance to record that with.
+//
+// fxChangedInputs is the fixture for the changes themselves: an integer maxSkew and a "90%"
+// role partition on a four-replica role, rolled under its policy before helm runs. It does not
+// demand that the hop keep every pod, because a rollout whose band or pin changed is expected
+// to move; it pins what the hop may move instead. The percentage partition leaves exactly one
+// instance of headroom where the from-release left none, the integer maxSkew bounds how far the
+// unpinned role may run ahead of the pinned one, no instance the from-release already replaced
+// is restarted, and lifting the partition still finishes the rollout.
 // strategyHealRewrites is what every supported hop has in common: neither v0.7.0
 // nor v0.8.0 normalized the legacy update strategy spellings, so both store them
 // verbatim and the upgraded controller heals them the same way.
