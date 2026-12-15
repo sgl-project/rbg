@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
@@ -1066,8 +1067,6 @@ func TestReconcile_InvalidTargetNodeNameFailsWarmup(t *testing.T) {
 	}{
 		{name: "empty", nodeName: ""},
 		{name: "underscore and uppercase", nodeName: "Node_1"},
-		// Valid DNS-1123 subdomain, but too long for the LabelNodeName label value.
-		{name: "longer than 63 characters", nodeName: strings.Repeat("a", 64)},
 		{name: "longer than 253 characters", nodeName: strings.Repeat("a", 254)},
 		// The echoed value is truncated so the condition message stays bounded.
 		{name: "very long", nodeName: strings.Repeat("A", 40000)},
@@ -1121,7 +1120,10 @@ func TestReconcile_InvalidTargetNodeNameFailsWarmup(t *testing.T) {
 func TestValidateWarmupSpecAcceptsValidTargetNodeNames(t *testing.T) {
 	spec := workloadsv1alpha2.RoleBasedGroupWarmupSpec{
 		TargetNodes: &workloadsv1alpha2.TargetNodes{
-			NodeNames: []string{"node-1", "ip-10-0-1-23.ec2.internal", strings.Repeat("a", 63)},
+			// Names longer than the 63-character label value limit are valid Node names;
+			// the tracking label carries a label-safe form of them.
+			NodeNames: []string{"node-1", "ip-10-0-1-23.ec2.internal", strings.Repeat("a", 63),
+				strings.Repeat("a", 64), strings.Repeat("a", 253)},
 			WarmupActions: workloadsv1alpha2.WarmupActions{
 				ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
 			},
@@ -3102,5 +3104,185 @@ func TestBuildWarmupPod_PinsNodeByNameNotHostnameLabel(t *testing.T) {
 	}
 	if warmupPodFitsNode(t, pod, impostor) {
 		t.Errorf("warmup Pod built for Node %q can schedule onto Node %q", target.Name, impostor.Name)
+	}
+}
+
+func TestNodeNameLabelValue(t *testing.T) {
+	short := strings.Repeat("a", 63)
+	if got := nodeNameLabelValue(short); got != short {
+		t.Fatalf("a Node name that is a valid label value must be used as is, got %q", got)
+	}
+	// Two long names that share the kept prefix must still get distinct labels.
+	longA := strings.Repeat("a", 60) + ".region-1.compute.internal"
+	longB := strings.Repeat("a", 60) + ".region-2.compute.internal"
+	maxName := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+	if len(maxName) != 253 {
+		t.Fatalf("test setup: expected a 253-character name, got %d", len(maxName))
+	}
+	seen := map[string]string{}
+	for _, name := range []string{longA, longB, maxName, strings.Repeat("a", 46) + "-.-" + strings.Repeat("b", 20)} {
+		got := nodeNameLabelValue(name)
+		if errs := validation.IsValidLabelValue(got); len(errs) > 0 {
+			t.Fatalf("label value %q for Node %q is invalid: %v", got, name, errs)
+		}
+		if got != nodeNameLabelValue(name) {
+			t.Fatalf("label value for Node %q is not deterministic", name)
+		}
+		if prev, ok := seen[got]; ok {
+			t.Fatalf("Nodes %q and %q share the label value %q", prev, name, got)
+		}
+		seen[got] = name
+	}
+}
+
+// Node names of 64 to 253 characters are valid and reach the controller through
+// targetNodes.nodeSelector and targetRoleBasedGroup as well as nodeNames. The warmup
+// Pod must still be created (the tracking label is capped at 63 characters), pinned
+// to the full Node name, and the Node must count as occupied on the next reconcile.
+func TestReconcile_LongNodeNameCreatesPodWithLabelSafeTracking(t *testing.T) {
+	longName := strings.Repeat("n", 60) + ".long-node.compute.internal"
+	images := workloadsv1alpha2.WarmupActions{
+		ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
+	}
+	tests := []struct {
+		name  string
+		spec  workloadsv1alpha2.RoleBasedGroupWarmupSpec
+		extra []runtime.Object
+	}{
+		{
+			name: "nodeNames",
+			spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+				TargetNodes: &workloadsv1alpha2.TargetNodes{NodeNames: []string{longName}, WarmupActions: images},
+			},
+		},
+		{
+			name: "nodeSelector",
+			spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+				TargetNodes: &workloadsv1alpha2.TargetNodes{
+					NodeSelector:  map[string]string{"gpu": "true"},
+					WarmupActions: images,
+				},
+			},
+			extra: []runtime.Object{&corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name: longName, Labels: map[string]string{"gpu": "true"},
+			}}},
+		},
+		{
+			name:  "targetRoleBasedGroup",
+			spec:  warmupTargetRBGSpec("long-node-rbg"),
+			extra: []runtime.Object{targetRBGWithWorkerRole("long-node-rbg", 1), makeTargetPod("long-node-rbg-worker-0", "long-node-rbg", longName, corev1.PodRunning)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+			warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+				ObjectMeta: metav1.ObjectMeta{Name: "long-node", Namespace: "default", UID: "uid-long-node"},
+				Spec:       tt.spec,
+			}
+			r := newWarmupReconciler(append([]runtime.Object{warmup}, tt.extra...)...)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}
+			for i := 0; i < 2; i++ {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("reconcile %d: %v", i, err)
+				}
+			}
+
+			updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+			if err := r.Get(ctx, req.NamespacedName, updated); err != nil {
+				t.Fatalf("get warmup: %v", err)
+			}
+			if updated.Status.Phase == workloadsv1alpha2.WarmupJobPhaseFailed {
+				t.Fatalf("a long valid Node name must not fail the Warmup: %#v", updated.Status.Conditions)
+			}
+			pods := &corev1.PodList{}
+			if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+				t.Fatalf("list warmup pods: %v", err)
+			}
+			if len(pods.Items) != 1 {
+				t.Fatalf("expected exactly 1 warmup Pod across two reconciles, got %d", len(pods.Items))
+			}
+			pod := &pods.Items[0]
+			if errs := validation.IsValidLabelValue(pod.Labels[LabelNodeName]); len(errs) > 0 {
+				t.Fatalf("node-name label %q is not a valid label value: %v", pod.Labels[LabelNodeName], errs)
+			}
+			if got := warmupPodNodeName(pod); got != longName {
+				t.Fatalf("warmup Pod tracks Node %q, want %q", got, longName)
+			}
+			if !warmupPodFitsNode(t, pod, makeWarmupNode(longName, "other-host")) {
+				t.Fatalf("warmup Pod is not pinned to Node %q: affinity %v", longName, pod.Spec.Affinity)
+			}
+		})
+	}
+}
+
+// Pods created by earlier controllers carry only the label, holding the full Node name.
+func TestWarmupPodNodeNameFallsBackToLabel(t *testing.T) {
+	pod := makeWarmupPod("old", "default", "w", "uid", "node-1", corev1.PodRunning)
+	if got := warmupPodNodeName(pod); got != "node-1" {
+		t.Fatalf("expected the label value for a Pod without the annotation, got %q", got)
+	}
+}
+
+// One-hop migration: a warmup Pod an earlier controller pinned with nodeSelector
+// kubernetes.io/hostname is replaced when it is not bound to the Node it tracks, and
+// left alone once it runs on that Node.
+func TestReconcile_ReplacesLegacyHostnamePinnedPods(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-pin", Namespace: "default", UID: "uid-legacy-pin"},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetNodes: &workloadsv1alpha2.TargetNodes{
+				NodeNames: []string{"node-pending", "node-wrong", "node-bound"},
+				WarmupActions: workloadsv1alpha2.WarmupActions{
+					ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"busybox:1.36"}},
+				},
+			},
+		},
+		Status: workloadsv1alpha2.RoleBasedGroupWarmupStatus{Phase: workloadsv1alpha2.WarmupJobPhaseRunning},
+	}
+	legacy := func(name, nodeName, boundTo string, phase corev1.PodPhase) *corev1.Pod {
+		pod := makeWarmupPod(name, "default", warmup.Name, string(warmup.UID), nodeName, phase)
+		pod.Spec.NodeSelector = map[string]string{corev1.LabelHostname: nodeName}
+		pod.Spec.NodeName = boundTo
+		return pod
+	}
+	pending := legacy("legacy-pending", "node-pending", "", corev1.PodPending)
+	// Another Node carries the hostname label value "node-wrong".
+	wrong := legacy("legacy-wrong", "node-wrong", "node-other", corev1.PodRunning)
+	bound := legacy("legacy-bound", "node-bound", "node-bound", corev1.PodRunning)
+	r := newWarmupReconciler(warmup, pending, wrong, bound)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	for _, gone := range []string{pending.Name, wrong.Name} {
+		err := r.Get(ctx, types.NamespacedName{Name: gone, Namespace: "default"}, &corev1.Pod{})
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("legacy Pod %s not bound to its Node must be deleted, got err=%v", gone, err)
+		}
+	}
+	if err := r.Get(ctx, types.NamespacedName{Name: bound.Name, Namespace: "default"}, &corev1.Pod{}); err != nil {
+		t.Fatalf("legacy Pod already bound to its own Node must be kept: %v", err)
+	}
+
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelWarmupName: warmup.Name}); err != nil {
+		t.Fatalf("list warmup pods: %v", err)
+	}
+	replacements := map[string]bool{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Name == bound.Name {
+			continue
+		}
+		if legacyHostnamePinned(pod) {
+			t.Fatalf("replacement Pod %s still uses the hostname selector", pod.Name)
+		}
+		replacements[warmupPodNodeName(pod)] = true
+	}
+	if len(replacements) != 2 || !replacements["node-pending"] || !replacements["node-wrong"] {
+		t.Fatalf("expected replacement Pods for node-pending and node-wrong, got %v", replacements)
 	}
 }
