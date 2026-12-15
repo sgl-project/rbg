@@ -789,9 +789,23 @@ func TestValidateRollingUpdate_MaxUnavailablePercentage(t *testing.T) {
 			wantErr:        `spec.roles[0].rolloutStrategy.rollingUpdate.maxUnavailable: invalid value "thirty"`,
 		},
 		{
-			name:           "negative_percentage_is_validated_as_before",
+			name:           "negative_percentage",
 			replicas:       3,
 			maxUnavailable: intstr.FromString("-30%"),
+			wantErr:        `spec.roles[0].rolloutStrategy.rollingUpdate.maxUnavailable: invalid value "-30%"`,
+		},
+		{
+			name:           "negative_number",
+			replicas:       3,
+			maxUnavailable: intstr.FromInt32(-1),
+			wantErr:        `spec.roles[0].rolloutStrategy.rollingUpdate.maxUnavailable: invalid value "-1"`,
+		},
+		{
+			name:           "negative_surge",
+			replicas:       3,
+			maxSurge:       ptr.To(intstr.FromString("-30%")),
+			maxUnavailable: intstr.FromInt32(1),
+			wantErr:        `spec.roles[0].rolloutStrategy.rollingUpdate.maxSurge: invalid value "-30%"`,
 		},
 	}
 
@@ -848,6 +862,14 @@ func TestRoleBasedGroupValidator_PercentageMaxUnavailable(t *testing.T) {
 	t.Run("scale_down_from_four_to_three", func(t *testing.T) {
 		_, err := validator.ValidateUpdate(ctx, makeRBG("", 4, "30%"), makeRBG("", 3, "30%"))
 		assert.NoError(t, err)
+	})
+	t.Run("stored_negative_percentage_stays_writable", func(t *testing.T) {
+		_, err := validator.ValidateUpdate(ctx, makeRBG("", 4, "-30%"), makeRBG("", 3, "-30%"))
+		assert.NoError(t, err)
+	})
+	t.Run("change_to_negative_percentage_is_rejected", func(t *testing.T) {
+		_, err := validator.ValidateUpdate(ctx, makeRBG("", 3, "30%"), makeRBG("", 3, "-30%"))
+		assert.ErrorContains(t, err, `maxUnavailable: invalid value "-30%"`)
 	})
 	t.Run("change_to_zero_percent_is_rejected", func(t *testing.T) {
 		_, err := validator.ValidateUpdate(ctx, makeRBG("", 3, "30%"), makeRBG("", 3, "0%"))
