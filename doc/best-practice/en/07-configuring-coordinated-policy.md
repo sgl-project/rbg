@@ -167,7 +167,7 @@ spec:
 
 ### How maxSkew Works
 
-`maxSkew` controls the creation progress difference between roles. The Controller calculates each role's deployment progress (created replicas / target replicas) and bounds each role against the slowest role's observed progress. The scaling path takes a percentage only, and it is the same per-role allowance as in a rolling update rather than a cap on the spread between two roles.
+`maxSkew` accepts only percentages for coordinated scaling. The controller calculates progress as created replicas divided by target replicas. For an unfinished role, it uses the slowest unfinished role's observed progress plus `maxSkew` as the progress ceiling for the next target, rounded up to a whole replica and capped at the role's desired count. A role already at or above that progress is held at its current count while the slower roles catch up. If no role advances, the slowest unfinished roles each advance by one replica so the rollout can continue, including at zero skew.
 
 Assume Prefill has a target replica count of 5 and Decode has a target replica count of 10, with `maxSkew: "10%"`:
 
