@@ -253,7 +253,7 @@ spec:
 ### 参数说明（协作升级）
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `strategy.rollingUpdate.maxSkew` | intOrString | 否 | `"100%"` | 允许的角色间更新进度偏差 |
+| `strategy.rollingUpdate.maxSkew` | intOrString | 否 | `"100%"` | 以最慢角色的实际进度为参照，限制每个角色下一步推进幅度的上限。该上限按角色分别计算，并不限制角色之间的差距 |
 | `strategy.rollingUpdate.maxUnavailable` | intOrString | 否 | - | 协作更新过程中，单个角色允许不可用的最大实例数，百分比按各角色自身副本数换算。该值会覆盖角色自身的 `rolloutStrategy.rollingUpdate.maxUnavailable` |
 | `strategy.rollingUpdate.parallelAdvance` | bool | 否 | `false` | 允许跟随角色与最慢角色在同一轮推进，而不是每轮只推进一个角色。仅对列出两个及以上角色的规则有意义 |
 | `strategy.rollingUpdate.partition` | intOrString | 否 | - | 协作更新的分区值，百分比按各角色自身副本数换算（如 `"50%"` 在 7 副本角色上为 4，在 3 副本角色上为 2）。该值仅作为下限：若 `maxSkew` 推导出更大的分区值，以后者为准 |

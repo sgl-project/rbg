@@ -2779,9 +2779,11 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 	// collapse and drop the skew band for every other role in the rule.
 	//
 	// A rule left with one rendered role gets no skew-derived target, which is what a one-role
-	// rule gets: there is no second progress to measure a band against, and the surviving role
-	// rolls on its own maxUnavailable. Coordination is therefore suspended for a two-role rule
-	// while the other role is held at zero.
+	// rule gets: there is no second progress to measure a band against, so nothing bounds the
+	// surviving role's step. It still renders with the rule's canonical maxUnavailable, and that
+	// budget is what feeds the reported aggregate, so dropping the band does not change the
+	// rule's blast radius. Coordination is therefore suspended for a two-role rule while the
+	// other role is held at zero.
 	bandRoles := sets.New[string]()
 	for roleName := range desiredReplicas {
 		bandRoles.Insert(roleName)

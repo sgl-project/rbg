@@ -1939,12 +1939,19 @@ func assertChangedInputsHeld(
 ) {
 	target := findFixture(rbgs, fxChangedInputs)
 
-	ginkgo.By("checking the hop left " + target.Name + " where the from-release stopped it")
-	for _, role := range []string{chgPinned, chgPlain} {
-		pods := listPodFactsForRole(gomega.Default, f, target, role)
-		gomega.Expect(countSurvivors(at[role], pods)).To(gomega.Equal(len(at[role])),
-			"the hop replaced instances of %s that the from-release had already replaced", role)
-	}
+	// The hop is allowed to move instances the from-release left: the upgraded reading of "90%"
+	// resolves the partition to three of four, so chgPinned has exactly one instance of headroom,
+	// and the integer maxSkew lets chgPlain run up to that movement plus the band. Requiring every
+	// captured instance to survive would contradict the movement the fixture is built to allow, and
+	// would only pass while the upgraded controller had not reconciled yet, so this pins the floor
+	// the partition leaves. The bounds on the rest are asserted against `before` below.
+	ginkgo.By("checking the hop left " + target.Name + " inside the movement the from-release left")
+	pinnedPods := listPodFactsForRole(gomega.Default, f, target, chgPinned)
+	gomega.Expect(countSurvivors(at[chgPinned], pinnedPods)).To(
+		gomega.BeNumerically(">=", chgPinnedFloor),
+		"the hop replaced more than the %d instance of %s the upgraded partition allows",
+		chgPinnedReplicas-chgPinnedFloor, chgPinned,
+	)
 
 	ginkgo.By("checking the upgraded controller reads the integer maxSkew it was given")
 	live := &workloadsv1alpha2.CoordinatedPolicy{}

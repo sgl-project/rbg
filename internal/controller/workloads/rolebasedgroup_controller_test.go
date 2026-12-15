@@ -6300,6 +6300,11 @@ func Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards(t *testing.T
 	require.GreaterOrEqual(t, targets["big"], updated["big"],
 		"the slowest role must never be given a target below its observed count")
 	require.GreaterOrEqual(t, targets["small"], updated["small"])
+	// The floor alone would still pass if the release were gated on parallelAdvance: big would be
+	// held at its observed 100 and only never move backwards. The release is not gated, so the
+	// slowest role advances by its step of maxSkew/2 here, and that is what this pins.
+	require.Equal(t, int32(125), targets["big"],
+		"the release must let the slowest role advance in default mode")
 }
 
 // Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole pins the documented

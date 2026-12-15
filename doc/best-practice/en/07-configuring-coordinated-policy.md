@@ -263,7 +263,7 @@ spec:
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `strategy.rollingUpdate.maxSkew` | intOrString | No | `"100%"` | Allowed update progress deviation between roles |
+| `strategy.rollingUpdate.maxSkew` | intOrString | No | `"100%"` | Bound on each role's next step, measured against the slowest role's observed progress. It is a per-role bound, not a cap on the difference between roles |
 | `strategy.rollingUpdate.maxUnavailable` | intOrString | No | - | Maximum unavailable instances allowed per role during coordinated update. Percentages are scaled against each role's own replica count. This value overrides the role's own `rolloutStrategy.rollingUpdate.maxUnavailable` |
 | `strategy.rollingUpdate.parallelAdvance` | bool | No | `false` | Let the followers advance in the same round as the slowest role instead of one role per round. Only meaningful for a rule that lists two or more roles |
 | `strategy.rollingUpdate.partition` | intOrString | No | - | Partition value for coordinated updates. Percentages are scaled against each role's own replica count (e.g., `"50%"` becomes 4 on a 7-replica role and 2 on a 3-replica one). It acts as a floor only: if `maxSkew` derives a larger partition, the latter wins |

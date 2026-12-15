@@ -235,7 +235,7 @@ spec:
 | `spec.policies[].name` | string | Yes | - | Policy name, unique within the CoordinatedPolicy |
 | `spec.policies[].roles` | []string | Yes | - | List of role names that need coordination |
 | `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | No | `"100%"` | Allowance for a follower role's next step over the slowest role's observed progress. A percentage is relative to the role's rendered replica count; an integer such as `2` or `"2"` is that many replicas. Lower values mean tighter coordination |
-| `spec.policies[].strategy.rollingUpdate.maxUnavailable` | string | No | - | Maximum proportion of unavailable instances allowed during coordinated update |
+| `spec.policies[].strategy.rollingUpdate.maxUnavailable` | intOrString | No | - | Maximum unavailable instances allowed during a coordinated update. Accepts an absolute count (for example `2`), a quoted count (for example `"2"`), or a percentage (for example `"25%"`); the value is canonicalized before it is rendered |
 
 ### How Coordinated Upgrades Work
 
