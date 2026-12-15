@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
@@ -98,6 +99,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// and the rollout converges, which is the only way to tell a finished rollout from
 		// a stalled one.
 		midRollPodsBefore map[string]PodFacts
+		// legacyWarmupPods are the hostname-pinned warmup Pods the from-release created
+		// for the warmup node-name hop fixtures, by Warmup name. Empty when the
+		// from-release has no Warmup API.
+		legacyWarmupPods map[string]types.UID
 		// midRollPodsAtPartition are the same pods once the rollout has halted at the
 		// partition, immediately before helm runs: the instances still at the old revision
 		// plus the ones already replaced. The upgrade must leave all of them alone, which
@@ -262,6 +267,18 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 	})
 
+	ginkgo.It("[phase 1] records Warmup Pods pinned by the legacy hostname selector", func() {
+		if !fromProfile().warmupNodeNameHop {
+			ginkgo.Skip(fmt.Sprintf("%s has no RoleBasedGroupWarmup API", fromGitTag()))
+		}
+		legacyWarmupPods = map[string]types.UID{
+			fxWarmupInvalidNodeName: createLegacyWarmup(f, fxWarmupInvalidNodeName, warmupInvalidNodeNameEntry),
+			fxWarmupLegacyPin:       createLegacyWarmup(f, fxWarmupLegacyPin, warmupLegacyPinNodeName),
+		}
+		// The upgrade deletes these Pods on purpose; keep them out of the churn checks.
+		mutated = append(mutated, fxWarmupInvalidNodeName, fxWarmupLegacyPin)
+	})
+
 	// ---------------------------------------------------------------------------
 	// Phase 2: perform the upgrade.
 	// ---------------------------------------------------------------------------
@@ -393,6 +410,20 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(
 				gomega.Equal(exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
 		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("[phase 3] fails a pre-upgrade Warmup whose nodeNames entry is not a Node name", func() {
+		if legacyWarmupPods == nil {
+			ginkgo.Skip("no pre-upgrade Warmup fixtures")
+		}
+		expectInvalidNodeNameWarmupFailed(f, legacyWarmupPods[fxWarmupInvalidNodeName])
+	})
+
+	ginkgo.It("[phase 3] replaces a pre-upgrade Warmup Pod pinned by the hostname label", func() {
+		if legacyWarmupPods == nil {
+			ginkgo.Skip("no pre-upgrade Warmup fixtures")
+		}
+		expectLegacyPinnedPodReplaced(f, legacyWarmupPods[fxWarmupLegacyPin])
 	})
 
 	ginkgo.It("[phase 3] creates the direct legacy RBG's discovery ConfigMap", func() {
