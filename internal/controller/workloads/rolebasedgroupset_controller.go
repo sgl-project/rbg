@@ -160,11 +160,14 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// the counts are refreshed because they have to follow the children even while frozen.
 	if frozen {
 		// A set that stored Rolling=True and then dropped its rollout strategy keeps a condition
-		// that reads as progress; the frozen path replaces it like the rolling branch does.
-		if err := r.markFrozenRollingCondition(ctx, rbgset); err != nil {
-			return ctrl.Result{}, err
+		// that reads as progress, so an existing condition is replaced. A non-rolling set that
+		// never rolled has none, and the normal path removes it, so it must not gain one here.
+		if meta.FindStatusCondition(rbgset.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling)) != nil {
+			if err := r.markFrozenRollingCondition(ctx, rbgset); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
-		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, rbgset)
+		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, rbgset, 0)
 	}
 
 	// Filter out RBGs that are going to be deleted from update candidates
@@ -261,8 +264,12 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		Message:            validationErr.Error(),
 		ObservedGeneration: rbgset.Generation,
 	}
-	// Retry on a conflict against a fresh read, the same way updateStatus and
-	// updateRollingGroupSetStatus write, so a cached copy cannot turn the blocker into backoff.
+	// Retry on a conflict against a fresh read, the way updateRollingGroupSetStatus writes, so a
+	// cached copy cannot turn the blocker into backoff.
+	// Whether to warn is decided from the object the write actually reads: a child-event
+	// reconcile can start before the set informer applies this write, and the cached copy would
+	// then emit the once-per-generation warning a second time.
+	warn := false
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
 		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), latest); err != nil {
@@ -272,6 +279,11 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		// blocker: it would stamp a stale InvalidSpec condition onto a different object.
 		if latest.UID != rbgset.UID || latest.Generation != rbgset.Generation {
 			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", rbgset.Name)
+		}
+		if current := meta.FindStatusCondition(latest.Status.Conditions, condition.Type); current == nil ||
+			current.Status != condition.Status || current.Reason != condition.Reason ||
+			current.Message != condition.Message || current.ObservedGeneration != condition.ObservedGeneration {
+			warn = true
 		}
 		meta.SetStatusCondition(&latest.Status.Conditions, condition)
 		latest.Status.ObservedGeneration = latest.Generation
@@ -286,7 +298,7 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 	}
 	// Emitted only once the blocker is durable: a failed write must not consume the
 	// once-per-generation event.
-	if !alreadyReported {
+	if warn {
 		r.recorder.Event(
 			rbgset, corev1.EventTypeWarning, constants.ProgressingReasonInvalidSpec,
 			validationErr.Error(),
@@ -305,7 +317,7 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 // and Status.ReadyReplicas stale while ObservedGeneration claims the current generation. Only the
 // counts and the observed generation are written, so the InvalidSpec Ready condition survives.
 func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
-	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, partition int32,
 ) error {
 	selector, _ := labels.Parse(fmt.Sprintf("%s=%s", constants.GroupSetNameLabelKey, rbgset.Name))
 	// A live list, not the cache: on the rolling path the cached list still holds the children
@@ -325,15 +337,39 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	}
 
 	replicas := int32(len(owned))
-	var readyReplicas int32
+	// The counters are child-derived observations too (KEP 455), so a frozen scale-down has to
+	// keep them consistent with the children that survive it, not only the totals: a set that
+	// shrinks from three replicas to two must not keep reporting three expected updates.
+	updateRevision := rbgset.Status.UpdateRevision
+	var readyReplicas, currentReplicas, updatedReplicas, updatedReadyReplicas int32
 	for i := range owned {
+		child := &owned[i]
 		// groupSetChildReady, not the bare Ready condition: a terminating child or one that has
 		// not observed its generation is not a ready serving replica.
-		if groupSetChildReady(&owned[i]) {
+		ready := groupSetChildReady(child)
+		if ready {
 			readyReplicas++
 		}
+		index, valid := groupSetOrdinal(rbgset, child)
+		if !valid || index >= int(*rbgset.Spec.Replicas) || !child.DeletionTimestamp.IsZero() {
+			continue
+		}
+		// The revision labels identify the applied template; the stored revisions stay untouched
+		// while frozen, so the classification reads them as they are.
+		if updateRevision != "" && child.Labels[constants.GroupSetRevisionLabelKey] == updateRevision {
+			updatedReplicas++
+			if ready {
+				updatedReadyReplicas++
+			}
+			continue
+		}
+		currentReplicas++
 	}
-	if rbgset.Status.Replicas == replicas && rbgset.Status.ReadyReplicas == readyReplicas {
+	expectedUpdatedReplicas := max(int32(0), *rbgset.Spec.Replicas-partition)
+	if rbgset.Status.Replicas == replicas && rbgset.Status.ReadyReplicas == readyReplicas &&
+		rbgset.Status.CurrentReplicas == currentReplicas && rbgset.Status.UpdatedReplicas == updatedReplicas &&
+		rbgset.Status.UpdatedReadyReplicas == updatedReadyReplicas &&
+		rbgset.Status.ExpectedUpdatedReplicas == expectedUpdatedReplicas {
 		return nil
 	}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -346,6 +382,10 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		}
 		latest.Status.Replicas = replicas
 		latest.Status.ReadyReplicas = readyReplicas
+		latest.Status.CurrentReplicas = currentReplicas
+		latest.Status.UpdatedReplicas = updatedReplicas
+		latest.Status.UpdatedReadyReplicas = updatedReadyReplicas
+		latest.Status.ExpectedUpdatedReplicas = expectedUpdatedReplicas
 		latest.Status.ObservedGeneration = latest.Generation
 		if err := r.client.Status().Update(ctx, latest); err != nil {
 			return err
@@ -374,8 +414,10 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 		indexStr, ok := rbg.Labels[constants.GroupSetIndexLabelKey]
 		if !ok {
 			// A frozen set must not delete a child it cannot converge, but it must still be able
-			// to shrink: preserve only a child whose name maps inside the replica range, the same
-			// rule deleteOutOfRangeGroupSetChildren applies with repairIdentity=false.
+			// to shrink: preserve only a child whose name maps inside the replica range. This is
+			// analogous to deleteOutOfRangeGroupSetChildren with repairIdentity=false, with the
+			// non-rolling bound: that helper allows replicas+maxSurge, which this path has no
+			// rollout budget for.
 			if adoptOrphans {
 				logger.Info("Found RoleBasedGroup with missing index label, marking for deletion", "rbgName", rbg.Name)
 				rbgsToDelete = append(rbgsToDelete, rbg)

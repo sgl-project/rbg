@@ -2406,3 +2406,43 @@ func TestRoleBasedGroupSetReconciler_FrozenRollingWriteRefusesAnAdvancedGenerati
 	require.Nil(t, meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling)),
 		"nothing may be written for the stale reconcile")
 }
+
+func TestRoleBasedGroupSetReconciler_FrozenSetCountersFollowSurvivingChildren(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(2))
+	set.Status.UpdateRevision = "rev-new"
+	set.Status.ExpectedUpdatedReplicas = 3
+
+	updated := frozenTestChild(set, "frozen-0")
+	updated.Labels[constants.GroupSetIndexLabelKey] = "0"
+	updated.Labels[constants.GroupSetRevisionLabelKey] = "rev-new"
+	meta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupReady), Status: metav1.ConditionTrue, Reason: "AllReplicasReady",
+	})
+	current := frozenTestChild(set, "frozen-1")
+	current.Labels[constants.GroupSetIndexLabelKey] = "1"
+	current.Labels[constants.GroupSetRevisionLabelKey] = "rev-old"
+	surplus := frozenTestChild(set, "frozen-2")
+	surplus.Labels[constants.GroupSetIndexLabelKey] = "2"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, updated, current, surplus).
+		WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	assert.Equal(t, int32(2), got.Status.Replicas)
+	assert.Equal(t, int32(1), got.Status.CurrentReplicas)
+	assert.Equal(t, int32(1), got.Status.UpdatedReplicas)
+	assert.Equal(t, int32(1), got.Status.UpdatedReadyReplicas)
+	assert.Equal(t, int32(2), got.Status.ExpectedUpdatedReplicas,
+		"the expected batch follows the surviving replica count, not the pre-scale-down one")
+	assert.Equal(t, int32(2), got.Status.CurrentReplicas+got.Status.UpdatedReplicas,
+		"the per-revision counters cannot exceed the surviving children")
+}

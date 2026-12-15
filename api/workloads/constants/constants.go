@@ -118,6 +118,11 @@ const (
 
 	// ProgressingReasonInvalidSpec reports a persisted invalid spec.
 	ProgressingReasonInvalidSpec = "InvalidSpec"
+	// RollingFrozenInvalidSpec is the RoleBasedGroupSet Rolling reason while the set is frozen:
+	// the group template still names a workload type removed in v0.10.0, so no child write can
+	// succeed and the rollout cannot advance. It replaces RolloutInProgress on the frozen paths
+	// and clears when the template is fixed and the rollout resumes.
+	RollingFrozenInvalidSpec = "FrozenInvalidSpec"
 
 	// ProgressingReasonSchedulerUnsupported reports a missing scheduler capability.
 	ProgressingReasonSchedulerUnsupported = "SchedulerUnsupported"

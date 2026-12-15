@@ -282,7 +282,7 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		if err := r.markFrozenRollingCondition(ctx, set); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, set)
+		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, set, int32(limits.partition))
 	}
 	adopted, err := r.adoptGroupSetOrphans(ctx, set, children)
 	if err != nil {
@@ -433,7 +433,9 @@ func convergeTemplateOwnedAnnotations(
 // repairIdentity is false when the set is frozen: a frozen set must not write a child, so a broken
 // label is left alone rather than repaired, and a child whose name still maps to an in-range
 // ordinal is preserved even though its label is unusable. Only a child the name cannot place in
-// range is still deleted, because admission would refuse to recreate it and the set can shrink.
+// range becomes eligible for deletion under the normal readiness budget, because admission would
+// refuse to recreate it and the set still has to be able to shrink; the budget can keep it in place
+// when nothing else is ready.
 func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
 	replicas int, limits groupSetRolloutLimits, repairIdentity bool,
@@ -769,7 +771,7 @@ func (r *RoleBasedGroupSetReconciler) markFrozenRollingCondition(
 ) error {
 	frozen := metav1.Condition{
 		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), ObservedGeneration: set.Generation,
-		Status: metav1.ConditionFalse, Reason: "FrozenInvalidSpec",
+		Status: metav1.ConditionFalse, Reason: constants.RollingFrozenInvalidSpec,
 		Message: "Rollout is frozen: the group template names a workload type removed in v0.10.0.",
 	}
 	// Compare the semantic fields, not the whole condition: the stored one carries a

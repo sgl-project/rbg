@@ -442,7 +442,16 @@ identify the applied template, while this acknowledgement and the child rollout
 condition determine when its update has completed.
 
 `Rolling` distinguishes `True/RolloutInProgress`, `False/PartitionComplete`,
-and `False/RolloutComplete`. `Ready` independently reflects serving capacity.
+and `False/RolloutComplete`, and `False/FrozenInvalidSpec` for a set whose group
+template still names a workload type removed in v0.10.0. That last reason appears on the
+first reconcile after the upgrade for such a stored set, replacing a stored
+`True/RolloutInProgress`; while it is set no child write is attempted, the stored
+`currentRevision`, `updateRevision` and `expectedUpdatedReplicas` are left as they were,
+and the child-derived counters (`replicas`, `readyReplicas`, `currentReplicas`,
+`updatedReplicas`, `updatedReadyReplicas`) keep following the children the set keeps, so a
+frozen scale-down stays consistent. The reason clears when the template is fixed: the
+rollout strategy resumes and the next reconcile writes `True/RolloutInProgress` or a
+completion reason as usual. `Ready` independently reflects serving capacity.
 Full completion requires `updatedReplicas == readyReplicas == replicas ==
 spec.replicas`, after surge has gone; only then is current advanced to update.
 A nonzero partition does not prohibit full completion if all base groups already
