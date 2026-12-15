@@ -470,7 +470,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		checkNoPodChurn(frozenDiff, frozenBefore, frozenAfter)
 		checkNoRestarts(frozenDiff, frozenBefore, frozenAfter)
 		checkPodMetadataStable(frozenDiff, frozenBefore, frozenAfter)
-		checkServicesStable(frozenDiff, frozenBefore, frozenAfter, nil)
+		checkServicesStable(frozenDiff, frozenBefore, frozenAfter, nil, false)
 		checkOwnersStable(frozenDiff, frozenBefore, frozenAfter, nil)
 		checkNoRevisionExplosion(frozenDiff, f, frozenBefore, frozenAfter, nil)
 		checkDiscoveryConfigVersionStable(frozenDiff, frozenBefore, frozenAfter)

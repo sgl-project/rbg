@@ -72,8 +72,14 @@ func headlessServiceTemplate(
 // as a non-controller owner, which is how the RBG controller wrote it before the
 // RoleInstanceSet controller took the Service over: the set becomes its
 // controller so existing roles keep working after an upgrade.
+//
+// The manager caches only Services labeled with the group name, so a foreign
+// same-name Service without that label is invisible to c. A cache miss is
+// therefore confirmed through apiReader, which reads the apiserver directly,
+// before anything is applied; writes always go through c. A nil apiReader falls
+// back to c.
 func ReconcileRoleInstanceSetHeadlessService(
-	ctx context.Context, c client.Client, set *workloadsv1alpha2.RoleInstanceSet,
+	ctx context.Context, c client.Client, apiReader client.Reader, set *workloadsv1alpha2.RoleInstanceSet,
 ) error {
 	logger := log.FromContext(ctx)
 	tpl, ok, err := utils.HeadlessServiceTemplateOf(set)
@@ -91,13 +97,18 @@ func ReconcileRoleInstanceSetHeadlessService(
 		return fmt.Errorf("convert headless service apply configuration: %w", err)
 	}
 
-	live := &corev1.Service{}
-	err = c.Get(ctx, types.NamespacedName{Name: tpl.Name, Namespace: set.Namespace}, live)
+	live, err := getLiveHeadlessService(ctx, c, apiReader, types.NamespacedName{Name: tpl.Name, Namespace: set.Namespace})
 	switch {
 	case apierrors.IsNotFound(err):
 	case err != nil:
 		return err
 	default:
+		if live.DeletionTimestamp != nil && metav1.IsControlledBy(live, set) {
+			// The set's own Service is going away. Its delete event re-enqueues
+			// the set, and the next reconcile recreates it.
+			logger.V(1).Info("headless service is terminating, wait for it to be recreated", "service", tpl.Name)
+			return nil
+		}
 		if err := checkHeadlessServiceClaimable(live, set); err != nil {
 			return err
 		}
@@ -116,6 +127,20 @@ func ReconcileRoleInstanceSetHeadlessService(
 		return err
 	}
 	return nil
+}
+
+// getLiveHeadlessService reads the Service through the cache and confirms a
+// cache miss through apiReader: an unlabeled Service never reaches the cache.
+func getLiveHeadlessService(
+	ctx context.Context, c client.Client, apiReader client.Reader, key types.NamespacedName,
+) (*corev1.Service, error) {
+	live := &corev1.Service{}
+	err := c.Get(ctx, key, live)
+	if !apierrors.IsNotFound(err) || apiReader == nil {
+		return live, err
+	}
+	live = &corev1.Service{}
+	return live, apiReader.Get(ctx, key, live)
 }
 
 // checkHeadlessServiceClaimable accepts a Service the set controls, or one that

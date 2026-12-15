@@ -299,7 +299,7 @@ func headlessServiceOwner(
 	require.NoError(t, c.Get(ctx, client.ObjectKey{
 		Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(&rbg.Spec.Roles[0]),
 	}, set))
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, c, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, c, c, set))
 
 	name, err := utils.GetCompatibleHeadlessServiceName(ctx, c, rbg, &rbg.Spec.Roles[0])
 	require.NoError(t, err)
@@ -348,6 +348,44 @@ func TestRoleInstanceSetReconciler_HeadlessServiceWithStaleCachedUID(t *testing.
 
 	require.NoError(t, r.Reconciler(context.Background(), rbg, &rbg.Spec.Roles[0], nil, "rev-1"))
 	require.Equal(t, live.UID, headlessServiceOwner(t, backend, rbg).UID)
+}
+
+// The first reconcile after an upgrade meets a set written by the old release:
+// no recorded headless Service, components bound to the legacy <rbg>-<role> name,
+// and (in the state this change repairs) the legacy Service already garbage
+// collected. The set must keep the legacy name, in the recorded template and in
+// its components, so neither its revision nor its pods' subdomain changes.
+func TestRoleInstanceSetReconciler_UpgradedSetWithoutServiceKeepsLegacyName(t *testing.T) {
+	ctx := context.Background()
+	s := laggingScheme(t)
+	rbg := laggingRBG(wrappersv2.BuildStandaloneRole("worker").Obj())
+	role := &rbg.Spec.Roles[0]
+	legacyName := rbg.GetWorkloadName(role)
+	old := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name:      rbg.GetWorkloadName(role),
+		Namespace: rbg.Namespace,
+		UID:       "ris-old-uid",
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(rbg, workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup")),
+		},
+	}}
+	old.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{
+		{Name: role.Name, ServiceName: legacyName, Size: ptr.To[int32](1)},
+	}
+	backend := fake.NewClientBuilder().WithScheme(s).WithObjects(rbg, old).Build()
+	r := NewRoleInstanceSetReconciler(s, backend)
+	r.SetAPIReader(backend)
+
+	require.NoError(t, r.Reconciler(ctx, rbg, role, nil, "rev-1"))
+
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	require.NoError(t, backend.Get(ctx, client.ObjectKeyFromObject(old), set))
+	tpl, ok, err := utils.HeadlessServiceTemplateOf(set)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, legacyName, tpl.Name)
+	require.Len(t, set.Spec.RoleInstanceTemplate.Components, 1)
+	assert.Equal(t, legacyName, set.Spec.RoleInstanceTemplate.Components[0].ServiceName)
 }
 
 // TestRoleInstanceSetReconciler_LeaderWorkerPattern_ComponentServiceName verifies which

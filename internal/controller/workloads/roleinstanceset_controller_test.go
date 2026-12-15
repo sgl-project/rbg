@@ -616,3 +616,64 @@ func TestCleanupStaleInstances(t *testing.T) {
 		})
 	}
 }
+
+// A conflict that persists across retries is reported once; a changed conflict is
+// reported again, and a conflict that returns after it cleared is a new transition.
+func TestReconcileHeadlessService_ConflictEventsOnTransition(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "set", Namespace: "default", UID: "ris-uid",
+		Annotations: map[string]string{
+			constants.HeadlessServiceAnnotationKey: `{"name":"svc","selector":{"app":"x"}}`,
+		},
+	}}
+	foreignOwnedBy := func(uid types.UID) *corev1.Service {
+		return &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+			Name: "svc", Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: uid, Controller: ptr.To(true),
+			}},
+		}}
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, foreignOwnedBy("sts-1")).Build()
+	recorder := record.NewFakeRecorder(10)
+	r := &RoleInstanceSetReconciler{client: c, apiReader: c, recorder: recorder}
+
+	events := func() int {
+		n := 0
+		for {
+			select {
+			case <-recorder.Events:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+
+	for range 3 {
+		require.Error(t, r.reconcileHeadlessService(ctx, set))
+	}
+	require.Equal(t, 1, events(), "a persistent conflict is reported once")
+
+	svc := &corev1.Service{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "svc", Namespace: "default"}, svc))
+	svc.OwnerReferences = foreignOwnedBy("sts-2").OwnerReferences
+	require.NoError(t, c.Update(ctx, svc))
+	require.Error(t, r.reconcileHeadlessService(ctx, set))
+	require.Equal(t, 1, events(), "a changed conflict is reported again")
+
+	require.NoError(t, c.Delete(ctx, svc))
+	require.NoError(t, r.reconcileHeadlessService(ctx, set))
+	require.Equal(t, 0, events())
+
+	own := &corev1.Service{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "svc", Namespace: "default"}, own))
+	require.NoError(t, c.Delete(ctx, own))
+	require.NoError(t, c.Create(ctx, foreignOwnedBy("sts-1")))
+	require.Error(t, r.reconcileHeadlessService(ctx, set))
+	require.Equal(t, 1, events(), "a conflict that returns after clearing is a new transition")
+}

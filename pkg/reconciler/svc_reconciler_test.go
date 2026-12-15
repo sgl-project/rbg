@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -112,7 +113,7 @@ func TestReconcileRoleInstanceSetHeadlessService_CreatesControlledService(t *tes
 	set := setWithHeadlessService(t, rbg, &rbg.Spec.Roles[0], "s-test-rbg-lwp")
 	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set).Build()
 
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 
 	svc := &corev1.Service{}
 	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "s-test-rbg-lwp", Namespace: "default"}, svc))
@@ -138,7 +139,7 @@ func TestReconcileRoleInstanceSetHeadlessService_NoTemplateNoService(t *testing.
 	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: "default", UID: "ris-uid"}}
 	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set).Build()
 
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 	svcs := &corev1.ServiceList{}
 	require.NoError(t, cl.List(ctx, svcs))
 	assert.Empty(t, svcs.Items)
@@ -150,7 +151,7 @@ func TestReconcileRoleInstanceSetHeadlessService_InvalidTemplate(t *testing.T) {
 		Annotations: map[string]string{constants.HeadlessServiceAnnotationKey: "{not json"},
 	}}
 	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set).Build()
-	err := ReconcileRoleInstanceSetHeadlessService(context.Background(), cl, set)
+	err := ReconcileRoleInstanceSetHeadlessService(context.Background(), cl, cl, set)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), constants.HeadlessServiceAnnotationKey)
 }
@@ -164,20 +165,20 @@ func TestReconcileRoleInstanceSetHeadlessService_UpdatesSelectorInPlace(t *testi
 	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set).Build()
 	key := types.NamespacedName{Name: "s-test-rbg-lwp", Namespace: "default"}
 
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 	svc := &corev1.Service{}
 	require.NoError(t, cl.Get(ctx, key, svc))
 	assert.NotContains(t, svc.Spec.Selector, constants.ComponentNameLabelKey)
 
 	rbg.Spec.Roles[0].LeaderWorkerPattern.SharedServiceSelection = ptr.To(workloadsv1alpha2.SharedServiceSelectionLeaderOnly)
 	set = setWithHeadlessService(t, rbg, &rbg.Spec.Roles[0], "s-test-rbg-lwp")
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 	require.NoError(t, cl.Get(ctx, key, svc))
 	assert.Equal(t, "leader", svc.Spec.Selector[constants.ComponentNameLabelKey])
 
 	rbg.Spec.Roles[0].LeaderWorkerPattern.SharedServiceSelection = ptr.To(workloadsv1alpha2.SharedServiceSelectionAll)
 	set = setWithHeadlessService(t, rbg, &rbg.Spec.Roles[0], "s-test-rbg-lwp")
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 	require.NoError(t, cl.Get(ctx, key, svc))
 	assert.NotContains(t, svc.Spec.Selector, constants.ComponentNameLabelKey)
 }
@@ -207,7 +208,7 @@ func TestReconcileRoleInstanceSetHeadlessService_UpgradesLegacyNonControllerOwne
 	}
 	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set, legacy).Build()
 
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 
 	svc := &corev1.Service{}
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(legacy), svc))
@@ -267,7 +268,7 @@ func TestReconcileRoleInstanceSetHeadlessService_ConflictLeavesServiceAlone(t *t
 			before := &corev1.Service{}
 			require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(foreign), before))
 
-			err := ReconcileRoleInstanceSetHeadlessService(ctx, cl, set)
+			err := ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set)
 			require.ErrorIs(t, err, ErrHeadlessServiceConflict)
 			assert.Zero(t, writes)
 
@@ -297,9 +298,9 @@ func TestReconcileRoleInstanceSetHeadlessService_CreatesAfterConflictClears(t *t
 	}}
 	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set, old).Build()
 
-	require.ErrorIs(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set), ErrHeadlessServiceConflict)
+	require.ErrorIs(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set), ErrHeadlessServiceConflict)
 	require.NoError(t, cl.Delete(ctx, old))
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 
 	svc := &corev1.Service{}
 	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: legacyName, Namespace: "default"}, svc))
@@ -315,9 +316,9 @@ func TestReconcileRoleInstanceSetHeadlessService_NoWriteWhenUpToDate(t *testing.
 	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set).
 		WithInterceptorFuncs(countServiceWrites(&writes)).Build()
 
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 	require.Equal(t, 1, writes)
-	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, set))
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
 	assert.Equal(t, 1, writes, "reconcile rewrote a Service that is already up to date")
 }
 
@@ -407,4 +408,149 @@ func TestSemanticallyEqualService(t *testing.T) {
 		assert.False(t, equal)
 		assert.Error(t, err)
 	})
+}
+
+// hideUnlabeledServices mimics the production manager cache, which only holds
+// Services carrying the group-name label: any other Service reads as NotFound.
+func hideUnlabeledServices() interceptor.Funcs {
+	return interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if svc, ok := obj.(*corev1.Service); ok {
+				if _, labeled := svc.Labels[constants.GroupNameLabelKey]; !labeled {
+					*svc = corev1.Service{}
+					return apierrors.NewNotFound(corev1.Resource("services"), key.Name)
+				}
+			}
+			return nil
+		},
+	}
+}
+
+// A foreign same-name Service without the group-name label never reaches the
+// manager's cache. The miss is confirmed against the apiserver, so the Service is
+// reported as a conflict instead of being force-applied.
+func TestReconcileRoleInstanceSetHeadlessService_UnlabeledForeignServiceOutsideCache(t *testing.T) {
+	ctx := context.Background()
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").Obj()}).Obj()
+	role := &rbg.Spec.Roles[0]
+	set := setWithHeadlessService(t, rbg, role, rbg.GetServiceName(role))
+	foreign := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: rbg.GetServiceName(role), Namespace: "default"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "someone-else"}},
+	}
+	writes := 0
+	live := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set, foreign).
+		WithInterceptorFuncs(countServiceWrites(&writes)).Build()
+	cached := interceptor.NewClient(live, hideUnlabeledServices())
+
+	probe := &corev1.Service{}
+	require.True(t, apierrors.IsNotFound(cached.Get(ctx, client.ObjectKeyFromObject(foreign), probe)),
+		"the cache stand-in must hide the unlabeled Service")
+
+	err := ReconcileRoleInstanceSetHeadlessService(ctx, cached, live, set)
+	require.ErrorIs(t, err, ErrHeadlessServiceConflict)
+	assert.Zero(t, writes)
+
+	after := &corev1.Service{}
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(foreign), after))
+	assert.Empty(t, after.OwnerReferences)
+	assert.Equal(t, map[string]string{"app": "someone-else"}, after.Spec.Selector)
+}
+
+// The set's own Service being deleted is not a conflict: the reconcile waits for
+// the delete event and recreates it then, without writing to the old object.
+func TestReconcileRoleInstanceSetHeadlessService_OwnTerminatingServiceIsNotAConflict(t *testing.T) {
+	ctx := context.Background()
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").Obj()}).Obj()
+	role := &rbg.Spec.Roles[0]
+	set := setWithHeadlessService(t, rbg, role, rbg.GetServiceName(role))
+	now := metav1.Now()
+	terminating := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: rbg.GetServiceName(role), Namespace: "default",
+		Labels:            rbg.GetCommonLabelsFromRole(role),
+		DeletionTimestamp: &now, Finalizers: []string{"example.com/hold"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleInstanceSet", Name: set.Name, UID: set.UID,
+			Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
+		}},
+	}}
+	writes := 0
+	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set, terminating).
+		WithInterceptorFuncs(countServiceWrites(&writes)).Build()
+
+	require.NoError(t, ReconcileRoleInstanceSetHeadlessService(ctx, cl, cl, set))
+	assert.Zero(t, writes)
+}
+
+func TestHeadlessServiceTemplateOf_RejectsEmptySelector(t *testing.T) {
+	for _, raw := range []string{`{"name":"x"}`, `{"name":"x","selector":{}}`} {
+		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+			Name: "set", Namespace: "default",
+			Annotations: map[string]string{constants.HeadlessServiceAnnotationKey: raw},
+		}}
+		_, ok, err := utils.HeadlessServiceTemplateOf(set)
+		require.Error(t, err, raw)
+		assert.False(t, ok, raw)
+		assert.Contains(t, err.Error(), "empty selector", raw)
+	}
+}
+
+// Name resolution and the RoleInstanceSet controller read the same annotation, so
+// an invalid one fails both instead of name resolution silently falling back.
+func TestGetCompatibleHeadlessServiceName_InvalidAnnotation(t *testing.T) {
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").Obj()}).Obj()
+	role := &rbg.Spec.Roles[0]
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name: rbg.GetWorkloadName(role), Namespace: "default",
+		Annotations: map[string]string{constants.HeadlessServiceAnnotationKey: "{not json"},
+	}}
+	cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(set).Build()
+	_, err := utils.GetCompatibleHeadlessServiceName(context.Background(), cl, rbg, role)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), constants.HeadlessServiceAnnotationKey)
+}
+
+// A set written before the RoleInstanceSet controller owned the Service carries no
+// recorded name. If its legacy Service is already gone, the name its components
+// use still wins, so the first reconcile after an upgrade keeps the pods' subdomain.
+// Only the two generated names are accepted from a component.
+func TestGetCompatibleHeadlessServiceName_UnannotatedSetKeepsComponentName(t *testing.T) {
+	ctx := context.Background()
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").
+		WithRoles([]workloadsv1alpha2.RoleSpec{wrappersv2.BuildStandaloneRole("worker").Obj()}).Obj()
+	role := &rbg.Spec.Roles[0]
+	setUsing := func(serviceName string) *workloadsv1alpha2.RoleInstanceSet {
+		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+			Name: rbg.GetWorkloadName(role), Namespace: "default",
+		}}
+		set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{
+			{Name: "worker", ServiceName: serviceName},
+		}
+		return set
+	}
+
+	tests := []struct {
+		name        string
+		serviceName string
+		want        string
+	}{
+		{name: "legacy name", serviceName: rbg.GetWorkloadName(role), want: rbg.GetWorkloadName(role)},
+		{name: "s- name", serviceName: rbg.GetServiceName(role), want: rbg.GetServiceName(role)},
+		{name: "custom name is not the role's Service", serviceName: "custom", want: rbg.GetServiceName(role)},
+		{name: "no service name", serviceName: "", want: rbg.GetServiceName(role)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cl := fake.NewClientBuilder().WithScheme(svcTestScheme(t)).WithObjects(setUsing(tt.serviceName)).Build()
+			name, err := utils.GetCompatibleHeadlessServiceName(ctx, cl, rbg, role)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, name)
+		})
+	}
 }

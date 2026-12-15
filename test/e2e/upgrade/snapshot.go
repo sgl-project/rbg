@@ -106,6 +106,12 @@ type serviceFacts struct {
 	Ports     []string
 	Selector  map[string]string
 	Endpoints []string
+	// Controller is the "Kind/name" of the Service's controller owner, empty when
+	// it has none, and Owners the sorted "Kind/name" of its other owners. The
+	// owner set is metadata no other field reflects, and the one change the
+	// upgrade may make to it is recorded in recordedRewrites.headlessServiceTakeover.
+	Controller string
+	Owners     []string
 }
 
 // The two kinds a snapshot can describe. Spelled out because controller-runtime
@@ -404,12 +410,25 @@ func listServicesForRBG(
 		}
 		sort.Strings(ports)
 
+		var controller string
+		var owners []string
+		for _, ref := range svc.OwnerReferences {
+			if ref.Controller != nil && *ref.Controller {
+				controller = ref.Kind + "/" + ref.Name
+				continue
+			}
+			owners = append(owners, ref.Kind+"/"+ref.Name)
+		}
+		sort.Strings(owners)
+
 		out[svc.Name] = serviceFacts{
-			UID:       svc.UID,
-			ClusterIP: svc.Spec.ClusterIP,
-			Ports:     ports,
-			Selector:  copyStringMap(svc.Spec.Selector),
-			Endpoints: listEndpointsForService(g, f, svc),
+			UID:        svc.UID,
+			ClusterIP:  svc.Spec.ClusterIP,
+			Ports:      ports,
+			Selector:   copyStringMap(svc.Spec.Selector),
+			Endpoints:  listEndpointsForService(g, f, svc),
+			Controller: controller,
+			Owners:     owners,
 		}
 	}
 	return out
@@ -579,7 +598,7 @@ func checkSnapshotDiff(fs *findings, f *framework.Framework, before, after map[s
 	checkNoPodChurn(fs, before, after)
 	checkNoRestarts(fs, before, after)
 	checkPodMetadataStable(fs, before, after)
-	checkServicesStable(fs, before, after, rec.leaderOnlyServices)
+	checkServicesStable(fs, before, after, rec.leaderOnlyServices, rec.headlessServiceTakeover)
 	checkOwnersStable(fs, before, after, rec.specRewrites)
 	checkNoRevisionExplosion(fs, f, before, after, rec.revisionAdds)
 	checkDiscoveryConfigVersionStable(fs, before, after)
@@ -954,6 +973,18 @@ type recordedRewrites struct {
 	// endpoint that left must belong to a pod that is not a leader.
 	leaderOnlyServices map[string]bool
 
+	// headlessServiceTakeover records the one-hop move of a role's headless Service
+	// from the RBG controller to the RoleInstanceSet controller. The from-release
+	// applied the Service with its RoleInstanceSet as a non-controller owner; the
+	// upgraded controller records the Service on the set (the headless-service
+	// annotation, which no snapshot field covers) and the RoleInstanceSet
+	// controller then marks itself as the Service's controller. That flag is the
+	// only change allowed: UID, cluster IP, ports, selector and endpoints are
+	// still compared as for every other Service. The entry asserts in both
+	// directions: every Service that listed a RoleInstanceSet as a non-controller
+	// owner, and had no controller, must end up controlled by that set.
+	headlessServiceTakeover bool
+
 	// discoveryConfigChildren are the RoleBasedGroupSet children whose discovery
 	// ConfigMap phase 3 and phase 4 observe directly. They are not a recorded
 	// metadata rewrite: KEP-576 removes the mode selector and existing children
@@ -1103,6 +1134,7 @@ func checkServicesStable(
 	fs *findings,
 	before, after map[string]RBGSnapshot,
 	leaderOnly map[string]bool,
+	takeover bool,
 ) {
 	var problems, endpointProblems []string
 	for rbgName, beforeSnap := range before {
@@ -1131,6 +1163,9 @@ func checkServicesStable(
 			if strings.Join(beforeSvc.Ports, ",") != strings.Join(afterSvc.Ports, ",") {
 				problems = append(problems, fmt.Sprintf(
 					"%s ports changed (%v -> %v)", where, beforeSvc.Ports, afterSvc.Ports))
+			}
+			if problem := serviceOwnersProblem(beforeSvc, afterSvc, takeover); problem != "" {
+				problems = append(problems, where+" "+problem)
 			}
 
 			// narrowed is whether the recorded narrowing is what this Service's selector
@@ -1169,6 +1204,36 @@ func checkServicesStable(
 	// Kept separate from the field comparisons above: this is the section that means
 	// clients stopped reaching the pods, rather than an object having been rewritten.
 	fs.add("the endpoints behind a Service changed across the upgrade", endpointProblems)
+}
+
+// serviceOwnersProblem compares a Service's owners across the upgrade. Without
+// takeover they must not change at all. With it, a Service that had no controller
+// and listed a RoleInstanceSet as a non-controller owner must be controlled by
+// exactly that set afterwards, with its other owners unchanged; any other owner
+// change is still reported.
+func serviceOwnersProblem(before, after serviceFacts, takeover bool) string {
+	var takeoverFrom string
+	if takeover && before.Controller == "" {
+		for _, owner := range before.Owners {
+			if strings.HasPrefix(owner, "RoleInstanceSet/") {
+				takeoverFrom = owner
+				break
+			}
+		}
+	}
+	if takeoverFrom == "" {
+		if before.Controller != after.Controller || !slices.Equal(before.Owners, after.Owners) {
+			return fmt.Sprintf("owners changed (controller %q -> %q, owners %v -> %v)",
+				before.Controller, after.Controller, before.Owners, after.Owners)
+		}
+		return ""
+	}
+	remaining := slices.DeleteFunc(slices.Clone(before.Owners), func(owner string) bool { return owner == takeoverFrom })
+	if after.Controller != takeoverFrom || !slices.Equal(remaining, after.Owners) {
+		return fmt.Sprintf("was not taken over by %s as recorded (controller %q -> %q, owners %v -> %v)",
+			takeoverFrom, before.Controller, after.Controller, before.Owners, after.Owners)
+	}
+	return ""
 }
 
 // leaderComponentSelectorAdded is the one selector difference a recorded leader-only

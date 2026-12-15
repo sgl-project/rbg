@@ -194,6 +194,14 @@ func v080Profile() *releaseProfile {
 // entirely, so neither belongs here.
 func strategyHealRewrites() recordedRewrites {
 	return recordedRewrites{
+		// Both supported from-releases apply each role's headless Service from the
+		// RBG controller, with the role's RoleInstanceSet as a non-controller
+		// owner. The upgraded RBG controller records the Service on the set
+		// instead, and the RoleInstanceSet controller takes it over by becoming
+		// its controller. The Service keeps its UID, cluster IP, selector and
+		// endpoints; only the controller flag moves.
+		headlessServiceTakeover: true,
+
 		// Both supported from-releases store engineRuntimes without the reserved
 		// has-engine-runtimes label. The upgraded controller backfills that label on
 		// exactly these referencing objects and must not move anything else.

@@ -64,6 +64,10 @@ func HeadlessServiceTemplateOf(set *workloadsv1alpha2.RoleInstanceSet) (tpl Head
 	if tpl.Name == "" {
 		return tpl, false, fmt.Errorf("invalid %s annotation: empty service name", constants.HeadlessServiceAnnotationKey)
 	}
+	if len(tpl.Selector) == 0 {
+		// An empty selector would select every pod in the namespace.
+		return tpl, false, fmt.Errorf("invalid %s annotation: empty selector", constants.HeadlessServiceAnnotationKey)
+	}
 	return tpl, true, nil
 }
 
@@ -73,8 +77,12 @@ func HeadlessServiceTemplateOf(set *workloadsv1alpha2.RoleInstanceSet) (tpl Head
 // controller recreates its Service under that name, so a role that still uses the
 // legacy <rbg>-<role> name keeps it, and its pod DNS names, even while the old
 // Service is gone (for example after its previous owner was deleted and garbage
-// collection removed it). Without a recorded name, an existing Service under the
-// legacy name selects it, and otherwise the s-<rbg>-<role> name is used.
+// collection removed it). A live set without a recorded name, which is how a set
+// written before the RoleInstanceSet controller owned the Service looks on the
+// first reconcile after an upgrade, keeps the name its components already use, so
+// the upgrade does not change the pods' subdomain and roll them. Without either,
+// an existing Service under the legacy name selects it, and otherwise the
+// s-<rbg>-<role> name is used.
 func GetCompatibleHeadlessServiceName(
 	ctx context.Context, kclient client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
 ) (string, error) {
@@ -82,8 +90,15 @@ func GetCompatibleHeadlessServiceName(
 	err := kclient.Get(ctx, types.NamespacedName{Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace}, set)
 	switch {
 	case err == nil:
-		if tpl, ok, tplErr := HeadlessServiceTemplateOf(set); tplErr == nil && ok {
+		tpl, ok, tplErr := HeadlessServiceTemplateOf(set)
+		if tplErr != nil {
+			return "", tplErr
+		}
+		if ok {
 			return tpl.Name, nil
+		}
+		if name, found := componentHeadlessServiceName(set, rbg, role); found {
+			return name, nil
 		}
 	case !apierrors.IsNotFound(err) && !runtime.IsNotRegisteredError(err):
 		return "", err
@@ -101,4 +116,20 @@ func GetCompatibleHeadlessServiceName(
 		}
 	}
 	return "", err
+}
+
+// componentHeadlessServiceName returns the headless Service name the set's
+// components already use. Only the two names GetCompatibleHeadlessServiceName can
+// generate are accepted, so a component bound to a custom Service is not misread
+// as the role's headless Service.
+func componentHeadlessServiceName(
+	set *workloadsv1alpha2.RoleInstanceSet, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+) (string, bool) {
+	legacy, current := rbg.GetWorkloadName(role), rbg.GetServiceName(role)
+	for _, component := range set.Spec.RoleInstanceTemplate.Components {
+		if component.ServiceName == legacy || component.ServiceName == current {
+			return component.ServiceName, true
+		}
+	}
+	return "", false
 }

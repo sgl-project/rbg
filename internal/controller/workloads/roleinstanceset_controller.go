@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +53,10 @@ type RoleInstanceSetReconciler struct {
 	client        client.Client
 	apiReader     client.Reader
 	recorder      record.EventRecorder
+	// headlessServiceConflicts remembers the last conflict reported per set
+	// (types.UID -> string), so a persistent conflict emits one event per
+	// transition instead of one per retry.
+	headlessServiceConflicts sync.Map
 }
 
 func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler, error) {
@@ -128,14 +133,21 @@ const (
 
 // reconcileHeadlessService creates the set's headless Service and keeps it
 // controlled by the set. A same-name Service owned by something else is
-// reported with a warning event and retried with backoff; it is never modified.
+// reported with a warning event when the conflict starts or changes, and retried
+// with backoff; it is never modified.
 func (r *RoleInstanceSetReconciler) reconcileHeadlessService(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {
 	if set.DeletionTimestamp != nil {
+		r.headlessServiceConflicts.Delete(set.UID)
 		return nil
 	}
-	err := reconciler.ReconcileRoleInstanceSetHeadlessService(ctx, r.client, set)
-	if stderrors.Is(err, reconciler.ErrHeadlessServiceConflict) {
-		r.recorder.Event(set, corev1.EventTypeWarning, headlessServiceConflictReason, err.Error())
+	err := reconciler.ReconcileRoleInstanceSetHeadlessService(ctx, r.client, r.apiReader, set)
+	switch {
+	case stderrors.Is(err, reconciler.ErrHeadlessServiceConflict):
+		if last, seen := r.headlessServiceConflicts.Swap(set.UID, err.Error()); !seen || last != err.Error() {
+			r.recorder.Event(set, corev1.EventTypeWarning, headlessServiceConflictReason, err.Error())
+		}
+	case err == nil:
+		r.headlessServiceConflicts.Delete(set.UID)
 	}
 	return err
 }
