@@ -4267,6 +4267,84 @@ func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStill
 		"a must keep the user's partition of 1 rather than being rolled past the pin")
 }
 
+// Test_CalculateRollingUpdateForPolicyRule_QuotedCountBudgetReachesTheChild covers a rule-level
+// maxUnavailable written as a quoted count. Admission accepts it, canonicalCountOrPercent counts it
+// in status.coordinationMaxUnavailablePods, and the child's parser rejects a non-percentage string:
+// copying the raw field into the rendered strategy made the stateless child roll with a budget of 0
+// while status reported the count. The rendered budget has to resolve to the same number the
+// aggregate reports, on the success path and on the held path.
+func Test_CalculateRollingUpdateForPolicyRule_QuotedCountBudgetReachesTheChild(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkew := intstr.FromInt32(1)
+	quotedCount := intstr.FromString("1")
+
+	newRBG := func() *workloadsv1alpha2.RoleBasedGroup {
+		return &workloadsv1alpha2.RoleBasedGroup{
+			Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+				Roles: []workloadsv1alpha2.RoleSpec{
+					{Name: "prefill", Replicas: replicas(4)},
+					{Name: "decode", Replicas: replicas(4)},
+				},
+			},
+		}
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "decode", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+	ruleWith := func(skew intstr.IntOrString) *workloadsv1alpha2.CoordinatedPolicyRule {
+		return &workloadsv1alpha2.CoordinatedPolicyRule{
+			Name:  "prefill-decode-rollout",
+			Roles: []string{"prefill", "decode"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+				RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+					MaxSkew:        &skew,
+					MaxUnavailable: &quotedCount,
+				},
+			},
+		}
+	}
+
+	aggregate, err := canonicalCountOrPercent(quotedCount, "maxUnavailable")
+	require.NoError(t, err, "a quoted count is valid")
+	require.Equal(t, intstr.FromInt32(1), aggregate, "the aggregate status reports is the count")
+
+	t.Run("success path", func(t *testing.T) {
+		r := &RoleBasedGroupReconciler{}
+		strategies, err := r.calculateRollingUpdateForPolicyRule(newRBG(), ruleWith(maxSkew), roleStatuses, nil, nil)
+		require.NoError(t, err)
+
+		for _, role := range []string{"prefill", "decode"} {
+			strategy, ok := strategies[role]
+			require.True(t, ok, "role %s has no rolling update strategy", role)
+			require.NotNil(t, strategy.MaxUnavailable, "role %s renders no maxUnavailable", role)
+			require.Equal(t, aggregate, *strategy.MaxUnavailable,
+				"role %s must render the count the aggregate reports, not the raw quoted string", role)
+
+			budget, err := intstr.GetScaledValueFromIntOrPercent(strategy.MaxUnavailable, 4, true)
+			require.NoError(t, err, "the child's parser must accept the rendered value for role %s", role)
+			require.Equal(t, 1, budget, "role %s rolls with the reported budget", role)
+		}
+	})
+
+	t.Run("held path", func(t *testing.T) {
+		// An unreadable maxSkew holds the rule; the held strategy still has to carry the
+		// canonical budget, since it is what the roles roll with while they are held.
+		invalidSkew := intstr.FromString("ten")
+		r := &RoleBasedGroupReconciler{}
+		strategies, err := r.calculateRollingUpdateForPolicyRule(newRBG(), ruleWith(invalidSkew), roleStatuses, nil, nil)
+		require.Error(t, err, "an unreadable maxSkew fails the round")
+
+		for _, role := range []string{"prefill", "decode"} {
+			strategy, ok := strategies[role]
+			require.True(t, ok, "role %s has no held strategy", role)
+			require.NotNil(t, strategy.MaxUnavailable, "role %s renders no maxUnavailable while held", role)
+			require.Equal(t, aggregate, *strategy.MaxUnavailable,
+				"the held strategy for %s must carry the canonical budget too", role)
+		}
+	})
+}
+
 // Test_heldStrategiesForRules_LeavesSoloRulesAlone covers a single-role rule on the hold
 // path. calculateRollingUpdateForPolicyRule returns no strategy for such a rule and
 // effectiveRolePartitions skips it, so it renders nothing on the success path; pinning it here

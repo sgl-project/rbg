@@ -2447,6 +2447,12 @@ func heldStrategiesForRules(
 			}
 			if rule.Strategy.RollingUpdate != nil && rule.Strategy.RollingUpdate.MaxUnavailable != nil {
 				strategy.MaxUnavailable = rule.Strategy.RollingUpdate.MaxUnavailable
+				// The held path renders the same budget the success path would, so it carries the
+				// canonical form too. An unreadable value keeps the raw field: the rule is already
+				// failing here and the warning names it.
+				if canonical, err := canonicalCountOrPercent(*rule.Strategy.RollingUpdate.MaxUnavailable, "maxUnavailable"); err == nil {
+					strategy.MaxUnavailable = ptr.To(canonical)
+				}
 			}
 			heldStrategy, holdErr := holdStrategy(roleName, strategy, replicas, updatedReplicas[roleName])
 			if holdErr != nil {
@@ -2578,11 +2584,17 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	// its roles: the stateless child resolves an unreadable value to 0 and rolls with no budget at
 	// all, and the stateful child fails its reconcile, so without the hold the rollout would
 	// freeze or stall with no warning while the aggregate counted a number the child never uses.
+	// The canonical form is what gets rendered: a quoted count such as "1" is a count, but the
+	// child's parser rejects a non-percentage string, so copying the raw value would roll it with
+	// a budget of 0 while the aggregate in status counted 1.
+	var ruleMaxUnavailable *intstr.IntOrString
 	if maxUnavailable := policyRule.Strategy.RollingUpdate.MaxUnavailable; maxUnavailable != nil {
-		if _, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable"); err != nil {
+		canonical, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable")
+		if err != nil {
 			heldStrategies, holdErr := heldStrategiesForRules(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, nil, roleStatuses, scalingTargets)
 			return heldStrategies, fmt.Errorf("coordinated policy %q: %w", policyRule.Name, stderrors.Join(err, holdErr))
 		}
+		ruleMaxUnavailable = ptr.To(canonical)
 	}
 
 	// The roles that are under controlled by this coordination.
@@ -2631,8 +2643,8 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		if role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
 			strategy = *(role.RolloutStrategy.RollingUpdate.DeepCopy())
 		}
-		if policyRule.Strategy.RollingUpdate.MaxUnavailable != nil {
-			strategy.MaxUnavailable = policyRule.Strategy.RollingUpdate.MaxUnavailable
+		if ruleMaxUnavailable != nil {
+			strategy.MaxUnavailable = ruleMaxUnavailable
 		}
 		if policyRule.Strategy.RollingUpdate.Partition != nil {
 			rendered := renderedReplicas(rbg, role.Name, scalingTargets)
