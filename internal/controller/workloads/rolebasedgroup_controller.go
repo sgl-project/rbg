@@ -88,7 +88,7 @@ const incompatibleGangConfigRequeue = 5 * time.Minute
 
 // statusConflictRequeue reports whether a classified status result asks for a requeue. A
 // conflict-only status error is not fatal, but it is not nothing either: the value the write
-// carries is not persisted, and RBGPredicate only enqueues spec and annotation changes, so
+// carries is not persisted, and RBGPredicate ignores status-only changes, so
 // nothing retries the write without this requeue.
 func statusConflictRequeue(result ctrl.Result) bool {
 	return result.Requeue //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.

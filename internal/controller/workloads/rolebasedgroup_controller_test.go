@@ -6261,7 +6261,7 @@ func Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole(t
 
 // Test_handleCoordinationStrategies_ConflictRequeues covers the requeue the aggregate write
 // needs. A status conflict is not fatal, but it is not nothing either: the value the write
-// carries is not persisted, and RBGPredicate only enqueues spec and annotation changes, so a
+// carries is not persisted, and RBGPredicate ignores status-only changes, so a
 // reconcile that swallowed the requeue would leave the recorded aggregate stale for ever.
 func Test_handleCoordinationStrategies_ConflictRequeues(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
@@ -6561,8 +6561,8 @@ func Test_preferCoordinationRetry(t *testing.T) {
 	require.True(t, got.Requeue) //nolint:staticcheck // Use the workqueue's backoff.
 }
 
-// Test_Reconcile_CoordinationConflictRequeues covers the requeue's whole path. RBGPredicate only
-// enqueues spec and annotation changes, so a requeue lost between the coordination step and the
+// Test_Reconcile_CoordinationConflictRequeues covers the requeue's whole path. RBGPredicate
+// ignores status-only changes, so a requeue lost between the coordination step and the
 // returned ctrl.Result would leave status.coordinationMaxUnavailablePods stale until the next spec
 // edit, and nothing would notice.
 func Test_Reconcile_CoordinationConflictRequeues(t *testing.T) {
