@@ -475,50 +475,6 @@ roles:
 `,
 			wantErr: false,
 		},
-		{
-			name:   "leader worker pattern with size=2 on LeaderWorkerSet",
-			client: fake.NewClientBuilder().WithScheme(schema).Build(),
-			rbg: &workloadsv1alpha2.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-cluster",
-				},
-				Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-					Roles: []workloadsv1alpha2.RoleSpec{
-						{
-							Name:     "prefill",
-							Replicas: ptr.To(int32(2)),
-							Annotations: map[string]string{
-								constants.RoleWorkloadTypeAnnotationKey: "leaderworkerset.x-k8s.io/v1/LeaderWorkerSet",
-							},
-							Pattern: workloadsv1alpha2.Pattern{
-								LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{
-									Size: ptr.To(int32(2)),
-								},
-							},
-						},
-					},
-				},
-			},
-			role: &workloadsv1alpha2.RoleSpec{
-				Name:     "prefill",
-				Replicas: ptr.To(int32(2)),
-			},
-			expected: `group:
-  name: test-cluster
-  roles:
-  - prefill
-  size: 1
-roles:
-  prefill:
-    instances:
-    - address: test-cluster-prefill-0.s-test-cluster-prefill
-    - address: test-cluster-prefill-1.s-test-cluster-prefill
-    - address: test-cluster-prefill-2.s-test-cluster-prefill
-    - address: test-cluster-prefill-3.s-test-cluster-prefill
-    size: 4
-`,
-			wantErr: false,
-		},
 	}
 
 	for _, tt := range tests {
@@ -653,22 +609,6 @@ roles:
   members: 1
   name: prefill
 `,
-		},
-		{
-			name: "rejects deprecated stateful workload types",
-			rbg: &workloadsv1alpha2.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{Name: "old-rbg"},
-				Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-					Roles: []workloadsv1alpha2.RoleSpec{{
-						Name:     "prefill",
-						Replicas: &replicas1,
-						Annotations: map[string]string{
-							constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType,
-						},
-					}},
-				},
-			},
-			wantErr: true,
 		},
 		{
 			name: "custom components clamps non-positive sizes to zero",
@@ -1248,7 +1188,8 @@ func TestBuildCompactSkipsStatelessRoles(t *testing.T) {
 					Name:     "stateless",
 					Replicas: ptr.To(int32(1)),
 					Annotations: map[string]string{
-						constants.RoleWorkloadTypeAnnotationKey: constants.DeploymentWorkloadType,
+						constants.RoleWorkloadTypeAnnotationKey: constants.RoleInstanceSetWorkloadType,
+						constants.RoleInstancePatternKey:        string(constants.StatelessPattern),
 					},
 				},
 			},

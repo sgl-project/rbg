@@ -27,6 +27,7 @@ import (
 	"go.uber.org/zap/zapcore"
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -77,6 +78,7 @@ func (f *Framework) Initialize() {
 
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(apiextv1.AddToScheme(scheme))
 	utilruntime.Must(discoveryv1.AddToScheme(scheme))
 	utilruntime.Must(workloadsv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(workloadsv1alpha2.AddToScheme(scheme))
@@ -195,20 +197,6 @@ func (f *Framework) AfterEach() {
 	gomega.Expect(
 		f.Client.DeleteAllOf(
 			f.Ctx, &workloadsv1alpha2.RoleBasedGroupSet{},
-			client.InNamespace(f.Namespace),
-		),
-	).Should(gomega.Succeed())
-
-	gomega.Expect(
-		f.Client.DeleteAllOf(
-			f.Ctx, &workloadsv1alpha1.RoleBasedGroup{},
-			client.InNamespace(f.Namespace),
-		),
-	).Should(gomega.Succeed())
-
-	gomega.Expect(
-		f.Client.DeleteAllOf(
-			f.Ctx, &workloadsv1alpha1.RoleBasedGroupSet{},
 			client.InNamespace(f.Namespace),
 		),
 	).Should(gomega.Succeed())

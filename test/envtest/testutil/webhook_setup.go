@@ -23,6 +23,7 @@ import (
 	"net"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -39,7 +40,39 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
-// SetupWebhookTestEnv serves the three defaulters and RBG/RBGSet validators without starting workload controllers.
+// GateWarningRecorder collects Warning headers returned by the API server.
+type GateWarningRecorder struct {
+	mu       sync.Mutex
+	warnings []string
+}
+
+// Reset drops all recorded warnings. Call it at the start of every spec.
+func (r *GateWarningRecorder) Reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.warnings = nil
+}
+
+// HandleWarningHeader implements rest.WarningHandler.
+func (r *GateWarningRecorder) HandleWarningHeader(code int, agent string, text string) {
+	if code < 200 || code > 299 || text == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.warnings = append(r.warnings, text)
+}
+
+// All returns a copy of every recorded warning.
+func (r *GateWarningRecorder) All() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.warnings...)
+}
+
+// SetupWebhookTestEnv serves the three defaulters and the RBG, RBGSet and
+// CoordinatedPolicy validators without starting workload controllers. RoleInstanceSet
+// registers a defaulter only, so it has no validating webhook here.
 func SetupWebhookTestEnv() {
 	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
 
@@ -92,14 +125,17 @@ func SetupWebhookTestEnv() {
 
 	// Register the same custom defaulters the controller registers in production
 	// (cmd/rbgs/main.go), so the admission path under test is the shipping one.
-	if err = (&workloadsv1alpha2.RoleBasedGroup{}).SetupWebhookWithManager(TestMgr, true); err != nil {
+	if err = (&workloadsv1alpha2.RoleBasedGroup{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleBasedGroup admission webhook: " + err.Error())
 	}
-	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(TestMgr, true); err != nil {
+	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleBasedGroupSet admission webhook: " + err.Error())
 	}
 	if err = (&workloadsv1alpha2.RoleInstanceSet{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleInstanceSet admission webhook: " + err.Error())
+	}
+	if err = (&workloadsv1alpha2.CoordinatedPolicy{}).SetupWebhookWithManager(TestMgr, true); err != nil {
+		Fail("unable to create CoordinatedPolicy admission webhook: " + err.Error())
 	}
 
 	// Start the manager so the webhook server begins serving.

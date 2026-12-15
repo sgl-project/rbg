@@ -129,10 +129,10 @@ func StartImmutabilityManager() {
 	// Register the mutating defaulters the installed configuration requires,
 	// plus the CERP freeze validator under test — all wired exactly as
 	// cmd/rbgs/main.go wires them in production.
-	if err = (&workloadsv1alpha2.RoleBasedGroup{}).SetupWebhookWithManager(TestMgr, true); err != nil {
+	if err = (&workloadsv1alpha2.RoleBasedGroup{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleBasedGroup admission webhook: " + err.Error())
 	}
-	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(TestMgr, true); err != nil {
+	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleBasedGroupSet admission webhook: " + err.Error())
 	}
 	if err = (&workloadsv1alpha2.RoleInstanceSet{}).SetupWebhookWithManager(TestMgr); err != nil {

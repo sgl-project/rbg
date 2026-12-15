@@ -256,7 +256,12 @@ func verifyOnFromRelease(f *framework.Framework) {
 }
 
 // waitFromReleaseServing waits until the freshly installed controller actually serves
-// its webhooks.
+// its webhooks. The probe uses v1alpha1: this is the pre-upgrade phase of the suite,
+// where every supported from-release serves v1alpha1 and stores v1alpha2, so the
+// create must go through the conversion webhook. v0.7.0 has no admission webhook
+// configuration at all, and a v1alpha2 probe there would be stored directly without
+// reaching the controller -- the gate would pass while the webhook server was still
+// starting.
 //
 // `helm install --wait` returns once the Deployment reports Available, which is weaker
 // than the webhook server on 9443 accepting connections. The gap is short but real, and
@@ -264,9 +269,9 @@ func verifyOnFromRelease(f *framework.Framework) {
 // fails with `connection refused` when it loses the race.
 //
 // The probe is a dry-run create, so nothing is persisted and there is nothing to clean
-// up, while the apiserver still runs conversion and validation exactly as it would for
-// a real write. Both webhooks declare sideEffects: None, which is what makes a dry-run
-// request admissible for them.
+// up, while the apiserver still runs the from-release conversion and validation exactly
+// as it would for a real write. Both webhooks declare sideEffects: None, which is what
+// makes a dry-run request admissible for them.
 func waitFromReleaseServing(f *framework.Framework) {
 	probe := wrappersv1.BuildBasicRoleBasedGroup(servingProbeName, f.Namespace).
 		WithRoles(

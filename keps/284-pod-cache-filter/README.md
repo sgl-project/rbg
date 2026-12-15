@@ -120,7 +120,7 @@ flowchart LR
    RBG object never becomes a stub. Delete events carry whichever form was stored.
 4. **Stubs never reach a production read path that expects a Pod.** Every cached Pod List in the
    operator is scoped by an RBG label selector or by the ownerReference-UID index:
-   `sts_reconciler.go` (StatefulSet selector), `getOwnedPods` (owner index),
+   `getOwnedPods` (owner index),
    `rolebasedgroupwarmup_controller.go` (group-name; warmup name and UID), and
    `rolebasedgroup_controller.go` (group-name and role-name). Each of them requires an admission
    label or an ownerReference to an RBG object, and a stub has neither, or it would have been
@@ -180,9 +180,8 @@ avoids that in two ways:
 - Patches carry a UID precondition; `--dry-run`, a rate limit, and safe re-runs are supported.
 - No owner-chain validation: the legacy label already identifies the Pod, and admission is not
   ownership.
-- A read-only `check` mode reports unmarked Pods and deprecated workload templates without the
-  marker. It is the observable completion criterion that an in-controller background job could
-  not provide.
+- A read-only `check` mode reports unmarked Pods. It is the observable completion
+  criterion that an in-controller background job could not provide.
 - Helm runs it as a best-effort `pre-upgrade` hook: on failure it reports what is left and does not
   block the upgrade. Manifest installs run it once by hand.
 
@@ -283,8 +282,8 @@ production-integration work.
   Warmup are admitted whole; Warmup actions and timeouts are unaffected.
 - Rolling back to the previous image, and switching `--pod-cache-scope` both ways, keep every Pod
   visible.
-- The Helm pre-upgrade hook labels existing Pods, and `check` reports completion and the
-  deprecated workloads that still produce unmarked Pods.
+- The Helm pre-upgrade hook labels existing Pods, and `check` reports completion and
+  the remaining unmarked Pods.
 
 ### Graduation Criteria
 

@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-const legacyDefaultFilter = "!volcano && !scheduler-plugins"
+const defaultFilter = "!volcano && !scheduler-plugins && !v1alpha1"
 
 type workflowFile struct {
 	Jobs map[string]workflowJob `yaml:"jobs"`
@@ -66,10 +66,10 @@ type ginkgoSpecReport struct {
 	State        string `json:"State"`
 }
 
-// TestMatrixSlicesCoverLegacyDefaultSuite prevents a spec from silently losing
+// TestMatrixSlicesCoverDefaultSuite prevents a spec from silently losing
 // coverage when a routing label is missing.  It uses Ginkgo's real label-filter
 // engine in dry-run mode, so the check requires no cluster.
-func TestMatrixSlicesCoverLegacyDefaultSuite(t *testing.T) {
+func TestMatrixSlicesCoverDefaultSuite(t *testing.T) {
 	repoRoot, err := filepath.Abs("../../..")
 	if err != nil {
 		t.Fatalf("resolve repository root: %v", err)
@@ -80,9 +80,9 @@ func TestMatrixSlicesCoverLegacyDefaultSuite(t *testing.T) {
 	e2eBinary := buildE2ETestBinary(t, repoRoot, workDir)
 
 	defaultReport := filepath.Join(workDir, "legacy-default-report.json")
-	defaultSpecs := runE2EDryRun(t, e2eBinary, repoRoot, legacyDefaultFilter, defaultReport)
+	defaultSpecs := runE2EDryRun(t, e2eBinary, repoRoot, defaultFilter, defaultReport)
 	if len(defaultSpecs) == 0 {
-		t.Fatal("legacy default filter selected no specs")
+		t.Fatal("default filter selected no specs")
 	}
 
 	union := make(map[string]struct{})
@@ -104,11 +104,11 @@ func TestMatrixSlicesCoverLegacyDefaultSuite(t *testing.T) {
 		sort.Strings(missing)
 		sort.Strings(extra)
 		t.Errorf(
-			"matrix filters do not cover the legacy default suite (legacy=%d, union=%d):\nmissing specs:\n%s\nunexpected specs:\n%s",
+			"matrix filters do not cover the default suite (default=%d, union=%d):\nmissing specs:\n%s\nunexpected specs:\n%s",
 			len(defaultSpecs), len(union), strings.Join(missing, "\n"), strings.Join(extra, "\n"),
 		)
 	} else {
-		t.Logf("matrix union covers all %d legacy default-suite specs", len(defaultSpecs))
+		t.Logf("matrix union covers all %d default-suite specs", len(defaultSpecs))
 	}
 }
 

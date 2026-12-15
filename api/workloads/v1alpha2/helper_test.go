@@ -33,6 +33,27 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
 
+func TestSetHasScalingAdapterLabel(t *testing.T) {
+	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
+	rbg := &RoleBasedGroup{}
+	SetHasScalingAdapterLabel(rbg)
+	assert.Nil(t, rbg.Labels)
+	rbg.Spec.Roles = []RoleSpec{{Name: "disabled"}, {Name: "enabled", ScalingAdapter: &ScalingAdapter{Enable: true}}}
+	before := rbg.Spec.DeepCopy()
+	SetHasScalingAdapterLabel(rbg)
+	assert.Equal(t, map[string]string{key: "true"}, rbg.Labels)
+	assert.Equal(t, *before, rbg.Spec)
+	assert.NotContains(t, rbg.GetCommonLabelsFromRole(&rbg.Spec.Roles[1]), key)
+	SetHasScalingAdapterLabel(rbg)
+	assert.Equal(t, map[string]string{key: "true"}, rbg.Labels, "an enabled role keeps the label")
+	rbg.Labels["example.com/owner"] = "team"
+	rbg.Spec.Roles[1].ScalingAdapter.Enable = false
+	SetHasScalingAdapterLabel(rbg)
+	assert.Equal(t, map[string]string{"example.com/owner": "team"}, rbg.Labels)
+	SetHasScalingAdapterLabel(rbg)
+	assert.Equal(t, map[string]string{"example.com/owner": "team"}, rbg.Labels, "a disabled role keeps the label absent")
+}
+
 // TestRoleSpec_GetResolvedTemplate tests the GetResolvedTemplate method
 // which resolves base templates for both templateRef and inline template modes.
 func TestRoleSpec_GetResolvedTemplate(t *testing.T) {
@@ -491,12 +512,12 @@ func TestRoleSpec_GetWorkloadSpec(t *testing.T) {
 			expectedKind:       "RoleInstanceSet",
 		},
 		{
-			name: "malformed annotation without slash - returns RoleInstanceSet defaults",
+			name: "malformed annotation without slash - returns an empty workload spec",
 			annotations: map[string]string{
 				constants.RoleWorkloadTypeAnnotationKey: "malformed-value",
 			},
-			expectedAPIVersion: "workloads.x-k8s.io/v1alpha2",
-			expectedKind:       "RoleInstanceSet",
+			expectedAPIVersion: "",
+			expectedKind:       "",
 		},
 		{
 			name: "empty annotation value - returns RoleInstanceSet defaults",
@@ -523,8 +544,8 @@ func TestRoleSpec_GetWorkloadSpec(t *testing.T) {
 }
 
 // TestRoleSpec_GetSharedServiceSelection tests the GetSharedServiceSelection method, which
-// resolves the effective policy: LeaderOnly for an unset field on a RoleInstanceSet role, All
-// everywhere else, and the stored value whenever it is set.
+// resolves the effective policy: All without leaderWorkerPattern, LeaderOnly for an unset
+// field on a leader-worker role, and the stored value whenever it is set.
 func TestRoleSpec_GetSharedServiceSelection(t *testing.T) {
 	lwpRole := func(policy *SharedServiceSelectionPolicy, workloadType string) *RoleSpec {
 		role := &RoleSpec{
@@ -567,16 +588,7 @@ func TestRoleSpec_GetSharedServiceSelection(t *testing.T) {
 			role:     lwpRole(nil, constants.RoleInstanceSetWorkloadType),
 			expected: SharedServiceSelectionLeaderOnly,
 		},
-		{
-			name:     "unset policy on a StatefulSet role keeps All",
-			role:     lwpRole(nil, "apps/v1/StatefulSet"),
-			expected: SharedServiceSelectionAll,
-		},
-		{
-			name:     "unset policy on a LeaderWorkerSet role keeps All",
-			role:     lwpRole(nil, "leaderworkerset.x-k8s.io/v1/LeaderWorkerSet"),
-			expected: SharedServiceSelectionAll,
-		},
+
 		{
 			name:     "explicit All is honored",
 			role:     lwpRole(ptr.To(SharedServiceSelectionAll), ""),
@@ -586,11 +598,6 @@ func TestRoleSpec_GetSharedServiceSelection(t *testing.T) {
 			name:     "explicit LeaderOnly is honored",
 			role:     lwpRole(ptr.To(SharedServiceSelectionLeaderOnly), ""),
 			expected: SharedServiceSelectionLeaderOnly,
-		},
-		{
-			name:     "explicit LeaderOnly is ignored on an unsupported workload type",
-			role:     lwpRole(ptr.To(SharedServiceSelectionLeaderOnly), "apps/v1/StatefulSet"),
-			expected: SharedServiceSelectionAll,
 		},
 	}
 
@@ -771,10 +778,8 @@ func TestRoleBasedGroupValidator_ValidateUpdateScalingAdapterReplicas(t *testing
 	)
 
 	makeRBG := func(replicas int32, enableScalingAdapter bool) *RoleBasedGroup {
-		role := RoleSpec{
-			Name:     roleName,
-			Replicas: ptr.To(replicas),
-		}
+		role := patternedRole(roleName)
+		role.Replicas = ptr.To(replicas)
 		if enableScalingAdapter {
 			role.ScalingAdapter = &ScalingAdapter{Enable: true}
 		}

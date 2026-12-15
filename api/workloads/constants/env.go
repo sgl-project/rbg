@@ -29,12 +29,10 @@ const (
 	EnvRBGRoleName = "RBG_ROLE_NAME"
 )
 
-// StatefulSet / LeaderWorkerSet specific environment variables
+// Stateful RoleInstanceSet environment variables
 const (
-	// EnvRBGRoleIndex is the ordered index of Pod in Role
-	// Source:
-	// - StatefulSet / LeaderWorkerSet: metadata.labels['apps.kubernetes.io/pod-index']
-	// - RoleInstanceSet: metadata.labels['rbg.workloads.x-k8s.io/role-instance-index']
+	// EnvRBGRoleIndex is the ordered index of the RoleInstance in its Role.
+	// Source: metadata.labels['rbg.workloads.x-k8s.io/role-instance-index']
 	EnvRBGRoleIndex = "RBG_ROLE_INDEX"
 )
 

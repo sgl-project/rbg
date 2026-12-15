@@ -20,8 +20,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strconv"
-	"strings"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
@@ -282,21 +280,11 @@ type roleProgress struct {
 }
 
 // parsePercentage parses a percentage string (e.g., "5%") to a float64 (e.g., 0.05).
+//
+// The grammar is shared with the CoordinatedPolicy admission webhook through
+// ParseScalingPercentage, so a maxSkew that admission accepts on a new write is never
+// one the scaler rejects at reconcile time. An update that keeps a stored absolute or
+// non-finite value is admitted by the ratchet and still rejected here.
 func parsePercentage(percentStr string) (float64, error) {
-	percentStr = strings.TrimSpace(percentStr)
-	if !strings.HasSuffix(percentStr, "%") {
-		return 0, fmt.Errorf("percentage string must end with '%%'")
-	}
-
-	numStr := strings.TrimSuffix(percentStr, "%")
-	num, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse percentage number: %w", err)
-	}
-
-	if num < 0 || num > 100 {
-		return 0, fmt.Errorf("percentage must be between 0 and 100, got %f", num)
-	}
-
-	return num / 100.0, nil
+	return workloadsv1alpha2.ParseScalingPercentage(percentStr)
 }

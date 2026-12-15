@@ -1,0 +1,237 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: qwen4-35b-a3b-fp8
+spec:
+  roles:
+  - name: router
+    replicas: 1
+    dependencies: ["prefill", "decode"]
+    servicePorts:
+      - name: http
+        port: 8000
+        targetPort: 8000
+    standalonePattern:
+      template:
+        spec:
+          containers:
+            - name: router
+              image: lmsysorg/sgl-router:v0.1.0
+              imagePullPolicy: IfNotPresent
+              args:
+                - --host
+                - 0.0.0.0
+                - --port
+                - "8000"
+                - --model-id
+                - qwen4-35b-a3b-fp8
+                - --no-tokenizer
+                - --worker-urls
+                - http://qwen4-35b-a3b-fp8-prefill-0.s-qwen4-35b-a3b-fp8-prefill:8000
+                - http://qwen4-35b-a3b-fp8-decode-0.s-qwen4-35b-a3b-fp8-decode:8000
+                - --disable-circuit-breaker
+                - --stale-request-timeout-secs
+                - "3600"
+              ports:
+                - name: http
+                  containerPort: 8000
+                  protocol: TCP
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: 8Gi
+                limits:
+                  cpu: "8"
+                  memory: 16Gi
+              readinessProbe:
+                httpGet:
+                  path: /readyz
+                  port: 8000
+                periodSeconds: 10
+              livenessProbe:
+                httpGet:
+                  path: /healthz
+                  port: 8000
+                initialDelaySeconds: 10
+                periodSeconds: 30
+  - minReadySeconds: 0
+    name: prefill
+    podManagementPolicy: Parallel
+    replicas: 1
+    standalonePattern:
+      template:
+        spec:
+          containers:
+          - args:
+            - --model-path
+            - /models/Qwen/Qwen4-35B-A3B-FP8/main
+            - --host
+            - $(POD_IP)
+            - --port
+            - "8000"
+            - --tp-size
+            - "2"
+            - --disaggregation-mode
+            - prefill
+            - --disaggregation-transfer-backend
+            - mooncake
+            - --disaggregation-bootstrap-port
+            - "8998"
+            - --served-model-name
+            - qwen4-35b-a3b-fp8
+            - --trust-remote-code
+            - --enable-metrics
+            - --context-length
+            - "32768"
+            - --mem-fraction-static
+            - "0.85"
+            - --reasoning-parser
+            - auto
+            - --tool-call-parser
+            - qwen
+            command:
+            - python3
+            - -m
+            - sglang.launch_server
+            env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: NCCL_DEBUG
+              value: WARN
+            # Advertise the Pod IP to the KV transfer engine.
+            - name: MOONCAKE_LOCAL_HOSTNAME
+              value: "$(POD_IP)"
+            - name: MOONCAKE_PROTOCOL
+              value: rdma
+            image: lmsysorg/sglang:qwen4
+            name: engine
+            ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+            - containerPort: 8998
+              name: bootstrap
+              protocol: TCP
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: 8000
+              timeoutSeconds: 5
+            resources:
+              limits:
+                nvidia.com/gpu: 2
+                rdma/hca: 1
+              requests:
+                nvidia.com/gpu: 2
+                rdma/hca: 1
+            securityContext:
+              capabilities:
+                add:
+                  - IPC_LOCK
+                  - SYS_NICE
+            volumeMounts:
+            - mountPath: /dev/shm
+              name: dshm
+            - mountPath: /models
+              name: model
+              readOnly: true
+          volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 16Gi
+            name: dshm
+          - name: model
+            persistentVolumeClaim:
+              claimName: model-pvc
+              readOnly: true
+  - name: decode
+    replicas: 1
+    standalonePattern:
+      template:
+        spec:
+          containers:
+          - args:
+            - --model-path
+            - /models/Qwen/Qwen4-35B-A3B-FP8/main
+            - --host
+            - $(POD_IP)
+            - --port
+            - "8000"
+            - --tp-size
+            - "2"
+            - --disaggregation-mode
+            - decode
+            - --disaggregation-transfer-backend
+            - mooncake
+            - --served-model-name
+            - qwen4-35b-a3b-fp8
+            - --trust-remote-code
+            - --enable-metrics
+            - --context-length
+            - "32768"
+            - --mem-fraction-static
+            - "0.85"
+            - --reasoning-parser
+            - auto
+            - --tool-call-parser
+            - qwen
+            command:
+            - python3
+            - -m
+            - sglang.launch_server
+            env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: NCCL_DEBUG
+              value: WARN
+            # Advertise the Pod IP to the KV transfer engine.
+            - name: MOONCAKE_LOCAL_HOSTNAME
+              value: "$(POD_IP)"
+            - name: MOONCAKE_PROTOCOL
+              value: rdma
+            image: lmsysorg/sglang:qwen4
+            name: engine
+            ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: 8000
+              timeoutSeconds: 5
+            resources:
+              limits:
+                nvidia.com/gpu: 2
+                rdma/hca: 1
+              requests:
+                nvidia.com/gpu: 2
+                rdma/hca: 1
+            securityContext:
+              capabilities:
+                add:
+                  - IPC_LOCK
+                  - SYS_NICE
+            volumeMounts:
+            - mountPath: /dev/shm
+              name: dshm
+            - mountPath: /models
+              name: model
+              readOnly: true
+          volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 16Gi
+            name: dshm
+          - name: model
+            persistentVolumeClaim:
+              claimName: model-pvc
+              readOnly: true

@@ -72,9 +72,6 @@ func ValidateRestartPolicyWorkloadCompatibility(fieldPath string, roles []RoleSp
 			if *cfg.MaxGroupRestarts < 0 || cfg.Type != RecreateRoleInstanceOnPodRestart {
 				allErrs = append(allErrs, fmt.Errorf("%s[%d] (role %q): maxGroupRestarts must be non-negative and requires a whole-RoleInstance recreate policy", fieldPath, i, role.Name))
 			}
-			if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType {
-				allErrs = append(allErrs, fmt.Errorf("%s[%d] (role %q): maxGroupRestarts is only supported by native RoleInstanceSet workloads", fieldPath, i, role.Name))
-			}
 		}
 	}
 	return utilerrors.NewAggregate(allErrs)
@@ -314,8 +311,7 @@ const maxEngineRuntimeValidationErrors = 20
 // compatibility-shape exemption), a component outside the pattern's
 // vocabulary (standalone's must-equal-the-role's-name as the special
 // case), duplicate env-name creation within one targetContainers entry's
-// extraPatches, and the new fields present on a role whose workload type
-// routes through a deprecated surface (Deployment/StatefulSet/LWS). The
+// extraPatches. The
 // RoleBasedGroup and RoleBasedGroupSet webhooks invoke it at create and
 // update, re-validating the whole object on each — so flipping a written
 // role's workload-type annotation to a deprecated surface is itself a
@@ -336,7 +332,6 @@ func ValidateEngineRuntimes(role *RoleSpec) error {
 	allErrs = append(allErrs, validateEngineRuntimeScopeOwnership(role)...)
 	allErrs = append(allErrs, validateEngineRuntimeComponentVocabulary(role)...)
 	allErrs = append(allErrs, validateEngineRuntimeEnvCreation(role)...)
-	allErrs = append(allErrs, validateEngineRuntimeNewFieldsOnDeprecatedSurface(role)...)
 	if len(allErrs) > maxEngineRuntimeValidationErrors {
 		excess := len(allErrs) - maxEngineRuntimeValidationErrors
 		allErrs = append(allErrs[:maxEngineRuntimeValidationErrors:maxEngineRuntimeValidationErrors],
@@ -372,16 +367,14 @@ func engineRuntimeRoleSurfaceOf(role *RoleSpec) engineRuntimeRoleSurface {
 
 // validateNoNewEngineRuntimeViolations runs the shared engine-runtime
 // validation over the roles of a write, exempting roles whose
-// engine-runtime surface is unchanged from oldRoles — the old-vs-new
-// exemption style of validateNoNewDeprecatedWorkloadTypes, so an update
+// engine-runtime surface is unchanged from oldRoles, so an update
 // rejects only what it newly introduces. Without it, an object written
 // while the webhook was absent (--enable-webhooks=none, or the
 // old-controller window with the new CRDs) carrying e.g.
 // targetContainers without component would wedge: every update, even a
 // label-only one, would be rejected until a corrective spec write. The
 // render-time resolver remains the authoritative gate for the stored
-// violation. Roles are keyed by name, mirroring
-// validateNoNewDeprecatedWorkloadTypes; a nil oldRoles slice validates
+// violation. Roles are keyed by name; a nil oldRoles slice validates
 // every role, which is the create path.
 func validateNoNewEngineRuntimeViolations(roles, oldRoles []RoleSpec) error {
 	oldSurfaces := make(map[string]engineRuntimeRoleSurface, len(oldRoles))
@@ -630,30 +623,6 @@ func validateEngineRuntimeComponentVocabulary(role *RoleSpec) []error {
 	return allErrs
 }
 
-// validateEngineRuntimeNewFieldsOnDeprecatedSurface rejects the KEP-531
-// fields (component, targetContainers) on a role whose workload type
-// routes through a deprecated render surface: the new fields' semantics
-// are defined for the RoleBasedGroup → RoleInstanceSet render path only.
-// Unlike validateNoDeprecatedWorkloadTypes this fires regardless of the
-// deprecated-workload-types toggle, and a reference carrying neither new
-// field keeps main's behavior on the deprecated path verbatim.
-func validateEngineRuntimeNewFieldsOnDeprecatedSurface(role *RoleSpec) []error {
-	if !isDeprecatedWorkloadType(role.GetWorkloadType()) {
-		return nil
-	}
-	var allErrs []error
-	for i := range role.EngineRuntimes {
-		er := &role.EngineRuntimes[i]
-		if er.Component == "" && len(er.TargetContainers) == 0 {
-			continue
-		}
-		allErrs = append(allErrs, fmt.Errorf(
-			"role %q reference %q (engineRuntimes[%d]): component and targetContainers are only defined for the RoleInstanceSet render path, but the role's workload type is %q",
-			role.Name, er.ProfileName, i, role.GetWorkloadType()))
-	}
-	return allErrs
-}
-
 // validateEngineRuntimeEnvCreation enforces the intra-list env rule
 // (KEP-531 Patch Grammar): two entries in one targetContainers entry's
 // extraPatches creating the same env name are an error — the earlier one
@@ -701,31 +670,12 @@ func engineRuntimeCreatedEnvName(p *ContainerPatch) (name string, ok bool) {
 	return env.Name, true
 }
 
-// deprecatedWorkloadTypeHint explains a non-obvious consequence of turning off the
-// deprecated workload types: a role can carry one even when the user never wrote
-// it. The v1alpha1 schema defaults spec.roles[].workload to apps/v1 StatefulSet,
-// and the conversion webhook records that defaulted value in the
-// role-workload-type annotation this validator reads. A v1alpha1 role must
-// therefore name RoleInstanceSet explicitly to be accepted, so the error points at
-// that rather than leaving the user looking for a field they never set.
-const deprecatedWorkloadTypeHint = "note: the v1alpha1 schema defaults spec.roles[].workload to apps/v1 StatefulSet, " +
-	"so a role submitted via the v1alpha1 API carries a deprecated workload type even if you never set one; " +
-	"fix: set workload.apiVersion=workloads.x-k8s.io/v1alpha2 and workload.kind=RoleInstanceSet on the role " +
-	"(or submit the object as v1alpha2, where RoleInstanceSet is the default), or re-enable the deprecated " +
-	"workload types (Helm: controller.deprecatedWorkloadTypes.enabled=true, " +
-	"controller: --enable-deprecated-workload-types=true)"
-
-// deprecatedWorkloadTypeCompatHint is the compatibility-mode counterpart of
-// deprecatedWorkloadTypeHint. The flag is already enabled in this mode, so the
-// remedy is to migrate the offending role; advising the operator to re-enable
-// the flag would be a no-op.
-const deprecatedWorkloadTypeCompatHint = "note: the v1alpha1 schema defaults spec.roles[].workload to apps/v1 StatefulSet, " +
-	"so a role submitted via the v1alpha1 API carries a deprecated workload type even if you never set one; " +
-	"fix: migrate this role to RoleInstanceSet (set workload.apiVersion=workloads.x-k8s.io/v1alpha2 and " +
-	"workload.kind=RoleInstanceSet, or submit the object as v1alpha2, where RoleInstanceSet is the default); " +
-	"roles that already used the deprecated workload type before the upgrade remain accepted while the " +
-	"compatibility flag is enabled (Helm: controller.deprecatedWorkloadTypes.enabled=true, " +
-	"controller: --enable-deprecated-workload-types=true)"
+// deprecatedWorkloadTypeHint names the post-cutoff remedy. With v1alpha1 unserved,
+// the only reachable trigger is a stored role-workload-type annotation carrying a
+// deprecated value.
+const deprecatedWorkloadTypeHint = "fix: remove the role-workload-type annotation, or set it to " +
+	"workloads.x-k8s.io/v1alpha2/RoleInstanceSet; deprecated workload types were removed in v0.10.0 " +
+	"(see doc/migration-v1alpha1-to-v1alpha2.md)"
 
 // isDeprecatedWorkloadType reports whether wt is one of the workload types
 // superseded by RoleInstanceSet.
@@ -740,22 +690,14 @@ func isDeprecatedWorkloadType(wt string) bool {
 }
 
 // reconcilableWorkloadTypes are the canonical selectors of the workload types the
-// controller builds a reconciler for (pkg/reconciler.NewWorkloadReconciler). The
-// unsupported-type check rejects every other selector on a new or changed role.
-// Whether a reconcilable but deprecated type (Deployment, StatefulSet,
-// LeaderWorkerSet) is accepted is decided separately by the deprecated-type checks
-// and --enable-deprecated-workload-types.
+// controller builds a reconciler for (pkg/reconciler.NewWorkloadReconciler). Since
+// v0.10.0, only RoleInstanceSet is reconcilable; every deprecated selector is
+// rejected by the deprecated-type check instead.
 //
-// Any other apiVersion/kind fails the controller's pre-check, which stops the
-// whole RoleBasedGroup. A value that is not apiVersion/kind at all is different:
-// GetWorkloadSpec falls back to RoleInstanceSet for it, whatever it names, and the
-// role reconciles. Admission rejects that value too, so a stored selector always
-// says what the role runs, not because it would stop the group.
+// Any other value is rejected by admission and by controller preflight. A value
+// that is not apiVersion/kind at all is not silently rewritten to RoleInstanceSet.
 var reconcilableWorkloadTypes = []string{
 	constants.RoleInstanceSetWorkloadType,
-	constants.DeploymentWorkloadType,
-	constants.StatefulSetWorkloadType,
-	constants.LeaderWorkerSetWorkloadType,
 }
 
 // IsReconcilableWorkloadType reports whether wt is the canonical selector of a
@@ -777,23 +719,11 @@ func isUnsupportedWorkloadType(wt string) bool {
 	return !IsReconcilableWorkloadType(wt) && !isDeprecatedWorkloadType(wt)
 }
 
-// validateNoNewUnsupportedWorkloadTypes checks that a write gives a role only a
-// canonical supported selector. It rejects a type the controller cannot reconcile,
-// such as "apps/v1/DaemonSet" or a misspelled "apps/v1/Statefulset", and a value
-// that is not apiVersion/kind at all, such as "RoleInstanceSet", which the
-// controller runs as RoleInstanceSet whatever it names. It applies whatever
-// --enable-deprecated-workload-types is set to.
-//
-// The check is ratcheted like validateNoNewDeprecatedWorkloadTypes: a role that
-// already stores the same unsupported type under the same name is left alone, so
-// an object admitted before this check can still be updated, for example to fix
-// the role. fieldPath is the JSON path of the role slice.
-func validateNoNewUnsupportedWorkloadTypes(fieldPath string, roles, oldRoles []RoleSpec) error {
-	oldWorkloadTypes := make(map[string]string, len(oldRoles))
-	for i := range oldRoles {
-		oldWorkloadTypes[oldRoles[i].Name] = oldRoles[i].GetWorkloadType()
-	}
-
+// validateNoUnsupportedWorkloadTypes checks that every role uses a canonical
+// supported selector. It rejects a type the controller cannot reconcile, such as
+// "apps/v1/DaemonSet" or a misspelled "apps/v1/Statefulset", and a value that
+// is not apiVersion/kind at all, such as "RoleInstanceSet".
+func validateNoUnsupportedWorkloadTypes(fieldPath string, roles []RoleSpec) error {
 	var allErrs []error
 	for i := range roles {
 		role := &roles[i]
@@ -801,16 +731,14 @@ func validateNoNewUnsupportedWorkloadTypes(fieldPath string, roles, oldRoles []R
 		if !isUnsupportedWorkloadType(wt) {
 			continue
 		}
-		if oldType, existed := oldWorkloadTypes[role.Name]; !existed || oldType != wt {
-			reason := ""
-			if !isWorkloadSelector(wt) {
-				reason = ": it is not in apiVersion/kind form"
-			}
-			allErrs = append(allErrs, fmt.Errorf(
-				"%s[%d] (role %q): workload type %q is not supported%s",
-				fieldPath, i, role.Name, wt, reason,
-			))
+		reason := ""
+		if !isWorkloadSelector(wt) {
+			reason = ": it is not in apiVersion/kind form"
 		}
+		allErrs = append(allErrs, fmt.Errorf(
+			"%s[%d] (role %q): workload type %q is not supported%s",
+			fieldPath, i, role.Name, wt, reason,
+		))
 	}
 	if len(allErrs) == 0 {
 		return nil
@@ -818,20 +746,15 @@ func validateNoNewUnsupportedWorkloadTypes(fieldPath string, roles, oldRoles []R
 	return fmt.Errorf("%w; %s", utilerrors.NewAggregate(allErrs), unsupportedWorkloadTypeHint)
 }
 
-// unsupportedWorkloadTypeHint names the remedy for both API versions. A v1alpha2
-// write sets the role annotation directly. A v1alpha1 write reaches the same check
-// through conversion (matchPolicy: Equivalent), which overwrites the annotation from
-// spec.roles[].workload, so for it only the workload field is actionable.
+// unsupportedWorkloadTypeHint names the remedy for a v1alpha2 write.
 var unsupportedWorkloadTypeHint = fmt.Sprintf(
 	"the %s role annotation must be %q, or be left unset for the same default; "+
-		"an object submitted through the v1alpha1 API takes that annotation from the role's workload field, "+
-		"so set workload.apiVersion=workloads.x-k8s.io/v1alpha2 and workload.kind=RoleInstanceSet there, "+
-		"or submit the object as v1alpha2",
+		"only RoleInstanceSet is accepted",
 	constants.RoleWorkloadTypeAnnotationKey, constants.RoleInstanceSetWorkloadType,
 )
 
 // isWorkloadSelector reports whether wt has the apiVersion/kind form that
-// GetWorkloadSpec parses; for any other value it falls back to RoleInstanceSet.
+// GetWorkloadSpec parses; any other value yields an empty WorkloadSpec.
 func isWorkloadSelector(wt string) bool {
 	return strings.LastIndex(wt, "/") > 0
 }
@@ -957,8 +880,8 @@ func roleInstancePatternChanges(roles, oldRoles []RoleSpec) []roleInstancePatter
 // unset annotation as Stateful, the way the RoleInstanceSet reconciler renders it.
 // An unknown value is returned as is. It returns false for a role the controller
 // does not run as a RoleInstanceSet. The controller picks the reconciler from
-// GetWorkloadSpec, which also runs a stored value that is not in apiVersion/kind
-// form as RoleInstanceSet, so the check uses it rather than GetWorkloadType.
+// GetWorkloadSpec; a stored value that is not in apiVersion/kind form yields an
+// empty spec, so v0.10.0 rejects that role before it reaches this path.
 func roleInstancePattern(role *RoleSpec) (constants.InstancePatternType, bool) {
 	if workload := role.GetWorkloadSpec(); workload.String() != constants.RoleInstanceSetWorkloadType {
 		return "", false
@@ -976,65 +899,29 @@ func isKnownInstancePattern(pattern constants.InstancePatternType) bool {
 }
 
 // validateDiscoveryConfigVersion checks the KEP-576 content-version
-// annotation. A missing value is the historical v1alpha1 content. The compact
-// v1 format supports the native RoleInstanceSet backend only; deprecated
-// stateful roles must stay on v1alpha1 until they are migrated.
-func validateDiscoveryConfigVersion(roles []RoleSpec, version constants.DiscoveryConfigVersion, fieldPath string) error {
+// annotation. A missing value is the historical v1alpha1 content. v0.10
+// admits only RoleInstanceSet roles, so v1 needs no workload-kind fallback:
+// a deprecated role is rejected by the workload-type cutoff instead.
+func validateDiscoveryConfigVersion(version constants.DiscoveryConfigVersion, fieldPath string) error {
 	switch version {
-	case "", constants.DiscoveryConfigVersionV1Alpha1:
-		return nil
-	case constants.DiscoveryConfigVersionV1:
-		for i := range roles {
-			role := &roles[i]
-			if role.GetWorkloadType() == constants.RoleInstanceSetWorkloadType {
-				continue
-			}
-			if IsStatefulRole(role) {
-				return fmt.Errorf(
-					"%s: v1 is not supported for deprecated stateful workload type %s; keep v1alpha1 or migrate role %s to RoleInstanceSet",
-					fieldPath, role.GetWorkloadType(), role.Name,
-				)
-			}
-		}
+	case "", constants.DiscoveryConfigVersionV1Alpha1, constants.DiscoveryConfigVersionV1:
 		return nil
 	default:
 		return fmt.Errorf("%s: unsupported value %q; supported values are v1alpha1 and v1", fieldPath, version)
 	}
 }
 
-// hasDeprecatedStatefulRole reports whether any role uses a stateful workload
-// backend other than the native RoleInstanceSet. Such roles keep the
-// v1alpha1 discovery content.
-func hasDeprecatedStatefulRole(roles []RoleSpec) bool {
-	for i := range roles {
-		role := &roles[i]
-		if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType && IsStatefulRole(role) {
-			return true
-		}
-	}
-	return false
-}
-
-// SupportsCompactDiscoveryContent reports whether the role set can serialize
-// the KEP-576 compact discovery content. Deprecated stateful backends must
-// keep the v1alpha1 enumeration.
-func SupportsCompactDiscoveryContent(roles []RoleSpec) bool {
-	return !hasDeprecatedStatefulRole(roles)
-}
-
 // ValidateDiscoveryConfigVersion validates the RBG discovery ConfigMap
 // content-version annotation.
 func ValidateDiscoveryConfigVersion(rbg *RoleBasedGroup) error {
 	return validateDiscoveryConfigVersion(
-		rbg.Spec.Roles,
 		rbg.GetDiscoveryConfigVersion(),
 		"metadata.annotations["+constants.DiscoveryConfigVersionAnnotationKey+"]",
 	)
 }
 
-// validateNoDeprecatedWorkloadTypes checks that no role uses a deprecated workload
-// type. This is the final cutoff mode: --enable-deprecated-workload-types=false is
-// set only after every role has migrated to RoleInstanceSet.
+// validateNoDeprecatedWorkloadTypes checks that no role uses a workload type
+// removed in v0.10.0. Every role must use RoleInstanceSet.
 func validateNoDeprecatedWorkloadTypes(fieldPath string, roles []RoleSpec) error {
 	var allErrs []error
 	for i := range roles {
@@ -1042,7 +929,7 @@ func validateNoDeprecatedWorkloadTypes(fieldPath string, roles []RoleSpec) error
 		wt := role.GetWorkloadType()
 		if isDeprecatedWorkloadType(wt) {
 			allErrs = append(allErrs, fmt.Errorf(
-				"%s[%d] (role %q): workload type %q is deprecated and not enabled on this cluster",
+				"%s[%d] (role %q): workload type %q was removed in v0.10.0",
 				fieldPath, i, role.Name, wt,
 			))
 		}
@@ -1053,57 +940,14 @@ func validateNoDeprecatedWorkloadTypes(fieldPath string, roles []RoleSpec) error
 	return fmt.Errorf("%w; %s", utilerrors.NewAggregate(allErrs), deprecatedWorkloadTypeHint)
 }
 
-// validateNoNewDeprecatedWorkloadTypes checks that a write does not introduce a
-// deprecated workload type (Deployment, StatefulSet, LeaderWorkerSet, or the
-// v1alpha1 InstanceSet) into a role that did not already use one. fieldPath is
-// the JSON path of the role slice
-// being validated, since roles live under different paths in a RoleBasedGroup and a
-// RoleBasedGroupSet. Returns an aggregated error listing all offending roles,
-// suffixed with deprecatedWorkloadTypeCompatHint.
-//
-// An existing role keeps its exact deprecated workload type: the exemption is
-// keyed on both the role name and the type. Switching between deprecated types
-// is a new use -- the reconciler is chosen per type, so a switch provisions a
-// brand-new Deployment or LeaderWorkerSet (and, for LWS, a new dependency on
-// the LWS CRD) while the old workload is deleted. That grows deprecated usage
-// during a window meant to stop it. Migrate the role to RoleInstanceSet instead.
-// When the flag is false, the strict validator above rejects every remaining use.
-func validateNoNewDeprecatedWorkloadTypes(fieldPath string, roles, oldRoles []RoleSpec) error {
-	oldWorkloadTypes := make(map[string]string, len(oldRoles))
-	for i := range oldRoles {
-		oldWorkloadTypes[oldRoles[i].Name] = oldRoles[i].GetWorkloadType()
-	}
-
-	var allErrs []error
-	for i := range roles {
-		role := &roles[i]
-		wt := role.GetWorkloadType()
-		if !isDeprecatedWorkloadType(wt) {
-			continue
-		}
-		if oldType, existed := oldWorkloadTypes[role.Name]; !existed || oldType != wt {
-			allErrs = append(allErrs, fmt.Errorf(
-				"%s[%d] (role %q): workload type %q is deprecated; new uses are not accepted",
-				fieldPath, i, role.Name, wt,
-			))
-		}
-	}
-	if len(allErrs) == 0 {
-		return nil
-	}
-	// Wrap once instead of repeating the hint per role: with several offending
-	// roles the hint is identical and would otherwise dominate the message.
-	return fmt.Errorf("%w; %s", utilerrors.NewAggregate(allErrs), deprecatedWorkloadTypeCompatHint)
-}
-
 // patternlessRoleHint explains how a pattern-less role reaches admission and how
 // to write the role instead.
 const patternlessRoleHint = "fix: give the role exactly one of standalonePattern, leaderWorkerPattern or " +
 	"customComponentsPattern; a pattern-less role most often reaches admission when a v1alpha1-shaped " +
 	"spec.roles array (template/workload fields) is submitted through the v1alpha2 endpoint, for example " +
 	"with kubectl patch rbg, whose merge patch replaces the roles array wholesale and drops the pattern; " +
-	"submit the role with its v1alpha2 pattern, or write through the v1alpha1 endpoint, which converts it; " +
-	"roles stored pattern-less while admission was unavailable remain updatable until repaired"
+	"submit the role with its v1alpha2 pattern; roles stored pattern-less while admission was unavailable " +
+	"remain updatable until repaired"
 
 // validateNoNewPatternlessRoles checks that a write does not leave a role
 // without any deployment pattern: no standalonePattern, leaderWorkerPattern or
@@ -1114,11 +958,13 @@ const patternlessRoleHint = "fix: give the role exactly one of standalonePattern
 // fieldPath is the JSON path of the role slice being validated, since roles live
 // under different paths in a RoleBasedGroup and a RoleBasedGroupSet.
 //
-// An existing pattern-less role is exempt, the same way the deprecated and
-// unsupported workload-type checks are: objects written while admission was
-// unavailable must stay updatable and fixable. A role is rejected when this
-// write is what leaves it pattern-less -- a role that did not exist before, or a
-// role whose pattern the write removed.
+// An existing pattern-less role is exempt so an object stored without a pattern
+// while admission was unavailable stays updatable and fixable. Unlike the
+// workload-type checks, which are deliberately fail-closed on update because a
+// stored deprecated selector names a reconciler this release no longer has, the
+// patternless check only rejects the write that creates the violation. A role is
+// rejected when this write is what leaves it pattern-less -- a role that did not
+// exist before, or a role whose pattern the write removed.
 func validateNoNewPatternlessRoles(fieldPath string, roles, oldRoles []RoleSpec) error {
 	oldHadPattern := make(map[string]bool, len(oldRoles))
 	for i := range oldRoles {

@@ -290,13 +290,17 @@ See [Coordinated Policy](coordinated-policy.md) for details.
 
 ## Supported Workloads
 
+v0.10.0 and later render every role the controller still reconciles as a
+RoleInstanceSet; the deprecated StatefulSet, Deployment, and LeaderWorkerSet backends
+were removed. The rollout strategy parameters below apply to the RoleInstanceSet
+workload. A role that still stores a non-RoleInstanceSet selector is frozen by preCheck
+before any rendering; migrate it before these parameters can apply to it again.
+
 | Workload | maxUnavailable | maxSurge | partition | InPlaceIfPossible |
 |----------|---------------|----------|-----------|-------------------|
-| StatefulSet | ✓ | ✓ | ✓ | ✓ |
-| Deployment | ✓ | ✓ | - | ✓ |
-| LeaderWorkerSet | ✓ | ✓ | ✓ (LWS >= 0.7.0) | ✓ |
+| RoleInstanceSet | ✓ | ✓ | ✓ | ✓ |
 
-**Note**: LeaderWorkerSet partition support requires LWS version >= 0.7.0.
+For pre-v0.10.0 backends, see [v1alpha1 to v1alpha2 migration](../migration-v1alpha1-to-v1alpha2.md).
 
 ## Examples
 
