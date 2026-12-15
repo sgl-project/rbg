@@ -378,6 +378,11 @@ The controller writes status only on change, avoiding churn on unrelated reconci
 
 ## Warning events and admission errors
 
+If a replica keeps using the unscoped lookup, check its webhook logs for
+`Engine runtime label mismatch keeps profile lookups unscoped`. The `kind` and `object`
+fields identify the first mismatching RoleBasedGroup or RoleBasedGroupSet by kind and
+namespace/name. Each replica logs this at most once every 30 seconds.
+
 Every warning below is emitted on the RoleBasedGroup that owns the reference — except
 `EngineRuntimeProfileMutatedWhileReferenced`, which is emitted on the profile itself — and none of
 them is fatal to unrelated roles. `UnaimedContainerPatch`,
