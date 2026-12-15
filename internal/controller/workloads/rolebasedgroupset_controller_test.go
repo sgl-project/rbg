@@ -2110,3 +2110,58 @@ func TestRoleBasedGroupSetReconciler_FrozenChildren(t *testing.T) {
 		})
 	}
 }
+
+func TestRoleBasedGroupSetReconciler_FrozenSetRefreshesChildCounts(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(testScheme)
+	_ = workloadsv1alpha2.AddToScheme(testScheme)
+
+	rbgset := wrappersv2.BuildBasicRoleBasedGroupSet("test-set", "default").Obj()
+	rbgset.UID = "test-uid"
+	rbgset.Generation = 5
+	rbgset.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{{
+		Name:        "worker",
+		Annotations: map[string]string{constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType},
+	}}
+
+	child := newRBGForSet(rbgset, 0)
+	child.UID = "child-uid"
+	child.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleBasedGroupSet",
+		Name: rbgset.Name, UID: rbgset.UID, Controller: ptr.To(true),
+	}}
+	meta.SetStatusCondition(&child.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupReady), Status: metav1.ConditionTrue, Reason: "AllReplicasReady",
+	})
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbgset, child).
+		WithStatusSubresource(rbgset, child).
+		Build()
+	r := &RoleBasedGroupSetReconciler{
+		client: fakeClient, apiReader: fakeClient, scheme: testScheme, recorder: record.NewFakeRecorder(20),
+	}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-set", Namespace: "default"}}
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	key := types.NamespacedName{Name: "test-set", Namespace: "default"}
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fakeClient.Get(ctx, key, got))
+	assert.Equal(t, int32(1), got.Status.Replicas, "a frozen set still reports the child it has")
+	assert.Equal(t, int32(1), got.Status.ReadyReplicas, "and the child that is ready")
+	cond := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	require.NotNil(t, cond, "refreshing the counts must keep the blocker")
+	assert.Equal(t, constants.ProgressingReasonInvalidSpec, cond.Reason)
+
+	// A child deleted out from under the frozen set must not leave stale counts behind.
+	require.NoError(t, fakeClient.Delete(ctx, child))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Get(ctx, key, got))
+	assert.Equal(t, int32(0), got.Status.Replicas, "the count follows the children after a deletion")
+	assert.Equal(t, int32(0), got.Status.ReadyReplicas)
+}

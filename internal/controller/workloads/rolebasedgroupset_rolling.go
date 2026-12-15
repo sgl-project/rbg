@@ -274,7 +274,10 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 			return !metav1.IsControlledBy(&child, set)
 		})
 		_, _, _, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, int(*set.Spec.Replicas), limits, false)
-		return ctrl.Result{}, err
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, set)
 	}
 	adopted, err := r.adoptGroupSetOrphans(ctx, set, children)
 	if err != nil {

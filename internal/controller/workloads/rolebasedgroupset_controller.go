@@ -156,9 +156,10 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	// A frozen set stops here: the blocker is already on the status and children must not be
-	// created or patched for this generation. Deletes above still ran, so the set can shrink.
+	// created or patched for this generation. Deletes above still ran, so the set can shrink, and
+	// the counts are refreshed because they have to follow the children even while frozen.
 	if frozen {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, rbgset)
 	}
 
 	// Filter out RBGs that are going to be deleted from update candidates
@@ -264,6 +265,39 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		"reason", validationErr.Error(),
 	)
 	return true, nil
+}
+
+// refreshFrozenSetCounts republishes a frozen set's child counts. The blocker describes the
+// template, not the children, so the counts still have to follow them: this reconcile's own
+// scale-down, a garbage collection or a manual child deletion otherwise leaves Status.Replicas
+// and Status.ReadyReplicas stale while ObservedGeneration claims the current generation. Only the
+// counts and the observed generation are written, so the InvalidSpec Ready condition survives.
+func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
+) error {
+	selector, _ := labels.Parse(fmt.Sprintf("%s=%s", constants.GroupSetNameLabelKey, rbgset.Name))
+	var rbglist workloadsv1alpha2.RoleBasedGroupList
+	if err := r.client.List(
+		ctx, &rbglist, client.InNamespace(rbgset.Namespace), client.MatchingLabelsSelector{Selector: selector},
+	); err != nil {
+		return err
+	}
+	r.filterOwnedItems(&rbglist, rbgset)
+
+	replicas := int32(len(rbglist.Items))
+	var readyReplicas int32
+	for _, rbg := range rbglist.Items {
+		if meta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) {
+			readyReplicas++
+		}
+	}
+	if rbgset.Status.Replicas == replicas && rbgset.Status.ReadyReplicas == readyReplicas {
+		return nil
+	}
+	rbgset.Status.Replicas = replicas
+	rbgset.Status.ReadyReplicas = readyReplicas
+	rbgset.Status.ObservedGeneration = rbgset.Generation
+	return r.client.Status().Update(ctx, rbgset)
 }
 
 // indexChildren maps the set's children by their ordinal label and collects the ones that have
