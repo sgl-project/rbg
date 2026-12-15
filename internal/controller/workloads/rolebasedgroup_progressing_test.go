@@ -472,13 +472,13 @@ func TestComputeRBGProgressingCondition(t *testing.T) {
 			wantStatus: metav1.ConditionTrue,
 		},
 		{
-			name: "ris restart budget exhaustion aggregates at rbg",
+			name: "operation blockers outrank restart budget exhaustion",
 			rbg:  newProgressingRBG(),
 			observations: map[string]risObservation{
 				"prefill": observation(workloadconstants.ProgressingReasonRestartBudgetExceeded, corev1.ConditionTrue, "hash"),
 				"decode":  observation(workloadconstants.ProgressingReasonWaitingForQuota, corev1.ConditionTrue, "hash"),
 			},
-			wantReason: workloadconstants.ProgressingReasonRestartBudgetExceeded,
+			wantReason: workloadconstants.ProgressingReasonWaitingForQuota,
 			wantStatus: metav1.ConditionTrue,
 		},
 		{
@@ -1048,7 +1048,7 @@ func TestReportRBGProgressingBlockerKeepsRestartBudgetOnObservationError(t *test
 	}
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
 	if err := r.reportRBGProgressingBlocker(
-		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonUnclassifiedBlocker, "operation failed",
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1255,7 +1255,7 @@ func TestEntryChildBlockerSurvivesObservationIncompleteAndOwnFailure(t *testing.
 	}
 	failRISReads = true
 	if err := r.reportRBGProgressingBlocker(
-		ctx, rbg, entryBlockers, workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+		ctx, rbg, entryBlockers, workloadconstants.ProgressingReasonUnclassifiedBlocker, "operation failed",
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1327,7 +1327,7 @@ func TestHigherPriorityOwnBlockerOutranksEntryChildBlocker(t *testing.T) {
 	}
 }
 
-func TestHigherPriorityChildBlockerDoesNotDropRestartBudgetEvidence(t *testing.T) {
+func TestHigherPriorityChildBlockerKeepsButOutranksRestartBudgetEvidence(t *testing.T) {
 	ctx := context.Background()
 	rbg := newProgressingRBG()
 	scheme := runtime.NewScheme()
@@ -1387,13 +1387,16 @@ func TestHigherPriorityChildBlockerDoesNotDropRestartBudgetEvidence(t *testing.T
 	}
 	failRISReads = true
 	if err := r.reportRBGProgressingBlocker(
-		ctx, rbg, entryBlockers, workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+		ctx, rbg, entryBlockers, workloadconstants.ProgressingReasonUnclassifiedBlocker, "operation failed",
 	); err != nil {
 		t.Fatal(err)
 	}
 	condition = apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
-	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
-		t.Fatalf("captured restart-budget evidence must survive a later observation failure, got %+v", condition)
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonInvalidSpec {
+		t.Fatalf("the higher-priority child blocker must outrank retained restart-budget evidence, got %+v", condition)
+	}
+	if entryBlockers.child == nil || entryBlockers.child.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
+		t.Fatalf("restart-budget evidence must survive a later observation failure, got %+v", entryBlockers.child)
 	}
 }
 
@@ -1431,7 +1434,7 @@ func TestRISReadFailureSkipsRuntimeFactReads(t *testing.T) {
 	}
 }
 
-func TestRuntimeFactFailureKeepsFreshRestartBudget(t *testing.T) {
+func TestRuntimeFactFailureDoesNotMaskOwnOperationBlocker(t *testing.T) {
 	ctx := context.Background()
 	rbg := newProgressingRBG()
 	scheme := runtime.NewScheme()
@@ -1479,8 +1482,8 @@ func TestRuntimeFactFailureKeepsFreshRestartBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
-	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
-		t.Fatalf("runtime fact read failure must keep a fresh higher-priority restart budget, got %+v", condition)
+	if condition == nil || condition.Reason != workloadconstants.ProgressingReasonPermissionDenied {
+		t.Fatalf("runtime fact read failure must not let restart budget mask a confirmed operation blocker, got %+v", condition)
 	}
 }
 
@@ -1579,7 +1582,7 @@ func TestForeignRoleInstanceSetDoesNotHideClaimableSiblingRestartBudget(t *testi
 		Build()
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
 	if err := r.reportRBGProgressingBlocker(
-		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonUnclassifiedBlocker, "operation failed",
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1631,7 +1634,7 @@ func TestMixedClaimabilityAndReadFailureKeepsRestartBudget(t *testing.T) {
 		Build()
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
 	if err := r.reportRBGProgressingBlocker(
-		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonUnclassifiedBlocker, "operation failed",
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1783,7 +1786,7 @@ func TestPartialSuccessWithReadFailureRetainsRestartBudget(t *testing.T) {
 		Build()
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme}
 	if err := r.reportRBGProgressingBlocker(
-		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonPermissionDenied, "rbac denied",
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonUnclassifiedBlocker, "operation failed",
 	); err != nil {
 		t.Fatal(err)
 	}

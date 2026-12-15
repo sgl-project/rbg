@@ -400,9 +400,10 @@ On exhaustion, the controller first acquires the internal
 **before** persisting exhaustion or retaining/deleting Pods. A healthy budgeted
 RI does not acquire this cleanup finalizer. The RI reports `Degraded=True`, reason
 `GroupRestartBudgetExceeded`, `RoleInstanceReady=False`, and
-`Progressing=True` with the same reason; RIS and RBG aggregate that fact as
-`RestartBudgetExceeded` instead of `Recovering` for RBGs whose roles all use
-RoleInstanceSet. Mixed-backend RBGs retain their legacy RBG status while their
+`Progressing=True` with the same reason; RIS and RBG report the alerting fact in
+`Degraded`. For RBGs whose roles all use RoleInstanceSet, their `Progressing`
+reason is `RestartBudgetExceeded` only when no operation blocker or active
+workflow remains. Mixed-backend RBGs retain their legacy RBG status while their
 RoleInstanceSet roles still report the RI/RIS facts. The controller stops
 replacement creation and in-place updates, adds the same finalizer to **all owned
 Pods that can still receive it**, then requests deletion of the complete group. Pods
@@ -419,15 +420,20 @@ The owning RoleInstanceSet exposes the same fact as `Degraded=True` with reason
 Current operation blockers take precedence in `Progressing`, followed by active
 creation, recovery, update and scaling. An exhausted instance waiting for recovery
 contributes no activity of its own. While its budget is exhausted, the RI reports
-`Progressing=True` with reason `GroupRestartBudgetExceeded`. When only readiness
-remains, the RIS reports `InstancesNotReady`. Instances being deleted are excluded
-from the exhaustion report.
+`Progressing=True` with reason `GroupRestartBudgetExceeded`. The RIS treats
+exhaustion as the lowest-priority `Progressing` fact: when only readiness or
+completion remains, it reports `RestartBudgetExceeded` and names the action needed
+to recover; `InstancesNotReady` is used only for ordinary readiness. Instances being
+deleted are excluded from the exhaustion report.
 If the RIS cannot list or claim its instances, it reports `Degraded=Unknown` with
 reason `ObservationIncomplete` instead of reusing a previous `False`. It keeps
 any exhaustion already confirmed for the current RIS generation.
 
 An RBG reports `Degraded=True` when any owned RoleInstanceSet confirms exhaustion,
-even if another role cannot be observed. Each RIS condition must describe its current generation. If no exhaustion is
+even if another role cannot be observed. Its `Progressing` reason follows the same
+lowest-priority rule as the RIS: operation blockers and active work win, and
+`RestartBudgetExceeded` replaces only generic role readiness or completion. Each RIS
+condition must describe its current generation. If no exhaustion is
 confirmed and any role is missing (unless deliberately not yet created because its dependencies are unmet and at least one other owned set confirms clearing), unreadable, awaiting adoption, or has no current
 clearing, the condition is `Unknown`. Large reports show up to five names and the
 total. Inspect the individual RoleInstances for the complete list. The RI emits a Warning after persisting exhaustion. The RIS and RBG each

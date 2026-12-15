@@ -37,11 +37,11 @@ import (
 )
 
 // familyPriority is the blocker-family reporting order from KEP-502. RIS does not
-// own the configuration family, so RestartBudgetExceeded is the first family it
-// maps; in the full model it follows configuration. The order affects reporting
-// only, not controller execution order.
+// own the configuration family. Restart-budget exhaustion is intentionally absent:
+// it is reported by Degraded and, when no operation blocker or activity remains,
+// by the low-priority Progressing reason below. The order affects reporting only,
+// not controller execution order.
 var familyPriority = []string{
-	workloadconstants.ProgressingReasonRestartBudgetExceeded,
 	workloadconstants.ProgressingReasonPermissionDenied,
 	workloadconstants.ProgressingReasonAdmissionDenied,
 	workloadconstants.ProgressingReasonWaitingForQuota,
@@ -70,7 +70,6 @@ func restartBudgetMessage(instanceNames []string) string {
 // instanceReasonFamily maps operation-specific RI Progressing reasons to the RIS
 // canonical family reason.
 var instanceReasonFamily = map[string]string{
-	workloadsv1alpha2.ReasonGroupRestartBudgetExceeded:    workloadconstants.ProgressingReasonRestartBudgetExceeded,
 	workloadsv1alpha2.ReasonPodCreateForbidden:            workloadconstants.ProgressingReasonPermissionDenied,
 	workloadsv1alpha2.ReasonPodUpdateForbidden:            workloadconstants.ProgressingReasonPermissionDenied,
 	workloadsv1alpha2.ReasonPodAdmissionRejected:          workloadconstants.ProgressingReasonAdmissionDenied,
@@ -411,10 +410,9 @@ func newProgressingProvesEstablishment(newStatus *workloadsv1alpha2.RoleInstance
 // activity reasons; activity precedence is Creating, Recovering, RoleInstanceUpdated,
 // and ScalingUp / ScalingDown; child readiness applies only when no workflow remains.
 //
-// An exhausted automatic recovery budget is reported by the Degraded condition, not
-// here: it must not mask the workflow the set is executing. The exhausted instance
-// is not ready, so the readiness reason covers it, while an update, a recovery or a
-// scale that runs next to it keeps its own reason.
+// Restart-budget exhaustion is the lowest-priority Progressing fact. Degraded owns
+// the alerting verdict, while Progressing explains why the remaining target cannot
+// converge when no operation blocker or activity competes with it.
 func ComputeSetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance, ownBlocker, priorBlocker *SetBlocker) workloadsv1alpha2.RoleInstanceSetCondition {
 	condition := workloadsv1alpha2.RoleInstanceSetCondition{
 		Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
@@ -511,6 +509,15 @@ func ComputeSetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newS
 		return condition
 	}
 
+	if exhausted := freshRestartBudgetInstanceNames(instances); len(exhausted) > 0 {
+		// Exhaustion is lower-priority than every operation blocker and workflow:
+		// a concurrent update, recovery or scale keeps its own reason. It outranks
+		// generic readiness only because it names the action that unblocks the set.
+		condition.Reason = workloadconstants.ProgressingReasonRestartBudgetExceeded
+		condition.Message = restartBudgetMessage(exhausted)
+		return condition
+	}
+
 	if newStatus.ReadyReplicas < newStatus.Replicas {
 		condition.Reason = workloadconstants.ProgressingReasonInstancesNotReady
 		// An exhausted instance is not ready. Name it here so that the
@@ -530,6 +537,21 @@ func ComputeSetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newS
 	condition.Status = v1.ConditionFalse
 	condition.Reason = workloadconstants.ProgressingReasonConverged
 	return condition
+}
+
+// freshRestartBudgetInstanceNames returns the current-generation, non-terminating
+// RoleInstances whose Progressing condition reports restart-budget exhaustion.
+func freshRestartBudgetInstanceNames(instances []*workloadsv1alpha2.RoleInstance) []string {
+	var names []string
+	for _, instance := range instances {
+		if instance == nil || instance.DeletionTimestamp != nil {
+			continue
+		}
+		if instanceProgressingReason(instance) == workloadsv1alpha2.ReasonGroupRestartBudgetExceeded {
+			names = append(names, instance.Name)
+		}
+	}
+	return names
 }
 
 // instancesBehindGeneration reports whether any non-terminating RoleInstance
@@ -727,24 +749,16 @@ func isSetBlockerFamily(reason string) bool {
 	return false
 }
 
-// isSetChildDerivedBlockerFamily reports whether the family is observed from
-// child RoleInstances rather than this controller's own CR operations. Such a
-// fact must not be retained as prior evidence when a later operation error is
-// unclassified.
-func isSetChildDerivedBlockerFamily(reason string) bool {
-	return reason == workloadconstants.ProgressingReasonRestartBudgetExceeded
-}
-
 // priorSetBlocker returns the previously persisted current-generation specific blocker
 // family for this controller's own operations, if any. It is used to keep a confirmed
-// family when a later same-generation failure cannot be classified.
+// family when a later same-generation failure cannot be classified. Restart-budget
+// exhaustion is not an operation blocker family and is re-observed from children.
 func priorSetBlocker(set *workloadsv1alpha2.RoleInstanceSet) *SetBlocker {
 	for _, condition := range set.Status.Conditions {
 		if condition.Type != workloadsv1alpha2.RoleInstanceSetProgressing ||
 			condition.Status != v1.ConditionTrue ||
 			condition.ObservedGeneration != set.Generation ||
 			condition.Reason == workloadconstants.ProgressingReasonUnclassifiedBlocker ||
-			isSetChildDerivedBlockerFamily(condition.Reason) ||
 			!isSetBlockerFamily(condition.Reason) {
 			continue
 		}
@@ -759,7 +773,6 @@ func priorSetBlocker(set *workloadsv1alpha2.RoleInstanceSet) *SetBlocker {
 // confirmed blocker family is never replaced by an unclassified error.
 func currentSetBlocker(ownBlocker, priorBlocker *SetBlocker, instances []*workloadsv1alpha2.RoleInstance) (string, string) {
 	candidates := map[string]string{}
-	restartBudgetInstances := make([]string, 0)
 	if ownBlocker != nil && ownBlocker.Reason != "" &&
 		ownBlocker.Reason != workloadconstants.ProgressingReasonUnclassifiedBlocker {
 		candidates[ownBlocker.Reason] = ownBlocker.Message
@@ -781,9 +794,6 @@ func currentSetBlocker(ownBlocker, priorBlocker *SetBlocker, instances []*worklo
 		if instance == nil || instance.DeletionTimestamp != nil {
 			continue
 		}
-		if instanceProgressingReason(instance) == workloadsv1alpha2.ReasonGroupRestartBudgetExceeded {
-			restartBudgetInstances = append(restartBudgetInstances, instance.Name)
-		}
 		for _, condition := range instance.Status.Conditions {
 			if condition.Type != workloadsv1alpha2.RoleInstanceProgressing || condition.Status != v1.ConditionTrue {
 				continue
@@ -804,9 +814,6 @@ func currentSetBlocker(ownBlocker, priorBlocker *SetBlocker, instances []*worklo
 
 	for _, family := range familyPriority {
 		if message, ok := candidates[family]; ok {
-			if family == workloadconstants.ProgressingReasonRestartBudgetExceeded && len(restartBudgetInstances) > 0 {
-				message = restartBudgetMessage(restartBudgetInstances)
-			}
 			return family, message
 		}
 	}

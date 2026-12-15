@@ -42,13 +42,14 @@ import (
 
 // rbgBlockerFamilyPriority is the RBG reporting order from KEP-502. Configuration-family
 // blockers rank first because a human must change the spec, referenced configuration, or
-// environment. Restart-budget exhaustion follows configuration because it also needs an
-// explicit operator decision. The order affects reporting only, not controller execution order.
+// environment. Restart-budget exhaustion is intentionally not an operation blocker family:
+// it is reported by Degraded, and by Progressing only after operation blockers, activities,
+// and pauses leave the target unable to converge. The order affects reporting only, not
+// controller execution order.
 var rbgBlockerFamilyPriority = []string{
 	constants.ProgressingReasonInvalidSpec,
 	constants.ProgressingReasonIncompatibleGangConfig,
 	constants.ProgressingReasonSchedulerUnsupported,
-	constants.ProgressingReasonRestartBudgetExceeded,
 	constants.ProgressingReasonPermissionDenied,
 	constants.ProgressingReasonAdmissionDenied,
 	constants.ProgressingReasonWaitingForQuota,
@@ -220,11 +221,13 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 
 	if observationErr := stderrors.Join(readErr, facts.observationError()); observationErr != nil {
 		// A retained child-derived restart-budget blocker carries the failed-read
-		// fact directly. Other observation failures must not fabricate a converged
-		// verdict, a blocker, or a cleared waiting fact; retain a confirmed
-		// current-generation blocker family or report Unknown(ObservationIncomplete)
-		// per KEP-502.
-		if entryBlockers.child != nil {
+		// fact directly unless a confirmed operation blocker outranks it. Other
+		// observation failures must not fabricate a converged verdict, a blocker,
+		// or a cleared waiting fact; retain a confirmed current-generation blocker
+		// family or report Unknown(ObservationIncomplete) per KEP-502.
+		if entryBlockers.child != nil &&
+			(entryBlockers.own == nil ||
+				rbgBlockerFamilyRank(entryBlockers.child.Reason) < rbgBlockerFamilyRank(entryBlockers.own.Reason)) {
 			retained := childDerivedBlockerForObservationFailure(entryBlockers.child, observationErr)
 			apimeta.SetStatusCondition(&rbg.Status.Conditions, *retained)
 			return preserved
@@ -392,9 +395,10 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// quota failure must not hide a RoleInstanceSet's current permission denial.
 	// The historical entry blocker keeps its stricter generation confirmation;
 	// the new own-operation failure is a current fact without one.
-	// A failed observation keeps a higher-priority child-derived restart-budget
-	// blocker, because an incomplete read is not evidence that the child fact
-	// cleared; a lower-priority own blocker still loses the family race.
+	// A failed observation keeps a child-derived restart-budget blocker only when
+	// the own failure is unclassified or lower-priority: an incomplete read is not
+	// evidence that the child fact cleared, but a confirmed operation blocker must
+	// not be masked by the lowest-priority budget fact.
 	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	observations, readErr := r.collectRISObservations(ctx, rbg)
 	refreshEntryChildBlocker(rbg, observations, readErr, entryBlockers)
@@ -410,7 +414,8 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 		childBlocker = childDerivedBlockerForObservationFailure(entryBlockers.child, readErr)
 	}
 	r.updateRBGDegradedCondition(rbg, observations, facts)
-	if childBlocker != nil && rbgBlockerFamilyRank(childBlocker.Reason) < rbgBlockerFamilyRank(reason) {
+	if childBlocker != nil && (reason == constants.ProgressingReasonUnclassifiedBlocker ||
+		rbgBlockerFamilyRank(childBlocker.Reason) < rbgBlockerFamilyRank(reason)) {
 		condition = *childBlocker
 	} else if readErr == nil && facts.observationError() == nil {
 		if computed := computeRBGProgressingCondition(
@@ -983,6 +988,16 @@ func computeRBGProgressingCondition(
 		return condition
 	}
 
+	if restartBudget := restartBudgetBlockerFromObservations(rbg, observations); restartBudget != nil {
+		// Exhaustion explains why the remaining target cannot converge, but it is the
+		// lowest-priority Progressing fact: operation blockers, concurrent rollouts,
+		// and active workflows keep their own reason. Degraded remains the alerting
+		// condition for this fact.
+		condition.Reason = restartBudget.Reason
+		condition.Message = restartBudget.Message
+		return condition
+	}
+
 	if reason, message := rbgChildReadiness(rbg, roleStatuses); reason != "" {
 		condition.Reason = reason
 		condition.Message = message
@@ -1061,7 +1076,6 @@ func rbgCurrentBlocker(
 		}
 		switch mapped {
 		case constants.ProgressingReasonInvalidSpec,
-			constants.ProgressingReasonRestartBudgetExceeded,
 			constants.ProgressingReasonPermissionDenied,
 			constants.ProgressingReasonAdmissionDenied,
 			constants.ProgressingReasonWaitingForQuota,

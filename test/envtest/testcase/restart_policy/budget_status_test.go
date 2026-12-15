@@ -92,10 +92,10 @@ var _ = DescribeTable("[restart-budget-status] propagates exhaustion and explici
 			g.Expect(live.Status.Conditions).To(ContainElement(And(HaveField("Type", v2.RoleInstanceProgressing),
 				HaveField("Status", v1.ConditionTrue), HaveField("Reason", constants.ProgressingReasonGroupRestartBudgetExceeded))))
 			g.Expect(set.Status.Conditions).To(ContainElement(And(HaveField("Type", v2.RoleInstanceSetProgressing),
-				HaveField("Reason", constants.ProgressingReasonInstancesNotReady))))
+				HaveField("Reason", constants.ProgressingReasonRestartBudgetExceeded))))
 			progress := apimeta.FindStatusCondition(group.Status.Conditions, string(v2.RoleBasedGroupProgressing))
 			g.Expect(progress).NotTo(BeNil())
-			g.Expect(progress.Reason).To(Equal(constants.ProgressingReasonRolesNotReady))
+			g.Expect(progress.Reason).To(Equal(constants.ProgressingReasonRestartBudgetExceeded))
 		}, timeout, interval).Should(Succeed())
 		Expect(cli.Patch(ctx, live, client.RawPatch(types.MergePatchType, []byte(fmt.Sprintf(
 			`{"metadata":{"annotations":{%q:"true"}}}`, constants.RoleInstanceRecoverAnnotationKey))))).To(Succeed())
@@ -198,7 +198,7 @@ var _ = It("[restart-budget-status] exposes a peer rollout and a Pod quota block
 			g.Expect(progress.Message).To(ContainSubstring(affectedRole))
 		}, timeout, interval).Should(Succeed())
 	}
-	expectGroup(constants.ProgressingReasonRolesNotReady, worker.Name)
+	expectGroup(constants.ProgressingReasonRestartBudgetExceeded, worker.Name)
 	base := group.DeepCopy()
 	group.Spec.Roles[1].LeaderWorkerPattern.Template.Spec.Containers[0].Image = "nginx:2"
 	Expect(cli.Patch(ctx, group, client.MergeFrom(base))).To(Succeed())

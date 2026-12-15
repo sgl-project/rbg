@@ -506,15 +506,62 @@ func TestComputeSetProgressingCondition(t *testing.T) {
 			wantStatus: corev1.ConditionTrue,
 		},
 		{
-			name: "ri restart budget exhaustion maps to its blocker family",
-			set:  newTestSet(3),
+			name: "ri restart budget exhaustion reports the lowest-priority blocker",
+			set: func() *workloadsv1alpha2.RoleInstanceSet {
+				set := newTestSet(1)
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
+				}}
+				return set
+			}(),
 			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
-				Replicas: 2, CurrentRevision: "old", UpdateRevision: "new", UpdatedReplicas: 1, ExpectedUpdatedReplicas: 3,
+				Replicas: 1, ReadyReplicas: 0, CurrentRevision: "rev", UpdateRevision: "rev", UpdatedReplicas: 1, ExpectedUpdatedReplicas: 1,
 			},
 			instances: []*workloadsv1alpha2.RoleInstance{
-				instanceWithProgressing(workloadsv1alpha2.ReasonGroupRestartBudgetExceeded, workloadsv1alpha2.RoleInstancePhaseRecovering),
+				instanceWithProgressing(workloadsv1alpha2.ReasonGroupRestartBudgetExceeded, workloadsv1alpha2.RoleInstancePhaseRunning),
 			},
 			wantReason: workloadconstants.ProgressingReasonRestartBudgetExceeded,
+			wantStatus: corev1.ConditionTrue,
+		},
+		{
+			name: "ri restart budget exhaustion does not mask an operation blocker",
+			set: func() *workloadsv1alpha2.RoleInstanceSet {
+				set := newTestSet(2)
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
+				}}
+				return set
+			}(),
+			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
+				Replicas: 2, ReadyReplicas: 0, CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 2,
+			},
+			instances: []*workloadsv1alpha2.RoleInstance{
+				instanceWithProgressing(workloadsv1alpha2.ReasonGroupRestartBudgetExceeded, workloadsv1alpha2.RoleInstancePhaseRunning),
+				instanceWithProgressing(workloadsv1alpha2.ReasonPodCreateForbidden, workloadsv1alpha2.RoleInstancePhaseRunning),
+			},
+			wantReason: workloadconstants.ProgressingReasonPermissionDenied,
+			wantStatus: corev1.ConditionTrue,
+		},
+		{
+			name: "ri restart budget exhaustion does not mask a concurrent update",
+			set: func() *workloadsv1alpha2.RoleInstanceSet {
+				set := newTestSet(2)
+				set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:   workloadsv1alpha2.RoleInstanceSetEstablished,
+					Status: corev1.ConditionTrue,
+				}}
+				return set
+			}(),
+			newStatus: &workloadsv1alpha2.RoleInstanceSetStatus{
+				Replicas: 2, ReadyReplicas: 1, CurrentRevision: "rev", UpdateRevision: "rev", ExpectedUpdatedReplicas: 2,
+			},
+			instances: []*workloadsv1alpha2.RoleInstance{
+				instanceWithProgressing(workloadsv1alpha2.ReasonGroupRestartBudgetExceeded, workloadsv1alpha2.RoleInstancePhaseRunning),
+				instanceWithProgressing(workloadsv1alpha2.ReasonInstanceUpdating, workloadsv1alpha2.RoleInstancePhaseUpdating),
+			},
+			wantReason: workloadconstants.ProgressingReasonRoleInstanceUpdated,
 			wantStatus: corev1.ConditionTrue,
 		},
 		{
@@ -991,11 +1038,8 @@ func TestCurrentSetBlockerPriority(t *testing.T) {
 		}(),
 	}
 	reason, message = currentSetBlocker(own, nil, instances)
-	if reason != workloadconstants.ProgressingReasonRestartBudgetExceeded {
-		t.Fatalf("restart budget exhaustion must outrank permission, got %s", reason)
-	}
-	if !strings.Contains(message, "router-0") {
-		t.Fatalf("restart-budget message must name the affected RoleInstance, got %s", message)
+	if reason != workloadconstants.ProgressingReasonPermissionDenied || message != "rbac denied" {
+		t.Fatalf("restart budget exhaustion must not mask a confirmed operation blocker, got reason=%s message=%s", reason, message)
 	}
 }
 
@@ -1009,7 +1053,7 @@ func TestRestartBudgetMessageSortsInstanceNames(t *testing.T) {
 		return instance
 	}
 	instances := []*workloadsv1alpha2.RoleInstance{instance("router-9"), instance("router-1"), instance("router-5")}
-	_, message := currentSetBlocker(nil, nil, instances)
+	message := restartBudgetMessage(freshRestartBudgetInstanceNames(instances))
 	want := "restart budget exhausted for 3 RoleInstances router-1, router-5, router-9; annotate each with rbg.workloads.x-k8s.io/recover=true to recover"
 	if message != want {
 		t.Fatalf("got %q, want %q", message, want)
@@ -1027,7 +1071,7 @@ func TestRestartBudgetMessageIsBounded(t *testing.T) {
 		instance.Status.Conditions[0].ObservedGeneration = 2
 		instances = append(instances, instance)
 	}
-	_, message := currentSetBlocker(nil, nil, instances)
+	message := restartBudgetMessage(freshRestartBudgetInstanceNames(instances))
 	if len(message) >= 32768 {
 		t.Fatalf("restart budget message must be bounded, got length %d", len(message))
 	}
