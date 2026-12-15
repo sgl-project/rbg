@@ -103,6 +103,7 @@ make build-installer TAG=v0.7.0
 ```
 
 This command:
+
 1. Runs `make manifests` to regenerate CRD bases from API types
 2. Uses kustomize to build `config/default`
 3. Outputs to `deploy/kubectl/manifests.yaml`
@@ -134,11 +135,13 @@ If missing, the manifests were generated incorrectly. Run `make build-installer`
 When releasing a new version, use `update-release.sh` script:
 
 1. **Checkout version branch:**
+
    ```bash
    git checkout 0.7.0  # or v0.7.0-alpha.1
    ```
 
 2. **Run update-release.sh:**
+
    ```bash
    ./tools/release/update-release.sh
    ```
@@ -150,6 +153,7 @@ When releasing a new version, use `update-release.sh` script:
    - `deploy/kubectl/manifests.yaml` (regenerated with conversion webhook)
 
 3. **Commit changes:**
+
    ```bash
    git add deploy/helm/rbgs/Chart.yaml \
            deploy/helm/rbgs/values.yaml \
@@ -178,6 +182,25 @@ Before cutting a release that serves a deprecated API version:
 For `0.9.0`, also verify that the chart/documentation slice (#552) and the removal of the v1alpha1
 deprecation webhooks (#556) are both in the release before tagging.
 
+### v0.10.0 breaking-change release note
+
+Put this notice in the v0.10.0 release notes before publishing. Link to the
+[manual migration guide](../migration-v1alpha1-to-v1alpha2.md) for the commands and recovery steps.
+
+> **Breaking change for upgrades:** v0.10.0 stops serving `v1alpha1` and reconciles only
+> `RoleInstanceSet` workloads. Complete the migration on v0.9.0 before upgrading. Verify both
+> checks independently:
+>
+> 1. **API storage:** Check all four dual-version CRDs: `RoleBasedGroup`, `RoleBasedGroupSet`,
+>    `RoleBasedGroupScalingAdapter`, and `ClusterEngineRuntimeProfile`. After rewriting the
+>    objects through `v1alpha2`, each CRD's `status.storedVersions` must be `["v1alpha2"]`.
+> 2. **Workload selectors:** Run the role inventory in the migration guide. No RoleBasedGroup
+>    role or RoleBasedGroupSet template may still select a deprecated workload type. Migrate
+>    those roles to `RoleInstanceSet` before the upgrade.
+>
+> The upgrade does not check whether either migration is complete. If either check fails,
+> stay on v0.9.0 and finish that migration before applying the new CRDs or upgrading Helm.
+
 ### CI Validation
 
 The `e2e-test-manifest` workflow validates manifests by:
@@ -187,6 +210,7 @@ The `e2e-test-manifest` workflow validates manifests by:
 3. Running E2E tests
 
 If validation fails with "missing conversion webhook", ensure:
+
 - `config/crd/kustomization.yaml` has webhook patches enabled
 - `make build-installer` or `update-release.sh` was used (not manual editing)
 
