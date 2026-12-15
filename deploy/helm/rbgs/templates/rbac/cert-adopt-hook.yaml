@@ -23,8 +23,15 @@ webhookCertAdoption.enabled=false and follows the manual adoption step in doc/in
 
 The weights sit below the CRD upgrader's (-5 and -4), so a failure here aborts the upgrade before
 the one-way CRD mutation has happened.
+
+An older release's values do not carry webhookCertAdoption at all, and `helm upgrade
+--reuse-values` renders this chart with those values, so the key is absent rather than false
+there. Treat an absent value as enabled: that upgrade is exactly the one that needs the Secret
+adopted, and a missing key would otherwise skip the hook and leave Helm refusing an object it
+does not own. Only an explicit `webhookCertAdoption.enabled=false` turns the hook off.
 */ -}}
-{{- if .Values.webhookCertAdoption.enabled }}
+{{- $adoption := .Values.webhookCertAdoption | default dict }}
+{{- if ne (toString $adoption.enabled) "false" }}
 {{- $secretName := "rbgs-webhook-cert" -}}
 apiVersion: batch/v1
 kind: Job

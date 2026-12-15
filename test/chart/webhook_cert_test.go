@@ -288,15 +288,35 @@ exit 1
 	}
 }
 
-// TestWebhookCertAdoptionHookKeepsZeroTTL pins the hasKey check on the adoption Job's TTL. A
+// TestWebhookCertAdoptionHookKeepsZeroTTL pins the hasKey check on both hooks' TTL. A
 // truthiness check drops an explicitly configured 0, which means "delete the Job immediately",
-// so the Job would keep the chart's multi-day default instead.
+// so the Job would keep the chart's multi-day default instead. Both Jobs read the same value and
+// have to agree on it, so the assertion covers each one.
 func TestWebhookCertAdoptionHookKeepsZeroTTL(t *testing.T) {
 	objs := splitObjects(t, renderChart(t, "--is-upgrade", "--namespace", "rbgs-system",
 		"--set", "crdUpgrade.ttlSecondsAfterFinished=0"))
 
-	var job batchv1.Job
-	require.NoError(t, yaml.Unmarshal([]byte(objs["Job/rbgs-webhook-cert-adopt"].raw), &job))
-	require.NotNil(t, job.Spec.TTLSecondsAfterFinished, "an explicit 0 must render, not be dropped")
-	require.Equal(t, int32(0), *job.Spec.TTLSecondsAfterFinished)
+	checked := 0
+	for key, obj := range objs {
+		if !strings.HasPrefix(key, "Job/rbgs-webhook-cert-adopt") && !strings.HasPrefix(key, "Job/rbgs-crds-upgrade-") {
+			continue
+		}
+		var job batchv1.Job
+		require.NoError(t, yaml.Unmarshal([]byte(obj.raw), &job))
+		require.NotNil(t, job.Spec.TTLSecondsAfterFinished, "%s must render an explicit 0, not drop it", key)
+		require.Equal(t, int32(0), *job.Spec.TTLSecondsAfterFinished)
+		checked++
+	}
+	require.Equal(t, 2, checked, "both hook Jobs read crdUpgrade.ttlSecondsAfterFinished and must agree on it")
+}
+
+// TestWebhookCertAdoptionSurvivesReuseValues covers the first upgrade from a release that
+// predates the key: `helm upgrade --reuse-values` renders with the old values, so
+// webhookCertAdoption is absent and dereferencing it directly would fail the render.
+func TestWebhookCertAdoptionSurvivesReuseValues(t *testing.T) {
+	objs := splitObjects(t, renderChart(t, "--is-upgrade", "--namespace", "rbgs-system",
+		"--set", "webhookCertAdoption=null"))
+
+	require.Contains(t, objs, "Job/rbgs-webhook-cert-adopt",
+		"an absent webhookCertAdoption must still render the adoption hook")
 }
