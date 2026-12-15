@@ -760,6 +760,79 @@ func TestReconcile_HeadlessServiceConflictRequeuesAfterInterval(t *testing.T) {
 	require.Equal(t, types.UID("ris-uid"), metav1.GetControllerOf(own).UID)
 }
 
+// A pattern change made while the headless Service name is in conflict must not
+// delete the old-pattern instances: the conflict stops the reconcile before the
+// stale-instance cleanup, so the running instances stay until the Service is
+// released and their replacements can be created.
+func TestReconcile_HeadlessServiceConflictKeepsOldPatternInstances(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "set", Namespace: "default", UID: "ris-uid", Generation: 2,
+			Annotations: map[string]string{
+				constants.HeadlessServiceAnnotationKey: `{"name":"svc","selector":{"app":"x"}}`,
+				// Changed from stateful: the ordinal-named instances below are stale.
+				constants.RoleInstancePatternKey: string(constants.StatelessPattern),
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Replicas: ptr.To[int32](2),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}},
+		},
+	}
+	gvk := workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")
+	var objs []client.Object
+	for _, name := range []string{"set-0", "set-1"} {
+		objs = append(objs, &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "default", Labels: map[string]string{"app": "x"},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, gvk)},
+		}})
+	}
+	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: "svc", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: "sts-1", Controller: ptr.To(true),
+		}},
+	}}
+	objs = append(objs, set, foreign)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(set).Build()
+	dispatched := 0
+	stateless := reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+		dispatched++
+		return reconcile.Result{}, nil
+	})
+	r := &RoleInstanceSetReconciler{client: c, apiReader: c, recorder: record.NewFakeRecorder(10), statelessMode: stateless}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+	countInstances := func() int {
+		instances := &workloadsv1alpha2.RoleInstanceList{}
+		require.NoError(t, c.List(ctx, instances, client.InNamespace("default")))
+		return len(instances.Items)
+	}
+
+	for range 2 {
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, headlessServiceConflictRequeueAfter, res.RequeueAfter)
+		require.Equal(t, 2, countInstances(), "a conflict keeps the old-pattern instances")
+		require.Zero(t, dispatched)
+	}
+
+	// Once the Service is released the cleanup runs, then the new pattern.
+	require.NoError(t, c.Delete(ctx, foreign))
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, time.Second, res.RequeueAfter)
+	require.Zero(t, countInstances(), "the stale instances are cleaned up after the conflict clears")
+	require.Zero(t, dispatched)
+	res, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+	require.Equal(t, 1, dispatched)
+}
+
 // The conflict record of a set deleted while in conflict is dropped by the
 // NotFound path of its last reconcile, so the map does not grow with deleted sets.
 func TestReconcile_DeletedSetDropsHeadlessServiceConflictRecord(t *testing.T) {

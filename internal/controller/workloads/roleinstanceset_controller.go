@@ -106,17 +106,10 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		return reconcile.Result{}, err
 	}
 
-	// Clean up RoleInstances that belong to a different pattern than the current one.
-	// This handles the case where the pattern annotation is changed (stateful ↔ stateless),
-	// leaving behind instances from the old pattern that the new reconciler won't manage.
-	if requeue, err := r.cleanupStaleInstances(ctx, set); err != nil {
-		return reconcile.Result{}, err
-	} else if requeue {
-		return reconcile.Result{RequeueAfter: time.Second}, nil
-	}
-
 	// The headless Service comes before the instances: pods created without it
-	// would have no resolvable DNS names.
+	// would have no resolvable DNS names. It is also checked before the stale
+	// instance cleanup below, so a conflict blocks a pattern change instead of
+	// deleting the old-pattern instances while their replacements cannot be created.
 	if err := r.reconcileHeadlessService(ctx, set); err != nil {
 		if stderrors.Is(err, reconciler.ErrHeadlessServiceConflict) {
 			// Nothing watches the conflicting Service (it is often outside the
@@ -134,6 +127,15 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 			return reconcile.Result{RequeueAfter: headlessServiceConflictRequeueAfter}, nil
 		}
 		return reconcile.Result{}, err
+	}
+
+	// Clean up RoleInstances that belong to a different pattern than the current one.
+	// This handles the case where the pattern annotation is changed (stateful ↔ stateless),
+	// leaving behind instances from the old pattern that the new reconciler won't manage.
+	if requeue, err := r.cleanupStaleInstances(ctx, set); err != nil {
+		return reconcile.Result{}, err
+	} else if requeue {
+		return reconcile.Result{RequeueAfter: time.Second}, nil
 	}
 
 	// Dispatch based on the role instance pattern annotation
