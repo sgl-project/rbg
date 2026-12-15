@@ -88,6 +88,10 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		logger.Info("rbgset is deleting, skip reconcile")
 		return ctrl.Result{}, nil
 	}
+	if rbgset.Spec.RolloutStrategy != nil {
+		return r.reconcileRollingGroupSet(ctx, req.NamespacedName)
+	}
+
 	// A template that still names a workload type removed in v0.10.0 fails admission on every
 	// child write, so this set would retry forever with nothing in status to explain it. Record
 	// the blocker once per generation and stop converging children; the scale-down below still
@@ -95,10 +99,6 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	frozen, err := r.freezeOnDeprecatedTemplate(ctx, rbgset)
 	if err != nil {
 		return ctrl.Result{}, err
-	}
-
-	if rbgset.Spec.RolloutStrategy != nil {
-		return r.reconcileRollingGroupSet(ctx, req.NamespacedName)
 	}
 
 	// 2. List all child RoleBasedGroup instances currently associated with this RoleBasedGroupSet.
@@ -112,12 +112,14 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 	// The set and its children come from separate informers, so the cached set can predate the
 	// deletion that released an orphan in this listing.
-	if err := r.recheckGroupSetForListedOrphans(ctx, rbgset, rbglist.Items); err != nil {
-		return ctrl.Result{}, err
+	if !frozen {
+		if err := r.recheckGroupSetForListedOrphans(ctx, rbgset, rbglist.Items); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// 3. Calculate the difference between the desired state and the current state to determine which RBGs to create or delete.
-	existingRBGs, rbgsToDelete, err := r.indexChildren(ctx, rbgset, rbglist.Items)
+	existingRBGs, rbgsToDelete, err := r.indexChildren(ctx, rbgset, rbglist.Items, !frozen)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -266,16 +268,17 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 
 // indexChildren maps the set's children by their ordinal label and collects the ones that have
 // to be deleted because the label is missing or unparsable. An orphan left behind by a
-// cascade=orphan deletion is adopted first, so it is garbage-collected with the set.
+// cascade=orphan deletion is adopted only when the template is valid. A frozen set
+// must neither write nor delete orphans while scaling down its owned children.
 func (r *RoleBasedGroupSetReconciler) indexChildren(
-	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, items []workloadsv1alpha2.RoleBasedGroup,
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, items []workloadsv1alpha2.RoleBasedGroup, adoptOrphans bool,
 ) (map[int]*workloadsv1alpha2.RoleBasedGroup, []*workloadsv1alpha2.RoleBasedGroup, error) {
 	logger := log.FromContext(ctx)
 	existingRBGs := make(map[int]*workloadsv1alpha2.RoleBasedGroup)
 	var rbgsToDelete []*workloadsv1alpha2.RoleBasedGroup
 	for i := range items {
 		rbg := &items[i]
-		if !r.isOwnedOrAdoptable(rbgset, rbg) {
+		if !r.isOwnedOrAdoptable(rbgset, rbg) || (!adoptOrphans && !metav1.IsControlledBy(rbg, rbgset)) {
 			continue
 		}
 		indexStr, ok := rbg.Labels[constants.GroupSetIndexLabelKey]

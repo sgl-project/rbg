@@ -22,6 +22,7 @@ import (
 	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -252,12 +253,27 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 	if set.Spec.RolloutStrategy == nil {
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
+	// Use the live set for the freeze decision, just as for rollout writes. A cached
+	// valid template must not bypass the guard after the live set has changed.
+	frozen, err := r.freezeOnDeprecatedTemplate(ctx, set)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	limits, err := resolveGroupSetRollout(set)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	children, err := r.listRollingGroupSetChildren(ctx, set)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if frozen {
+		// Preserve normal rolling scale-down limits, but do not adopt orphans,
+		// repair labels, build revisions or overwrite the InvalidSpec status.
+		children.Items = slices.DeleteFunc(children.Items, func(child workloadsv1alpha2.RoleBasedGroup) bool {
+			return !metav1.IsControlledBy(&child, set)
+		})
+		_, _, _, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, int(*set.Spec.Replicas), limits, false)
 		return ctrl.Result{}, err
 	}
 	adopted, err := r.adoptGroupSetOrphans(ctx, set, children)
@@ -301,7 +317,7 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 	current, update *groupSetRevision, limits groupSetRolloutLimits,
 ) (bool, error) {
 	replicas := int(*set.Spec.Replicas)
-	existing, ready, changed, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, replicas, limits)
+	existing, ready, changed, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, replicas, limits, true)
 	if err != nil || changed {
 		return changed, err
 	}
@@ -407,7 +423,7 @@ func convergeTemplateOwnedAnnotations(
 // ready count the delete budget below is measured against.
 func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
-	replicas int, limits groupSetRolloutLimits,
+	replicas int, limits groupSetRolloutLimits, repairIdentity bool,
 ) (map[int]*workloadsv1alpha2.RoleBasedGroup, int, bool, error) {
 	minimumReady := max(0, replicas-limits.maxUnavailable)
 	existing := make(map[int]*workloadsv1alpha2.RoleBasedGroup, len(children.Items))
@@ -425,6 +441,10 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 			// The name is derived from the ordinal, so it still says which group this is. Restoring
 			// the label keeps a serving group, where a delete would rebuild it and spend budget.
 			if nameIndex, ok := groupSetNameOrdinal(set, child); ok && nameIndex < replicas+limits.maxSurge {
+				if !repairIdentity {
+					// The name identifies an in-range child. Preserve it as-is while frozen.
+					continue
+				}
 				repaired, err := r.restoreGroupSetChildIdentity(ctx, child, set.Name, strconv.Itoa(nameIndex))
 				if err != nil {
 					return existing, ready, changed, err

@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -43,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // TestRoleBasedGroupSetReconciler_scaleUp tests the scaleUp function.
@@ -2025,4 +2027,86 @@ func TestRoleBasedGroupSetReconciler_FrozenSetDoesNotPatchExistingChild(t *testi
 	require.NotEmpty(t, got.Spec.Roles)
 	assert.Equal(t, "stale-role-name", got.Spec.Roles[0].Name,
 		"a frozen set must not patch an existing child for that generation")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenChildren(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rolling   bool
+		orphan    bool
+		scaleDown bool
+	}{
+		{name: "rolling skips all child writes", rolling: true},
+		{name: "non-rolling leaves the orphan alone", orphan: true},
+		{name: "non-rolling can scale down owned children alongside an orphan", orphan: true, scaleDown: true},
+		{name: "rolling can scale down owned children while frozen", rolling: true, scaleDown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			set := wrappersv2.BuildBasicRoleBasedGroupSet("frozen", "default").Obj()
+			set.UID, set.Generation = "set-uid", 7
+			set.Spec.Replicas = ptr.To(int32(2))
+			set.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{{
+				Name: "worker", Annotations: map[string]string{
+					constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType,
+				},
+			}}
+			if tc.rolling {
+				set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: workloadsv1alpha2.RecreateStrategyType}
+			}
+			child := newRBGForSet(set, 0)
+			child.UID = "base-uid"
+			child.OwnerReferences = []metav1.OwnerReference{{UID: set.UID, Controller: ptr.To(true)}}
+			child.Spec.Roles[0].Name = "unchanged"
+			if tc.orphan {
+				child.OwnerReferences = nil
+			}
+			objects := []client.Object{set, child}
+			extra := newRBGForSet(set, 2)
+			extra.UID = "extra-uid"
+			extra.OwnerReferences = []metav1.OwnerReference{{UID: set.UID, Controller: ptr.To(true)}}
+			if tc.scaleDown {
+				objects = append(objects, extra)
+			}
+			writes := 0
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok {
+							writes++
+							return fmt.Errorf("unexpected child create")
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						if _, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok {
+							writes++
+							return fmt.Errorf("unexpected child update")
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				}).Build()
+			r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+			ctx := context.Background()
+			key := client.ObjectKeyFromObject(set)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.Zero(t, writes)
+			require.NoError(t, fc.Get(ctx, key, set))
+			cond := meta.FindStatusCondition(set.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+			require.NotNil(t, cond)
+			require.Equal(t, constants.ProgressingReasonInvalidSpec, cond.Reason)
+			require.EqualValues(t, 7, set.Status.ObservedGeneration)
+			require.NoError(t, fc.Get(ctx, client.ObjectKeyFromObject(child), child))
+			require.Equal(t, "unchanged", child.Spec.Roles[0].Name)
+			if tc.orphan {
+				require.Nil(t, metav1.GetControllerOf(child))
+			}
+			if tc.scaleDown {
+				require.True(t, apierrors.IsNotFound(fc.Get(ctx, client.ObjectKeyFromObject(extra), extra)))
+			}
+		})
+	}
 }
