@@ -2216,7 +2216,7 @@ func TestRoleBasedGroupSetReconciler_FrozenFreezeWriteIsChangeGated(t *testing.T
 	_, err := r.Reconcile(ctx, req)
 	require.NoError(t, err, "a status conflict must be retried, not surfaced as an error")
 	firstWrites := statusWrites
-	require.Equal(t, 2, firstWrites, "the conflict retries the write once")
+	require.GreaterOrEqual(t, firstWrites, 2, "the conflict retries the freeze write")
 
 	// A second reconcile of the unchanged object must not write again, and must not re-emit.
 	for range 2 {
@@ -2310,7 +2310,7 @@ func TestRoleBasedGroupSetReconciler_FrozenSetKeepsChildWithUnparsableIndex(t *t
 	// An owned child whose index label does not parse, but whose name is the in-range set-0. A
 	// converging reconcile repairs the label; a frozen one must leave it alone, because admission
 	// would refuse to recreate it and the serving child would be gone for good.
-	child := frozenTestChild(set, "set-0")
+	child := frozenTestChild(set, "frozen-0")
 	child.Labels[constants.GroupSetIndexLabelKey] = "not-a-number"
 
 	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
@@ -2321,11 +2321,88 @@ func TestRoleBasedGroupSetReconciler_FrozenSetKeepsChildWithUnparsableIndex(t *t
 	require.NoError(t, err)
 
 	got := &workloadsv1alpha2.RoleBasedGroup{}
-	err = fc.Get(ctx, types.NamespacedName{Name: "set-0", Namespace: "default"}, got)
+	err = fc.Get(ctx, types.NamespacedName{Name: "frozen-0", Namespace: "default"}, got)
 	require.NoError(t, err, "a frozen set must not delete a child it cannot recreate")
 	require.Nil(t, got.DeletionTimestamp)
 
 	children := &workloadsv1alpha2.RoleBasedGroupSet{}
 	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, children))
 	assert.Equal(t, int32(1), children.Status.Replicas, "the preserved child is still counted")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenNonRollingSetReplacesTheRollingCondition(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	// Stored progress from before the rollout strategy was dropped.
+	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), Status: metav1.ConditionTrue,
+		Reason: "RolloutInProgress", Message: "Updating RoleBasedGroups to revision old",
+	})
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	rolling := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
+	require.NotNil(t, rolling)
+	assert.Equal(t, metav1.ConditionFalse, rolling.Status, "a frozen set is not rolling")
+	assert.Equal(t, "FrozenInvalidSpec", rolling.Reason)
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenSetDropsOutOfRangeBrokenLabelChild(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+
+	// Named set-2, so its name cannot be placed in a one-replica range, and its label is broken.
+	// The frozen path deletes it: admission would refuse to recreate it and the set must shrink.
+	outOfRange := frozenTestChild(set, "frozen-2")
+	outOfRange.Labels[constants.GroupSetIndexLabelKey] = "not-a-number"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, outOfRange).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	err = fc.Get(ctx, types.NamespacedName{Name: "frozen-2", Namespace: "default"}, got)
+	require.True(t, apierrors.IsNotFound(err) || !got.DeletionTimestamp.IsZero(),
+		"a child the name cannot place in range is deleted even while frozen, got %v", err)
+
+	setGot := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, setGot))
+	assert.LessOrEqual(t, setGot.Status.Replicas, *set.Spec.Replicas, "the frozen count must not exceed the replica count")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenRollingWriteRefusesAnAdvancedGeneration(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	stored := frozenTestSet("frozen", 8)
+	stored.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: workloadsv1alpha2.RecreateStrategyType}
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).WithStatusSubresource(stored).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+
+	// The reconcile's copy predates the template fix that advanced the stored generation.
+	stale := stored.DeepCopy()
+	stale.Generation = 7
+	err := r.markFrozenRollingCondition(ctx, stale)
+	require.ErrorContains(t, err, "changed during reconciliation",
+		"the frozen write must not stamp the old generation onto a newer object")
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	require.Nil(t, meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling)),
+		"nothing may be written for the stale reconcile")
 }

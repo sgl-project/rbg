@@ -784,6 +784,12 @@ func (r *RoleBasedGroupSetReconciler) markFrozenRollingCondition(
 		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(set), latest); err != nil {
 			return err
 		}
+		// The frozen scale-down deletes children before this write, so the set can be replaced or
+		// have its generation advanced in between; stamping this condition then would contradict
+		// the newer object.
+		if latest.UID != set.UID || latest.Generation != set.Generation {
+			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", set.Name)
+		}
 		meta.SetStatusCondition(&latest.Status.Conditions, frozen)
 		if err := r.client.Status().Update(ctx, latest); err != nil {
 			return err

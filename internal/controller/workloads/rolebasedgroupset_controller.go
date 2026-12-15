@@ -159,6 +159,11 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// created or patched for this generation. Deletes above still ran, so the set can shrink, and
 	// the counts are refreshed because they have to follow the children even while frozen.
 	if frozen {
+		// A set that stored Rolling=True and then dropped its rollout strategy keeps a condition
+		// that reads as progress; the frozen path replaces it like the rolling branch does.
+		if err := r.markFrozenRollingCondition(ctx, rbgset); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, rbgset)
 	}
 
@@ -368,10 +373,14 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 		}
 		indexStr, ok := rbg.Labels[constants.GroupSetIndexLabelKey]
 		if !ok {
-			// A frozen set must not delete what it cannot converge: the rolling frozen path
-			// preserves these children, so this one does too.
+			// A frozen set must not delete a child it cannot converge, but it must still be able
+			// to shrink: preserve only a child whose name maps inside the replica range, the same
+			// rule deleteOutOfRangeGroupSetChildren applies with repairIdentity=false.
 			if adoptOrphans {
 				logger.Info("Found RoleBasedGroup with missing index label, marking for deletion", "rbgName", rbg.Name)
+				rbgsToDelete = append(rbgsToDelete, rbg)
+			} else if index, named := groupSetNameOrdinal(rbgset, rbg); !named || index >= int(*rbgset.Spec.Replicas) {
+				logger.Info("Frozen set drops a child its name cannot place in range", "rbgName", rbg.Name)
 				rbgsToDelete = append(rbgsToDelete, rbg)
 			}
 			continue
@@ -385,6 +394,9 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 				logger.Error(
 					err, "Failed to parse index label for RoleBasedGroup, marking for deletion", "rbgName", rbg.Name,
 				)
+				rbgsToDelete = append(rbgsToDelete, rbg)
+			} else if named, ok := groupSetNameOrdinal(rbgset, rbg); !ok || named >= int(*rbgset.Spec.Replicas) {
+				logger.Info("Frozen set drops a child its name cannot place in range", "rbgName", rbg.Name)
 				rbgsToDelete = append(rbgsToDelete, rbg)
 			}
 			continue
