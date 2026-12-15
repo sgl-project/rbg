@@ -594,14 +594,12 @@ func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *wor
 	return expectedRolesRevisionHash, nil
 }
 
-// recordPreCheckEventf emits a workload-declaration preCheck warning only on
-// the first failure for a given generation. A permanently invalid object
-// returns an error from every reconcile, so an ungated event would repeat the
-// same warning on each retry. The gate keys on the generation, matching the
-// edge-triggered InvalidExcludedOrdinals event: a repair or a new generation
-// re-enqueues the object and emits again. The other preCheck branches still
-// emit their events directly; routing them through this gate is tracked in
-// issue #716.
+// recordPreCheckEventf emits a preCheck warning only on the first failure for a
+// given generation. A permanently invalid object returns an error from every
+// reconcile, so an ungated event would repeat the same warning on each retry.
+// The gate keys on the generation, matching the edge-triggered
+// InvalidExcludedOrdinals event: a repair or a new generation re-enqueues the
+// object and emits again.
 func (r *RoleBasedGroupReconciler) recordPreCheckEventf(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	reason string, message string,
@@ -631,19 +629,19 @@ func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv
 			constants.GangSchedulingAnnotationKey,
 			constants.RoleInstanceGangSchedulingAnnotationKey,
 		)
-		r.recorder.Event(rbg, corev1.EventTypeWarning, InvalidGangSchedulingAnnotations, err.Error())
+		r.recordPreCheckEventf(rbg, InvalidGangSchedulingAnnotations, err.Error())
 		return err
 	}
 
 	// Validate RoleTemplates
 	if err := workloadsv1alpha2.ValidateRoleTemplates(rbg); err != nil {
-		r.recorder.Event(rbg, corev1.EventTypeWarning, InvalidRoleTemplates, err.Error())
+		r.recordPreCheckEventf(rbg, InvalidRoleTemplates, err.Error())
 		return errors.Wrap(err, "invalid role templates")
 	}
 
 	// Validate template references in roles
 	if err := workloadsv1alpha2.ValidateRoleTemplateReferences(rbg); err != nil {
-		r.recorder.Event(rbg, corev1.EventTypeWarning, InvalidTemplateRef, err.Error())
+		r.recordPreCheckEventf(rbg, InvalidTemplateRef, err.Error())
 		return errors.Wrap(err, "invalid template references")
 	}
 
