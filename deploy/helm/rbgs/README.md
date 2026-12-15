@@ -127,6 +127,7 @@ kubectl -n rbgs-system get pods -l control-plane=rbgs-controller
 | Key | Description | Default |
 | --- | ----------- | ------- |
 | `webhookCertAdoption.enabled` | Run the `pre-install,pre-upgrade` hook that adds the Helm ownership metadata to a `rbgs-webhook-cert` an earlier release left untracked. It runs from the CRD Upgrader image and pod settings, so turn it off and adopt the Secret by hand if you disable the upgrader and do not mirror that image | `true` |
+
 ### CRD Upgrader
 
 | Key | Description | Default |
