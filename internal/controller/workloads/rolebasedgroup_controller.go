@@ -2879,7 +2879,7 @@ func calculateNextRollingTarget(
 		}
 	}
 
-	// A count band can be unreachable from the current state: with 50 pods of skew, a
+	// A count band can be unreachable from the current state: with 50 replicas of skew, a
 	// 1000 replica role at 100 is 91 pods ahead of a 10 replica role at 9, and the
 	// trailing role can only reach 10, so waiting can never close the gap. Release the
 	// slowest role once no other role advances this round, which counts both a role
@@ -3187,7 +3187,7 @@ func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUp
 		return 0, 0, nil
 	}
 
-	// An absolute maxSkew is a count of pods, not a share of the desired replicas: the
+	// An absolute maxSkew is a count of updated replicas, not a share of the desired replicas: the
 	// request role may sit at most that many updated replicas ahead of or behind the
 	// reference role, whatever the two roles' desired counts are.
 	if maxSkew.Type == intstr.Int {

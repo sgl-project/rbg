@@ -78,12 +78,12 @@ bound and the bound is a share of that role's own desired count, so the enforced
 carries up to one replica of rounding: one replica is 10,000/N basis points for a role with
 N replicas, and the test allowance is that plus the skew itself. At 7/5/3 replicas with
 `1%` the allowance is 3,434 basis points, one replica of the 3 replica role plus 100, and
-the implementation reaches 2,858 in the worst round. An integer `maxSkew` is an exact pod
+the implementation reaches 2,858 in the worst round. An integer `maxSkew` is an exact updated-replica
 count, so the slowest role takes no extra replica and no rounding allowance. The percentage
 allowance is what the test pins; it is not a guarantee of the API.
 
 A count band can be unreachable from the current state, for example a 1000 replica role
-against a 10 replica role with a skew of 50 pods: once the 10 replica role is at its
+against a 10 replica role with a skew of 50 replicas: once the 10 replica role is at its
 desired count, the larger role can only finish by running past the band. The controller
 never moves a target backwards, and it releases the hold once no other coordinated role
 advances in that round, which counts a role already at its desired replicas and a role held
@@ -92,7 +92,7 @@ by its own ceiling as not advancing. With three roles that distinction matters: 
 from decode and encoder held by its ceiling from prefill's observed count, and once decode
 finishes neither of them can move. Release can take a target past the band from inside it
 as well: from zero, the same pair goes to 60 and 10 and then to 85 and 10, and the spread
-grows from 50 pods to 75. Release is what keeps such a
+grows from 50 replicas to 75. Release is what keeps such a
 rollout converging, so the band is not enforced once no other role can advance in a round.
 
 ### Example: Coordinated Rolling Update

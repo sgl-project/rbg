@@ -4081,7 +4081,7 @@ func Test_CalculateNextRollingTarget_QuotedNumericMaxSkewUsesTheCountPath(t *tes
 	fromCounted := rollingTargetFor(t, &counted, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
 	fromPercentage := rollingTargetFor(t, &percentage, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
 
-	require.Equal(t, fromCounted, fromQuoted, "a quoted number must read as a pod count")
+	require.Equal(t, fromCounted, fromQuoted, "a quoted number must read as a replica count")
 	require.NotEqual(t, fromPercentage, fromQuoted, "a quoted number must not read as a percentage")
 
 	for _, invalidValue := range []string{"ten", "2.5", "", "-10%", "-5"} {
@@ -4093,7 +4093,7 @@ func Test_CalculateNextRollingTarget_QuotedNumericMaxSkewUsesTheCountPath(t *tes
 
 	negativeCount := intstr.FromInt32(-5)
 	target, err := calculateNextRollingTarget(&negativeCount, roles, desiredReplicas, updatedReplicas, desiredReplicas, nil, true)
-	require.Error(t, err, "a negative pod count must be rejected")
+	require.Error(t, err, "a negative replica count must be rejected")
 	require.Nil(t, target)
 }
 
@@ -5122,7 +5122,7 @@ func Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp(t *testing.T)
 // String: GetScaledValueFromIntOrPercent rejects it, the band resolved to zero and
 // only the slowest role advanced.
 //
-// The integer form is a pod count, so at 10/5 with nothing updated yet both roles move:
+// The integer form is a replica count, so at 10/5 with nothing updated yet both roles move:
 // prefill by the step floor of five replicas and decode all the way to its five desired
 // replicas, since the counts then differ by zero pods and the band is ten. Read as
 // percentage points the same input would have moved prefill one and decode none.
@@ -5249,14 +5249,14 @@ func widestSpread(replicas map[string]int32) int32 {
 // the bound is per role, not a cap on the spread between roles.
 //
 // The first case is built so the follower's desired replicas cannot mask the difference:
-// with prefill at 100 of 1000 and encoder at 100 of 400 at a skew of 50 pods, prefill is
+// with prefill at 100 of 1000 and encoder at 100 of 400 at a skew of 50 replicas, prefill is
 // slowest by ratio and moves to 125, and encoder's ceiling is 150 from prefill's observed
 // 100. Bounding encoder against the planned 125 instead would put its ceiling at 175, and
 // the test would fail, so the cap at the follower's desired count cannot hide a wrong
 // reference here.
 //
 // The second case is the documented allowance: roles at 1000, 1 and 100 desired replicas,
-// observed at 50, 1 and 45, with a skew of 50 pods, give 51, 1 and 100. The widest spread
+// observed at 50, 1 and 45, with a skew of 50 replicas, give 51, 1 and 100. The widest spread
 // goes from 49 pods to 99, which is what doc/features/coordinated-policy.md states, so
 // that half pins the accepted behaviour rather than a bound the code enforces.
 func Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedProgress(t *testing.T) {
@@ -5289,10 +5289,10 @@ func Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedP
 
 // Test_CalculateNextRollingTarget_ReleaseCrossesBandWhenNoFollowerAdvances covers the
 // release path for an unreachable integer band. While a follower can still advance, the
-// held role keeps its count: at 60 and 5 updated of 1000 and 10 with a skew of 50 pods,
+// held role keeps its count: at 60 and 5 updated of 1000 and 10 with a skew of 50 replicas,
 // prefill stays at 60 and decode moves to its desired 10. Once no follower advances in the
 // round, the hold is released so the rollout can finish, and that release crosses the band
-// from inside it: prefill goes to 85, a spread of 75 pods. Both halves are documented in
+// from inside it: prefill goes to 85, a spread of 75 replicas. Both halves are documented in
 // doc/features/coordinated-policy.md.
 func Test_CalculateNextRollingTarget_ReleaseCrossesBandWhenNoFollowerAdvances(t *testing.T) {
 	maxSkew := "50"
