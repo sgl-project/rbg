@@ -3030,13 +3030,15 @@ func coordinationMaxUnavailablePods(
 		// The child rounds a percentage maxUnavailable up only when it has no surge allowance
 		// (see calculateDiffsWithExpectation), so mirror that: always rounding up here would
 		// report 2 where a child with maxSurge allows 1.
+		// The two children read a negative allowance differently. The stateful child clamps it to
+		// zero, then rounds up and floors the budget to one instance, while the stateless child
+		// keeps the negative value, rounds down and has no floor. Only a zero allowance rounds up
+		// for both, so a negative one follows the pattern of the role it belongs to.
 		roundUp := true
 		if strategy.MaxSurge != nil {
 			surge, surgeErr := intstr.GetScaledValueFromIntOrPercent(strategy.MaxSurge, int(replicas), true)
 			if surgeErr == nil {
-				// A negative allowance is a no-surge rollout in the child too: it clamps the
-				// resolved surge at zero before choosing its rounding and its floor of one.
-				roundUp = surge <= 0
+				roundUp = surge == 0 || (surge < 0 && roleIsStateful(rbg, roleName))
 			}
 		}
 		value, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, int(replicas), roundUp)
@@ -3048,6 +3050,17 @@ func coordinationMaxUnavailablePods(
 		total += coordinationRolePodBudget(rbg, roleName, int32(value), roundUp)
 	}
 	return total
+}
+
+// roleIsStateful reports whether the named role renders a stateful RoleInstanceSet. A role the
+// spec does not name is not treated as stateful here.
+func roleIsStateful(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) bool {
+	for i := range rbg.Spec.Roles {
+		if rbg.Spec.Roles[i].Name == roleName {
+			return workloadsv1alpha2.IsStatefulRole(&rbg.Spec.Roles[i])
+		}
+	}
+	return false
 }
 
 // coordinationRolePodBudget applies the stateful child's no-surge floor, then

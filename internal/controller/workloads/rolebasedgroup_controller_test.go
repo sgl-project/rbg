@@ -5921,23 +5921,39 @@ func Test_coordinationMaxUnavailablePods_FloorsStatefulBudgetWithoutSurge(t *tes
 		"only the no-surge stateful role floors its budget to one instance (three Pods)")
 }
 
-func Test_coordinationMaxUnavailablePods_NegativeSurgeIsNoSurge(t *testing.T) {
-	// The stateful child clamps a negative maxSurge to zero, so it rounds the budget up and
-	// floors it to one instance. Deriving no-surge from the raw negative value reported 0.
-	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-		Roles: []workloadsv1alpha2.RoleSpec{{Name: "stateful", Replicas: ptr.To(int32(4))}},
-	}}
+func Test_coordinationMaxUnavailablePods_NegativeSurgeFollowsTheRolePattern(t *testing.T) {
+	// 5 replicas at 25% and maxSurge: -1. The stateful child clamps the surge to zero, rounds
+	// the budget up and floors it to one instance, so it reports 2. The stateless child keeps
+	// the negative value, rounds down and has no floor, so it reports 1. Deriving no-surge from
+	// the negative value alone reported 2 for both.
+	quarter := intstr.FromString("25%")
+	negativeSurge := intstr.FromInt32(-1)
 	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"stateful", "other"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"stateful", "stateless"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
 			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
 		}}},
 	}}
-	tenPercent, negativeSurge := intstr.FromString("10%"), intstr.FromInt32(-1)
-	strategies := map[string]workloadsv1alpha2.RollingUpdate{
-		"stateful": {MaxUnavailable: &tenPercent, MaxSurge: &negativeSurge},
+
+	for _, tc := range []struct {
+		name      string
+		stateless bool
+		want      int32
+	}{
+		{name: "stateful", want: 2},
+		{name: "stateless", stateless: true, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			role := workloadsv1alpha2.RoleSpec{Name: tc.name, Replicas: ptr.To(int32(5))}
+			if tc.stateless {
+				role.Annotations = map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}
+			}
+			rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{role}}}
+			strategies := map[string]workloadsv1alpha2.RollingUpdate{
+				tc.name: {MaxUnavailable: &quarter, MaxSurge: &negativeSurge},
+			}
+			require.EqualValues(t, tc.want, coordinationMaxUnavailablePods(rbg, policy, strategies, nil))
+		})
 	}
-	require.EqualValues(t, 1, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
-		"a negative maxSurge is a no-surge rollout, so the child rolls with one instance")
 }
 
 // Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules covers a role that sits
