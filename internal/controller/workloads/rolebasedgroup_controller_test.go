@@ -4160,10 +4160,9 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerStillReleas
 
 // Test_CalculateRollingUpdateForPolicyRule_InvalidMaxSkewFailsTheRound covers the error
 // path for a maxSkew the controller cannot read, for example "ten", "2.5", "" or "-10%".
-// The CRD accepts any string and there is no admission validation, so this input is
-// reachable. Logging and returning no targets would render every coordinated role with no
-// partition, which lets them roll in parallel with no skew bound at all, so the error has
-// to reach the reconciler, which emits a warning event and holds the rollout.
+// The CRD accepts strings, so this input can reach reconciliation if the validating webhook
+// is bypassed or the object predates the admission check. The controller must hold the rule
+// instead of dropping its partition and letting the roles roll without a skew bound.
 func Test_CalculateRollingUpdateForPolicyRule_InvalidMaxSkewFailsTheRound(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 
