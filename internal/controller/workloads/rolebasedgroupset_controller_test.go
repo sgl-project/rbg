@@ -22,14 +22,22 @@ import (
 	"fmt"
 	"testing"
 
+	"strings"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1896,4 +1904,70 @@ func TestRoleBasedGroupSetReconciler_EngineRuntimeLabelNotDivergence(t *testing.
 	r.syncRBGMetadata(rbgset, rbg)
 	assert.Equal(t, constants.HasEngineRuntimesLabelValue, rbg.Labels[constants.HasEngineRuntimesLabelKey],
 		"syncRBGMetadata must derive the reserved label from the child spec")
+}
+
+func TestRoleBasedGroupSetReconciler_FreezesTemplateWithDeprecatedWorkloadType(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(testScheme)
+	_ = workloadsv1alpha2.AddToScheme(testScheme)
+
+	// A stored set whose template still names a workload type removed in v0.10.0: every child
+	// write fails admission, so the reconciler has to report a blocker and stop converging.
+	rbgset := wrappersv2.BuildBasicRoleBasedGroupSet("test-set", "default").Obj()
+	rbgset.Generation = 4
+	rbgset.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{
+		{
+			Name: "worker",
+			Annotations: map[string]string{
+				constants.RoleWorkloadTypeAnnotationKey: constants.StatefulSetWorkloadType,
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(rbgset).
+		WithStatusSubresource(rbgset).
+		Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupSetReconciler{
+		client:    fakeClient,
+		apiReader: fakeClient,
+		scheme:    testScheme,
+		recorder:  recorder,
+	}
+
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-set", Namespace: "default"}}
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: "test-set", Namespace: "default"}, got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	require.NotNil(t, cond, "the frozen set must carry a Ready condition explaining the blocker")
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, constants.ProgressingReasonInvalidSpec, cond.Reason)
+	assert.Equal(t, int64(4), cond.ObservedGeneration)
+	assert.Contains(t, cond.Message, "removed in v0.10.0")
+
+	// The warning is gated on the generation, so two reconciles emit it once.
+	count := 0
+	for draining := true; draining; {
+		select {
+		case event := <-recorder.Events:
+			if strings.Contains(event, constants.ProgressingReasonInvalidSpec) {
+				count++
+			}
+		default:
+			draining = false
+		}
+	}
+	assert.Equal(t, 1, count, "the blocker warning must be emitted once per generation")
+
+	var children workloadsv1alpha2.RoleBasedGroupList
+	require.NoError(t, fakeClient.List(ctx, &children, client.InNamespace("default")))
+	assert.Empty(t, children.Items, "a frozen set must not create child RoleBasedGroups")
 }

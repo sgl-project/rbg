@@ -920,6 +920,14 @@ func ValidateDiscoveryConfigVersion(rbg *RoleBasedGroup) error {
 	)
 }
 
+// ValidateNoDeprecatedWorkloadTypes is the reconciler-facing form of
+// validateNoDeprecatedWorkloadTypes, which admission calls. A stored object written before the
+// v0.10.0 cutoff keeps failing admission on every child write, so a controller has to report it
+// as a blocker instead of retrying the write.
+func ValidateNoDeprecatedWorkloadTypes(fieldPath string, roles []RoleSpec) error {
+	return validateNoDeprecatedWorkloadTypes(fieldPath, roles)
+}
+
 // validateNoDeprecatedWorkloadTypes checks that no role uses a workload type
 // removed in v0.10.0. Every role must use RoleInstanceSet.
 func validateNoDeprecatedWorkloadTypes(fieldPath string, roles []RoleSpec) error {

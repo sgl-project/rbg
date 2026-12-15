@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 
+	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -87,6 +88,15 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		logger.Info("rbgset is deleting, skip reconcile")
 		return ctrl.Result{}, nil
 	}
+	// A template that still names a workload type removed in v0.10.0 fails admission on every
+	// child write, so this set would retry forever with nothing in status to explain it. Record
+	// the blocker once per generation and stop converging children; the scale-down below still
+	// runs so the set can shrink.
+	frozen, err := r.freezeOnDeprecatedTemplate(ctx, rbgset)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if rbgset.Spec.RolloutStrategy != nil {
 		return r.reconcileRollingGroupSet(ctx, req.NamespacedName)
 	}
@@ -177,6 +187,12 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 	}
 
+	// A frozen set stops here: the blocker is already on the status and children must not be
+	// created or patched for this generation. Deletes above still ran, so the set can shrink.
+	if frozen {
+		return ctrl.Result{}, nil
+	}
+
 	// Filter out RBGs that are going to be deleted from update candidates
 	rbgsToDeleteMap := make(map[string]bool)
 	for _, rbg := range rbgsToDelete {
@@ -233,6 +249,53 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	logger.Info("Successfully reconciled rbgset")
 	return ctrl.Result{}, nil
+}
+
+// freezeOnDeprecatedTemplate records an InvalidSpec blocker on the set when its template still
+// names a workload type removed in v0.10.0, and reports whether the reconcile has to stop
+// converging children. The warning event is gated on the generation, so a permanently invalid
+// object emits it once instead of on every backoff retry.
+func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
+) (bool, error) {
+	validationErr := workloadsv1alpha2.ValidateNoDeprecatedWorkloadTypes(
+		"spec.groupTemplate.spec.roles", rbgset.Spec.GroupTemplate.Spec.Roles,
+	)
+	if validationErr == nil {
+		return false, nil
+	}
+
+	logger := log.FromContext(ctx)
+	previous := meta.FindStatusCondition(
+		rbgset.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady),
+	)
+	alreadyReported := previous != nil &&
+		previous.Status == metav1.ConditionFalse &&
+		previous.Reason == constants.ProgressingReasonInvalidSpec &&
+		previous.ObservedGeneration == rbgset.Generation
+	if !alreadyReported {
+		r.recorder.Event(
+			rbgset, corev1.EventTypeWarning, constants.ProgressingReasonInvalidSpec,
+			validationErr.Error(),
+		)
+	}
+
+	meta.SetStatusCondition(&rbgset.Status.Conditions, metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupSetReady),
+		Status:             metav1.ConditionFalse,
+		Reason:             constants.ProgressingReasonInvalidSpec,
+		Message:            validationErr.Error(),
+		ObservedGeneration: rbgset.Generation,
+	})
+	rbgset.Status.ObservedGeneration = rbgset.Generation
+	if err := r.client.Status().Update(ctx, rbgset); err != nil {
+		return true, err
+	}
+	logger.Info(
+		"RoleBasedGroupSet template names a removed workload type; skipping child convergence",
+		"reason", validationErr.Error(),
+	)
+	return true, nil
 }
 
 // isOwnedOrAdoptable returns true if the child RBG is controlled by the given
