@@ -64,14 +64,26 @@ var rbgBlockerFamilyPriority = []string{
 // condition-message limit and leaves room for truncation and diagnostic suffixes.
 const rbgMessageByteLimit = 32000
 
-func rbgBlockerMessage(family string, roles []string) string {
+// rbgBlockerOwnReserve is the room rbgBlockerMessage leaves for the controller's own message when
+// the two are joined, so the own message survives whole and the suffix checks that compare a
+// stored message with it keep matching.
+func rbgBlockerOwnReserve(own string) int {
+	if own == "" {
+		return 0
+	}
+	return len(rbgBlockerOwnMessageSeparator) + len(boundConditionMessage(own))
+}
+
+// rbgBlockerMessage summarises a blocker family over roles, leaving reserve bytes for a message
+// appended after it.
+func rbgBlockerMessage(family string, roles []string, reserve int) string {
 	sorted := sortedCopy(roles)
 	noun := "roles"
 	if len(sorted) == 1 {
 		noun = "role"
 	}
 	message := fmt.Sprintf("%s affects %d %s", family, len(sorted), noun)
-	budget := rbgMessageByteLimit - len(message) - 64
+	budget := max(0, rbgMessageByteLimit-reserve-len(message)-64)
 	sampled := 0
 	used := 0
 	for sampled < len(sorted) {
@@ -95,10 +107,15 @@ func rbgBlockerMessage(family string, roles []string) string {
 }
 
 func boundConditionMessage(message string) string {
-	if len(message) <= rbgMessageByteLimit {
+	return boundConditionMessageTo(message, rbgMessageByteLimit)
+}
+
+// boundConditionMessageTo bounds message to limit bytes, marking the cut with an ellipsis.
+func boundConditionMessageTo(message string, limit int) string {
+	if len(message) <= limit {
 		return message
 	}
-	limit := rbgMessageByteLimit - len(rbgConditionMessageEllipsis)
+	limit -= len(rbgConditionMessageEllipsis)
 	runes := []rune(message)
 	used := 0
 	end := 0
@@ -705,7 +722,7 @@ func restartBudgetBlockerFromObservations(
 		Status:             metav1.ConditionTrue,
 		LastTransitionTime: metav1.Now(),
 		Reason:             constants.ProgressingReasonRestartBudgetExceeded,
-		Message:            rbgBlockerMessage(constants.ProgressingReasonRestartBudgetExceeded, roles),
+		Message:            rbgBlockerMessage(constants.ProgressingReasonRestartBudgetExceeded, roles, 0),
 		ObservedGeneration: rbg.Generation,
 	}
 }
@@ -1162,9 +1179,10 @@ func rbgCurrentBlocker(
 					return family, message
 				}
 			}
-			message := rbgBlockerMessage(family, roles)
-			if own := ownMessages[family]; own != "" {
-				return family, boundConditionMessage(message + rbgBlockerOwnMessageSeparator + own)
+			own := ownMessages[family]
+			message := rbgBlockerMessage(family, roles, rbgBlockerOwnReserve(own))
+			if own != "" {
+				return family, message + rbgBlockerOwnMessageSeparator + boundConditionMessage(own)
 			}
 			return family, message
 		}
@@ -1187,23 +1205,9 @@ const rbgConditionMessageEllipsis = "..."
 // would re-fire on every retry.
 func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
 	bounded := boundConditionMessage(own)
-	if stored == own || stored == bounded ||
+	return stored == own || stored == bounded ||
 		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own) ||
-		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+bounded) {
-		return true
-	}
-	// A truncated joined form cuts the own message short and marks the cut with the ellipsis, so
-	// what follows the last separator is a prefix of the own message. The tail is thousands of
-	// bytes long, so a shared prefix is not a coincidence.
-	if !strings.HasSuffix(stored, rbgConditionMessageEllipsis) {
-		return false
-	}
-	separator := strings.LastIndex(stored, rbgBlockerOwnMessageSeparator)
-	if separator < 0 {
-		return false
-	}
-	tail := strings.TrimSuffix(stored[separator+len(rbgBlockerOwnMessageSeparator):], rbgConditionMessageEllipsis)
-	return tail != "" && strings.HasPrefix(own, tail)
+		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+bounded)
 }
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this

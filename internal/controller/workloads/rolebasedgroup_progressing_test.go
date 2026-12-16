@@ -2276,13 +2276,13 @@ func TestRBGRestartBudgetMessageIsBounded(t *testing.T) {
 }
 
 func TestRBGMessageFormattingIsDeterministicAndUTF8Safe(t *testing.T) {
-	message := rbgBlockerMessage("Blocker", []string{"zulu", "alpha", "mike"})
+	message := rbgBlockerMessage("Blocker", []string{"zulu", "alpha", "mike"}, 0)
 	if message != "Blocker affects 3 roles alpha, mike, zulu" {
 		t.Fatalf("message must sort roles deterministically, got %q", message)
 	}
 
 	longRoles := []string{strings.Repeat("r", 40000), strings.Repeat("r", 40000)}
-	message = rbgBlockerMessage("Blocker", longRoles)
+	message = rbgBlockerMessage("Blocker", longRoles, 0)
 	if !strings.Contains(message, "affects 2 roles") || !strings.Contains(message, "; and 2 more") {
 		t.Fatalf("message must retain the exact total and omitted counts, got %q", message)
 	}
@@ -3193,13 +3193,59 @@ func TestRBGBlockerMessageCarriesOwnMessageThroughTruncation(t *testing.T) {
 		"a truncated bare message still carries the own message")
 	require.True(t, rbgBlockerMessageCarriesOwnMessage(own, own))
 
-	joined := boundConditionMessage(workloadconstants.ProgressingReasonInvalidSpec + " affects roles worker; " + own)
-	require.True(t, strings.HasSuffix(joined, rbgConditionMessageEllipsis),
-		"the joined fixture has to be cut inside the own message")
-	require.True(t, rbgBlockerMessageCarriesOwnMessage(joined, own),
-		"a joined message truncated inside the own message still carries it")
-
 	other := "spec.groupTemplate.spec.roles[1]: " + strings.Repeat("different ", rbgMessageByteLimit/10+64)
 	require.False(t, rbgBlockerMessageCarriesOwnMessage(boundConditionMessage(other), own),
 		"a different long blocker is a different failure")
+}
+
+func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhole(t *testing.T) {
+	// A role list large enough to spend the whole message budget on the summary, which ends with
+	// "; and N more" of its own.
+	roles := make([]string, 0, 4000)
+	for i := 0; i < 4000; i++ {
+		roles = append(roles, fmt.Sprintf("role-%04d-with-a-long-name", i))
+	}
+	own := "spec.groupTemplate.spec.roles[0]: workload type is not supported"
+
+	summary := rbgBlockerMessage(workloadconstants.ProgressingReasonInvalidSpec, roles, rbgBlockerOwnReserve(own))
+	require.Greater(t, len(summary), 1000, "the fixture has to push the summary against the budget")
+	require.Contains(t, summary, "; and ", "the summary is the truncated shape with its own separator")
+
+	joined := summary + rbgBlockerOwnMessageSeparator + boundConditionMessage(own)
+	require.LessOrEqual(t, len(joined), rbgMessageByteLimit)
+	require.True(t, strings.HasSuffix(joined, own), "the own message survives whole")
+	require.True(t, rbgBlockerMessageCarriesOwnMessage(joined, own),
+		"the exact suffix check matches the joined form, so the warning gate keeps working")
+}
+
+func TestRBGCurrentBlockerKeepsTheOwnMessageUnderAHugeRoleList(t *testing.T) {
+	// Many children report the same family, so the summary is the truncated shape that ends with
+	// "; and N more". The own message has to survive that, or the per-generation warning gate
+	// stops matching and the warning re-fires on every retry.
+	observations := make(map[string]risObservation, 4000)
+	for i := 0; i < 4000; i++ {
+		role := fmt.Sprintf("role-%04d-with-a-long-name", i)
+		observations[role] = risObservation{
+			generation: 3,
+			progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+				Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+				Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+			},
+		}
+	}
+	const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.Contains(t, message, "; and ", "the fixture has to push the summary against the budget")
+	require.True(t, strings.HasSuffix(message, own), "the own message survives whole")
+
+	persisted := &metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionTrue,
+		Reason: workloadconstants.ProgressingReasonInvalidSpec, Message: message, ObservedGeneration: 5,
+	}
+	require.True(t, preCheckBlockerReported(persisted, 5, own),
+		"the second reconcile has to recognise its own blocker in the stored message")
 }
