@@ -234,9 +234,17 @@ func (r *RoleBasedGroupWarmupReconciler) reconcileUnfinished(ctx context.Context
 	if migrated {
 		// The Pod watch requeues on the deletions issued above. Creating the
 		// replacements from that later reconcile, against a cache that has observed
-		// the deletes, keeps a reconcile that runs before the replacement's create
-		// event is seen from treating the Node as unoccupied and creating a second one.
+		// the deletes, narrows the window in which a stale cache shows the Node as
+		// unoccupied. It does not close the informer lag after the replacement's
+		// create: a reconcile enqueued by the status write in that same pass can
+		// still run before the create is observed, the same race retries already
+		// have on main.
 		logger.V(1).Info("Deleted legacy hostname-pinned warmup Pods; replacements are created on the next reconcile")
+		if !apiequality.Semantic.DeepEqual(target.observedStatus.CustomizedActionResults, warmup.Status.CustomizedActionResults) {
+			if err := r.Status().Update(ctx, warmup); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -1180,7 +1188,11 @@ func (r *RoleBasedGroupWarmupReconciler) listWarmupPods(ctx context.Context, war
 			succeededPods = append(succeededPods, &p)
 		} else if p.Status.Phase == corev1.PodFailed {
 			failedPods = append(failedPods, &p)
-		} else if p.DeletionTimestamp.IsZero() {
+		} else if p.DeletionTimestamp.IsZero() || wrongBoundLegacyPod(&p) {
+			// A terminating wrong-bound legacy Pod can still run for its grace
+			// period. It stays in activePods so it keeps its Node occupied and
+			// counts against parallelism until it is gone (see
+			// replaceLegacyHostnamePinnedPods).
 			activePods = append(activePods, &p)
 		}
 	}
@@ -1277,10 +1289,15 @@ func wrongBoundLegacyPod(pod *corev1.Pod) bool {
 // Pod with the metadata.name affinity is created. A legacy Pod already bound to its
 // own Node is left to finish.
 //
-// Wrong-bound legacy Pods are dropped from all three returned lists, including those
-// already terminating: deletion is asynchronous, so a Pod deleted here can still
-// reach Succeeded or Failed during its grace period, and that result must neither
-// mark the tracked Node warmed nor count against backoffLimitPerNode. The delete is
+// Wrong-bound legacy Pods are dropped from the succeeded and failed lists, including
+// those already terminating: deletion is asynchronous, so a Pod deleted here can
+// still reach Succeeded or Failed during its grace period, and that result must
+// neither mark the tracked Node warmed nor count against backoffLimitPerNode. A
+// terminating one that has not reached a terminal phase may still be running, so it
+// stays in the active list: it keeps its Node occupied and counts against
+// parallelism and Status.Active until it is gone or terminal, and only then is the
+// replacement created. A CustomizedActionResult recorded from a wrong-bound Pod is
+// removed from the in-memory status, since that action ran on another Node. The delete is
 // conditioned on the observed resourceVersion, so a reconcile against a stale cache
 // does not delete the same Pod again, and ReplacedLegacyPod is recorded only for a
 // delete that took effect. A Conflict only proves the observation is stale (often a
@@ -1300,7 +1317,11 @@ func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx con
 				kept = append(kept, pod)
 				continue
 			}
+			dropCustomizedActionResultsForPod(warmup, pod.Name)
 			if !pod.DeletionTimestamp.IsZero() {
+				if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+					kept = append(kept, pod)
+				}
 				continue
 			}
 			nodeName := warmupPodNodeName(pod)
@@ -1336,6 +1357,25 @@ func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx con
 		return activePods, succeededPods, failedPods, deleted, err
 	}
 	return active, succeeded, failed, deleted, nil
+}
+
+// dropCustomizedActionResultsForPod removes the CustomizedActionResult recorded from
+// podName, if any, from warmup's in-memory status.
+func dropCustomizedActionResultsForPod(warmup *workloadsv1alpha2.RoleBasedGroupWarmup, podName string) {
+	results := warmup.Status.CustomizedActionResults
+	kept := results[:0:0]
+	for i := range results {
+		if results[i].PodName != podName {
+			kept = append(kept, results[i])
+		}
+	}
+	if len(kept) == len(results) {
+		return
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	warmup.Status.CustomizedActionResults = kept
 }
 
 // buildWarmupPod constructs a Pod specification for warming up images on a specific node.
