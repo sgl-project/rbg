@@ -205,6 +205,24 @@ func (r *RoleBasedGroupWarmupReconciler) reconcileFinished(ctx context.Context, 
 	return ctrl.Result{}, nil
 }
 
+// finishLegacyMigration ends a reconcile that deleted legacy hostname-pinned
+// warmup Pods. The Pod watch requeues on those deletions. Creating the
+// replacements from that later reconcile, against a cache that has observed the
+// deletes, narrows the window in which a stale cache shows the Node as
+// unoccupied. It does not close the informer lag after the replacement's create:
+// a reconcile enqueued by the status write in that same pass can still run
+// before the create is observed, the same race retries already have on main.
+// The migration may have dropped CustomizedActionResults recorded for
+// wrong-bound Pods, so status is persisted when they changed.
+func (r *RoleBasedGroupWarmupReconciler) finishLegacyMigration(ctx context.Context,
+	warmup *workloadsv1alpha2.RoleBasedGroupWarmup, observed *workloadsv1alpha2.RoleBasedGroupWarmupStatus) error {
+	log.FromContext(ctx).V(1).Info("Deleted legacy hostname-pinned warmup Pods; replacements are created on the next reconcile")
+	if apiequality.Semantic.DeepEqual(observed.CustomizedActionResults, warmup.Status.CustomizedActionResults) {
+		return nil
+	}
+	return r.Status().Update(ctx, warmup)
+}
+
 func (r *RoleBasedGroupWarmupReconciler) reconcileUnfinished(ctx context.Context, warmup *workloadsv1alpha2.RoleBasedGroupWarmup) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
@@ -232,20 +250,7 @@ func (r *RoleBasedGroupWarmupReconciler) reconcileUnfinished(ctx context.Context
 	}
 
 	if migrated {
-		// The Pod watch requeues on the deletions issued above. Creating the
-		// replacements from that later reconcile, against a cache that has observed
-		// the deletes, narrows the window in which a stale cache shows the Node as
-		// unoccupied. It does not close the informer lag after the replacement's
-		// create: a reconcile enqueued by the status write in that same pass can
-		// still run before the create is observed, the same race retries already
-		// have on main.
-		logger.V(1).Info("Deleted legacy hostname-pinned warmup Pods; replacements are created on the next reconcile")
-		if !apiequality.Semantic.DeepEqual(target.observedStatus.CustomizedActionResults, warmup.Status.CustomizedActionResults) {
-			if err := r.Status().Update(ctx, warmup); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.finishLegacyMigration(ctx, warmup, target.observedStatus)
 	}
 
 	// Fetch the target RoleBasedGroup and its Pods once. Desired nodes and target
