@@ -17,6 +17,8 @@ limitations under the License.
 package upgrade
 
 import (
+	"os"
+
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -48,6 +50,14 @@ const (
 	warmupInvalidNodeNameEntry = "Node_1"
 	warmupLegacyPinNodeName    = "up-warmup-absent-node"
 )
+
+// warmupNodeNameTargetBuilt reports whether the upgrade target is a source-built
+// controller, which is the only target known to carry the warmup node-name
+// migration. With RBGS_TO_TAG unset the suite upgrades to the chart's default
+// image; on a /release-test published leg that image can predate the migration,
+// so the warmup hop specs skip there, as requirePodCacheUpgrade does for the Pod
+// cache specs.
+func warmupNodeNameTargetBuilt() bool { return os.Getenv("RBGS_TO_TAG") != "" }
 
 // createLegacyWarmup writes a Warmup on the from-release and waits for its
 // hostname-pinned Pod, returning that Pod's UID.

@@ -104,8 +104,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// a stalled one.
 		midRollPodsBefore map[string]PodFacts
 		// legacyWarmupPods are the hostname-pinned warmup Pods the from-release created
-		// for the warmup node-name hop fixtures, by Warmup name. Empty when the
-		// from-release has no Warmup API.
+		// for the warmup node-name hop fixtures, by Warmup name. Nil when the
+		// from-release has no Warmup API or the upgrade target is not source-built.
 		legacyWarmupPods map[string]types.UID
 		// midRollPodsAtPartition are the same pods once the rollout has halted at the
 		// partition, immediately before helm runs: the instances still at the old revision
@@ -274,6 +274,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	ginkgo.It("[phase 1] records Warmup Pods pinned by the legacy hostname selector", func() {
 		if !fromProfile().warmupNodeNameHop {
 			ginkgo.Skip(fmt.Sprintf("%s has no RoleBasedGroupWarmup API", fromGitTag()))
+		}
+		if !warmupNodeNameTargetBuilt() {
+			// Without the fixtures the phase 3 warmup specs skip too.
+			ginkgo.Skip("only a source-built upgrade target (RBGS_TO_TAG) runs the warmup node-name checks")
 		}
 		legacyWarmupPods = map[string]types.UID{
 			fxWarmupInvalidNodeName: createLegacyWarmup(f, fxWarmupInvalidNodeName, warmupInvalidNodeNameEntry),
