@@ -3182,3 +3182,24 @@ func TestRBGBlockerMessageCarriesOwnMessage(t *testing.T) {
 	require.False(t, rbgBlockerMessageCarriesOwnMessage(aggregated, own+" and more"),
 		"a longer own message is a different failure")
 }
+
+func TestRBGBlockerMessageCarriesOwnMessageThroughTruncation(t *testing.T) {
+	// A blocker long enough that both write paths store it through boundConditionMessage.
+	own := "spec.groupTemplate.spec.roles[0]: " + strings.Repeat("detail ", rbgMessageByteLimit/7+64)
+	bounded := boundConditionMessage(own)
+	require.NotEqual(t, own, bounded, "the fixture has to exceed the message limit to be truncated")
+
+	require.True(t, rbgBlockerMessageCarriesOwnMessage(bounded, own),
+		"a truncated bare message still carries the own message")
+	require.True(t, rbgBlockerMessageCarriesOwnMessage(own, own))
+
+	joined := boundConditionMessage(workloadconstants.ProgressingReasonInvalidSpec + " affects roles worker; " + own)
+	require.True(t, strings.HasSuffix(joined, rbgConditionMessageEllipsis),
+		"the joined fixture has to be cut inside the own message")
+	require.True(t, rbgBlockerMessageCarriesOwnMessage(joined, own),
+		"a joined message truncated inside the own message still carries it")
+
+	other := "spec.groupTemplate.spec.roles[1]: " + strings.Repeat("different ", rbgMessageByteLimit/10+64)
+	require.False(t, rbgBlockerMessageCarriesOwnMessage(boundConditionMessage(other), own),
+		"a different long blocker is a different failure")
+}

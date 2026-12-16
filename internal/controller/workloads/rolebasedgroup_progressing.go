@@ -98,7 +98,7 @@ func boundConditionMessage(message string) string {
 	if len(message) <= rbgMessageByteLimit {
 		return message
 	}
-	limit := rbgMessageByteLimit - len("...")
+	limit := rbgMessageByteLimit - len(rbgConditionMessageEllipsis)
 	runes := []rune(message)
 	used := 0
 	end := 0
@@ -1176,11 +1176,34 @@ func rbgCurrentBlocker(
 // own message.
 const rbgBlockerOwnMessageSeparator = "; "
 
+// rbgConditionMessageEllipsis marks a message boundConditionMessage cut short.
+const rbgConditionMessageEllipsis = "..."
+
 // rbgBlockerMessageCarriesOwnMessage reports whether a stored blocker message carries the
 // controller's own message, bare or as the suffix rbgCurrentBlocker appends. It sits next to
-// that composition so a change to the join cannot leave a reader behind.
+// that composition so a change to the join cannot leave a reader behind. Both write paths store
+// the message through boundConditionMessage, so a blocker long enough to be truncated is
+// compared in its bounded form: comparing the raw text there would stop matching and the warning
+// would re-fire on every retry.
 func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
-	return stored == own || strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own)
+	bounded := boundConditionMessage(own)
+	if stored == own || stored == bounded ||
+		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own) ||
+		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+bounded) {
+		return true
+	}
+	// A truncated joined form cuts the own message short and marks the cut with the ellipsis, so
+	// what follows the last separator is a prefix of the own message. The tail is thousands of
+	// bytes long, so a shared prefix is not a coincidence.
+	if !strings.HasSuffix(stored, rbgConditionMessageEllipsis) {
+		return false
+	}
+	separator := strings.LastIndex(stored, rbgBlockerOwnMessageSeparator)
+	if separator < 0 {
+		return false
+	}
+	tail := strings.TrimSuffix(stored[separator+len(rbgBlockerOwnMessageSeparator):], rbgConditionMessageEllipsis)
+	return tail != "" && strings.HasPrefix(own, tail)
 }
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
