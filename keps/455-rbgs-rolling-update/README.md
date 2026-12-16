@@ -444,9 +444,13 @@ condition determine when its update has completed.
 `Rolling` distinguishes `True/RolloutInProgress`, `False/PartitionComplete`,
 and `False/RolloutComplete`, and `False/FrozenInvalidSpec` for a set whose group
 template still names a workload type removed in v0.10.0. That last reason appears on the
-first reconcile after the upgrade for such a stored set, replacing a stored
-`True/RolloutInProgress`. While it is set no child is created, adopted, label-repaired or
-patched; an out-of-range child can still be deleted so the set can shrink. The stored
+first reconcile after the upgrade for such a stored set, replacing the stored `Rolling`
+condition whatever its reason was, `False/RolloutComplete` and `False/PartitionComplete`
+included. While it is set no child is created, adopted, label-repaired or patched. An
+out-of-range child is still deleted, so the counts cannot stay above the replica count, but
+this is a fail-safe rather than the way an operator shrinks a frozen set: with the webhooks
+enabled, an update to a set whose template still names a removed workload type is rejected by
+admission, a replicas-only scale-down included. The stored
 `currentRevision` and `updateRevision` are left as they were, while
 `expectedUpdatedReplicas` follows the surviving replica count (`spec.replicas - partition`)
 and the child-derived counters (`replicas`, `readyReplicas`, `currentReplicas`,
