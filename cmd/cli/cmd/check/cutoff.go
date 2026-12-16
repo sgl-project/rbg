@@ -91,9 +91,9 @@ func newCutoffCmd(cf *genericclioptions.ConfigFlags) *cobra.Command {
 		Long: `Report resources that block the v0.10.0 v1alpha2-only cutoff.
 
 The check is cluster-wide and read-only. It fails when a RoleBasedGroup or a
-	RoleBasedGroupSet template role still declares a workload type other than
-	RoleInstanceSet, when the removed v1alpha1-only Instance/InstanceSet CRDs
-	still exist, or when a
+RoleBasedGroupSet template role still declares a workload type other than
+RoleInstanceSet, when the removed v1alpha1-only Instance/InstanceSet CRDs
+still exist, or when a
 dual-version CRD still records v1alpha1 in status.storedVersions. See ` + migrationDoc + `.`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
@@ -229,6 +229,7 @@ func (c *cutoffChecker) roleFindings(
 	if crds[roleBasedGroupCRD] != nil {
 		opts := metav1.ListOptions{Limit: listPageSize}
 		restarted := false
+		findingsBefore := len(findings)
 		for {
 			list, err := c.groups.List(ctx, opts)
 			if err != nil {
@@ -238,6 +239,9 @@ func (c *cutoffChecker) roleFindings(
 				if opts.Continue != "" && !restarted && listExpired(err) {
 					restarted = true
 					opts.Continue = ""
+					// The restart inventories this resource type from a
+					// fresh resource version, so discard the partial walk.
+					findings = findings[:findingsBefore]
 					continue
 				}
 				return nil, fmt.Errorf("list RoleBasedGroups: %w", err)
@@ -257,12 +261,14 @@ func (c *cutoffChecker) roleFindings(
 	if crds[roleBasedGroupSetCRD] != nil {
 		opts := metav1.ListOptions{Limit: listPageSize}
 		restarted := false
+		findingsBefore := len(findings)
 		for {
 			list, err := c.sets.List(ctx, opts)
 			if err != nil {
 				if opts.Continue != "" && !restarted && listExpired(err) {
 					restarted = true
 					opts.Continue = ""
+					findings = findings[:findingsBefore]
 					continue
 				}
 				return nil, fmt.Errorf("list RoleBasedGroupSets: %w", err)

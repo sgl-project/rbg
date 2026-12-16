@@ -290,9 +290,9 @@ The cutoff-check hook is enabled by default and runs read-only before the CRD
 upgrader on both installs and upgrades. It fails the release while:
 
 - any `RoleBasedGroup` or `RoleBasedGroupSet` template role still declares a
-  removed workload type (its `rbg.workloads.x-k8s.io/role-workload-type`
-  annotation is set to anything other than
-  `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`),
+  workload type other than RoleInstanceSet (its
+  `rbg.workloads.x-k8s.io/role-workload-type` annotation is set to anything
+  other than `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`),
 - the removed v1alpha1-only `instances`/`instancesets` CRDs still exist, or
 - any dual-version CRD still records `v1alpha1` in `status.storedVersions`.
 

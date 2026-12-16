@@ -299,11 +299,12 @@ controller does not gate on how the cluster arrived at its current state.
 
 The v0.10.0 Helm chart enforces the same readiness before the CRD upgrader runs: its
 `cutoffCheck` hook (enabled by default, and independent of `crdUpgrade.enabled`) fails the
-release while any RoleBasedGroup or RoleBasedGroupSet template role still declares a removed
-workload type, while the removed v1alpha1-only Instance/InstanceSet CRDs still exist, or while
-any dual-version CRD still records `v1alpha1` in `status.storedVersions`. Run the identical
-check manually with `kubectl rbg check cutoff` when installing through a path that skips Helm
-hooks, such as `--no-hooks` or `helm template | kubectl apply`.
+release while any RoleBasedGroup or RoleBasedGroupSet template role still declares a workload
+type other than RoleInstanceSet, while the removed v1alpha1-only Instance/InstanceSet CRDs
+still exist, or while any dual-version CRD still records `v1alpha1` in
+`status.storedVersions`. Run the identical check manually with `kubectl rbg check cutoff` when
+installing through a path that skips Helm hooks, such as `--no-hooks` or
+`helm template | kubectl apply`.
 
 ## Risks and failure modes
 
