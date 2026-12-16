@@ -104,6 +104,35 @@ podLabelMigration:
   activeDeadlineSeconds: 300
   ttlSecondsAfterFinished: 259200
 
+cutoffCheck:
+  # Whether to run the v0.10.0 v1alpha2-only cutoff gate (pre-install and
+  # pre-upgrade, before the CRD upgrader). The job fails the release when any
+  # RoleBasedGroup or RoleBasedGroupSet template still declares a removed
+  # workload type, when the removed v1alpha1-only Instance/InstanceSet CRDs
+  # still exist, or when a dual-version CRD still records v1alpha1 in
+  # status.storedVersions. On a fresh install the CRDs do not exist yet and the
+  # gate passes. See doc/migration-v1alpha1-to-v1alpha2.md.
+  enabled: true
+  # Overall timeout for the cutoff check command running inside the Job.
+  timeout: 2m
+  # Deadline for the whole Job, including image pull and scheduling.
+  activeDeadlineSeconds: 300
+  # Time-to-live (TTL) for cutoff-check jobs after completion. Default is
+  # 259200 seconds (3 days).
+  ttlSecondsAfterFinished: 259200
+  # Number of retries before considering the cutoff-check Job failed. A failed
+  # gate is cluster state, not a transient error, but retries absorb API-server
+  # flakes. Default is 3.
+  backoffLimit: 3
+  # imagePullSecrets overrides global.imagePullSecrets for the cutoff-check
+  # Job when set. The Job reuses the controller image, which ships /kubectl-rbg.
+  imagePullSecrets: []
+  # Tolerations for cutoff-check Job pod
+  tolerations:
+    - operator: Exists
+  # Node selector for cutoff-check Job pod
+  nodeSelector: {}
+
 crdUpgrade:
   # Whether to enable CRD Upgrader Job (runs before install/upgrade)
   enabled: true

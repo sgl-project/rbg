@@ -1,0 +1,108 @@
+{{ if .Values.cutoffCheck.enabled -}}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: rbgs-cutoff-check-{{ replace "." "" .Chart.AppVersion }}
+  annotations:
+    # Run before the CRD upgrader (-4): the check must observe the cluster's
+    # pre-upgrade CRDs and objects, not the versions this chart installs.
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-6"
+    "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
+spec:
+{{- if .Values.cutoffCheck.ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ .Values.cutoffCheck.ttlSecondsAfterFinished }}
+{{- end }}
+{{- if hasKey .Values.cutoffCheck "backoffLimit" }}
+  backoffLimit: {{ .Values.cutoffCheck.backoffLimit }}
+{{- end }}
+  activeDeadlineSeconds: {{ .Values.cutoffCheck.activeDeadlineSeconds }}
+  template:
+    spec:
+      serviceAccountName: rbgs-cutoff-check
+      restartPolicy: Never
+      {{- with .Values.cutoffCheck.imagePullSecrets | default (.Values.global).imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cutoffCheck.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cutoffCheck.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: cutoff-check
+          # The controller image ships /kubectl-rbg. On upgrade the image is
+          # already the v0.10.0 build whose check semantics this chart relies on.
+          image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.controller.image.pullPolicy | default "IfNotPresent" }}
+          command: ["/kubectl-rbg"]
+          args:
+            - check
+            - cutoff
+            - --timeout={{ .Values.cutoffCheck.timeout }}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rbgs-cutoff-check
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-7"
+    "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
+rules:
+  # Read-only: the hook decides whether the upgrade may proceed and never
+  # mutates cluster state. The two removed v1alpha1-only CRDs are read by name
+  # so their presence can fail the gate.
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get"]
+    resourceNames:
+      - clusterengineruntimeprofiles.workloads.x-k8s.io
+      - instances.workloads.x-k8s.io
+      - instancesets.workloads.x-k8s.io
+      - rolebasedgroups.workloads.x-k8s.io
+      - rolebasedgroupscalingadapters.workloads.x-k8s.io
+      - rolebasedgroupsets.workloads.x-k8s.io
+  - apiGroups: ["workloads.x-k8s.io"]
+    resources: ["rolebasedgroups", "rolebasedgroupsets"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rbgs-cutoff-check
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-7"
+    "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rbgs-cutoff-check
+subjects:
+  - kind: ServiceAccount
+    name: rbgs-cutoff-check
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rbgs-cutoff-check
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-7"
+    "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
+{{- end }}
