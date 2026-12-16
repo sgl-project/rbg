@@ -26,7 +26,6 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -633,9 +632,10 @@ func (r *RoleBasedGroupReconciler) emitPreCheckEvents(
 // preflight failure for this generation. The status writer does not always store the
 // controller's own message verbatim: when a RoleInstanceSet reports a current
 // configuration-family blocker, the aggregated message becomes
-// "<family> affects roles <roles>; <own message>", so the message has to be recognised
-// as the embedded suffix as well. Comparing only the reason would suppress a different
-// failure that an annotation edit exposes without a generation change.
+// "<family> affects roles <roles>; <own message>". Comparing only the reason would suppress a
+// different failure that an annotation edit exposes without a generation change, so the own
+// message is matched in the form rbgCurrentBlocker writes, through the helper that lives
+// beside that composition.
 func preCheckBlockerReported(previous *metav1.Condition, generation int64, blockerMessage string) bool {
 	if previous == nil ||
 		previous.Status != metav1.ConditionTrue ||
@@ -643,8 +643,7 @@ func preCheckBlockerReported(previous *metav1.Condition, generation int64, block
 		previous.ObservedGeneration != generation {
 		return false
 	}
-	return previous.Message == blockerMessage ||
-		strings.HasSuffix(previous.Message, rbgBlockerOwnMessageSeparator+blockerMessage)
+	return rbgBlockerMessageCarriesOwnMessage(previous.Message, blockerMessage)
 }
 
 // preCheck validates the parts of the spec the reconciler cannot act on. Warnings are

@@ -1173,9 +1173,15 @@ func rbgCurrentBlocker(
 }
 
 // rbgBlockerOwnMessageSeparator joins the aggregated child blocker to the controller's
-// own message. A reader comparing a stored message with an own message has to accept the
-// joined form as well as the bare one.
+// own message.
 const rbgBlockerOwnMessageSeparator = "; "
+
+// rbgBlockerMessageCarriesOwnMessage reports whether a stored blocker message carries the
+// controller's own message, bare or as the suffix rbgCurrentBlocker appends. It sits next to
+// that composition so a change to the join cannot leave a reader behind.
+func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
+	return stored == own || strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own)
+}
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
 // reconcile. Unlike the entry blocker it is a current fact, so it needs no
