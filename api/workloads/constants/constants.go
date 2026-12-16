@@ -122,6 +122,12 @@ const (
 	// ProgressingReasonSchedulerUnsupported reports a missing scheduler capability.
 	ProgressingReasonSchedulerUnsupported = "SchedulerUnsupported"
 
+	// ProgressingReasonRestartBudgetExceeded reports the RIS/RBG restart-budget
+	// blocker family: a child RoleInstance's group restart budget is exhausted,
+	// so creation or updates are suppressed until explicit recovery or a new
+	// target revision.
+	ProgressingReasonRestartBudgetExceeded = "RestartBudgetExceeded"
+
 	// ProgressingReasonIncompatibleGangConfig reports an unsatisfiable gang combination.
 	ProgressingReasonIncompatibleGangConfig = "IncompatibleGangConfig"
 
@@ -164,6 +170,9 @@ const (
 
 	// ProgressingReasonGroupRestartBudgetExceeded reports that automatic group
 	// recovery is blocked until explicit recovery or a new topology or Pod-template revision.
+	// It must stay identical to workloadsv1alpha2.ReasonGroupRestartBudgetExceeded.
+	// The versioned API package imports this package, so an alias would create an
+	// import cycle.
 	ProgressingReasonGroupRestartBudgetExceeded = "GroupRestartBudgetExceeded"
 
 	// DegradedReasonAsExpected reports that no degraded condition is currently active.

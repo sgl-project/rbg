@@ -36,14 +36,29 @@ import (
 	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
-// familyPriority is the blocker-family reporting order from KEP-502. It affects
-// reporting only, not controller execution order.
+// familyPriority is the blocker-family reporting order from KEP-502. RIS does not
+// own the configuration family. Restart-budget exhaustion is intentionally absent:
+// it is reported by Degraded and, when no operation blocker or activity remains,
+// by the low-priority Progressing reason below. The order affects reporting only,
+// not controller execution order.
 var familyPriority = []string{
 	workloadconstants.ProgressingReasonPermissionDenied,
 	workloadconstants.ProgressingReasonAdmissionDenied,
 	workloadconstants.ProgressingReasonWaitingForQuota,
 	workloadconstants.ProgressingReasonWaitingForResources,
 	workloadconstants.ProgressingReasonUnclassifiedBlocker,
+}
+
+// restartBudgetMessage reports the exhausted RoleInstances using the same
+// bounded name summary convention as the RBG status model. The RIS condition
+// schema currently has no message maxLength, but a fixed five-name sample keeps
+// kubectl output readable and deterministic no matter how many instances are
+// affected; the complete list stays on the RoleInstance objects themselves.
+func restartBudgetMessage(instanceNames []string) string {
+	names := append([]string(nil), instanceNames...)
+	sort.Strings(names)
+	return fmt.Sprintf("restart budget exhausted for %d RoleInstances %s; annotate each with %s=true to recover",
+		len(names), utils.SummarizeNames(names), workloadconstants.RoleInstanceRecoverAnnotationKey)
 }
 
 // instanceReasonFamily maps operation-specific RI Progressing reasons to the RIS
@@ -305,12 +320,6 @@ func exhaustedInstancesMessage(instances []*workloadsv1alpha2.RoleInstance) stri
 // scale-up; the separate condition keeps the classification stable across
 // such intermediate observations.
 func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
-	if !setEstablished(set, instances) {
-		// Still establishing, or no durable evidence yet. setEstablished reads
-		// the persisted status, so a Progressing reason about to be replaced by
-		// this write is still visible here and is captured before the erasure.
-		return
-	}
 	var persisted *workloadsv1alpha2.RoleInstanceSetCondition
 	for i := range set.Status.Conditions {
 		if set.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetEstablished {
@@ -318,6 +327,14 @@ func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus
 		}
 	}
 	if persisted == nil || persisted.Status != v1.ConditionTrue {
+		if !newProgressingProvesEstablishment(newStatus, set.Generation) &&
+			!legacyEvidenceProvesEstablishment(set, instances) {
+			// A fresh set has no durable establishment evidence yet. Persisted
+			// activity reasons and legacy fallbacks classify the current workflow,
+			// but they must not mint the durable fact; only a current-generation
+			// Converged write proves completion of this target.
+			return
+		}
 		now := metav1.Now()
 		established := workloadsv1alpha2.RoleInstanceSetCondition{
 			Type:               workloadsv1alpha2.RoleInstanceSetEstablished,
@@ -325,6 +342,7 @@ func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus
 			LastTransitionTime: now,
 			Reason:             "InstancesEstablished",
 			Message:            "the set has established the instances of a previous target",
+			ObservedGeneration: set.Generation,
 		}
 		if persisted != nil {
 			established.LastTransitionTime = persisted.LastTransitionTime
@@ -347,14 +365,48 @@ func applyEstablishedCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus
 	newStatus.Conditions = append(newStatus.Conditions, *persisted)
 }
 
+// legacyEvidenceProvesEstablishment reports whether a set with no persisted
+// Progressing classification carries durable historical evidence: RI completion
+// latches or fully ready legacy counters. Once any Progressing reason exists,
+// the new controller has classified this target and legacy fallback must not
+// mint the durable marker.
+func legacyEvidenceProvesEstablishment(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) bool {
+	for _, condition := range set.Status.Conditions {
+		if condition.Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+			return false
+		}
+	}
+	if anyInstanceCompletedStartup(instances) {
+		return true
+	}
+	return set.Status.Replicas > 0 &&
+		set.Status.ReadyReplicas == set.Status.Replicas &&
+		set.Status.UpdatedReplicas == set.Status.ExpectedUpdatedReplicas
+}
+
+// newProgressingProvesEstablishment reports whether the status about to be
+// written proves completion of the current target. Only Converged carries that
+// evidence; an activity reason can be the first observation of a changed target
+// before the set has ever fully established one.
+func newProgressingProvesEstablishment(newStatus *workloadsv1alpha2.RoleInstanceSetStatus, generation int64) bool {
+	for _, condition := range newStatus.Conditions {
+		if condition.Type == workloadsv1alpha2.RoleInstanceSetProgressing &&
+			condition.Status == v1.ConditionFalse &&
+			condition.Reason == workloadconstants.ProgressingReasonConverged &&
+			condition.ObservedGeneration == generation {
+			return true
+		}
+	}
+	return false
+}
+
 // ComputeSetProgressingCondition builds the RIS Progressing condition. Blockers outrank
 // activity reasons; activity precedence is Creating, Recovering, RoleInstanceUpdated,
 // and ScalingUp / ScalingDown; child readiness applies only when no workflow remains.
 //
-// An exhausted automatic recovery budget is reported by the Degraded condition, not
-// here: it must not mask the workflow the set is executing. The exhausted instance
-// is not ready, so the readiness reason covers it, while an update, a recovery or a
-// scale that runs next to it keeps its own reason.
+// Restart-budget exhaustion is the lowest-priority Progressing fact. Degraded owns
+// the alerting verdict, while Progressing explains why the remaining target cannot
+// converge when no operation blocker or activity competes with it.
 func ComputeSetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance, ownBlocker, priorBlocker *SetBlocker) workloadsv1alpha2.RoleInstanceSetCondition {
 	condition := workloadsv1alpha2.RoleInstanceSetCondition{
 		Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
@@ -435,11 +487,28 @@ func ComputeSetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newS
 		return condition
 	}
 
+	if instancesBehindGeneration(instances) {
+		// KEP-502: status written for an older RI generation never counts
+		// toward completion. Keep this guard ahead of pause and readiness so a
+		// just-dispatched target cannot transiently report Converged.
+		condition.Reason = workloadconstants.ProgressingReasonRoleInstanceUpdated
+		return condition
+	}
+
 	if paused && updatePending && !pausedWithInFlightUpdate {
 		// A fully paused update with no other workflow is not progress toward the
 		// target: all relevant progress is paused.
 		condition.Status = v1.ConditionFalse
 		condition.Reason = workloadconstants.ProgressingReasonPaused
+		return condition
+	}
+
+	if exhausted := freshRestartBudgetInstanceNames(instances); len(exhausted) > 0 {
+		// Exhaustion is lower-priority than every operation blocker and workflow:
+		// a concurrent update, recovery or scale keeps its own reason. It outranks
+		// generic readiness only because it names the action that unblocks the set.
+		condition.Reason = workloadconstants.ProgressingReasonRestartBudgetExceeded
+		condition.Message = restartBudgetMessage(exhausted)
 		return condition
 	}
 
@@ -458,28 +527,33 @@ func ComputeSetProgressingCondition(set *workloadsv1alpha2.RoleInstanceSet, newS
 		condition.Message = "instances are ready but have not satisfied minReadySeconds"
 		return condition
 	}
-	if instancesBehindGeneration(instances) {
-		// The set dispatched a new spec to at least one RI, but that RI's
-		// persisted status still describes the old generation: its revision label
-		// already moved, and its Ready condition and phase predate the update.
-		// Status written for an older generation must not count toward
-		// completion, or the set briefly reports Converged before the RI has even
-		// started updating.
-		condition.Reason = workloadconstants.ProgressingReasonRoleInstanceUpdated
-		return condition
-	}
 
 	condition.Status = v1.ConditionFalse
 	condition.Reason = workloadconstants.ProgressingReasonConverged
 	return condition
 }
 
+// freshRestartBudgetInstanceNames returns the current-generation, non-terminating
+// RoleInstances whose Progressing condition reports restart-budget exhaustion.
+func freshRestartBudgetInstanceNames(instances []*workloadsv1alpha2.RoleInstance) []string {
+	var names []string
+	for _, instance := range instances {
+		if instance == nil || instance.DeletionTimestamp != nil {
+			continue
+		}
+		if instanceProgressingReason(instance) == workloadsv1alpha2.ReasonGroupRestartBudgetExceeded {
+			names = append(names, instance.Name)
+		}
+	}
+	return names
+}
+
 // instancesBehindGeneration reports whether any non-terminating RoleInstance
-// still reports status for an older generation than its current spec. Such
-// status describes the previous target: the instance's revision label has
-// already moved with the dispatched spec, while its readiness facts have not
-// been recomputed yet. Synthetic (nil) slots and instances being deleted carry
-// no current status to wait for.
+// has not yet recorded status for its current generation. This covers both a
+// never-written object and stale status for an older generation: the revision
+// label has already moved with the dispatched spec, while the readiness facts
+// do not describe the current target. Synthetic (nil) slots and instances being
+// deleted carry no current status to wait for.
 func instancesBehindGeneration(instances []*workloadsv1alpha2.RoleInstance) bool {
 	for _, instance := range instances {
 		if instance == nil || instance.DeletionTimestamp != nil {
@@ -496,12 +570,7 @@ func instancesBehindGeneration(instances []*workloadsv1alpha2.RoleInstance) bool
 // past initial establishment. Blocker reasons are excluded: a blocked fresh set is not
 // established, and Creating explicitly denies establishment.
 var setEstablishmentReasons = map[string]bool{
-	workloadconstants.ProgressingReasonConverged:           true,
-	workloadconstants.ProgressingReasonPaused:              true,
-	workloadconstants.ProgressingReasonScalingUp:           true,
-	workloadconstants.ProgressingReasonScalingDown:         true,
-	workloadconstants.ProgressingReasonRoleInstanceUpdated: true,
-	workloadconstants.ProgressingReasonRecovering:          true,
+	workloadconstants.ProgressingReasonConverged: true,
 }
 
 // persistedProgressingReason returns the persisted True-condition Progressing
@@ -523,11 +592,34 @@ func persistedProgressingReason(set *workloadsv1alpha2.RoleInstanceSet) string {
 	return ""
 }
 
+// anyInstanceStarting reports whether any observed instance is still in its
+// initial startup: it has never written status, its phase is Creating, or its
+// fresh Progressing reason is Creating. Such an instance keeps the workflow
+// that created it active until it completes startup.
+func anyInstanceStarting(instances []*workloadsv1alpha2.RoleInstance) bool {
+	for _, instance := range instances {
+		if instance == nil || instance.DeletionTimestamp != nil || instance.Status.RestartBudgetExhausted {
+			continue
+		}
+		// A newly created object that has never written status is still starting;
+		// otherwise one status write can briefly report the workflow as complete.
+		if instance.Generation > 0 && instance.Status.ObservedGeneration == 0 {
+			return true
+		}
+		if instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseCreating ||
+			instanceProgressingReason(instance) == workloadsv1alpha2.ReasonInstanceCreating {
+			return true
+		}
+	}
+	return false
+}
+
 // setEstablished reports whether the RoleInstanceSet has established the instances of
 // a previous target. Freshly published revisions are not evidence: both modes
 // initialize CurrentRevision before any RoleInstance exists, and a ready subset during
 // OrderedReady initial creation is not establishment.
 func setEstablished(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) bool {
+	persistedBlocker := false
 	for _, condition := range set.Status.Conditions {
 		if condition.Type == workloadsv1alpha2.RoleInstanceSetEstablished {
 			// Durable establishment evidence, recorded independently of the
@@ -538,6 +630,9 @@ func setEstablished(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloa
 		}
 		if condition.Type != workloadsv1alpha2.RoleInstanceSetProgressing {
 			continue
+		}
+		if condition.Status == v1.ConditionTrue && isSetBlockerFamily(condition.Reason) {
+			persistedBlocker = true
 		}
 		switch {
 		case condition.Reason == workloadconstants.ProgressingReasonCreating:
@@ -558,10 +653,20 @@ func setEstablished(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloa
 	// until it has been fully ready once, and its later scale-ups would report
 	// Creating. A persisted Creating condition still takes precedence, so initial
 	// creation of a fresh set is unaffected by a partially ready instance.
-	if anyInstanceCompletedStartup(instances) {
+	// A persisted blocker-family Progressing condition, regardless of generation,
+	// means the set has already been written by this controller and must not use
+	// the legacy latch fallback. Activity conditions such as InstancesNotReady do
+	// not carry that evidence and must preserve the upgrade fallback.
+	if !persistedBlocker && anyInstanceCompletedStartup(instances) {
 		return true
 	}
-	return set.Status.Replicas > 0 && set.Status.ReadyReplicas == set.Status.Replicas &&
+	// Legacy sets written before the durable `Established` condition may have
+	// counters but no RI completion latches. Counters classify the historical
+	// workflow as a scale-up or replacement, and the durable marker is migrated
+	// on the first write so the classification survives counter decay.
+	return !persistedBlocker &&
+		set.Status.Replicas > 0 &&
+		set.Status.ReadyReplicas == set.Status.Replicas &&
 		set.Status.UpdatedReplicas == set.Status.ExpectedUpdatedReplicas
 }
 
@@ -640,7 +745,8 @@ func isSetBlockerFamily(reason string) bool {
 
 // priorSetBlocker returns the previously persisted current-generation specific blocker
 // family for this controller's own operations, if any. It is used to keep a confirmed
-// family when a later same-generation failure cannot be classified.
+// family when a later same-generation failure cannot be classified. Restart-budget
+// exhaustion is not an operation blocker family and is re-observed from children.
 func priorSetBlocker(set *workloadsv1alpha2.RoleInstanceSet) *SetBlocker {
 	for _, condition := range set.Status.Conditions {
 		if condition.Type != workloadsv1alpha2.RoleInstanceSetProgressing ||
@@ -738,13 +844,6 @@ func anyInstanceUpdating(instances []*workloadsv1alpha2.RoleInstance) bool {
 	return anyActiveInstanceIn(instances, workloadsv1alpha2.RoleInstancePhaseUpdating, workloadsv1alpha2.ReasonInstanceUpdating)
 }
 
-// anyInstanceStarting reports whether any observed instance is still in its
-// initial startup: its phase or fresh Progressing reason is Creating. Such an
-// instance keeps the workflow that created it active until it completes startup.
-func anyInstanceStarting(instances []*workloadsv1alpha2.RoleInstance) bool {
-	return anyActiveInstanceIn(instances, workloadsv1alpha2.RoleInstancePhaseCreating, workloadsv1alpha2.ReasonInstanceCreating)
-}
-
 // instanceProgressingReason returns the fresh RI Progressing reason for the
 // instance's current generation, or "" when the condition is absent or stale.
 // RIS aggregates lower-level facts through reason families; it must not parse
@@ -776,7 +875,8 @@ func EmitOperationFailureEvent(recorder record.EventRecorder, set *workloadsv1al
 }
 
 // updateActive reports whether update work remains for the current target: a
-// revision rollout in progress, an instance still executing its own update, or a
+// revision rollout in progress, an instance still executing its own update, an
+// instance whose current-generation status has not yet been written, or a
 // replacement gap that the previously reported update workflow explains.
 func updateActive(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus,
 	instances []*workloadsv1alpha2.RoleInstance, observedReplicas, target int32) bool {
@@ -808,7 +908,7 @@ func updateActive(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1
 	// that the missing instances belong to the rollout rather than to recovery or
 	// scale-up.
 	if persistedProgressingReason(set) == workloadconstants.ProgressingReasonRoleInstanceUpdated &&
-		(observedReplicas < target || anyInstanceStarting(instances)) {
+		(observedReplicas < target || anyInstanceStarting(instances) || instancesBehindGeneration(instances)) {
 		return true
 	}
 	return false
