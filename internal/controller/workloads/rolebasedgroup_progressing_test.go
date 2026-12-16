@@ -1537,6 +1537,99 @@ func TestUpdateRuntimeFactFailureKeepsFreshRestartBudget(t *testing.T) {
 	}
 }
 
+// mixedChildBlockerObjects builds the child facts used by the blocker
+// precedence regression tests: prefill reports a current PermissionDenied
+// blocker while decode reports restart-budget exhaustion.
+func mixedChildBlockerObjects(rbg *workloadsv1alpha2.RoleBasedGroup) []client.Object {
+	reasons := map[string]string{
+		"prefill": workloadconstants.ProgressingReasonPermissionDenied,
+		"decode":  workloadconstants.ProgressingReasonRestartBudgetExceeded,
+	}
+	objects := make([]client.Object, 0, 1+len(rbg.Spec.Roles))
+	objects = append(objects, rbg)
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		set := &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            rbg.GetWorkloadName(role),
+				Namespace:       rbg.Namespace,
+				Generation:      rbg.Generation,
+				Labels:          map[string]string{workloadconstants.GroupNameLabelKey: rbg.Name},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))},
+			},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: rbg.Generation,
+				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type:               workloadsv1alpha2.RoleInstanceSetProgressing,
+					Status:             corev1.ConditionTrue,
+					Reason:             reasons[role.Name],
+					ObservedGeneration: rbg.Generation,
+				}},
+			},
+		}
+		objects = append(objects, set)
+	}
+	return objects
+}
+
+func TestUpdateRuntimeFactFailureDoesNotMaskHigherPriorityChildBlocker(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	objects := mixedChildBlockerObjects(rbg)
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.CoordinatedPolicy); ok {
+					return stderrors.New("coordinated policy read timed out")
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+
+	r.updateRBGWorkloadConditions(ctx, rbg, readyRoleStatuses(), expectedRevisions(), r.observeRuntimeFacts(ctx, rbg), newRBGEntryBlockers(rbg))
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, workloadconstants.ProgressingReasonPermissionDenied, progressing.Reason,
+		"a runtime-fact read failure must not let the budget fact mask a confirmed child blocker")
+}
+
+func TestUnclassifiedOwnFailureDoesNotMaskHigherPriorityChildBlocker(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	objects := mixedChildBlockerObjects(rbg)
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme}
+
+	require.NoError(t, r.reportRBGProgressingBlocker(
+		ctx, rbg, newRBGEntryBlockers(rbg), workloadconstants.ProgressingReasonUnclassifiedBlocker, "operation failed",
+	))
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, workloadconstants.ProgressingReasonPermissionDenied, progressing.Reason,
+		"an unclassified own failure must not let the budget fact mask a confirmed child blocker")
+}
+
 func TestForeignRoleInstanceSetDoesNotHideClaimableSiblingRestartBudget(t *testing.T) {
 	ctx := context.Background()
 	rbg := newProgressingRBG()
@@ -2816,6 +2909,32 @@ func TestReportRoleObservationErrorKeepsConfirmedBlockerOverRestartBudget(t *tes
 	require.NotNil(t, progressing)
 	require.Equal(t, metav1.ConditionTrue, progressing.Status)
 	require.Equal(t, workloadconstants.ProgressingReasonPermissionDenied, progressing.Reason)
+}
+
+func TestReportRoleObservationErrorDoesNotMaskHigherPriorityChildBlocker(t *testing.T) {
+	ctx := context.Background()
+	rbg := newProgressingRBG()
+	rbg.Namespace = "default"
+	rbg.UID = "rbg-uid"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	objects := mixedChildBlockerObjects(rbg)
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(objects...).
+		WithObjects(objects...).
+		Build()
+	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, workloadReconciler: map[string]reconciler.WorkloadReconciler{}}
+
+	cause := stderrors.New("rollout status read timed out")
+	err := r.reportRoleObservationError(ctx, rbg, newRBGEntryBlockers(rbg), cause)
+	require.ErrorIs(t, err, cause)
+
+	progressing := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+	require.NotNil(t, progressing)
+	require.Equal(t, workloadconstants.ProgressingReasonPermissionDenied, progressing.Reason,
+		"a failed rollout read must not let the budget fact mask a confirmed child blocker")
 }
 
 func TestUpdateRBGWorkloadConditionsPreservesEvidenceOnPartialRead(t *testing.T) {

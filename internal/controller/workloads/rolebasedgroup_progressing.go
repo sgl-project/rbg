@@ -20,6 +20,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -220,6 +221,16 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 	r.updateRBGDegradedCondition(rbg, observations, facts)
 
 	if observationErr := stderrors.Join(readErr, facts.observationError()); observationErr != nil {
+		// Every RoleInstanceSet was read successfully while an RBG-owned runtime
+		// fact failed. The child facts are still current, so they compete through
+		// the KEP-502 family precedence; the budget retention below must not mask
+		// a confirmed child permission denial.
+		if readErr == nil {
+			if blocker := currentRBGObservedBlocker(rbg, observations, facts, entryBlockers.own); blocker != nil {
+				apimeta.SetStatusCondition(&rbg.Status.Conditions, *blocker)
+				return preserved
+			}
+		}
 		// A retained child-derived restart-budget blocker carries the failed-read
 		// fact directly. RestartBudgetExceeded is intentionally outside
 		// rbgBlockerFamilyPriority, so every confirmed operation blocker outranks
@@ -269,6 +280,30 @@ func recordRBGObservationError(rbg *workloadsv1alpha2.RoleBasedGroup, entryBlock
 	return setRBGObservationIncomplete(rbg, err)
 }
 
+// currentRBGObservedBlocker returns the highest-priority blocker family that
+// the supplied observations confirm. Observation-error paths use it before the
+// child-derived restart-budget retention so a confirmed operation blocker keeps
+// its Progressing reason when every RoleInstanceSet was read successfully.
+func currentRBGObservedBlocker(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	observations map[string]risObservation,
+	facts rbgRuntimeFacts,
+	entryBlocker *metav1.Condition,
+) *metav1.Condition {
+	reason, message := rbgCurrentBlocker(observations, facts, entryBlocker, nil)
+	if reason == "" {
+		return nil
+	}
+	return &metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupProgressing),
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(),
+		Reason:             reason,
+		Message:            boundConditionMessage(message),
+		ObservedGeneration: rbg.Generation,
+	}
+}
+
 // A failed capacity or rollout read stops role operations. Other readable
 // children can still confirm exhaustion without changing the last replica counts.
 func (r *RoleBasedGroupReconciler) reportRoleObservationError(
@@ -292,8 +327,17 @@ func (r *RoleBasedGroupReconciler) reportRoleObservationError(
 	if entryBlockers.child != nil && entryBlockers.own == nil {
 		// This earlier error path stops before the normal status write, but the
 		// KEP-502 retention rule is the same: a failed rollout read is not
-		// evidence that a child-derived restart-budget fact cleared.
-		if retained := childDerivedBlockerForObservationFailure(entryBlockers.child, cause); retained != nil {
+		// evidence that a child-derived restart-budget fact cleared. When the
+		// RoleInstanceSet reads succeeded, the fresh child facts first compete
+		// through family precedence so a confirmed higher-priority blocker keeps
+		// its Progressing reason instead of being masked by the budget fact.
+		var blocker *metav1.Condition
+		if readErr == nil {
+			blocker = currentRBGObservedBlocker(rbg, observations, facts, nil)
+		}
+		if blocker != nil {
+			progressChanged = apimeta.SetStatusCondition(&rbg.Status.Conditions, *blocker) || progressChanged
+		} else if retained := childDerivedBlockerForObservationFailure(entryBlockers.child, cause); retained != nil {
 			progressChanged = apimeta.SetStatusCondition(&rbg.Status.Conditions, *retained) || progressChanged
 		}
 	}
@@ -402,7 +446,8 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	}
 	// The own-operation blocker competes with fresh child blockers through the
 	// documented family precedence instead of replacing them: this controller's
-	// quota failure must not hide a RoleInstanceSet's current permission denial.
+	// quota failure must not hide a RoleInstanceSet's current permission denial,
+	// and the budget fact must not hide that permission denial either.
 	// The historical entry blocker keeps its stricter generation confirmation;
 	// the new own-operation failure is a current fact without one.
 	// A failed observation keeps a child-derived restart-budget blocker only when
@@ -423,18 +468,24 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	if readErr != nil {
 		childBlocker = childDerivedBlockerForObservationFailure(entryBlockers.child, readErr)
 	}
+	takeChildBlocker := childBlocker != nil && (reason == constants.ProgressingReasonUnclassifiedBlocker ||
+		!isRBGBlockerFamily(reason))
 	r.updateRBGDegradedCondition(rbg, observations, facts)
-	if childBlocker != nil && (reason == constants.ProgressingReasonUnclassifiedBlocker ||
-		!isRBGBlockerFamily(reason)) {
-		condition = *childBlocker
-	} else if readErr == nil && facts.observationError() == nil {
+	if readErr == nil {
+		// Fresh RoleInstanceSet observations are available, so the own failure
+		// and child blockers compete through family precedence first; the budget
+		// fact is kept only when no confirmed blocker-family reason results.
 		if computed := computeRBGProgressingCondition(
 			rbg, rbg.Status.RoleStatuses, observations, nil, facts,
 			entryBlockers.own, &rbgOwnBlocker{reason: reason, message: message},
 		); isRBGBlockerFamily(computed.Reason) && computed.Status == metav1.ConditionTrue {
 			computed.Message = boundConditionMessage(computed.Message)
 			condition = computed
+		} else if takeChildBlocker {
+			condition = *childBlocker
 		}
+	} else if takeChildBlocker {
+		condition = *childBlocker
 	}
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, condition)
 	if !allRolesUseRoleInstanceSet(rbg) {
@@ -469,7 +520,15 @@ func (r *RoleBasedGroupReconciler) finalizeRBGProgressingCondition(
 	childEvidence := &rbgEntryBlockers{
 		child: entryBlockers.child,
 	}
+	// Capture the status before the recompute so an unchanged condition set skips
+	// the SSA patch, mirroring updateRBGStatus. During the whole exhaustion window
+	// this finalization runs on every successful reconcile, and a level-triggered
+	// patch there would only churn the API server.
+	oldStatus := *rbg.Status.DeepCopy()
 	r.updateRBGWorkloadConditions(ctx, rbg, roleStatuses, expectedRevisions, r.observeRuntimeFacts(ctx, rbg), childEvidence)
+	if reflect.DeepEqual(oldStatus, rbg.Status) {
+		return nil
+	}
 	return r.applyGroupStatus(ctx, rbg, warnOnDegraded)
 }
 
@@ -655,8 +714,10 @@ func restartBudgetBlockerFromObservations(
 // from every RoleInstanceSet that could be observed. A claimability rejection is
 // evidence that the foreign child does not belong to this RBG, so it clears a
 // stale fact when no claimable sibling still reports restart-budget exhaustion.
-// A read failure leaves the prior fact intact because it is not evidence that
-// the unobserved child cleared.
+// When a child is observed, the retained role set narrows to the exhausted roles
+// that were successfully observed: an unobserved sibling cannot be reported as
+// still exhausted, and a read failure alone is not evidence that it cleared, so
+// a read failure with no fresh exhausted roles leaves the prior fact intact.
 func refreshEntryChildBlocker(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	observations map[string]risObservation,
