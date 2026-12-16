@@ -218,7 +218,7 @@ func TestRoleBasedGroupSetReconciler_scaleDown(t *testing.T) {
 					rbgsToDelete = append(rbgsToDelete, rbgCopy)
 				}
 
-				err := r.scaleDown(context.Background(), rbgsToDelete, false)
+				err := r.scaleDown(context.Background(), rbgsToDelete, nil)
 				assert.NoError(t, err)
 
 				// Verify the result by listing the remaining objects.
@@ -2898,4 +2898,75 @@ func TestRoleBasedGroupSetReconciler_FrozenDeleteUsesPreconditions(t *testing.T)
 		"the delete must be pinned to the child this reconcile listed")
 	require.NotNil(t, preconditions.ResourceVersion)
 	assert.Equal(t, outOfRange.ResourceVersion, *preconditions.ResourceVersion)
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenRollingScaleDownSkipsAChangedChild(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: workloadsv1alpha2.RecreateStrategyType}
+
+	// Two out-of-range children. The first one changed after the listing, so its delete fails its
+	// precondition; the second still has to go, and the status writes still have to run.
+	changed := frozenTestChild(set, "frozen-1")
+	changed.Labels[constants.GroupSetIndexLabelKey] = "1"
+	other := frozenTestChild(set, "frozen-2")
+	other.Labels[constants.GroupSetIndexLabelKey] = "2"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, changed, other).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if rbg, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok && rbg.Name == "frozen-1" {
+					return apierrors.NewConflict(workloadsv1alpha2.GroupVersion.WithResource("rolebasedgroups").GroupResource(), rbg.Name, nil)
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err, "a changed child is skipped, not fatal, while frozen")
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-1", Namespace: "default"}, got),
+		"the child that changed after the listing is left alone")
+	err = fc.Get(ctx, types.NamespacedName{Name: "frozen-2", Namespace: "default"}, got)
+	require.True(t, apierrors.IsNotFound(err) || !got.DeletionTimestamp.IsZero(),
+		"the rest of the shrink still runs, got %v", err)
+
+	setGot := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, setGot))
+	rolling := meta.FindStatusCondition(setGot.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
+	require.NotNil(t, rolling, "the frozen condition is still written when one child is skipped")
+	assert.Equal(t, "FrozenInvalidSpec", rolling.Reason)
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenSetMarksRollingWhenTheStoredStrategyIsInvalid(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+	// Reachable with the webhooks off: a stored strategy the reconciler cannot resolve.
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: "Unsupported"}
+	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), Status: metav1.ConditionTrue,
+		Reason: "RolloutInProgress", Message: "Updating RoleBasedGroups to revision old",
+	})
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.ErrorContains(t, err, "unsupported RoleBasedGroupSet rollout strategy")
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	rolling := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
+	require.NotNil(t, rolling)
+	assert.Equal(t, metav1.ConditionFalse, rolling.Status)
+	assert.Equal(t, "FrozenInvalidSpec", rolling.Reason,
+		"a frozen set must not keep Rolling=True next to Ready=False/InvalidSpec")
 }

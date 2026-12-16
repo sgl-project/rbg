@@ -261,6 +261,14 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 	}
 	limits, err := resolveGroupSetRollout(set)
 	if err != nil {
+		// A frozen set whose stored strategy cannot be resolved (webhooks off) still must not keep
+		// Rolling=True next to Ready=False/InvalidSpec, so the frozen condition is written before
+		// the error is returned.
+		if frozen {
+			if markErr := r.markFrozenRollingCondition(ctx, set); markErr != nil {
+				return ctrl.Result{}, markErr
+			}
+		}
 		return ctrl.Result{}, err
 	}
 	children, err := r.listRollingGroupSetChildren(ctx, set)
@@ -495,6 +503,13 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 					}
 				}
 				if err := r.deleteRollingGroupSetChild(ctx, child); err != nil {
+					// A failed precondition means the child changed after the listing. A frozen set
+					// must not remove it, and one such child must not stall the rest of the shrink
+					// or the status writes that follow, which is how the non-rolling scale-down
+					// treats the same conflict.
+					if !repairIdentity && apierrors.IsConflict(err) {
+						continue
+					}
 					return existing, ready, changed, err
 				}
 				if isReady {

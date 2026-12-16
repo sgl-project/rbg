@@ -187,6 +187,9 @@ func v080Profile() *releaseProfile {
 // with reason InvalidSpec and an advancing observedGeneration, and its children are neither
 // rolled nor patched for that generation; the counts still follow them.
 //
+// The same hop also touches sets that never freeze: a non-rolling set gains observedGeneration on
+// its stored Ready condition once, because the status writer now records it.
+//
 // This record is documentation only. No fixture in this suite carries a removed workload type on
 // a RoleBasedGroupSet, so nothing in the suite would fail if a future controller rolled, patched
 // or un-froze such a set's children. The suite can carry that check: captureAll snapshots the

@@ -147,17 +147,17 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// First, scale down to avoid unnecessary updates on RBGs that will be deleted.
 	if len(rbgsToDelete) > 0 {
 		// A frozen delete is permanent, and the status write's guard runs only after the child is
-		// gone, so the parent is read live right before it. Steady-state reconciles pay nothing.
+		// gone, so the parent is read live right before each delete. Steady-state reconciles pay
+		// nothing.
+		var beforeDelete func() error
 		if frozen {
-			if err := r.recheckGroupSetBeforeFrozenDelete(ctx, rbgset); err != nil {
-				return ctrl.Result{}, err
-			}
+			beforeDelete = func() error { return r.recheckGroupSetBeforeFrozenDelete(ctx, rbgset) }
 		}
 		logger.Info(
 			fmt.Sprintf("Scaling down RoleBasedGroups, %d -> %d", len(existingRBGs), desiredReplicas), "count",
 			len(rbgsToDelete),
 		)
-		if err := r.scaleDown(ctx, rbgsToDelete, frozen); err != nil {
+		if err := r.scaleDown(ctx, rbgsToDelete, beforeDelete); err != nil {
 			logger.Error(err, "Failed to scale down")
 			return ctrl.Result{}, err
 		}
@@ -463,6 +463,7 @@ func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
 // to be deleted because the label is missing or unparsable. An orphan left behind by a
 // cascade=orphan deletion is adopted only when the template is valid. A frozen set
 // must neither write nor delete orphans while scaling down its owned children.
+
 // frozenChildOrdinal returns the ordinal a frozen set files a child under: the ordinal its name
 // was built from, or the index label when the name yields none. ok is false when neither places
 // the child inside limit, which is the only case a frozen set deletes it. The name wins over the
@@ -585,6 +586,7 @@ func (r *RoleBasedGroupSetReconciler) filterOwnedItems(
 // only claims orphans that are not terminating, Reconcile writes to every such orphan: it adopts
 // one that has an ordinal label, terminating or not, and deletes one whose label is missing or
 // invalid.
+
 // recheckGroupSetBeforeFrozenDelete re-reads the set immediately before a delete that a frozen set
 // cannot undo. The cached copy can predate a cascade=orphan deletion, a replacement or a template
 // fix, and the UID/generation guard in the frozen status write only runs after the child is gone.
@@ -603,6 +605,8 @@ func (r *RoleBasedGroupSetReconciler) recheckGroupSetBeforeFrozenDelete(
 	return nil
 }
 
+// recheckGroupSetForListedOrphans re-reads the parent before it writes or deletes any orphan the
+// listing carries, so a released orphan never drives a write for a set that was replaced.
 func (r *RoleBasedGroupSetReconciler) recheckGroupSetForListedOrphans(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, rbgs []workloadsv1alpha2.RoleBasedGroup,
 ) error {
@@ -661,13 +665,18 @@ func (r *RoleBasedGroupSetReconciler) scaleUp(
 
 // scaleDown concurrently deletes a given set of RoleBasedGroup instances.
 func (r *RoleBasedGroupSetReconciler) scaleDown(
-	ctx context.Context, rbgsToDelete []*workloadsv1alpha2.RoleBasedGroup, frozen bool,
+	ctx context.Context, rbgsToDelete []*workloadsv1alpha2.RoleBasedGroup, beforeDelete func() error,
 ) error {
 	logger := log.FromContext(ctx)
 	allErrs := make([]error, 0, len(rbgsToDelete))
 	for _, rbg := range rbgsToDelete {
 		var opts []client.DeleteOption
-		if frozen {
+		if beforeDelete != nil {
+			// A frozen delete is permanent and the parent can advance between deletes, so the
+			// caller's guard runs immediately before each one.
+			if err := beforeDelete(); err != nil {
+				return utilerrors.NewAggregate(append(allErrs, err))
+			}
 			// A frozen set cannot recreate a child, so the delete has to hit the object this
 			// reconcile listed: a child deleted and recreated, or re-homed, under the same name in
 			// between must not be removed. The rolling path guards its deletes the same way.
