@@ -194,6 +194,31 @@ func TestCutoffCheckClusterRoleIsReadOnly(t *testing.T) {
 	}
 }
 
+func TestCutoffCheckInheritsControllerImagePullSecrets(t *testing.T) {
+	objs := splitObjects(t, renderChart(t,
+		"--set", "controller.imagePullSecrets[0].name=private-registry",
+	))
+
+	job := decodeJob(t, findObject(t, objs, "Job", cutoffCheckJobName))
+	if len(job.Spec.Template.Spec.ImagePullSecrets) != 1 ||
+		job.Spec.Template.Spec.ImagePullSecrets[0].Name != "private-registry" {
+		t.Fatalf("cutoff-check imagePullSecrets = %v, want [private-registry]",
+			job.Spec.Template.Spec.ImagePullSecrets)
+	}
+}
+
+func TestCutoffCheckRendersZeroTTL(t *testing.T) {
+	objs := splitObjects(t, renderChart(t, "--set", "cutoffCheck.ttlSecondsAfterFinished=0"))
+
+	job := decodeJob(t, findObject(t, objs, "Job", cutoffCheckJobName))
+	if job.Spec.TTLSecondsAfterFinished == nil {
+		t.Fatal("cutoff-check Job must render ttlSecondsAfterFinished when it is explicitly 0")
+	}
+	if *job.Spec.TTLSecondsAfterFinished != 0 {
+		t.Fatalf("cutoff-check ttlSecondsAfterFinished = %d, want 0", *job.Spec.TTLSecondsAfterFinished)
+	}
+}
+
 func containsString(items []string, want string) bool {
 	for _, item := range items {
 		if item == want {

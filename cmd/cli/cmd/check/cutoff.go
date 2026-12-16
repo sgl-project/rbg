@@ -40,7 +40,9 @@ const (
 	// v1alpha1 is the API version whose storage the v0.10.0 cutoff removes.
 	v1alpha1 = "v1alpha1"
 	// migrationDoc is the operator guide for emptying a pre-cutoff cluster.
-	migrationDoc = "doc/migration-v1alpha1-to-v1alpha2.md"
+	// It is printed in Job logs, where no repository checkout exists, so it
+	// points to the published document rather than a repo-relative path.
+	migrationDoc = "https://github.com/sgl-project/rbg/blob/main/doc/migration-v1alpha1-to-v1alpha2.md"
 	// listPageSize keeps every list request bounded on large clusters.
 	listPageSize = 500
 )
@@ -89,8 +91,9 @@ func newCutoffCmd(cf *genericclioptions.ConfigFlags) *cobra.Command {
 		Long: `Report resources that block the v0.10.0 v1alpha2-only cutoff.
 
 The check is cluster-wide and read-only. It fails when a RoleBasedGroup or a
-RoleBasedGroupSet template still declares a removed workload type, when the
-removed v1alpha1-only Instance/InstanceSet CRDs still exist, or when a
+	RoleBasedGroupSet template role still declares a workload type other than
+	RoleInstanceSet, when the removed v1alpha1-only Instance/InstanceSet CRDs
+	still exist, or when a
 dual-version CRD still records v1alpha1 in status.storedVersions. See ` + migrationDoc + `.`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
@@ -164,7 +167,7 @@ func (c *cutoffChecker) run(ctx context.Context) error {
 			strings.Join(findings, "\n  - "),
 		)
 	}
-	if _, err := fmt.Fprintln(c.out, "cutoff check passed: no role declares a removed workload type and no v1alpha1 storage remains"); err != nil {
+	if _, err := fmt.Fprintln(c.out, "cutoff check passed: no role declares a workload type other than RoleInstanceSet and no v1alpha1 storage remains"); err != nil {
 		return err
 	}
 	return nil
@@ -225,9 +228,18 @@ func (c *cutoffChecker) roleFindings(
 	var findings []string
 	if crds[roleBasedGroupCRD] != nil {
 		opts := metav1.ListOptions{Limit: listPageSize}
+		restarted := false
 		for {
 			list, err := c.groups.List(ctx, opts)
 			if err != nil {
+				// A compacted continuation token is transient: restart the
+				// inventory once from a fresh resource version. A second
+				// expiration is an error, not a reason to loop.
+				if opts.Continue != "" && !restarted && listExpired(err) {
+					restarted = true
+					opts.Continue = ""
+					continue
+				}
 				return nil, fmt.Errorf("list RoleBasedGroups: %w", err)
 			}
 			for i := range list.Items {
@@ -244,9 +256,15 @@ func (c *cutoffChecker) roleFindings(
 	}
 	if crds[roleBasedGroupSetCRD] != nil {
 		opts := metav1.ListOptions{Limit: listPageSize}
+		restarted := false
 		for {
 			list, err := c.sets.List(ctx, opts)
 			if err != nil {
+				if opts.Continue != "" && !restarted && listExpired(err) {
+					restarted = true
+					opts.Continue = ""
+					continue
+				}
 				return nil, fmt.Errorf("list RoleBasedGroupSets: %w", err)
 			}
 			for i := range list.Items {
@@ -262,6 +280,12 @@ func (c *cutoffChecker) roleFindings(
 		}
 	}
 	return findings, nil
+}
+
+// listExpired reports whether err is a list continuation-token expiration that
+// a fresh list can resolve.
+func listExpired(err error) bool {
+	return apierrors.IsResourceExpired(err) || apierrors.IsGone(err)
 }
 
 // roleSelectorFindings reports every role whose stored workload selector is not

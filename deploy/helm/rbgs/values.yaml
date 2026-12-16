@@ -107,9 +107,10 @@ podLabelMigration:
 cutoffCheck:
   # Whether to run the v0.10.0 v1alpha2-only cutoff gate (pre-install and
   # pre-upgrade, before the CRD upgrader). The job fails the release when any
-  # RoleBasedGroup or RoleBasedGroupSet template still declares a removed
-  # workload type, when the removed v1alpha1-only Instance/InstanceSet CRDs
-  # still exist, or when a dual-version CRD still records v1alpha1 in
+  # RoleBasedGroup or RoleBasedGroupSet template role still declares a workload
+  # type other than RoleInstanceSet, when the removed v1alpha1-only
+  # Instance/InstanceSet CRDs still exist, or when a dual-version CRD still
+  # records v1alpha1 in
   # status.storedVersions. On a fresh install the CRDs do not exist yet and the
   # gate passes. See doc/migration-v1alpha1-to-v1alpha2.md.
   enabled: true
@@ -124,8 +125,9 @@ cutoffCheck:
   # gate is cluster state, not a transient error, but retries absorb API-server
   # flakes. Default is 3.
   backoffLimit: 3
-  # imagePullSecrets overrides global.imagePullSecrets for the cutoff-check
-  # Job when set. The Job reuses the controller image, which ships /kubectl-rbg.
+  # imagePullSecrets overrides controller.imagePullSecrets and
+  # global.imagePullSecrets for the cutoff-check Job when set. The Job reuses
+  # the controller image, which ships /kubectl-rbg.
   imagePullSecrets: []
   # Tolerations for cutoff-check Job pod
   tolerations:

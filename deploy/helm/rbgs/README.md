@@ -40,11 +40,16 @@ the operator's responsibility; the controller reconciles only the v0.10 API surf
 
 The cutoff-check hook makes that responsibility enforceable: it runs before the CRD
 upgrader and fails the release when a RoleBasedGroup or RoleBasedGroupSet template
-still declares a removed workload type, when the removed v1alpha1-only
+role still declares a workload type other than `RoleInstanceSet`, when the removed v1alpha1-only
 Instance/InstanceSet CRDs still exist, or when a dual-version CRD still records
 `v1alpha1` in `status.storedVersions`. A fresh install has no such state, so the
 gate passes. Inspect a failed gate with the Job logs; disable it only if you
 accept the no-hook paths described below.
+
+The hook reuses the controller image and requires a `v0.10.0+` build (the
+`check cutoff` subcommand). The release process bumps the chart, controller and
+CRD-upgrader image tags together; if you pin an older controller tag while
+enabling the hook, the Job fails with an unknown-command error.
 
 The controller no longer reads, reconciles, or cleans up Deployment, StatefulSet,
 or LeaderWorkerSet backings. The opt-in pod-label-migration hook shares the
@@ -298,7 +303,7 @@ upgrader on both installs and upgrades. It fails the release while:
 | `cutoffCheck.activeDeadlineSeconds` | Deadline for the whole Job | `300` |
 | `cutoffCheck.ttlSecondsAfterFinished` | TTL for finished Jobs | `259200` |
 | `cutoffCheck.backoffLimit` | Job retries before failure | `3` |
-| `cutoffCheck.imagePullSecrets` | Overrides `global.imagePullSecrets` for the Job | `[]` |
+| `cutoffCheck.imagePullSecrets` | Overrides `controller.imagePullSecrets` and `global.imagePullSecrets` for the Job | `[]` |
 | `cutoffCheck.tolerations` / `cutoffCheck.nodeSelector` | Pod scheduling for the Job | `[{operator: Exists}]` / `{}` |
 
 The Job uses its own ServiceAccount and a read-only ClusterRole (get on the six

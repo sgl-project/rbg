@@ -23,10 +23,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	fakerbgclient "sigs.k8s.io/rbgs/client-go/clientset/versioned/fake"
@@ -185,4 +187,66 @@ func TestCutoffCheckerReportsV1alpha1StoredVersions(t *testing.T) {
 	assert.Contains(t, err.Error(), "status.storedVersions")
 	// The removed v1alpha1-only CRD is a separate finding.
 	assert.Contains(t, err.Error(), "instancesets.workloads.x-k8s.io")
+}
+
+func TestCutoffCheckerRestartsListOnceOnExpiredContinue(t *testing.T) {
+	out := &bytes.Buffer{}
+	rbgClient := fakerbgclient.NewSimpleClientset()
+	expired := apierrors.NewResourceExpired("list continuation token expired")
+	calls := 0
+	rbgClient.PrependReactor("list", "rolebasedgroups", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		calls++
+		if calls == 1 {
+			// First page succeeds and hands back a continuation token.
+			list := &workloadsv1alpha2.RoleBasedGroupList{
+				ListMeta: metav1.ListMeta{Continue: "expired-token"},
+			}
+			return true, list, nil
+		}
+		if calls == 2 {
+			// The token's resource version was compacted before page two.
+			return true, nil, expired
+		}
+		// The restart lists from a fresh resource version and completes.
+		return false, nil, nil
+	})
+	checker := &cutoffChecker{
+		crds:   dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), crd(roleBasedGroupCRD, "v1alpha2")).Resource(crdGVR),
+		groups: rbgClient.WorkloadsV1alpha2().RoleBasedGroups(""),
+		sets:   rbgClient.WorkloadsV1alpha2().RoleBasedGroupSets(""),
+		out:    out,
+	}
+
+	err := checker.run(context.Background())
+
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, calls, 3, "the list must restart from page one after the expired token")
+	assert.Contains(t, out.String(), "cutoff check passed")
+}
+
+func TestCutoffCheckerFailsWhenListExpiresTwice(t *testing.T) {
+	out := &bytes.Buffer{}
+	rbgClient := fakerbgclient.NewSimpleClientset()
+	calls := 0
+	rbgClient.PrependReactor("list", "rolebasedgroups", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		calls++
+		if calls%2 == 1 {
+			list := &workloadsv1alpha2.RoleBasedGroupList{
+				ListMeta: metav1.ListMeta{Continue: "expired-token"},
+			}
+			return true, list, nil
+		}
+		return true, nil, apierrors.NewResourceExpired("list continuation token expired")
+	})
+	checker := &cutoffChecker{
+		crds:   dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), crd(roleBasedGroupCRD, "v1alpha2")).Resource(crdGVR),
+		groups: rbgClient.WorkloadsV1alpha2().RoleBasedGroups(""),
+		sets:   rbgClient.WorkloadsV1alpha2().RoleBasedGroupSets(""),
+		out:    out,
+	}
+
+	err := checker.run(context.Background())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "list RoleBasedGroups")
 }

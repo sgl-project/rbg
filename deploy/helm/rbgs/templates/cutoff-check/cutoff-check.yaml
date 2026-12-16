@@ -12,7 +12,7 @@ metadata:
     "helm.sh/hook-weight": "-6"
     "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
 spec:
-{{- if .Values.cutoffCheck.ttlSecondsAfterFinished }}
+{{- if hasKey .Values.cutoffCheck "ttlSecondsAfterFinished" }}
   ttlSecondsAfterFinished: {{ .Values.cutoffCheck.ttlSecondsAfterFinished }}
 {{- end }}
 {{- if hasKey .Values.cutoffCheck "backoffLimit" }}
@@ -23,7 +23,7 @@ spec:
     spec:
       serviceAccountName: rbgs-cutoff-check
       restartPolicy: Never
-      {{- with .Values.cutoffCheck.imagePullSecrets | default (.Values.global).imagePullSecrets }}
+      {{- with .Values.cutoffCheck.imagePullSecrets | default .Values.controller.imagePullSecrets | default (.Values.global).imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -37,8 +37,9 @@ spec:
       {{- end }}
       containers:
         - name: cutoff-check
-          # The controller image ships /kubectl-rbg. On upgrade the image is
-          # already the v0.10.0 build whose check semantics this chart relies on.
+          # The controller image ships /kubectl-rbg. This hook requires a
+          # v0.10.0+ build; the release bump updates the image tags together
+          # with the chart version.
           image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.controller.image.pullPolicy | default "IfNotPresent" }}
           command: ["/kubectl-rbg"]
