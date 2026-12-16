@@ -100058,7 +100058,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        image: rolebasedgroup/rbgs-controller:v0.9.0-f19ec8a4
+        image: rolebasedgroup/rbgs-controller:v0.10.0-29a556ff
         imagePullPolicy: IfNotPresent
         lifecycle:
           preStop:
