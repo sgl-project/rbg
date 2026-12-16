@@ -1061,9 +1061,10 @@ func TestRestartBudgetMessageSortsInstanceNames(t *testing.T) {
 }
 
 func TestRestartBudgetMessageIsBounded(t *testing.T) {
-	instances := make([]*workloadsv1alpha2.RoleInstance, 0, restartBudgetInstanceSampleLimit+1)
+	const instanceCount = 101
+	instances := make([]*workloadsv1alpha2.RoleInstance, 0, instanceCount)
 	name := strings.Repeat("r", 253)
-	for i := 0; i <= restartBudgetInstanceSampleLimit; i++ {
+	for i := 0; i < instanceCount; i++ {
 		instance := instanceWithProgressing(workloadsv1alpha2.ReasonGroupRestartBudgetExceeded, workloadsv1alpha2.RoleInstancePhaseRecovering)
 		instance.Name = name
 		instance.Generation = 2
@@ -1078,8 +1079,8 @@ func TestRestartBudgetMessageIsBounded(t *testing.T) {
 	if !strings.Contains(message, fmt.Sprintf("restart budget exhausted for %d RoleInstances", len(instances))) {
 		t.Fatalf("message must retain the total count, got %q", message)
 	}
-	if !strings.Contains(message, "and 1 more") {
-		t.Fatalf("message must report omitted instances, got %q", message)
+	if !strings.Contains(message, fmt.Sprintf("(%d total)", len(instances))) {
+		t.Fatalf("message must summarize omitted instances, got %q", message)
 	}
 }
 

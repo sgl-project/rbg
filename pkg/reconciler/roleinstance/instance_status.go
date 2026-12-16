@@ -500,6 +500,7 @@ func getInstanceReadyCondition(instance *workloadsv1alpha2.RoleInstance, podsRea
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	}
 	if instance.Status.RestartBudgetExhausted {
+		instanceReady.ObservedGeneration = instance.Generation
 		instanceReady.Reason = synccontrol.GroupRestartBudgetExceeded
 		instanceReady.Message = synccontrol.GroupRestartBudgetMessage
 		return instanceReady

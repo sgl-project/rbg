@@ -170,6 +170,9 @@ const (
 
 	// ProgressingReasonGroupRestartBudgetExceeded reports that automatic group
 	// recovery is blocked until explicit recovery or a new topology or Pod-template revision.
+	// It must stay identical to workloadsv1alpha2.ReasonGroupRestartBudgetExceeded.
+	// The versioned API package imports this package, so an alias would create an
+	// import cycle.
 	ProgressingReasonGroupRestartBudgetExceeded = "GroupRestartBudgetExceeded"
 
 	// DegradedReasonAsExpected reports that no degraded condition is currently active.

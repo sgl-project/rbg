@@ -416,7 +416,9 @@ const (
 	ReasonInstanceInsufficientResources = "InsufficientResources"
 
 	// ReasonGroupRestartBudgetExceeded reports that the group restart budget is
-	// exhausted and automatic recovery is suppressed.
+	// exhausted and automatic recovery is suppressed. This is the canonical
+	// spelling; constants.ProgressingReasonGroupRestartBudgetExceeded documents
+	// the same value for the status-reason family.
 	ReasonGroupRestartBudgetExceeded = "GroupRestartBudgetExceeded"
 
 	// ReasonPodOperationUnclassified reports an operation failure whose family cannot be

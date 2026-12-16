@@ -125,10 +125,8 @@ func removeExhaustedBudgetConditions(instance *workloadsv1alpha2.RoleInstance) {
 
 func setBudgetCondition(instance *workloadsv1alpha2.RoleInstance, typ workloadsv1alpha2.RoleInstanceConditionType, status v1.ConditionStatus) {
 	condition := workloadsv1alpha2.RoleInstanceCondition{Type: typ, Status: status,
-		Reason: GroupRestartBudgetExceeded, Message: GroupRestartBudgetMessage, LastTransitionTime: metav1.Now()}
-	if typ == workloadsv1alpha2.RoleInstanceProgressing {
-		condition.ObservedGeneration = instance.Generation
-	}
+		Reason: GroupRestartBudgetExceeded, Message: GroupRestartBudgetMessage, LastTransitionTime: metav1.Now(),
+		ObservedGeneration: instance.Generation}
 	for i := range instance.Status.Conditions {
 		if instance.Status.Conditions[i].Type == typ {
 			if instance.Status.Conditions[i].Status == status {

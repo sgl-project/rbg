@@ -1518,6 +1518,7 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	require.Equal(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceDegraded].Reason)
 	for _, condition := range conditions {
 		if condition.Reason == synccontrol.GroupRestartBudgetExceeded {
+			require.EqualValues(t, instance.Generation, condition.ObservedGeneration)
 			require.Equal(t, liveTransitions[condition.Type], condition.LastTransitionTime)
 		}
 	}

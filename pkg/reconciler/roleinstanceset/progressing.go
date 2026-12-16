@@ -49,22 +49,16 @@ var familyPriority = []string{
 	workloadconstants.ProgressingReasonUnclassifiedBlocker,
 }
 
-// restartBudgetInstanceSampleLimit bounds the number of RoleInstance names
-// embedded in a status message. Kubernetes object names can be 253 characters,
-// so this keeps the message comfortably below the API condition-message limit.
-const restartBudgetInstanceSampleLimit = 100
-
+// restartBudgetMessage reports the exhausted RoleInstances using the same
+// bounded name summary convention as the RBG status model. The RIS condition
+// schema currently has no message maxLength, but a fixed five-name sample keeps
+// kubectl output readable and deterministic no matter how many instances are
+// affected; the complete list stays on the RoleInstance objects themselves.
 func restartBudgetMessage(instanceNames []string) string {
 	names := append([]string(nil), instanceNames...)
 	sort.Strings(names)
-	message := fmt.Sprintf("restart budget exhausted for %d RoleInstances", len(names))
-	if len(names) > restartBudgetInstanceSampleLimit {
-		message += " " + strings.Join(names[:restartBudgetInstanceSampleLimit], ", ")
-		message += fmt.Sprintf("; and %d more", len(names)-restartBudgetInstanceSampleLimit)
-	} else if len(names) > 0 {
-		message += " " + strings.Join(names, ", ")
-	}
-	return message + fmt.Sprintf("; annotate each with %s=true to recover", workloadconstants.RoleInstanceRecoverAnnotationKey)
+	return fmt.Sprintf("restart budget exhausted for %d RoleInstances %s; annotate each with %s=true to recover",
+		len(names), utils.SummarizeNames(names), workloadconstants.RoleInstanceRecoverAnnotationKey)
 }
 
 // instanceReasonFamily maps operation-specific RI Progressing reasons to the RIS
