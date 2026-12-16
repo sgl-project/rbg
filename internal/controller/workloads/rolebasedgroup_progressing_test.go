@@ -3170,14 +3170,14 @@ func TestRBGBlockerMessageCarriesOwnMessage(t *testing.T) {
 	const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
 	// The join below is the shape rbgCurrentBlocker writes: the family is the reason
 	// constant, then " affects roles <roles>; ", then the own message.
-	aggregated := workloadconstants.ProgressingReasonInvalidSpec + " affects roles worker, leader; " + own
+	aggregated := workloadconstants.ProgressingReasonInvalidSpec + " affects 2 roles worker, leader; " + own
 
 	require.True(t, rbgBlockerMessageCarriesOwnMessage(own, own),
 		"the bare own message is what the writer stores when nothing is aggregated")
 	require.True(t, rbgBlockerMessageCarriesOwnMessage(aggregated, own),
 		"the aggregated form carries the own message as its suffix")
 	require.False(t, rbgBlockerMessageCarriesOwnMessage(
-		workloadconstants.ProgressingReasonInvalidSpec+" affects roles worker, leader", own),
+		workloadconstants.ProgressingReasonInvalidSpec+" affects 2 roles worker, leader", own),
 		"an aggregated message without the own message does not report it")
 	require.False(t, rbgBlockerMessageCarriesOwnMessage(aggregated, own+" and more"),
 		"a longer own message is a different failure")

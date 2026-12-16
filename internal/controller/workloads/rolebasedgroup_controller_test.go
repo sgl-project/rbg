@@ -4049,7 +4049,7 @@ func TestRoleBasedGroupReconciler_PreCheckWarningWithChildBlocker(t *testing.T) 
 	require.NoError(t, fc.Get(ctx, key, group))
 	condition := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
 	require.NotNil(t, condition)
-	require.Contains(t, condition.Message, "InvalidSpec affects roles prefill; annotations")
+	require.Contains(t, condition.Message, "InvalidSpec affects 1 role prefill; annotations")
 	require.Len(t, recorder.Events, 1, "the persisted child+own blocker must suppress a duplicate warning")
 	require.Contains(t, <-recorder.Events, InvalidGangSchedulingAnnotations)
 }
