@@ -427,9 +427,17 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 	// budget for.
 	frozenIndex := func(rbg *workloadsv1alpha2.RoleBasedGroup) (int, bool) {
 		limit := int(*rbgset.Spec.Replicas)
-		if index, named := groupSetNameOrdinal(rbgset, rbg); named && index < limit {
-			return index, true
+		if index, named := groupSetNameOrdinal(rbgset, rbg); named {
+			if index < limit {
+				return index, true
+			}
+			// The name places the child out of range, so the set is shrinking past it: the label
+			// must not pull it back in, or the child would survive the scale-down for good.
+			logger.Info("Frozen set drops an out-of-range child", "rbgName", rbg.Name)
+			rbgsToDelete = append(rbgsToDelete, rbg)
+			return 0, false
 		}
+		// The name does not follow the pattern, so the label is the only ordinal there is.
 		if index, err := strconv.Atoi(rbg.Labels[constants.GroupSetIndexLabelKey]); err == nil &&
 			index >= 0 && index < limit {
 			return index, true

@@ -2603,3 +2603,32 @@ func TestRoleBasedGroupSetReconciler_FrozenSetResumesWhenTheTemplateIsFixed(t *t
 	assert.Equal(t, constants.RoleInstanceSetWorkloadType,
 		got.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey])
 }
+
+func TestRoleBasedGroupSetReconciler_FrozenSetDropsAnOutOfRangeNameWithAnInRangeLabel(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+
+	// Named set-2, which the name places outside a one-replica range, but labelled 0. The name
+	// decides, so the frozen scale-down still deletes it; taking the label would keep an
+	// out-of-range child alive and let it collide with the real index-0 child.
+	outOfRange := frozenTestChild(set, "frozen-2")
+	outOfRange.Labels[constants.GroupSetIndexLabelKey] = "0"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, outOfRange).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	err = fc.Get(ctx, types.NamespacedName{Name: "frozen-2", Namespace: "default"}, got)
+	require.True(t, apierrors.IsNotFound(err) || !got.DeletionTimestamp.IsZero(),
+		"a child the name places out of range is deleted even while frozen, got %v", err)
+
+	setGot := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, setGot))
+	assert.LessOrEqual(t, setGot.Status.Replicas, *set.Spec.Replicas, "the frozen count must not exceed the replica count")
+}
