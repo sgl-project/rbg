@@ -384,7 +384,7 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		// the set keeps with a broken label is classified too, or the rollout counters would fall
 		// short of the replica count for a child the set is holding. Surge children and terminating
 		// children stay out of these counters, as they do on the rolling path.
-		if _, ok := frozenChildOrdinal(rbgset, child, int(*rbgset.Spec.Replicas)); !ok ||
+		if _, ok := childOrdinalInBudget(rbgset, child, int(*rbgset.Spec.Replicas)); !ok ||
 			!child.DeletionTimestamp.IsZero() {
 			continue
 		}
@@ -463,12 +463,13 @@ func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
 	})
 }
 
-// frozenChildOrdinal returns the ordinal a frozen set files a child under: the ordinal its name
-// was built from, or the index label when the name yields none. ok is false when neither places
-// the child inside limit, which is the only case a frozen set deletes it. The name wins over the
-// label so a mislabelled in-range child cannot be pushed out of range, and the label is the
-// fallback for a name that does not follow the pattern.
-func frozenChildOrdinal(
+// childOrdinalInBudget returns the ordinal a child is filed under and whether it is inside limit:
+// the ordinal its name was built from, or the index label when the name yields none. ok is false
+// when neither places the child inside limit, which is the only case a frozen set deletes it. The
+// name wins over the label so a mislabelled in-range child cannot be pushed out of range, and the
+// label is the fallback for a name that does not follow the pattern. The frozen filing rule and
+// the frozen delete rule differ only in the limit they pass, so both go through this helper.
+func childOrdinalInBudget(
 	set *workloadsv1alpha2.RoleBasedGroupSet, child *workloadsv1alpha2.RoleBasedGroup, limit int,
 ) (int, bool) {
 	if index, named := groupSetNameOrdinal(set, child); named {
@@ -501,7 +502,7 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 	// the non-rolling bound: that helper allows replicas+maxSurge, which this path has no rollout
 	// budget for.
 	frozenIndex := func(rbg *workloadsv1alpha2.RoleBasedGroup) (int, bool) {
-		index, ok := frozenChildOrdinal(rbgset, rbg, int(*rbgset.Spec.Replicas))
+		index, ok := childOrdinalInBudget(rbgset, rbg, int(*rbgset.Spec.Replicas))
 		if !ok {
 			logger.Info("Frozen set drops a child neither its name nor its label places in range", "rbgName", rbg.Name)
 			rbgsToDelete = append(rbgsToDelete, rbg)

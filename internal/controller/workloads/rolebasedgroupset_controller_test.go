@@ -2970,3 +2970,33 @@ func TestRoleBasedGroupSetReconciler_FrozenSetMarksRollingWhenTheStoredStrategyI
 	assert.Equal(t, "FrozenInvalidSpec", rolling.Reason,
 		"a frozen set must not keep Rolling=True next to Ready=False/InvalidSpec")
 }
+
+func TestChildOrdinalInBudget(t *testing.T) {
+	set := frozenTestSet("frozen", 7)
+	for _, tc := range []struct {
+		name      string
+		childName string
+		label     *string
+		limit     int
+		wantIndex int
+		wantOK    bool
+	}{
+		{name: "the name decides over a wrong label", childName: "frozen-1", label: ptr.To("5"), limit: 2, wantIndex: 1, wantOK: true},
+		{name: "a name out of range is not rescued by its label", childName: "frozen-3", label: ptr.To("0"), limit: 2, wantIndex: 3, wantOK: false},
+		{name: "the label is the fallback when the name has no ordinal", childName: "legacy-rbg", label: ptr.To("1"), limit: 2, wantIndex: 1, wantOK: true},
+		{name: "neither places the child", childName: "legacy-rbg", label: nil, limit: 2, wantIndex: 0, wantOK: false},
+		{name: "a label on the limit is out of budget", childName: "legacy-rbg", label: ptr.To("2"), limit: 2, wantIndex: 0, wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := frozenTestChild(set, tc.childName)
+			if tc.label == nil {
+				delete(child.Labels, constants.GroupSetIndexLabelKey)
+			} else {
+				child.Labels[constants.GroupSetIndexLabelKey] = *tc.label
+			}
+			index, ok := childOrdinalInBudget(set, child, tc.limit)
+			assert.Equal(t, tc.wantOK, ok)
+			assert.Equal(t, tc.wantIndex, index)
+		})
+	}
+}

@@ -470,25 +470,22 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 		if !valid && child.DeletionTimestamp.IsZero() && metav1.IsControlledBy(child, set) {
 			// The name is derived from the ordinal, so it still says which group this is. Restoring
 			// the label keeps a serving group, where a delete would rebuild it and spend budget.
-			nameIndex, named := groupSetNameOrdinal(set, child)
-			if named && nameIndex < replicas+limits.maxSurge {
+			// One rule, the one indexChildren applies, with the rolling budget as the limit: the
+			// name decides, the label is the fallback for a name that yields no ordinal, and a name
+			// that maps out of range is not rescued by its label.
+			if _, inBudget := childOrdinalInBudget(set, child, replicas+limits.maxSurge); inBudget {
 				if !repairIdentity {
-					// The name identifies an in-range child. Preserve it as-is while frozen.
+					// The child is inside the budget. Preserve it as-is while frozen.
 					continue
 				}
-				repaired, err := r.restoreGroupSetChildIdentity(ctx, child, set.Name, strconv.Itoa(nameIndex))
-				if err != nil {
-					return existing, ready, changed, err
-				}
-				changed = changed || repaired
-				continue
-			}
-			// The name yields no ordinal at all. A frozen set cannot repair the label and a delete
-			// is permanent, so the label decides whether the child is still inside the budget, the
-			// way indexChildren does. A name that maps out of range is not rescued by its label.
-			if !named && !repairIdentity {
-				if labelIndex, err := strconv.Atoi(child.Labels[constants.GroupSetIndexLabelKey]); err == nil &&
-					labelIndex >= 0 && labelIndex < replicas+limits.maxSurge {
+				// A converging set repairs only what the name can place: the label alone gives no
+				// ordinal to repair the identity to.
+				if namedIndex, named := groupSetNameOrdinal(set, child); named && namedIndex < replicas+limits.maxSurge {
+					repaired, err := r.restoreGroupSetChildIdentity(ctx, child, set.Name, strconv.Itoa(namedIndex))
+					if err != nil {
+						return existing, ready, changed, err
+					}
+					changed = changed || repaired
 					continue
 				}
 			}
