@@ -96,6 +96,10 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// child write, so this set would retry forever with nothing in status to explain it. Record
 	// the blocker once per generation and stop converging children; the scale-down below still
 	// runs so the set can shrink.
+	// The decision reads the informer's copy here, unlike the rolling path, which reads the set
+	// live first: both writes this decision leads to re-read the parent, writeFrozenStatus under
+	// its UID and generation guard and each frozen delete through recheckGroupSetBeforeFrozenDelete,
+	// so a stale copy can change what is reported but not what is deleted.
 	frozen, err := r.freezeOnDeprecatedTemplate(ctx, rbgset)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -459,11 +463,6 @@ func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
 	})
 }
 
-// indexChildren maps the set's children by their ordinal label and collects the ones that have
-// to be deleted because the label is missing or unparsable. An orphan left behind by a
-// cascade=orphan deletion is adopted only when the template is valid. A frozen set
-// must neither write nor delete orphans while scaling down its owned children.
-
 // frozenChildOrdinal returns the ordinal a frozen set files a child under: the ordinal its name
 // was built from, or the index label when the name yields none. ok is false when neither places
 // the child inside limit, which is the only case a frozen set deletes it. The name wins over the
@@ -482,6 +481,10 @@ func frozenChildOrdinal(
 	return 0, false
 }
 
+// indexChildren maps the set's children by their ordinal label and collects the ones that have to
+// be deleted because the label is missing or unparsable. An orphan left behind by a cascade=orphan
+// deletion is adopted only when the template is valid. A frozen set must neither write nor delete
+// orphans while scaling down its owned children.
 func (r *RoleBasedGroupSetReconciler) indexChildren(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, items []workloadsv1alpha2.RoleBasedGroup, frozen bool,
 ) (map[int]*workloadsv1alpha2.RoleBasedGroup, []*workloadsv1alpha2.RoleBasedGroup, error) {
@@ -581,12 +584,6 @@ func (r *RoleBasedGroupSetReconciler) filterOwnedItems(
 	rbglist.Items = rbglist.Items[:n]
 }
 
-// recheckGroupSetForListedOrphans runs recheckGroupSetForAdoption once if the listing holds an
-// orphan of this set, so a listing without one costs no extra read. Unlike the rolling path, which
-// only claims orphans that are not terminating, Reconcile writes to every such orphan: it adopts
-// one that has an ordinal label, terminating or not, and deletes one whose label is missing or
-// invalid.
-
 // recheckGroupSetBeforeFrozenDelete re-reads the set immediately before a delete that a frozen set
 // cannot undo. The cached copy can predate a cascade=orphan deletion, a replacement or a template
 // fix, and the UID/generation guard in the frozen status write only runs after the child is gone.
@@ -605,8 +602,11 @@ func (r *RoleBasedGroupSetReconciler) recheckGroupSetBeforeFrozenDelete(
 	return nil
 }
 
-// recheckGroupSetForListedOrphans re-reads the parent before it writes or deletes any orphan the
-// listing carries, so a released orphan never drives a write for a set that was replaced.
+// recheckGroupSetForListedOrphans runs recheckGroupSetForAdoption once if the listing holds an
+// orphan of this set, so a listing without one costs no extra read. Unlike the rolling path, which
+// only claims orphans that are not terminating, Reconcile writes to every such orphan: it adopts
+// one that has an ordinal label, terminating or not, and deletes one whose label is missing or
+// invalid.
 func (r *RoleBasedGroupSetReconciler) recheckGroupSetForListedOrphans(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, rbgs []workloadsv1alpha2.RoleBasedGroup,
 ) error {
