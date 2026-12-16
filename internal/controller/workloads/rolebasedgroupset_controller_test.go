@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -2631,4 +2632,49 @@ func TestRoleBasedGroupSetReconciler_FrozenSetDropsAnOutOfRangeNameWithAnInRange
 	setGot := &workloadsv1alpha2.RoleBasedGroupSet{}
 	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, setGot))
 	assert.LessOrEqual(t, setGot.Status.Replicas, *set.Spec.Replicas, "the frozen count must not exceed the replica count")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenCountsClassifyUnlabelledChildrenByContent(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(2))
+	// A pre-v0.10 set: the stored revisions predate the revision labels its children carry today.
+	set.Status.CurrentRevision = "rbgs-old"
+	set.Status.UpdateRevision = "rbgs-update"
+
+	template := normalizedGroupSetTemplate(set.Spec.GroupTemplate.DeepCopy())
+	data, err := json.Marshal(template)
+	require.NoError(t, err)
+	updateRevision := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "rbgs-update", Namespace: "default"},
+		Data:       runtime.RawExtension{Raw: data},
+	}
+
+	// Both children carry no revision label. The rolling classifier treats that as unknown and
+	// compares content, so the frozen counter has to do the same: the child that still runs the
+	// stored update template is updated, the drifted one is current.
+	matches := frozenTestChild(set, "frozen-0")
+	delete(matches.Labels, constants.GroupSetRevisionLabelKey)
+	drifted := frozenTestChild(set, "frozen-1")
+	drifted.Labels[constants.GroupSetIndexLabelKey] = "1"
+	delete(drifted.Labels, constants.GroupSetRevisionLabelKey)
+	drifted.Spec.Roles[0].Name = "drifted"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, updateRevision, matches, drifted).
+		WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	assert.Equal(t, int32(2), got.Status.Replicas)
+	assert.Equal(t, int32(1), got.Status.UpdatedReplicas,
+		"an unlabelled child whose content matches the stored update revision counts as updated")
+	assert.Equal(t, int32(1), got.Status.CurrentReplicas,
+		"a drifted child counts as current, as it does on the rolling path")
+	assert.Equal(t, int32(2), got.Status.ExpectedUpdatedReplicas)
 }

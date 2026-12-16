@@ -105,6 +105,29 @@ func groupSetTemplatesEqual(left, right *workloadsv1alpha2.RoleBasedGroupTemplat
 	return leftErr == nil && rightErr == nil && bytes.Equal(leftData, rightData)
 }
 
+// storedGroupSetRevision reads a ControllerRevision the set already recorded, without creating or
+// updating one: the frozen paths must not write, so they cannot go through groupSetRevisions,
+// which ensures the update revision on the way.
+func (r *RoleBasedGroupSetReconciler) storedGroupSetRevision(
+	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, name string,
+) (*groupSetRevision, error) {
+	revision := &appsv1.ControllerRevision{}
+	if err := r.apiReader.Get(ctx, client.ObjectKey{Namespace: set.Namespace, Name: name}, revision); err != nil {
+		return nil, err
+	}
+	template := &workloadsv1alpha2.RoleBasedGroupTemplateSpec{}
+	if err := json.Unmarshal(revision.Data.Raw, template); err != nil {
+		return nil, err
+	}
+	if policy, exists := revision.Annotations[constants.ConversionV1alpha1PodGroupPolicyAnnotationKey]; exists {
+		if template.Annotations == nil {
+			template.Annotations = make(map[string]string)
+		}
+		template.Annotations[constants.ConversionV1alpha1PodGroupPolicyAnnotationKey] = policy
+	}
+	return &groupSetRevision{name: revision.Name, template: template}, nil
+}
+
 func (r *RoleBasedGroupSetReconciler) groupSetMatchesRevision(rbg *workloadsv1alpha2.RoleBasedGroup, revision *groupSetRevision) bool {
 	if name := rbg.Labels[constants.GroupSetRevisionLabelKey]; name != "" && name != revision.name {
 		return false

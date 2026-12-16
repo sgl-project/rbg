@@ -250,9 +250,10 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		previous.Status == metav1.ConditionFalse &&
 		previous.Reason == constants.ProgressingReasonInvalidSpec &&
 		previous.ObservedGeneration == rbgset.Generation
-	// The write is gated on a real change: a frozen object requeues forever, and the non-rolling
-	// path reaches here with the informer's copy, so an unconditional update would turn a stale
-	// resourceVersion into a conflict and error backoff on every retry.
+	// The write is gated on a real change. A frozen object keeps receiving child events and
+	// periodic reconciles, and writeFrozenStatus re-reads the set before writing, so the point of
+	// the gate is to skip a no-op status write and the watch event it would feed back, not to
+	// dodge a conflict.
 	if alreadyReported && rbgset.Status.ObservedGeneration == rbgset.Generation {
 		return true, nil
 	}
@@ -270,7 +271,7 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 	// reconcile can start before the set informer applies this write, and the cached copy would
 	// then emit the once-per-generation warning a second time.
 	warn := false
-	if err := r.writeFrozenStatus(ctx, rbgset, func(latest *workloadsv1alpha2.RoleBasedGroupSet) {
+	if err := r.writeFrozenStatus(ctx, rbgset, func(latest *workloadsv1alpha2.RoleBasedGroupSet) bool {
 		if current := meta.FindStatusCondition(latest.Status.Conditions, condition.Type); current == nil ||
 			current.Status != condition.Status || current.Reason != condition.Reason ||
 			current.Message != condition.Message || current.ObservedGeneration != condition.ObservedGeneration {
@@ -278,6 +279,7 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		}
 		meta.SetStatusCondition(&latest.Status.Conditions, condition)
 		latest.Status.ObservedGeneration = latest.Generation
+		return true
 	}); err != nil {
 		return true, err
 	}
@@ -304,6 +306,7 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, partition int32,
 ) error {
+	logger := log.FromContext(ctx)
 	selector, _ := labels.Parse(fmt.Sprintf("%s=%s", constants.GroupSetNameLabelKey, rbgset.Name))
 	// A live list, not the cache: on the rolling path the cached list still holds the children
 	// this reconcile just deleted. Only owned children count, because the frozen paths refuse to
@@ -331,6 +334,25 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	// rollout; a set that did store one keeps the per-revision classification below.
 	rolloutTracked := rbgset.Status.UpdateRevision != ""
 	updateRevision := rbgset.Status.UpdateRevision
+	// The classification has to agree with the rolling path, so the stored update revision is read
+	// (never written: this path must not create or advance revisions) and groupSetMatchesRevision
+	// decides. By the label alone a legacy child with no revision label is indistinguishable from a
+	// current one, and a child whose label matches but whose content has drifted would read as
+	// updated.
+	var update *groupSetRevision
+	if rolloutTracked {
+		stored, err := r.storedGroupSetRevision(ctx, rbgset, updateRevision)
+		switch {
+		case err == nil:
+			update = stored
+		case apierrors.IsNotFound(err):
+			// The stored revision is gone, so the label is the only evidence left.
+			logger.Info("Stored update ControllerRevision not found, classifying by revision label",
+				"revision", updateRevision)
+		default:
+			return err
+		}
+	}
 	var readyReplicas, currentReplicas, updatedReplicas, updatedReadyReplicas int32
 	for i := range owned {
 		child := &owned[i]
@@ -347,9 +369,13 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		if !valid || index >= int(*rbgset.Spec.Replicas) || !child.DeletionTimestamp.IsZero() {
 			continue
 		}
-		// The revision labels identify the applied template; the stored revisions stay untouched
-		// while frozen, so the classification reads them as they are.
-		if child.Labels[constants.GroupSetRevisionLabelKey] == updateRevision {
+		// The stored revisions stay untouched while frozen, so the classification reads them as
+		// they are.
+		matches := child.Labels[constants.GroupSetRevisionLabelKey] == updateRevision
+		if update != nil {
+			matches = r.groupSetMatchesRevision(child, update)
+		}
+		if matches {
 			updatedReplicas++
 			if ready {
 				updatedReadyReplicas++
@@ -362,13 +388,17 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	if rolloutTracked {
 		expectedUpdatedReplicas = max(int32(0), *rbgset.Spec.Replicas-partition)
 	}
-	if rbgset.Status.Replicas == replicas && rbgset.Status.ReadyReplicas == readyReplicas &&
-		rbgset.Status.CurrentReplicas == currentReplicas && rbgset.Status.UpdatedReplicas == updatedReplicas &&
-		rbgset.Status.UpdatedReadyReplicas == updatedReadyReplicas &&
-		rbgset.Status.ExpectedUpdatedReplicas == expectedUpdatedReplicas {
-		return nil
-	}
-	return r.writeFrozenStatus(ctx, rbgset, func(latest *workloadsv1alpha2.RoleBasedGroupSet) {
+	// The comparison runs against the object the write reads, not the informer's copy: a reconcile
+	// that starts before the previous status write is applied would otherwise see a change and
+	// write an identical status.
+	return r.writeFrozenStatus(ctx, rbgset, func(latest *workloadsv1alpha2.RoleBasedGroupSet) bool {
+		if latest.Status.Replicas == replicas && latest.Status.ReadyReplicas == readyReplicas &&
+			latest.Status.CurrentReplicas == currentReplicas && latest.Status.UpdatedReplicas == updatedReplicas &&
+			latest.Status.UpdatedReadyReplicas == updatedReadyReplicas &&
+			latest.Status.ExpectedUpdatedReplicas == expectedUpdatedReplicas &&
+			latest.Status.ObservedGeneration == latest.Generation {
+			return false
+		}
 		latest.Status.Replicas = replicas
 		latest.Status.ReadyReplicas = readyReplicas
 		latest.Status.CurrentReplicas = currentReplicas
@@ -376,17 +406,21 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		latest.Status.UpdatedReadyReplicas = updatedReadyReplicas
 		latest.Status.ExpectedUpdatedReplicas = expectedUpdatedReplicas
 		latest.Status.ObservedGeneration = latest.Generation
+		return true
 	})
 }
 
 // writeFrozenStatus applies mutate to a fresh read of the set under the guard every frozen status
 // write shares: the object must still be the one this reconcile read, so a replaced set or one
-// whose generation advanced never receives this reconcile's status. A conflict retries against a
-// new read, and the caller's copy is refreshed from the write so a later write in the same
-// reconcile does not start from a stale resource version.
+// whose generation advanced never receives this reconcile's status. mutate reports whether it
+// changed anything, and an unchanged status skips the write, so a reconcile that starts before the
+// informer applies the previous write cannot bump the resource version with a value-identical
+// update and set off another round of events. A conflict retries against a new read, and the
+// caller's copy is refreshed from the write so a later write in the same reconcile does not start
+// from a stale resource version.
 func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
-	mutate func(latest *workloadsv1alpha2.RoleBasedGroupSet),
+	mutate func(latest *workloadsv1alpha2.RoleBasedGroupSet) bool,
 ) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
@@ -396,7 +430,11 @@ func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
 		if latest.UID != rbgset.UID || latest.Generation != rbgset.Generation {
 			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", rbgset.Name)
 		}
-		mutate(latest)
+		if !mutate(latest) {
+			rbgset.Status = latest.Status
+			rbgset.ResourceVersion = latest.ResourceVersion
+			return nil
+		}
 		if err := r.client.Status().Update(ctx, latest); err != nil {
 			return err
 		}

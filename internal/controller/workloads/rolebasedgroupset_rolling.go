@@ -784,8 +784,9 @@ func (r *RoleBasedGroupSetReconciler) markFrozenRollingCondition(
 	// The frozen scale-down deletes children before this write, so the set can be replaced or have
 	// its generation advanced in between; writeFrozenStatus refuses to stamp the condition onto
 	// the newer object.
-	return r.writeFrozenStatus(ctx, set, func(latest *workloadsv1alpha2.RoleBasedGroupSet) {
+	return r.writeFrozenStatus(ctx, set, func(latest *workloadsv1alpha2.RoleBasedGroupSet) bool {
 		meta.SetStatusCondition(&latest.Status.Conditions, frozen)
+		return true
 	})
 }
 
