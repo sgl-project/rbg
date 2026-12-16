@@ -35,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -43,6 +44,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -2998,5 +3000,74 @@ func TestChildOrdinalInBudget(t *testing.T) {
 			assert.Equal(t, tc.wantOK, ok)
 			assert.Equal(t, tc.wantIndex, index)
 		})
+	}
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenShrinkClampsTheReplicaCheckpoint(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+		Type: workloadsv1alpha2.RecreateStrategyType, Partition: ptr.To(intstr.FromInt(3)),
+	}
+	set.Status.CurrentRevision = "rbgs-current"
+	set.Annotations = map[string]string{groupSetReplicasAnnotation: "3"}
+
+	// A stored current revision and the three children the set had before the shrink.
+	currentTemplate := normalizedGroupSetTemplate(set.Spec.GroupTemplate.DeepCopy())
+	currentTemplate.Spec.Roles[0].Name = "worker"
+	data, err := json.Marshal(currentTemplate)
+	require.NoError(t, err)
+	currentRevision := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "rbgs-current", Namespace: "default"},
+		Data:       runtime.RawExtension{Raw: data},
+	}
+	require.NoError(t, controllerutil.SetControllerReference(set, currentRevision, scheme))
+	children := make([]client.Object, 0, 3)
+	for index := 0; index < 3; index++ {
+		child := frozenTestChild(set, fmt.Sprintf("frozen-%d", index))
+		child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
+		child.Labels[constants.GroupSetRevisionLabelKey] = "rbgs-current"
+		children = append(children, child)
+	}
+	objects := append([]client.Object{set, currentRevision}, children...)
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	key := types.NamespacedName{Name: "frozen", Namespace: "default"}
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	shrunk := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, shrunk))
+	assert.Equal(t, "1", shrunk.Annotations[groupSetReplicasAnnotation],
+		"the checkpoint has to follow the children a frozen shrink leaves behind")
+
+	// Repair the template and regrow. The ordinals the freeze removed are new scale-out, so they
+	// have to be built at the update revision rather than at the stored current one and then rolled.
+	repaired := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, repaired))
+	repaired.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
+		constants.RoleInstanceSetWorkloadType
+	repaired.Spec.Replicas = ptr.To(int32(3))
+	repaired.Generation = set.Generation + 1
+	require.NoError(t, fc.Update(ctx, repaired))
+
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	regrown := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, regrown))
+	require.NotEmpty(t, regrown.Status.UpdateRevision)
+	for index := 1; index <= 2; index++ {
+		child := &workloadsv1alpha2.RoleBasedGroup{}
+		require.NoError(t, fc.Get(ctx, types.NamespacedName{
+			Name: fmt.Sprintf("frozen-%d", index), Namespace: "default",
+		}, child), "the regrow has to recreate ordinal %d", index)
+		assert.Equal(t, regrown.Status.UpdateRevision, child.Labels[constants.GroupSetRevisionLabelKey],
+			"a regrown ordinal is new scale-out, so it must not be created at the old current revision")
 	}
 }
