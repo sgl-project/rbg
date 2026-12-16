@@ -64,6 +64,16 @@ var rbgBlockerFamilyPriority = []string{
 // condition-message limit and leaves room for truncation and diagnostic suffixes.
 const rbgMessageByteLimit = 32000
 
+// rbgBlockerOwnMessageBudget caps the room the controller's own message may take in a joined
+// blocker message. Without it an own message close to the whole limit would leave the family
+// summary nothing and the join would overflow, cutting the own text the warning gate matches on.
+const rbgBlockerOwnMessageBudget = rbgMessageByteLimit / 2
+
+// rbgBlockerOwnInMessage is the own message as it appears inside a blocker message.
+func rbgBlockerOwnInMessage(own string) string {
+	return boundConditionMessageTo(own, rbgBlockerOwnMessageBudget)
+}
+
 // rbgBlockerOwnReserve is the room rbgBlockerMessage leaves for the controller's own message when
 // the two are joined, so the own message survives whole and the suffix checks that compare a
 // stored message with it keep matching.
@@ -71,7 +81,7 @@ func rbgBlockerOwnReserve(own string) int {
 	if own == "" {
 		return 0
 	}
-	return len(rbgBlockerOwnMessageSeparator) + len(boundConditionMessage(own))
+	return len(rbgBlockerOwnMessageSeparator) + len(rbgBlockerOwnInMessage(own))
 }
 
 // rbgBlockerMessage summarises a blocker family over roles, leaving reserve bytes for a message
@@ -1182,7 +1192,7 @@ func rbgCurrentBlocker(
 			own := ownMessages[family]
 			message := rbgBlockerMessage(family, roles, rbgBlockerOwnReserve(own))
 			if own != "" {
-				return family, message + rbgBlockerOwnMessageSeparator + boundConditionMessage(own)
+				return family, message + rbgBlockerOwnMessageSeparator + rbgBlockerOwnInMessage(own)
 			}
 			return family, message
 		}
@@ -1204,10 +1214,9 @@ const rbgConditionMessageEllipsis = "..."
 // compared in its bounded form: comparing the raw text there would stop matching and the warning
 // would re-fire on every retry.
 func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
-	bounded := boundConditionMessage(own)
-	return stored == own || stored == bounded ||
+	return stored == own || stored == boundConditionMessage(own) ||
 		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own) ||
-		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+bounded)
+		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+rbgBlockerOwnInMessage(own))
 }
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
