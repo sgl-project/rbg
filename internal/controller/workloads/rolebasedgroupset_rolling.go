@@ -268,6 +268,12 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		return ctrl.Result{}, err
 	}
 	if frozen {
+		// A released orphan in this listing means the parent may have been replaced or deleted
+		// with cascade=orphan while this reconcile held a cached copy. The deletes below are
+		// permanent while frozen, so the live re-read happens before them, on the unfiltered list.
+		if err := r.recheckGroupSetForListedOrphans(ctx, set, children.Items); err != nil {
+			return ctrl.Result{}, err
+		}
 		// Preserve normal rolling scale-down limits, but do not adopt orphans,
 		// repair labels, build revisions or overwrite the InvalidSpec status.
 		children.Items = slices.DeleteFunc(children.Items, func(child workloadsv1alpha2.RoleBasedGroup) bool {
@@ -455,7 +461,8 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 		if !valid && child.DeletionTimestamp.IsZero() && metav1.IsControlledBy(child, set) {
 			// The name is derived from the ordinal, so it still says which group this is. Restoring
 			// the label keeps a serving group, where a delete would rebuild it and spend budget.
-			if nameIndex, ok := groupSetNameOrdinal(set, child); ok && nameIndex < replicas+limits.maxSurge {
+			nameIndex, named := groupSetNameOrdinal(set, child)
+			if named && nameIndex < replicas+limits.maxSurge {
 				if !repairIdentity {
 					// The name identifies an in-range child. Preserve it as-is while frozen.
 					continue
@@ -466,6 +473,15 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 				}
 				changed = changed || repaired
 				continue
+			}
+			// The name yields no ordinal at all. A frozen set cannot repair the label and a delete
+			// is permanent, so the label decides whether the child is still inside the budget, the
+			// way indexChildren does. A name that maps out of range is not rescued by its label.
+			if !named && !repairIdentity {
+				if labelIndex, err := strconv.Atoi(child.Labels[constants.GroupSetIndexLabelKey]); err == nil &&
+					labelIndex >= 0 && labelIndex < replicas+limits.maxSurge {
+					continue
+				}
 			}
 		}
 		if !valid || index >= replicas+limits.maxSurge {
@@ -785,8 +801,7 @@ func (r *RoleBasedGroupSetReconciler) markFrozenRollingCondition(
 	// its generation advanced in between; writeFrozenStatus refuses to stamp the condition onto
 	// the newer object.
 	return r.writeFrozenStatus(ctx, set, func(latest *workloadsv1alpha2.RoleBasedGroupSet) bool {
-		meta.SetStatusCondition(&latest.Status.Conditions, frozen)
-		return true
+		return meta.SetStatusCondition(&latest.Status.Conditions, frozen)
 	})
 }
 

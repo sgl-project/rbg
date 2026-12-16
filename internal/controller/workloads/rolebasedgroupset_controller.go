@@ -111,11 +111,12 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, err
 	}
 	// The set and its children come from separate informers, so the cached set can predate the
-	// deletion that released an orphan in this listing.
-	if !frozen {
-		if err := r.recheckGroupSetForListedOrphans(ctx, rbgset, rbglist.Items); err != nil {
-			return ctrl.Result{}, err
-		}
+	// deletion that released an orphan in this listing. This runs while frozen too: the deletes
+	// below are permanent then, and they must not run for a parent that was replaced or is being
+	// deleted with cascade=orphan. The recheck is read-only, and it only reads when an orphan is
+	// in the listing.
+	if err := r.recheckGroupSetForListedOrphans(ctx, rbgset, rbglist.Items); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// 3. Calculate the difference between the desired state and the current state to determine which RBGs to create or delete.
@@ -277,9 +278,12 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 			current.Message != condition.Message || current.ObservedGeneration != condition.ObservedGeneration {
 			warn = true
 		}
-		meta.SetStatusCondition(&latest.Status.Conditions, condition)
-		latest.Status.ObservedGeneration = latest.Generation
-		return true
+		changed := meta.SetStatusCondition(&latest.Status.Conditions, condition)
+		if latest.Status.ObservedGeneration != latest.Generation {
+			latest.Status.ObservedGeneration = latest.Generation
+			changed = true
+		}
+		return changed
 	}); err != nil {
 		return true, err
 	}
@@ -365,8 +369,11 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		if !rolloutTracked {
 			continue
 		}
-		index, valid := groupSetOrdinal(rbgset, child)
-		if !valid || index >= int(*rbgset.Spec.Replicas) || !child.DeletionTimestamp.IsZero() {
+		// The same rule indexChildren applies: a child the set keeps is classified too, including
+		// one whose label is broken, or the rollout counters would fall short of the replica count
+		// for a child the set is holding.
+		if _, ok := frozenChildOrdinal(rbgset, child, int(*rbgset.Spec.Replicas)); !ok ||
+			!child.DeletionTimestamp.IsZero() {
 			continue
 		}
 		// The stored revisions stay untouched while frozen, so the classification reads them as
@@ -448,6 +455,24 @@ func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
 // to be deleted because the label is missing or unparsable. An orphan left behind by a
 // cascade=orphan deletion is adopted only when the template is valid. A frozen set
 // must neither write nor delete orphans while scaling down its owned children.
+// frozenChildOrdinal returns the ordinal a frozen set files a child under: the ordinal its name
+// was built from, or the index label when the name yields none. ok is false when neither places
+// the child inside limit, which is the only case a frozen set deletes it. The name wins over the
+// label so a mislabelled in-range child cannot be pushed out of range, and the label is the
+// fallback for a name that does not follow the pattern.
+func frozenChildOrdinal(
+	set *workloadsv1alpha2.RoleBasedGroupSet, child *workloadsv1alpha2.RoleBasedGroup, limit int,
+) (int, bool) {
+	if index, named := groupSetNameOrdinal(set, child); named {
+		return index, index >= 0 && index < limit
+	}
+	if index, err := strconv.Atoi(child.Labels[constants.GroupSetIndexLabelKey]); err == nil &&
+		index >= 0 && index < limit {
+		return index, true
+	}
+	return 0, false
+}
+
 func (r *RoleBasedGroupSetReconciler) indexChildren(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, items []workloadsv1alpha2.RoleBasedGroup, frozen bool,
 ) (map[int]*workloadsv1alpha2.RoleBasedGroup, []*workloadsv1alpha2.RoleBasedGroup, error) {
@@ -464,25 +489,12 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 	// the non-rolling bound: that helper allows replicas+maxSurge, which this path has no rollout
 	// budget for.
 	frozenIndex := func(rbg *workloadsv1alpha2.RoleBasedGroup) (int, bool) {
-		limit := int(*rbgset.Spec.Replicas)
-		if index, named := groupSetNameOrdinal(rbgset, rbg); named {
-			if index < limit {
-				return index, true
-			}
-			// The name places the child out of range, so the set is shrinking past it: the label
-			// must not pull it back in, or the child would survive the scale-down for good.
-			logger.Info("Frozen set drops an out-of-range child", "rbgName", rbg.Name)
+		index, ok := frozenChildOrdinal(rbgset, rbg, int(*rbgset.Spec.Replicas))
+		if !ok {
+			logger.Info("Frozen set drops a child neither its name nor its label places in range", "rbgName", rbg.Name)
 			rbgsToDelete = append(rbgsToDelete, rbg)
-			return 0, false
 		}
-		// The name does not follow the pattern, so the label is the only ordinal there is.
-		if index, err := strconv.Atoi(rbg.Labels[constants.GroupSetIndexLabelKey]); err == nil &&
-			index >= 0 && index < limit {
-			return index, true
-		}
-		logger.Info("Frozen set drops a child neither its name nor its label places in range", "rbgName", rbg.Name)
-		rbgsToDelete = append(rbgsToDelete, rbg)
-		return 0, false
+		return index, ok
 	}
 	for i := range items {
 		rbg := &items[i]

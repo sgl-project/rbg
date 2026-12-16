@@ -447,10 +447,13 @@ template still names a workload type removed in v0.10.0. That last reason appear
 first reconcile after the upgrade for such a stored set, replacing the stored `Rolling`
 condition whatever its reason was, `False/RolloutComplete` and `False/PartitionComplete`
 included. While it is set no child is created, adopted, label-repaired or patched. An
-out-of-range child is still deleted, so the counts cannot stay above the replica count, but
-this is a fail-safe rather than the way an operator shrinks a frozen set: with the webhooks
-enabled, an update to a set whose template still names a removed workload type is rejected by
-admission, a replicas-only scale-down included. The stored
+out-of-range child is still deleted where the frozen path can do it safely, but this is a
+fail-safe rather than the way an operator shrinks a frozen set: with the webhooks enabled, an
+update to a set whose template still names a removed workload type is rejected by admission, a
+replicas-only scale-down included. The frozen rolling path keeps the rolling budget while it
+deletes, so a leftover surge child, or a ready out-of-range child held back by the
+`maxUnavailable` floor, can persist and `status.replicas` can stay above `spec.replicas` until
+the template is fixed. The stored
 `currentRevision` and `updateRevision` are left as they were, while
 `expectedUpdatedReplicas` follows the surviving replica count (`spec.replicas - partition`)
 and the child-derived counters (`replicas`, `readyReplicas`, `currentReplicas`,

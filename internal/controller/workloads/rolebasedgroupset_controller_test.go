@@ -2678,3 +2678,115 @@ func TestRoleBasedGroupSetReconciler_FrozenCountsClassifyUnlabelledChildrenByCon
 		"a drifted child counts as current, as it does on the rolling path")
 	assert.Equal(t, int32(2), got.Status.ExpectedUpdatedReplicas)
 }
+
+func TestRoleBasedGroupSetReconciler_FrozenSetRechecksAListedOrphanBeforeDeleting(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(2))
+	// The blocker is already recorded for this generation, so the freeze write returns early and
+	// the orphan recheck is the first read of the set in this reconcile.
+	set.Status.ObservedGeneration = 7
+	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupSetReady), Status: metav1.ConditionFalse,
+		Reason: constants.ProgressingReasonInvalidSpec, Message: "workload type was removed in v0.10.0",
+		ObservedGeneration: 7,
+	})
+
+	// A released orphan sits in the same listing as an owned out-of-range child. A frozen set does
+	// not adopt the orphan, but the listing still says the parent may have been replaced or
+	// deleted with cascade=orphan, and the delete below is permanent.
+	orphan := frozenTestChild(set, "orphan")
+	orphan.OwnerReferences = nil
+	outOfRange := frozenTestChild(set, "frozen-3")
+	outOfRange.Labels[constants.GroupSetIndexLabelKey] = "3"
+
+	setGets := 0
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, orphan, outOfRange).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if live, ok := obj.(*workloadsv1alpha2.RoleBasedGroupSet); ok {
+					if err := c.Get(ctx, key, live, opts...); err != nil {
+						return err
+					}
+					setGets++
+					if setGets > 1 {
+						live.UID = "replaced-uid"
+					}
+					return nil
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.ErrorContains(t, err, "parent was replaced or is deleting",
+		"the frozen path must re-read the set before it deletes anything")
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-3", Namespace: "default"}, got),
+		"no delete may run for a parent that was replaced")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenRollingSetKeepsANoncanonicalChildInsideTheBudget(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(2))
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: workloadsv1alpha2.RecreateStrategyType}
+
+	// Owned and labelled 0, but the name does not follow the set's pattern, so only the label
+	// places it inside the budget. A frozen set cannot recreate what it deletes.
+	child := frozenTestChild(set, "legacy-rbg")
+	child.Labels[constants.GroupSetIndexLabelKey] = "0"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "legacy-rbg", Namespace: "default"}, got),
+		"the frozen rolling path must keep a child its label places inside the budget")
+	assert.Nil(t, got.DeletionTimestamp)
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenCountsIncludeAPreservedBrokenLabelChild(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(2))
+	set.Status.UpdateRevision = "rbgs-update"
+
+	template := normalizedGroupSetTemplate(set.Spec.GroupTemplate.DeepCopy())
+	data, err := json.Marshal(template)
+	require.NoError(t, err)
+	updateRevision := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "rbgs-update", Namespace: "default"},
+		Data:       runtime.RawExtension{Raw: data},
+	}
+
+	// The set keeps this child (its name places it at ordinal 0) but its label says 5, so the
+	// classification has to use the same rule indexChildren does or the child is counted in
+	// replicas and dropped from the rollout counters.
+	child := frozenTestChild(set, "frozen-0")
+	child.Labels[constants.GroupSetIndexLabelKey] = "5"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, updateRevision, child).
+		WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	assert.Equal(t, int32(1), got.Status.Replicas)
+	assert.Equal(t, int32(1), got.Status.CurrentReplicas+got.Status.UpdatedReplicas,
+		"a preserved child is classified, not dropped from the rollout counters")
+}
