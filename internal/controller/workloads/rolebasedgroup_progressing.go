@@ -221,13 +221,14 @@ func (r *RoleBasedGroupReconciler) updateRBGWorkloadConditions(
 
 	if observationErr := stderrors.Join(readErr, facts.observationError()); observationErr != nil {
 		// A retained child-derived restart-budget blocker carries the failed-read
-		// fact directly unless a confirmed operation blocker outranks it. Other
-		// observation failures must not fabricate a converged verdict, a blocker,
-		// or a cleared waiting fact; retain a confirmed current-generation blocker
-		// family or report Unknown(ObservationIncomplete) per KEP-502.
-		if entryBlockers.child != nil &&
-			(entryBlockers.own == nil ||
-				rbgBlockerFamilyRank(entryBlockers.child.Reason) < rbgBlockerFamilyRank(entryBlockers.own.Reason)) {
+		// fact directly. RestartBudgetExceeded is intentionally outside
+		// rbgBlockerFamilyPriority, so every confirmed operation blocker outranks
+		// the budget fact; retention therefore requires that no own blocker
+		// exists. Other observation failures must not fabricate a converged
+		// verdict, a blocker, or a cleared waiting fact; retain a confirmed
+		// current-generation blocker family or report
+		// Unknown(ObservationIncomplete) per KEP-502.
+		if entryBlockers.child != nil && entryBlockers.own == nil {
 			retained := childDerivedBlockerForObservationFailure(entryBlockers.child, observationErr)
 			apimeta.SetStatusCondition(&rbg.Status.Conditions, *retained)
 			return preserved
@@ -283,10 +284,19 @@ func (r *RoleBasedGroupReconciler) reportRoleObservationError(
 		return cause
 	}
 	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
-	observations, _ := r.collectRISObservations(ctx, rbg)
+	observations, readErr := r.collectRISObservations(ctx, rbg)
+	refreshEntryChildBlocker(rbg, observations, readErr, entryBlockers)
 	facts := r.observeRuntimeFacts(ctx, rbg)
 	degradedChanged := r.updateRBGDegradedCondition(rbg, observations, facts)
 	progressChanged := recordRBGObservationError(rbg, entryBlockers.own, cause)
+	if entryBlockers.child != nil && entryBlockers.own == nil {
+		// This earlier error path stops before the normal status write, but the
+		// KEP-502 retention rule is the same: a failed rollout read is not
+		// evidence that a child-derived restart-budget fact cleared.
+		if retained := childDerivedBlockerForObservationFailure(entryBlockers.child, cause); retained != nil {
+			progressChanged = apimeta.SetStatusCondition(&rbg.Status.Conditions, *retained) || progressChanged
+		}
+	}
 	if degradedChanged || progressChanged || rbg.Status.ObservedGeneration != rbg.Generation {
 		rbg.Status.ObservedGeneration = rbg.Generation
 		return stderrors.Join(cause, r.applyGroupStatus(ctx, rbg, warnOnDegraded))
@@ -396,9 +406,9 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	// The historical entry blocker keeps its stricter generation confirmation;
 	// the new own-operation failure is a current fact without one.
 	// A failed observation keeps a child-derived restart-budget blocker only when
-	// the own failure is unclassified or lower-priority: an incomplete read is not
-	// evidence that the child fact cleared, but a confirmed operation blocker must
-	// not be masked by the lowest-priority budget fact.
+	// the own failure is unclassified or not a known operation-family blocker:
+	// an incomplete read is not evidence that the child fact cleared, but a
+	// confirmed operation blocker must not be masked by the budget fact.
 	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	observations, readErr := r.collectRISObservations(ctx, rbg)
 	refreshEntryChildBlocker(rbg, observations, readErr, entryBlockers)
@@ -415,7 +425,7 @@ func (r *RoleBasedGroupReconciler) reportRBGProgressingBlocker(
 	}
 	r.updateRBGDegradedCondition(rbg, observations, facts)
 	if childBlocker != nil && (reason == constants.ProgressingReasonUnclassifiedBlocker ||
-		rbgBlockerFamilyRank(childBlocker.Reason) < rbgBlockerFamilyRank(reason)) {
+		!isRBGBlockerFamily(reason)) {
 		condition = *childBlocker
 	} else if readErr == nil && facts.observationError() == nil {
 		if computed := computeRBGProgressingCondition(
@@ -507,15 +517,6 @@ func isRBGBlockerFamily(reason string) bool {
 		}
 	}
 	return false
-}
-
-func rbgBlockerFamilyRank(reason string) int {
-	for rank, family := range rbgBlockerFamilyPriority {
-		if family == reason {
-			return rank
-		}
-	}
-	return len(rbgBlockerFamilyPriority)
 }
 
 // isRBGRecomputedBlockerFamily reports whether the family is a blocker fact the
