@@ -218,7 +218,7 @@ func TestRoleBasedGroupSetReconciler_scaleDown(t *testing.T) {
 					rbgsToDelete = append(rbgsToDelete, rbgCopy)
 				}
 
-				err := r.scaleDown(context.Background(), rbgsToDelete)
+				err := r.scaleDown(context.Background(), rbgsToDelete, false)
 				assert.NoError(t, err)
 
 				// Verify the result by listing the remaining objects.
@@ -2594,6 +2594,8 @@ func TestRoleBasedGroupSetReconciler_FrozenSetResumesWhenTheTemplateIsFixed(t *t
 	require.NotNil(t, ready)
 	assert.NotEqual(t, constants.ProgressingReasonInvalidSpec, ready.Reason,
 		"the blocker has to clear once the template names a supported workload type")
+	assert.EqualValues(t, resumed.Generation, ready.ObservedGeneration,
+		"the resumed condition has to describe the generation it was written for")
 	assert.Nil(t, meta.FindStatusCondition(resumed.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling)),
 		"the non-rolling path leaves no Rolling condition behind")
 
@@ -2789,4 +2791,111 @@ func TestRoleBasedGroupSetReconciler_FrozenCountsIncludeAPreservedBrokenLabelChi
 	assert.Equal(t, int32(1), got.Status.Replicas)
 	assert.Equal(t, int32(1), got.Status.CurrentReplicas+got.Status.UpdatedReplicas,
 		"a preserved child is classified, not dropped from the rollout counters")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenDeleteReadsTheParentLiveFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rolling bool
+	}{
+		{name: "non-rolling"},
+		{name: "rolling", rolling: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			set := frozenTestSet("frozen", 7)
+			set.Spec.Replicas = ptr.To(int32(1))
+			if tc.rolling {
+				set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+					Type: workloadsv1alpha2.RecreateStrategyType,
+				}
+			}
+			// The blocker is already recorded, so the frozen status write does not read the set and
+			// the pre-delete recheck is the only read after the reconcile's own.
+			set.Status.ObservedGeneration = 7
+			meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+				Type: string(workloadsv1alpha2.RoleBasedGroupSetReady), Status: metav1.ConditionFalse,
+				Reason: constants.ProgressingReasonInvalidSpec, Message: "workload type was removed in v0.10.0",
+				ObservedGeneration: 7,
+			})
+			outOfRange := frozenTestChild(set, "frozen-2")
+			outOfRange.Labels[constants.GroupSetIndexLabelKey] = "2"
+
+			// The divergence only shows on a set read that happens after the child listing, which
+			// is where the guard has to be: the parent is being deleted with cascade=orphan while
+			// this reconcile still holds the copy it listed the children from.
+			listed := false
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, outOfRange).WithStatusSubresource(set).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						err := c.List(ctx, list, opts...)
+						if _, ok := list.(*workloadsv1alpha2.RoleBasedGroupList); ok {
+							listed = true
+						}
+						return err
+					},
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if live, ok := obj.(*workloadsv1alpha2.RoleBasedGroupSet); ok {
+							if err := c.Get(ctx, key, live, opts...); err != nil {
+								return err
+							}
+							if listed {
+								now := metav1.Now()
+								live.DeletionTimestamp = &now
+							}
+							return nil
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).Build()
+			r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+			ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+			require.ErrorContains(t, err, "the parent was replaced, advanced or is deleting",
+				"a frozen delete has to be preceded by a live read of the parent")
+
+			got := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-2", Namespace: "default"}, got),
+				"nothing may be deleted for a parent that is going away")
+		})
+	}
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenDeleteUsesPreconditions(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+	outOfRange := frozenTestChild(set, "frozen-2")
+	outOfRange.Labels[constants.GroupSetIndexLabelKey] = "2"
+
+	var preconditions *client.Preconditions
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, outOfRange).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok {
+					for _, opt := range opts {
+						if p, ok := opt.(client.Preconditions); ok {
+							captured := p
+							preconditions = &captured
+						}
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	require.NotNil(t, preconditions, "a frozen delete must carry preconditions")
+	require.NotNil(t, preconditions.UID)
+	assert.Equal(t, outOfRange.UID, *preconditions.UID,
+		"the delete must be pinned to the child this reconcile listed")
+	require.NotNil(t, preconditions.ResourceVersion)
+	assert.Equal(t, outOfRange.ResourceVersion, *preconditions.ResourceVersion)
 }

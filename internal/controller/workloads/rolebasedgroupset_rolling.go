@@ -279,7 +279,8 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		children.Items = slices.DeleteFunc(children.Items, func(child workloadsv1alpha2.RoleBasedGroup) bool {
 			return !metav1.IsControlledBy(&child, set)
 		})
-		_, _, _, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, int(*set.Spec.Replicas), limits, false)
+		_, _, _, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, int(*set.Spec.Replicas), limits, false,
+			func() error { return r.recheckGroupSetBeforeFrozenDelete(ctx, set) })
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -331,7 +332,7 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 	current, update *groupSetRevision, limits groupSetRolloutLimits,
 ) (bool, error) {
 	replicas := int(*set.Spec.Replicas)
-	existing, ready, changed, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, replicas, limits, true)
+	existing, ready, changed, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, replicas, limits, true, nil)
 	if err != nil || changed {
 		return changed, err
 	}
@@ -444,7 +445,7 @@ func convergeTemplateOwnedAnnotations(
 // when nothing else is ready.
 func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
-	replicas int, limits groupSetRolloutLimits, repairIdentity bool,
+	replicas int, limits groupSetRolloutLimits, repairIdentity bool, beforeDelete func() error,
 ) (map[int]*workloadsv1alpha2.RoleBasedGroup, int, bool, error) {
 	minimumReady := max(0, replicas-limits.maxUnavailable)
 	existing := make(map[int]*workloadsv1alpha2.RoleBasedGroup, len(children.Items))
@@ -487,6 +488,12 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 		if !valid || index >= replicas+limits.maxSurge {
 			isReady := groupSetChildReady(child)
 			if child.DeletionTimestamp.IsZero() && (!isReady || ready > minimumReady) {
+				// Only a delete that is really about to run pays for the caller's guard.
+				if beforeDelete != nil {
+					if err := beforeDelete(); err != nil {
+						return existing, ready, changed, err
+					}
+				}
 				if err := r.deleteRollingGroupSetChild(ctx, child); err != nil {
 					return existing, ready, changed, err
 				}

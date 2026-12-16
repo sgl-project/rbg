@@ -146,11 +146,18 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// 4. Perform operations in optimized order.
 	// First, scale down to avoid unnecessary updates on RBGs that will be deleted.
 	if len(rbgsToDelete) > 0 {
+		// A frozen delete is permanent, and the status write's guard runs only after the child is
+		// gone, so the parent is read live right before it. Steady-state reconciles pay nothing.
+		if frozen {
+			if err := r.recheckGroupSetBeforeFrozenDelete(ctx, rbgset); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		logger.Info(
 			fmt.Sprintf("Scaling down RoleBasedGroups, %d -> %d", len(existingRBGs), desiredReplicas), "count",
 			len(rbgsToDelete),
 		)
-		if err := r.scaleDown(ctx, rbgsToDelete); err != nil {
+		if err := r.scaleDown(ctx, rbgsToDelete, frozen); err != nil {
 			logger.Error(err, "Failed to scale down")
 			return ctrl.Result{}, err
 		}
@@ -369,9 +376,10 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		if !rolloutTracked {
 			continue
 		}
-		// The same rule indexChildren applies: a child the set keeps is classified too, including
-		// one whose label is broken, or the rollout counters would fall short of the replica count
-		// for a child the set is holding.
+		// The same rule indexChildren applies, for the in-range non-terminating ordinals: a child
+		// the set keeps with a broken label is classified too, or the rollout counters would fall
+		// short of the replica count for a child the set is holding. Surge children and terminating
+		// children stay out of these counters, as they do on the rolling path.
 		if _, ok := frozenChildOrdinal(rbgset, child, int(*rbgset.Spec.Replicas)); !ok ||
 			!child.DeletionTimestamp.IsZero() {
 			continue
@@ -577,6 +585,24 @@ func (r *RoleBasedGroupSetReconciler) filterOwnedItems(
 // only claims orphans that are not terminating, Reconcile writes to every such orphan: it adopts
 // one that has an ordinal label, terminating or not, and deletes one whose label is missing or
 // invalid.
+// recheckGroupSetBeforeFrozenDelete re-reads the set immediately before a delete that a frozen set
+// cannot undo. The cached copy can predate a cascade=orphan deletion, a replacement or a template
+// fix, and the UID/generation guard in the frozen status write only runs after the child is gone.
+func (r *RoleBasedGroupSetReconciler) recheckGroupSetBeforeFrozenDelete(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
+) error {
+	fresh := &workloadsv1alpha2.RoleBasedGroupSet{}
+	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), fresh); err != nil {
+		return err
+	}
+	if fresh.UID != rbgset.UID || fresh.Generation != rbgset.Generation || !fresh.DeletionTimestamp.IsZero() {
+		return fmt.Errorf(
+			"cannot delete a child of frozen RoleBasedGroupSet %s/%s: the parent was replaced, advanced or is deleting",
+			rbgset.Namespace, rbgset.Name)
+	}
+	return nil
+}
+
 func (r *RoleBasedGroupSetReconciler) recheckGroupSetForListedOrphans(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, rbgs []workloadsv1alpha2.RoleBasedGroup,
 ) error {
@@ -635,19 +661,36 @@ func (r *RoleBasedGroupSetReconciler) scaleUp(
 
 // scaleDown concurrently deletes a given set of RoleBasedGroup instances.
 func (r *RoleBasedGroupSetReconciler) scaleDown(
-	ctx context.Context, rbgsToDelete []*workloadsv1alpha2.RoleBasedGroup,
+	ctx context.Context, rbgsToDelete []*workloadsv1alpha2.RoleBasedGroup, frozen bool,
 ) error {
 	logger := log.FromContext(ctx)
 	allErrs := make([]error, 0, len(rbgsToDelete))
 	for _, rbg := range rbgsToDelete {
-		if err := r.client.Delete(ctx, rbg); err != nil {
-			// If the resource is not found, it's considered a success, ensuring idempotency.
-			if !apierrors.IsNotFound(err) {
-				allErrs = append(allErrs, fmt.Errorf("failed to delete RoleBasedGroup %s: %w", rbg.Name, err))
-			}
-		} else {
-			logger.Info("Successfully deleted RoleBasedGroup", "name", rbg.Name)
+		var opts []client.DeleteOption
+		if frozen {
+			// A frozen set cannot recreate a child, so the delete has to hit the object this
+			// reconcile listed: a child deleted and recreated, or re-homed, under the same name in
+			// between must not be removed. The rolling path guards its deletes the same way.
+			opts = append(opts,
+				client.PropagationPolicy(metav1.DeletePropagationForeground),
+				client.Preconditions{UID: &rbg.UID, ResourceVersion: &rbg.ResourceVersion})
 		}
+		if err := r.client.Delete(ctx, rbg, opts...); err != nil {
+			// If the resource is not found, it's considered a success, ensuring idempotency.
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if apierrors.IsConflict(err) {
+				// The preconditions failed, so this is not the child that was listed. Leaving it
+				// in place is the safe outcome for a set that cannot recreate it.
+				logger.Info("Frozen scale-down skipped a RoleBasedGroup that changed since the listing",
+					"name", rbg.Name)
+				continue
+			}
+			allErrs = append(allErrs, fmt.Errorf("failed to delete RoleBasedGroup %s: %w", rbg.Name, err))
+			continue
+		}
+		logger.Info("Successfully deleted RoleBasedGroup", "name", rbg.Name)
 	}
 
 	return utilerrors.NewAggregate(allErrs)
@@ -689,13 +732,15 @@ func (r *RoleBasedGroupSetReconciler) updateStatus(
 			Status:             metav1.ConditionTrue,
 			Reason:             "AllReplicasReady",
 			Message:            "All RoleBasedGroup replicas are ready.",
+			ObservedGeneration: rbgset.Generation,
 			LastTransitionTime: metav1.Now(),
 		}
 	} else {
 		condition = metav1.Condition{
-			Type:   string(workloadsv1alpha2.RoleBasedGroupSetReady),
-			Status: metav1.ConditionFalse,
-			Reason: "ReplicasNotReady",
+			Type:               string(workloadsv1alpha2.RoleBasedGroupSetReady),
+			Status:             metav1.ConditionFalse,
+			Reason:             "ReplicasNotReady",
+			ObservedGeneration: rbgset.Generation,
 			Message: fmt.Sprintf(
 				"Waiting for replicas to be ready (%d/%d)", newStatus.ReadyReplicas, desiredReplicas,
 			),

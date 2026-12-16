@@ -454,15 +454,14 @@ replicas-only scale-down included. The frozen rolling path keeps the rolling bud
 deletes, so a leftover surge child, or a ready out-of-range child held back by the
 `maxUnavailable` floor, can persist and `status.replicas` can stay above `spec.replicas` until
 the template is fixed. The stored
-`currentRevision` and `updateRevision` are left as they were, while
-`expectedUpdatedReplicas` follows the surviving replica count (`spec.replicas - partition`)
-and the child-derived counters (`replicas`, `readyReplicas`, `currentReplicas`,
-`updatedReplicas`, `updatedReadyReplicas`) keep following the children the set keeps, so a
-frozen scale-down stays consistent. While frozen, `Ready` reports the `InvalidSpec` blocker
+`currentRevision` and `updateRevision` are left as they were, while `expectedUpdatedReplicas`
+stays the desired batch, `spec.replicas - partition`, and the child-derived counters
+(`replicas`, `readyReplicas`, `currentReplicas`, `updatedReplicas`, `updatedReadyReplicas`)
+keep following the children the set keeps, so a frozen scale-down stays consistent. While frozen, `Ready` reports the `InvalidSpec` blocker
 even though the surviving children keep serving; `Ready` reports serving capacity only on a
-set that is not frozen. The reason clears when the template is fixed: the rollout strategy
-resumes and the next reconcile writes `True/RolloutInProgress` or a completion reason as
-usual.
+set that is not frozen. The reason clears when the template is fixed: on a set with a rollout
+strategy the next reconcile writes `True/RolloutInProgress` or a completion reason as usual, and
+on a set without one the status writer removes the `Rolling` condition.
 Full completion requires `updatedReplicas == readyReplicas == replicas ==
 spec.replicas`, after surge has gone; only then is current advanced to update.
 A nonzero partition does not prohibit full completion if all base groups already
