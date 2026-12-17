@@ -18,15 +18,21 @@ package coordinationscaling
 
 import (
 	"fmt"
-	"math"
+	"math/big"
 	"sort"
+	"strconv"
+	"strings"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
 // CoordinationScaler calculates the target replicas for each role based on coordination scaling strategy.
 type CoordinationScaler struct {
-	maxSkew    float64
+	// maxSkew is kept as an exact fraction: progress bounds such as
+	// 5/100 + 1% must land on whole replicas without float rounding. The one
+	// exception is a value too long to convert exactly at a bounded cost (see
+	// exactDecimal); it keeps the float64 value the parser always used.
+	maxSkew    *big.Rat
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule
 }
 
@@ -108,17 +114,17 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 		state := roleStates[roleName]
 
 		// Calculate progress, handling zero desired replicas (scale down to zero)
-		var progress float64
+		var progress *big.Rat
 		if state.DesiredReplicas == 0 {
 			// When scaling down to zero, progress is 1.0 if already at zero,
 			// otherwise 0.0 indicating scale-down has not completed
 			if state.CurrentReplicas == 0 {
-				progress = 1.0
+				progress = big.NewRat(1, 1)
 			} else {
-				progress = 0.0
+				progress = new(big.Rat)
 			}
 		} else {
-			progress = float64(state.CurrentReplicas) / float64(state.DesiredReplicas)
+			progress = big.NewRat(int64(state.CurrentReplicas), int64(state.DesiredReplicas))
 		}
 
 		roleProgresses = append(roleProgresses, roleProgress{
@@ -131,7 +137,7 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 
 	// Sort by progress (ascending) to find the role with minimum progress
 	sort.Slice(roleProgresses, func(i, j int) bool {
-		return roleProgresses[i].progress < roleProgresses[j].progress
+		return roleProgresses[i].progress.Cmp(roleProgresses[j].progress) < 0
 	})
 
 	// Find minimum progress among roles that haven't reached desired replicas
@@ -144,7 +150,7 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 		}
 	}
 
-	maxAllowedProgress := minProgress + s.maxSkew
+	maxAllowedProgress := new(big.Rat).Add(minProgress, s.maxSkew)
 
 	// Calculate target replicas for each role
 	result := make(map[string]int32)
@@ -157,18 +163,13 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 		}
 
 		// If already at or beyond max allowed progress, keep current
-		if rp.progress >= maxAllowedProgress {
+		if rp.progress.Cmp(maxAllowedProgress) >= 0 {
 			result[rp.roleName] = rp.currentReplicas
 			continue
 		}
 
-		// Calculate target replicas based on max allowed progress
-		targetReplicas := int32(math.Ceil(maxAllowedProgress * float64(rp.desiredReplicas)))
-
-		// Ensure we don't exceed desired replicas
-		if targetReplicas > rp.desiredReplicas {
-			targetReplicas = rp.desiredReplicas
-		}
+		// Target ceil(maxAllowedProgress * desired), capped at desired replicas
+		targetReplicas := int32(min(ceilReplicas(maxAllowedProgress, rp.desiredReplicas), int64(rp.desiredReplicas)))
 
 		// Ensure we make progress (at least current + 1, unless already at desired)
 		if targetReplicas <= rp.currentReplicas && rp.currentReplicas < rp.desiredReplicas {
@@ -191,7 +192,7 @@ func (s *CoordinationScaler) CalculateTargetReplicas(roleStates map[string]RoleS
 	// different desired counts.
 	if !progressed {
 		for _, rp := range roleProgresses {
-			if rp.currentReplicas >= rp.desiredReplicas || rp.progress > minProgress {
+			if rp.currentReplicas >= rp.desiredReplicas || rp.progress.Cmp(minProgress) > 0 {
 				continue
 			}
 			result[rp.roleName] = rp.currentReplicas + 1
@@ -276,15 +277,130 @@ type roleProgress struct {
 	roleName        string
 	desiredReplicas int32
 	currentReplicas int32
-	progress        float64
+	progress        *big.Rat
 }
 
-// parsePercentage parses a percentage string (e.g., "5%") to a float64 (e.g., 0.05).
+// ceilReplicas returns ceil(progress * desired) computed exactly.
+func ceilReplicas(progress *big.Rat, desired int32) int64 {
+	scaled := new(big.Rat).Mul(progress, big.NewRat(int64(desired), 1))
+	q, r := new(big.Int).QuoRem(scaled.Num(), scaled.Denom(), new(big.Int))
+	if r.Sign() > 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	return q.Int64()
+}
+
+// maxExactSignificantDigits and maxExactExponent bound the decimal values
+// parsePercentage converts exactly. MaxSkew is user-controlled and the scaler
+// is rebuilt on every reconcile, so big.Rat must not do work proportional to an
+// arbitrary digit count or exponent. Both bounds apply to the value, not the
+// text: leading and trailing zeros do not count as digits, and the exponent is
+// the effective one after the decimal point shift (so "0.001" is 1e-3).
+// Values beyond these bounds still parse; they use their float64 value, as the
+// parser did before it became exact.
+const (
+	maxExactSignificantDigits = 32
+	maxExactExponent          = 400
+)
+
+// parsePercentage parses a percentage string (e.g., "5%") to an exact fraction (e.g., 1/20).
 //
 // The grammar is shared with the CoordinatedPolicy admission webhook through
 // ParseScalingPercentage, so a maxSkew that admission accepts on a new write is never
 // one the scaler rejects at reconcile time. An update that keeps a stored absolute or
 // non-finite value is admitted by the ratchet and still rejected here.
-func parsePercentage(percentStr string) (float64, error) {
-	return workloadsv1alpha2.ParseScalingPercentage(percentStr)
+// ParseScalingPercentage decides which strings parse and the 0-100 range; this
+// function only converts an accepted value to an exact fraction.
+func parsePercentage(percentStr string) (*big.Rat, error) {
+	if _, err := workloadsv1alpha2.ParseScalingPercentage(percentStr); err != nil {
+		return nil, err
+	}
+
+	// Parse the decimal text exactly when that is cheap; 0.01 has no exact
+	// float64 form. ParseScalingPercentage accepts what strconv.ParseFloat
+	// accepts (including hex floats, which exactDecimal leaves to the float64
+	// path, and Go-style digit separators such as "0_0.2"); ParseFloat has
+	// already validated where any '_' separators sit, so dropping them leaves
+	// the same number in plain decimal form.
+	numStr := strings.TrimSuffix(strings.TrimSpace(percentStr), "%")
+	num := exactDecimal(strings.ReplaceAll(numStr, "_", ""))
+	if num == nil {
+		// Same float64 value of the percentage the check above accepted, so
+		// the error cannot happen here.
+		f, err := strconv.ParseFloat(numStr, 64)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse percentage number: %w", err)
+		}
+		num = new(big.Rat).SetFloat64(f)
+	}
+	// A value within float64 rounding of a bound, such as
+	// "100.00000000000000001", passed the range check as the bound itself.
+	hundred := big.NewRat(100, 1)
+	if num.Sign() < 0 {
+		num.SetInt64(0)
+	} else if num.Cmp(hundred) > 0 {
+		num.Set(hundred)
+	}
+
+	return num.Quo(num, hundred), nil
+}
+
+// exactDecimal parses s exactly when it is a plain decimal (optional sign,
+// digits with an optional '.', optional e/E exponent) whose value has at most
+// maxExactSignificantDigits significant digits and an effective exponent
+// within maxExactExponent. It returns nil for any other input. The value is
+// built from the significant digits alone, so the big.Rat work is bounded no
+// matter how many leading or trailing zeros s carries.
+func exactDecimal(s string) *big.Rat {
+	mantissa := s
+	exp := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, err := strconv.Atoi(s[i+1:])
+		// The decimal point shift below is at most len(s), so an explicit
+		// exponent beyond this can never land within maxExactExponent.
+		if err != nil || e > maxExactExponent+len(s) || e < -maxExactExponent-len(s) {
+			return nil
+		}
+		exp = e
+		mantissa = s[:i]
+	}
+	neg := false
+	if mantissa != "" && (mantissa[0] == '+' || mantissa[0] == '-') {
+		neg = mantissa[0] == '-'
+		mantissa = mantissa[1:]
+	}
+	intPart, fracPart, _ := strings.Cut(mantissa, ".")
+	digits := intPart + fracPart
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return nil
+	}
+	// value = digits * 10^(exp - len(fracPart))
+	exp -= len(fracPart)
+	sig := strings.TrimLeft(digits, "0")
+	if sig == "" {
+		return new(big.Rat)
+	}
+	trimmed := strings.TrimRight(sig, "0")
+	exp += len(sig) - len(trimmed)
+	sig = trimmed
+	if len(sig) > maxExactSignificantDigits || exp > maxExactExponent || exp < -maxExactExponent {
+		return nil
+	}
+
+	n, ok := new(big.Int).SetString(sig, 10)
+	if !ok {
+		return nil
+	}
+	if neg {
+		n.Neg(n)
+	}
+	absExp := exp
+	if absExp < 0 {
+		absExp = -absExp
+	}
+	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(absExp)), nil)
+	if exp >= 0 {
+		return new(big.Rat).SetInt(n.Mul(n, pow))
+	}
+	return new(big.Rat).SetFrac(n, pow)
 }
