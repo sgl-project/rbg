@@ -2655,6 +2655,9 @@ func TestRoleBasedGroupSetReconciler_FrozenCountsClassifyUnlabelledChildrenByCon
 		ObjectMeta: metav1.ObjectMeta{Name: "rbgs-update", Namespace: "default"},
 		Data:       runtime.RawExtension{Raw: data},
 	}
+	// The controller owns the revisions it stores, and only an owned revision may classify the
+	// frozen counters by content.
+	require.NoError(t, controllerutil.SetControllerReference(set, updateRevision, scheme))
 
 	// Both children carry no revision label. The rolling classifier treats that as unknown and
 	// compares content, so the frozen counter has to do the same: the child that still runs the
@@ -2943,6 +2946,105 @@ func TestRoleBasedGroupSetReconciler_FrozenRollingScaleDownSkipsAChangedChild(t 
 	rolling := meta.FindStatusCondition(setGot.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
 	require.NotNil(t, rolling, "the frozen condition is still written when one child is skipped")
 	assert.Equal(t, "FrozenInvalidSpec", rolling.Reason)
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenNonRollingScaleDownSkipsAChangedChild(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	// No rollout strategy: this is the non-rolling path, whose scale-down carries its own
+	// conflict handling rather than the rolling one.
+	set := frozenTestSet("frozen", 7)
+	set.Spec.RolloutStrategy = nil
+	set.Spec.Replicas = ptr.To(int32(1))
+	changed := frozenTestChild(set, "frozen-1")
+	changed.Labels[constants.GroupSetIndexLabelKey] = "1"
+	other := frozenTestChild(set, "frozen-2")
+	other.Labels[constants.GroupSetIndexLabelKey] = "2"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, changed, other).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if rbg, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok && rbg.Name == "frozen-1" {
+					return apierrors.NewConflict(workloadsv1alpha2.GroupVersion.WithResource("rolebasedgroups").GroupResource(), rbg.Name, nil)
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err, "a changed child is skipped, not fatal, while frozen")
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-1", Namespace: "default"}, got),
+		"the child that changed after the listing is left alone")
+	err = fc.Get(ctx, types.NamespacedName{Name: "frozen-2", Namespace: "default"}, got)
+	require.True(t, apierrors.IsNotFound(err) || !got.DeletionTimestamp.IsZero(),
+		"the rest of the shrink still runs, got %v", err)
+
+	setGot := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, setGot))
+	assert.Equal(t, int32(1), setGot.Status.Replicas,
+		"the frozen status is still written after a skipped delete")
+	assert.EqualValues(t, setGot.Generation, setGot.Status.ObservedGeneration)
+	assert.Nil(t, meta.FindStatusCondition(setGot.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling)),
+		"a non-rolling set that never rolled must not gain a Rolling condition")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenCountsIgnoreAnUnusableStoredRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		owned  bool
+		broken bool
+	}{
+		{name: "a foreign revision is not trusted"},
+		{name: "an unreadable owned revision falls back to the label", owned: true, broken: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			set := frozenTestSet("frozen", 7)
+			set.Spec.Replicas = ptr.To(int32(2))
+			set.Status.UpdateRevision = "rbgs-update"
+
+			// A same-namespace revision under the stored name that either belongs to another set or
+			// carries a payload this controller cannot read.
+			revision := &appsv1.ControllerRevision{
+				ObjectMeta: metav1.ObjectMeta{Name: "rbgs-update", Namespace: "default"},
+			}
+			if tc.broken {
+				revision.Data = runtime.RawExtension{Raw: []byte(`{"spec":{"roles":"not-a-list"}}`)}
+			} else {
+				data, err := json.Marshal(&workloadsv1alpha2.RoleBasedGroupTemplateSpec{})
+				require.NoError(t, err)
+				revision.Data = runtime.RawExtension{Raw: data}
+			}
+			if tc.owned {
+				require.NoError(t, controllerutil.SetControllerReference(set, revision, scheme))
+			}
+			objects := []client.Object{set, revision}
+			for index := 0; index < 2; index++ {
+				child := frozenTestChild(set, fmt.Sprintf("frozen-%d", index))
+				child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
+				child.Labels[constants.GroupSetRevisionLabelKey] = "rbgs-update"
+				objects = append(objects, child)
+			}
+
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).Build()
+			r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+			ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+			require.NoError(t, err, "an unusable stored revision must not fail the frozen status refresh")
+
+			got := &workloadsv1alpha2.RoleBasedGroupSet{}
+			require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+			assert.Equal(t, int32(2), got.Status.Replicas)
+			assert.Equal(t, int32(2), got.Status.UpdatedReplicas,
+				"with no usable stored revision the revision label is the only evidence")
+		})
+	}
 }
 
 func TestRoleBasedGroupSetReconciler_FrozenSetMarksRollingWhenTheStoredStrategyIsInvalid(t *testing.T) {

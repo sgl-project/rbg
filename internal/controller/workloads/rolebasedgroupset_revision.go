@@ -115,9 +115,24 @@ func (r *RoleBasedGroupSetReconciler) storedGroupSetRevision(
 	if err := r.apiReader.Get(ctx, client.ObjectKey{Namespace: set.Namespace, Name: name}, revision); err != nil {
 		return nil, err
 	}
+	// Only a revision this set controls can describe its children: groupSetRevisions applies the
+	// same check to the revisions status names. A foreign same-namespace revision that happens to
+	// carry the stored name is reported as unusable, so the caller classifies by the revision
+	// label the way it does for a revision that is gone, rather than reading someone else's
+	// template.
+	if !metav1.IsControlledBy(revision, set) {
+		return nil, apierrors.NewNotFound(appsv1.Resource("controllerrevisions"), name)
+	}
 	template := &workloadsv1alpha2.RoleBasedGroupTemplateSpec{}
 	if err := json.Unmarshal(revision.Data.Raw, template); err != nil {
-		return nil, err
+		// An owned revision with an unreadable payload is as unusable as a missing one, and the
+		// label is still evidence: failing the whole status refresh would leave the frozen counters
+		// stale instead.
+		log.FromContext(ctx).Info(
+			"Stored ControllerRevision payload is unreadable, classifying by revision label",
+			"revision", name, "error", err.Error(),
+		)
+		return nil, apierrors.NewNotFound(appsv1.Resource("controllerrevisions"), name)
 	}
 	if policy, exists := revision.Annotations[constants.ConversionV1alpha1PodGroupPolicyAnnotationKey]; exists {
 		if template.Annotations == nil {
