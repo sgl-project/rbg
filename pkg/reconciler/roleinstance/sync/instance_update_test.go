@@ -1754,10 +1754,13 @@ func TestScaleStaleReferenceBlocksRestartRecreation(t *testing.T) {
 	newRestartInstance := func(targetPortName string) *workloadsv1alpha2.RoleInstance {
 		return &workloadsv1alpha2.RoleInstance{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:       "stale-restart-0",
-				Namespace:  "default",
-				UID:        "stale-restart-uid",
-				Generation: 1,
+				Name:      "stale-restart-0",
+				Namespace: "default",
+				UID:       "stale-restart-uid",
+				// The reference target carries its allocated pod-scoped value;
+				// a resolvable reference implies an allocated port.
+				Annotations: map[string]string{"stale-restart-0-target-0.http": "31000"},
+				Generation:  1,
 			},
 			Spec: workloadsv1alpha2.RoleInstanceSpec{
 				RestartPolicyConfig: &workloadsv1alpha2.RestartPolicyConfig{
@@ -1841,6 +1844,29 @@ func TestScaleStaleReferenceBlocksRestartRecreation(t *testing.T) {
 			t.Fatalf("no member Pod may be deleted while a reference targets a removed allocation (%s): %v", pod.Name, getErr)
 		}
 	}
+
+	// A target component scaled to size 0 can never provide the referenced
+	// pod-scoped port: the restart path must fail closed before deleting the
+	// still-healthy member Pods, rather than failing later in createPods.
+	instance = newRestartInstance("http")
+	zero := int32(0)
+	instance.Spec.Components[0].Size = &zero
+	targetPod = newOwnedPod("stale-restart-0-target-0", v1.PodRunning)
+	failedPod = newOwnedPod("stale-restart-0-consumer-0", v1.PodFailed)
+	fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance, targetPod, failedPod).Build()
+	ctrl = &realControl{Client: fakeClient, apiReader: fakeClient, inplaceControl: &fakeInplaceControl{}, recorder: record.NewFakeRecorder(10)}
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*v1.Pod{targetPod}, []*v1.Pod{failedPod}, &workloadsv1alpha2.RoleInstanceStatus{})
+	if err == nil {
+		t.Fatal("a size-0 reference target must block restart-policy recreation")
+	}
+	if !strings.Contains(err.Error(), "with size 0") {
+		t.Fatalf("the error must identify the size-0 reference target, got %q", err.Error())
+	}
+	for _, pod := range []*v1.Pod{targetPod, failedPod} {
+		if getErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{}); getErr != nil {
+			t.Fatalf("no member Pod may be deleted while a reference targets a size-0 component (%s): %v", pod.Name, getErr)
+		}
+	}
 }
 
 func TestScaleStaleReferenceBlocksFailedPodCleanup(t *testing.T) {
@@ -1857,6 +1883,9 @@ func TestScaleStaleReferenceBlocksFailedPodCleanup(t *testing.T) {
 				Name:      "stale-failed-0",
 				Namespace: "default",
 				UID:       "stale-failed-uid",
+				// The reference target carries its allocated pod-scoped value;
+				// a resolvable reference implies an allocated port.
+				Annotations: map[string]string{"stale-failed-0-target-0.http": "31000"},
 			},
 			Spec: workloadsv1alpha2.RoleInstanceSpec{
 				Components: []workloadsv1alpha2.RoleInstanceComponent{
@@ -2024,7 +2053,14 @@ func TestUpdateRecoversAfterRollbackFromStaleReference(t *testing.T) {
 	size := int32(1)
 	newInstance := func(targetConfig string) *workloadsv1alpha2.RoleInstance {
 		return &workloadsv1alpha2.RoleInstance{
-			ObjectMeta: metav1.ObjectMeta{Name: "rollback-stale-0", Namespace: "default", UID: "rollback-stale-uid"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "rollback-stale-0",
+				Namespace: "default",
+				UID:       "rollback-stale-uid",
+				// The reference target carries its allocated pod-scoped value;
+				// a resolvable reference implies an allocated port.
+				Annotations: map[string]string{"rollback-stale-0-target-0.http": "31000"},
+			},
 			Spec: workloadsv1alpha2.RoleInstanceSpec{
 				UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
 					Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,

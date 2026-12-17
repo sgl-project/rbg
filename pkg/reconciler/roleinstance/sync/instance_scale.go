@@ -265,10 +265,6 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		toScaleRoleIDS = make(map[string]sets.Set[int32])
 	)
 
-	// Delete inactive (Failed) pods so that replacements can be created on a later
-	// reconcile. Same-name foreign pods are handled separately by createPods.
-	toDeletePods = append(toDeletePods, collectFailedPodDeletions(inactivePods)...)
-
 	prt, err := coreControl.GetComponentsTopology(pods)
 	if err != nil {
 		return nil, err
@@ -425,12 +421,24 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 				orphanComponentPods, deletionGates, topoMap, updateWaveDeletes)
 			diff.toDeletePods = append(diff.toDeletePods, orphanPods...)
 			diff.gatedDeletionBlocked = diff.gatedDeletionBlocked || orphanDeletionBlocked
+
+			// Inactive (Failed) members are replacements-in-waiting: a target
+			// revision member is a crash replacement and is cleaned immediately,
+			// while an outdated member goes through the same deletion-gate
+			// decision, so a gated dependency's Failed Pod is not removed while
+			// a dependent's old generation still runs.
+			diff.toDeletePods = append(diff.toDeletePods,
+				gatedFailedPodDeletions(inactivePods, updateRevision, deletionGates, topoMap, orphanComponentPods, updateWaveDeletes)...)
 		}
 	}
 
 	if !hasDeps {
-		// Default parallel mode: process all components concurrently.
+		// Default parallel mode: process all components concurrently. No
+		// deletion gates are declared, so inactive (Failed) members are
+		// cleaned up immediately so their replacements can be created on a
+		// later reconcile.
 		diff.toScaleNum, diff.toScaleRoleIDS, diff.toDeletePods = parallelScaleDiff(prt, orphanComponentPods)
+		diff.toDeletePods = append(diff.toDeletePods, collectFailedPodDeletions(inactivePods)...)
 	}
 
 	return diff, nil
@@ -504,6 +512,36 @@ func gatedOrphanComponentDeletions(
 		toDeletePods = append(toDeletePods, orphanPods...)
 	}
 	return toDeletePods, blockedAny
+}
+
+// gatedFailedPodDeletions selects the non-terminating Failed Pods that can be
+// cleaned up now. A target-revision Failed member is a crash replacement and
+// is cleaned immediately; an outdated Failed member uses the same
+// deletion-gate decision as scale-in and orphan deletions, so the Failed Pod
+// of a gated component waits until its dependents no longer hold old
+// generation Pods.
+func gatedFailedPodDeletions(inactivePods []*v1.Pod, updateRevision *apps.ControllerRevision,
+	deletionGates map[string][]string, topoMap map[string]*instancecore.ComponentPodGroup,
+	orphaned map[string][]*v1.Pod, updateWaveDeletes sets.Set[string]) []*v1.Pod {
+	var toDeletePods []*v1.Pod
+	for _, p := range inactivePods {
+		if p.Status.Phase != v1.PodFailed || p.DeletionTimestamp != nil {
+			continue
+		}
+		if instanceutil.EqualToRevisionHash("", p, updateRevision.Name) {
+			toDeletePods = append(toDeletePods, p)
+			continue
+		}
+		componentName := instanceutil.GetPodComponentName(p)
+		if componentName == "" {
+			toDeletePods = append(toDeletePods, p)
+			continue
+		}
+		if allDependentsDeleted(deletionGates[componentName], topoMap, orphaned, updateWaveDeletes) {
+			toDeletePods = append(toDeletePods, p)
+		}
+	}
+	return toDeletePods
 }
 
 // collectFailedPodDeletions queues non-terminating Failed Pods for deletion
@@ -679,20 +717,30 @@ func (c *realControl) gangBatchRecreateDiff(
 	return nil, nil
 }
 
+// gangBatchEventRecord deduplicates a gang batch-rebuild event per instance
+// incarnation and target revision. Keying the stored record by the instance
+// UID makes the dedup incarnation-scoped: a same-name RoleInstance recreated
+// before the previous entry is cleared still emits its own transition event.
+type gangBatchEventRecord struct {
+	instanceUID types.UID
+	revision    string
+}
+
 // emitGangBatchEventOnce emits the gang batch-rebuild event only for the
 // transition into the batch state. The key is kept while members still wait
 // for the target revision, so retries and informer lag do not repeat it; it is
 // cleared when the batch ends, when the instance stops being gang scheduled,
-// and when the instance is deleted. A different target revision overwrites the
-// key and emits its own transition.
+// and when the instance is deleted. A different target revision or a different
+// instance incarnation overwrites the key and emits its own transition.
 func (c *realControl) emitGangBatchEventOnce(instance *workloadsv1alpha2.RoleInstance, updateRevision *apps.ControllerRevision, messageFormat string, args ...interface{}) {
 	key := instanceKey(instance)
 	if stored, exists := gangBatchEventIssued.Load(key); exists {
-		if revision, valid := stored.(string); valid && revision == updateRevision.Name {
+		if record, valid := stored.(gangBatchEventRecord); valid &&
+			record.instanceUID == instance.UID && record.revision == updateRevision.Name {
 			return
 		}
 	}
-	gangBatchEventIssued.Store(key, updateRevision.Name)
+	gangBatchEventIssued.Store(key, gangBatchEventRecord{instanceUID: instance.UID, revision: updateRevision.Name})
 	c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance", messageFormat, args...)
 }
 

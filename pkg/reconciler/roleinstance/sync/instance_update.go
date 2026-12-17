@@ -201,8 +201,6 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		// env, containerPort, or annotation never reaches the running
 		// container. Recreate the Pod to converge the allocation.
 		logger.Info("Pod is missing its allocated ports, so it will back off to ReCreate", "pod", klog.KObj(pod))
-		c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance",
-			"pod %s is missing allocated ports, recreate it to inject the ports", pod.Name)
 		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
 	}
 	coreControl := instancecore.New(instance)
@@ -246,6 +244,11 @@ func (c *realControl) deletePodForUpdateWhenGatesReleased(ctx context.Context, i
 		// but a Pod stuck terminating would never fire one; requeue instead.
 		return DeletionGateRequeueAfter, nil
 	}
+	// Emit the transition event only when the deletion is actually attempted:
+	// emitting before the gate check would repeat it on every backstop
+	// reconcile while a gate Pod is stuck terminating.
+	c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance",
+		"deleting pod %s to recreate it for the update revision", pod.Name)
 	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
 }
 

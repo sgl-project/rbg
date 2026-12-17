@@ -70,7 +70,11 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		}, timeout, interval).Should(Succeed(), "initial RoleInstance should be created")
 
 		podKey := types.NamespacedName{Name: fmt.Sprintf("%s-0-worker-0", setName), Namespace: testNs}
+		initialPod := &corev1.Pod{}
 		Eventually(func() error {
+			if err := testutil.K8sClient.Get(testutil.Ctx, podKey, initialPod); err != nil {
+				return err
+			}
 			return setPodReady(podKey, true)
 		}, timeout, interval).Should(Succeed(), "initial pod should become ready")
 		Eventually(func() (int32, error) {
@@ -131,6 +135,26 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		Expect(testutil.K8sClient.Get(testutil.Ctx, instanceKey, finalInstance)).To(Succeed())
 		Expect(finalInstance.UID).To(Equal(oldUID))
 		Expect(finalInstance.Labels["controller-revision-hash"]).To(Equal(updateRevision))
+
+		// The instance reaching the update revision alone does not prove the
+		// member Pod was rebuilt: pin the replacement Pod explicitly.
+		Eventually(func() error {
+			pod := &corev1.Pod{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, podKey, pod); err != nil {
+				return err
+			}
+			owner := metav1.GetControllerOf(pod)
+			if owner == nil || owner.UID != finalInstance.UID {
+				return fmt.Errorf("waiting for a pod owned by instance %s", finalInstance.UID)
+			}
+			if pod.Spec.Containers[0].Image != "nginx:2.0" {
+				return fmt.Errorf("pod image %q, want nginx:2.0", pod.Spec.Containers[0].Image)
+			}
+			if pod.UID == initialPod.UID {
+				return fmt.Errorf("the member Pod was not rebuilt")
+			}
+			return nil
+		}, timeout, interval).Should(Succeed())
 	})
 
 	It("recovers early-rollback surge protection from persisted status", func() {

@@ -124,22 +124,34 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			}, timeout, interval).Should(Equal(2), "two stateless RoleInstances should be created")
 			return instances
 		}
-		instancePod := func(instance *workloadsv1alpha2.RoleInstance) *corev1.Pod {
+		instancePod := func(instance *workloadsv1alpha2.RoleInstance) (*corev1.Pod, error) {
 			pods := &corev1.PodList{}
-			Expect(testutil.K8sClient.List(testutil.Ctx, pods,
+			if err := testutil.K8sClient.List(testutil.Ctx, pods,
 				client.InNamespace(testNs),
-				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name})).To(Succeed())
-			Expect(pods.Items).To(HaveLen(1), "one member Pod per standalone stateless instance")
-			return &pods.Items[0]
+				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name}); err != nil {
+				return nil, err
+			}
+			if len(pods.Items) != 1 {
+				return nil, fmt.Errorf("instance %s has %d member Pods, want 1", instance.Name, len(pods.Items))
+			}
+			return &pods.Items[0], nil
 		}
 
 		initial := awaitInstances()
 		initialPods := make(map[string]*corev1.Pod, len(initial))
 		for name, instance := range initial {
-			pod := instancePod(instance)
-			Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
-			initialPods[name] = pod
-			Expect(setPodReady(types.NamespacedName{Name: pod.Name, Namespace: testNs}, true)).To(Succeed())
+			Eventually(func() error {
+				pod, err := instancePod(instance)
+				if err != nil {
+					return err
+				}
+				if pod.Spec.Containers[0].Image != "nginx:1.0" {
+					return fmt.Errorf("unexpected image %q", pod.Spec.Containers[0].Image)
+				}
+				initialPods[name] = pod
+				return nil
+			}, timeout, interval).Should(Succeed())
+			Expect(setPodReady(types.NamespacedName{Name: initialPods[name].Name, Namespace: testNs}, true)).To(Succeed())
 		}
 		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
 			return current.Status.ReadyReplicas == 2 && current.Status.CurrentRevision == current.Status.UpdateRevision
@@ -195,7 +207,11 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 				if policy := instance.Spec.GetUpdatePolicy(); policy.Type != workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod {
 					return fmt.Errorf("instance %s does not carry the RecreatePod policy snapshot", name)
 				}
-				pod = instancePod(instance)
+				var podErr error
+				pod, podErr = instancePod(instance)
+				if podErr != nil {
+					return podErr
+				}
 				if pod.Spec.Containers[0].Image != "nginx:2.0" {
 					return fmt.Errorf("instance %s pod is still at the old image", name)
 				}
@@ -457,17 +473,28 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			initial = listInstances()
 			return len(initial)
 		}, timeout, interval).Should(Equal(1))
-		instancePod := func(instance *workloadsv1alpha2.RoleInstance) *corev1.Pod {
+		instancePod := func(instance *workloadsv1alpha2.RoleInstance) (*corev1.Pod, error) {
 			pods := &corev1.PodList{}
-			Expect(testutil.K8sClient.List(testutil.Ctx, pods,
+			if err := testutil.K8sClient.List(testutil.Ctx, pods,
 				client.InNamespace(testNs),
-				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name})).To(Succeed())
-			Expect(pods.Items).To(HaveLen(1))
-			return &pods.Items[0]
+				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name}); err != nil {
+				return nil, err
+			}
+			if len(pods.Items) != 1 {
+				return nil, fmt.Errorf("instance %s has %d member Pods, want 1", instance.Name, len(pods.Items))
+			}
+			return &pods.Items[0], nil
 		}
 		var initialPod *corev1.Pod
 		for _, instance := range initial {
-			initialPod = instancePod(instance)
+			Eventually(func() error {
+				pod, err := instancePod(instance)
+				if err != nil {
+					return err
+				}
+				initialPod = pod
+				return nil
+			}, timeout, interval).Should(Succeed())
 			Expect(setPodReady(types.NamespacedName{Name: initialPod.Name, Namespace: testNs}, true)).To(Succeed())
 		}
 		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
@@ -513,7 +540,10 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 				return fmt.Errorf("instance revision %q has not moved to %q",
 					instance.Labels["controller-revision-hash"], updateHash)
 			}
-			pod := instancePod(instance)
+			pod, podErr := instancePod(instance)
+			if podErr != nil {
+				return podErr
+			}
 			if pod.UID != initialPod.UID {
 				return fmt.Errorf("the member Pod was restarted for a policy-only change")
 			}
@@ -538,8 +568,16 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 		instances := listInstances()
 		Expect(instances).To(HaveLen(1))
 		for _, instance := range instances {
-			finalPod := instancePod(instance)
-			Expect(finalPod.UID).To(Equal(initialPod.UID), "the member Pod identity must survive a policy-only revision")
+			Eventually(func() error {
+				finalPod, err := instancePod(instance)
+				if err != nil {
+					return err
+				}
+				if finalPod.UID != initialPod.UID {
+					return fmt.Errorf("the member Pod identity must survive a policy-only revision")
+				}
+				return nil
+			}, timeout, interval).Should(Succeed())
 		}
 
 		By("changing only the controller-side readiness gates")
@@ -585,7 +623,10 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			if !gateFound {
 				return fmt.Errorf("the moved spec does not declare the new readiness gate")
 			}
-			pod := instancePod(instance)
+			pod, podErr := instancePod(instance)
+			if podErr != nil {
+				return podErr
+			}
 			if pod.UID != initialPod.UID {
 				return fmt.Errorf("the member Pod was restarted for a readiness-gates-only change")
 			}
@@ -755,17 +796,28 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			initial = listInstances()
 			return len(initial)
 		}, timeout, interval).Should(Equal(1))
-		instancePod := func(instance *workloadsv1alpha2.RoleInstance) *corev1.Pod {
+		instancePod := func(instance *workloadsv1alpha2.RoleInstance) (*corev1.Pod, error) {
 			pods := &corev1.PodList{}
-			Expect(testutil.K8sClient.List(testutil.Ctx, pods,
+			if err := testutil.K8sClient.List(testutil.Ctx, pods,
 				client.InNamespace(testNs),
-				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name})).To(Succeed())
-			Expect(pods.Items).To(HaveLen(1))
-			return &pods.Items[0]
+				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name}); err != nil {
+				return nil, err
+			}
+			if len(pods.Items) != 1 {
+				return nil, fmt.Errorf("instance %s has %d member Pods, want 1", instance.Name, len(pods.Items))
+			}
+			return &pods.Items[0], nil
 		}
 		var initialPod *corev1.Pod
 		for _, instance := range initial {
-			initialPod = instancePod(instance)
+			Eventually(func() error {
+				pod, err := instancePod(instance)
+				if err != nil {
+					return err
+				}
+				initialPod = pod
+				return nil
+			}, timeout, interval).Should(Succeed())
 			Expect(setPodReady(types.NamespacedName{Name: initialPod.Name, Namespace: testNs}, true)).To(Succeed())
 		}
 		awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
@@ -817,7 +869,10 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			if instance.Annotations[roleScopedKey] != assigned {
 				return fmt.Errorf("instance annotation %q, want the set value %q", instance.Annotations[roleScopedKey], assigned)
 			}
-			pod := instancePod(instance)
+			pod, podErr := instancePod(instance)
+			if podErr != nil {
+				return podErr
+			}
 			if pod.Spec.Containers[0].Image != "nginx:1.0" {
 				return fmt.Errorf("unexpected image %q", pod.Spec.Containers[0].Image)
 			}

@@ -5375,6 +5375,14 @@ func TestScaleGangBatchEventEmittedOnlyOnTransition(t *testing.T) {
 	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
 	assert.NoError(t, err)
 	assert.Equal(t, 1, countEvents(), "clearing the instance's event state re-arms the transition event")
+
+	// A same-name replacement observed before the deletion event carries a new
+	// UID; the dedup must be incarnation-scoped rather than name-scoped.
+	instance.UID = "gang-event-uid-replacement"
+	outdatedPod = newOwnedPod("gang-event-0-main-0", "rev-old")
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{outdatedPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, countEvents(), "a recreated same-name instance must emit its own transition event")
 }
 
 func TestScaleGangBatchDeleteFailureSkipsPerPodPath(t *testing.T) {
@@ -5969,6 +5977,106 @@ func TestScaleGatesOrphanDeletionOnFailedOutdatedPod(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(orphanLeader), &corev1.Pod{}),
 		"the removed leader pod must survive while its dependent has a Failed outdated Pod")
+}
+
+func TestScaleGatesFailedPodCleanupOnDependents(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	// worker startAfter leader: leader's deletion is gated by worker. The
+	// leader's only Pod is Failed, non-terminating, and outdated — the scale
+	// diff owns cleaning it, but must not bypass the gate while the
+	// dependent's old-generation Pod still runs.
+	dependsOn := `{"startAfter":["leader"]}`
+	size := int32(1)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "failed-gate-cleanup-0",
+			Namespace: "default",
+			UID:       "failed-gate-cleanup-uid",
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{
+					Name: "leader",
+					Size: &size,
+					Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}},
+					}},
+				},
+				{
+					Name: "worker",
+					Size: &size,
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Annotations: map[string]string{
+								componentdiscovery.ComponentDependsOnAnnotationKey: dependsOn,
+							},
+						},
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "rbg:latest"}}},
+					},
+				},
+			},
+		},
+	}
+	newOwnedPod := func(name, revision string, failed bool) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: instance.Namespace,
+				Labels: map[string]string{
+					apps.ControllerRevisionHashLabelKey: revision,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.SchemeGroupVersion.String(),
+					Kind:       "RoleInstance",
+					Name:       instance.Name,
+					UID:        instance.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		if failed {
+			pod.Status.Phase = corev1.PodFailed
+		}
+		return pod
+	}
+	failedLeader := newOwnedPod("failed-gate-cleanup-0-leader-0", "rev-old", true)
+	runningWorker := newOwnedPod("failed-gate-cleanup-0-worker-0", "rev-old", false)
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(failedLeader, runningWorker).
+		Build()
+	ctrl := &realControl{
+		Client:         fakeClient,
+		apiReader:      fakeClient,
+		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
+		recorder:       record.NewFakeRecorder(10),
+	}
+	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	_, _, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions,
+		[]*corev1.Pod{runningWorker}, []*corev1.Pod{failedLeader}, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(failedLeader), &corev1.Pod{}),
+		"the Failed outdated gate-holder Pod must survive while its dependent's old Pod runs")
+
+	// Once the dependent reaches the target revision, nothing holds the gate:
+	// the Failed member is cleaned up so its replacement can be created.
+	updatedWorker := newOwnedPod("failed-gate-cleanup-0-worker-0", "rev-new", false)
+	assert.NoError(t, fakeClient.Delete(ctx, runningWorker))
+	assert.NoError(t, fakeClient.Create(ctx, updatedWorker))
+	_, _, err = ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions,
+		[]*corev1.Pod{updatedWorker}, []*corev1.Pod{failedLeader}, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.Error(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(failedLeader), &corev1.Pod{}),
+		"the Failed member must be cleaned once no dependent still runs an old-generation Pod")
 }
 
 func TestScaleGatesOrphanDeletionOnPodWithUnknownRevision(t *testing.T) {

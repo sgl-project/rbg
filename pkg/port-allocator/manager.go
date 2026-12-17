@@ -281,8 +281,10 @@ func ValidateReferencesResolvable(instance *workloadsv1alpha2.RoleInstance) erro
 		return nil
 	}
 	configs := map[string]*PortAllocatorConfig{}
+	components := map[string]*workloadsv1alpha2.RoleInstanceComponent{}
 	for i := range instance.Spec.Components {
 		component := &instance.Spec.Components[i]
+		components[component.Name] = component
 		if !HasPortAllocatorConfig(&component.Template) {
 			continue
 		}
@@ -321,6 +323,28 @@ func ValidateReferencesResolvable(instance *workloadsv1alpha2.RoleInstance) erro
 			if !found {
 				return fmt.Errorf("reference %s targets a pod-scoped allocation %s that component %s no longer declares",
 					ref.From, portName, refComponentName)
+			}
+			// The target must also be able to provide the port. A size-0
+			// component never receives a pod-scoped annotation, and a missing
+			// or invalid value would otherwise surface only when createPods
+			// fails, after a deletion path has already removed healthy member
+			// Pods. Resolve the value the same way InjectPortsIntoPod does.
+			if refComponent, exists := components[refComponentName]; !exists || instanceutil.GetComponentSize(refComponent) == 0 {
+				return fmt.Errorf("reference %s targets component %s with size 0, which cannot provide pod-scoped allocation %s",
+					ref.From, refComponentName, portName)
+			}
+			refPodName := GetReferencePodName(instance, refComponentName)
+			key := FormatPodScopedPortKey(refPodName, portName)
+			portValue, exists := instance.Annotations[key]
+			if !exists {
+				roleKey := FormatRoleScopedPortKey(refComponentName, portName)
+				if portValue, exists = instance.Annotations[roleKey]; !exists {
+					return fmt.Errorf("reference %s has no allocated port on the instance (key: %s)",
+						ref.From, key)
+				}
+			}
+			if _, err := parsePortValue(portValue); err != nil {
+				return fmt.Errorf("reference %s has an invalid port value (key: %s): %w", ref.From, key, err)
 			}
 		}
 	}

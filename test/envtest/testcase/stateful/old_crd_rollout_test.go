@@ -79,9 +79,74 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 		}
 	}
 
+	// prunePodUIDFromRoleInstanceCRD simulates the other CRD-skew surface of
+	// this PR: an outdated schema structurally prunes the baseline podUID field
+	// from both status baseline maps, so the PodUID incarnation guard reads back
+	// empty and stays inert. The rollout then falls back to the legacy
+	// name-keyed baseline behavior, which matches the pre-PR controller.
+	prunePodUIDFromRoleInstanceCRD := func() func() {
+		roleInstanceCRD := &apiextensionsv1.CustomResourceDefinition{}
+		roleInstanceCRDKey := types.NamespacedName{Name: "roleinstances.workloads.x-k8s.io"}
+		Expect(testutil.K8sClient.Get(testutil.Ctx, roleInstanceCRDKey, roleInstanceCRD)).To(Succeed())
+		baselineFields := []string{"restartContainerBaselines", "inPlaceUpdateContainerBaselines"}
+		saved := map[string]map[int]apiextensionsv1.JSONSchemaProps{}
+		for i := range roleInstanceCRD.Spec.Versions {
+			statusProperties := roleInstanceCRD.Spec.Versions[i].Schema.OpenAPIV3Schema.Properties["status"].Properties
+			for _, field := range baselineFields {
+				baselineSchema, exists := statusProperties[field]
+				if !exists || baselineSchema.AdditionalProperties == nil ||
+					baselineSchema.AdditionalProperties.Schema == nil {
+					continue
+				}
+				baseline := baselineSchema.AdditionalProperties.Schema
+				if _, exists := baseline.Properties["podUID"]; !exists {
+					continue
+				}
+				if saved[field] == nil {
+					saved[field] = map[int]apiextensionsv1.JSONSchemaProps{}
+				}
+				saved[field][i] = baseline.Properties["podUID"]
+				// baseline aliases the nested schema, so the delete mutates it
+				// in place; the map lookup above copied only the outer struct.
+				delete(baseline.Properties, "podUID")
+			}
+		}
+		Expect(testutil.K8sClient.Update(testutil.Ctx, roleInstanceCRD)).To(Succeed())
+		return func() {
+			restored := &apiextensionsv1.CustomResourceDefinition{}
+			Expect(testutil.K8sClient.Get(testutil.Ctx, roleInstanceCRDKey, restored)).To(Succeed())
+			for i := range restored.Spec.Versions {
+				statusProperties := restored.Spec.Versions[i].Schema.OpenAPIV3Schema.Properties["status"].Properties
+				for _, field := range baselineFields {
+					if property, exists := saved[field][i]; exists {
+						baselineSchema := statusProperties[field]
+						if baselineSchema.AdditionalProperties == nil {
+							baselineSchema.AdditionalProperties = &apiextensionsv1.JSONSchemaPropsOrBool{Allows: true}
+						}
+						if baselineSchema.AdditionalProperties.Schema == nil {
+							baselineSchema.AdditionalProperties.Schema = &apiextensionsv1.JSONSchemaProps{}
+						}
+						if baselineSchema.AdditionalProperties.Schema.Properties == nil {
+							baselineSchema.AdditionalProperties.Schema.Properties = map[string]apiextensionsv1.JSONSchemaProps{}
+						}
+						baselineSchema.AdditionalProperties.Schema.Properties["podUID"] = property
+						statusProperties[field] = baselineSchema
+					}
+				}
+			}
+			Expect(testutil.K8sClient.Update(testutil.Ctx, restored)).To(Succeed())
+		}
+	}
+
 	It("keeps rebuilding member Pods through the annotation carrier", func() {
 		restoreCRD := pruneUpdatePolicyFromRoleInstanceCRD()
 		DeferCleanup(restoreCRD)
+		// The same outdated CRD also prunes the baseline podUID status field, so
+		// this rollout pins both degraded surfaces at once: the annotation
+		// carrier keeps the RecreatePod behavior, and the inert PodUID guard
+		// falls back to the legacy name-keyed baseline semantics.
+		restorePodUID := prunePodUIDFromRoleInstanceCRD()
+		DeferCleanup(restorePodUID)
 
 		setName := "old-crd-recreate"
 		setKey := types.NamespacedName{Name: setName, Namespace: testNs}
@@ -146,13 +211,17 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 			return len(initial)
 		}, timeout, interval).Should(Equal(2))
 
-		instancePod := func(instance *workloadsv1alpha2.RoleInstance) *corev1.Pod {
+		instancePod := func(instance *workloadsv1alpha2.RoleInstance) (*corev1.Pod, error) {
 			pods := &corev1.PodList{}
-			Expect(testutil.K8sClient.List(testutil.Ctx, pods,
+			if err := testutil.K8sClient.List(testutil.Ctx, pods,
 				client.InNamespace(testNs),
-				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name})).To(Succeed())
-			Expect(pods.Items).To(HaveLen(1))
-			return &pods.Items[0]
+				client.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name}); err != nil {
+				return nil, err
+			}
+			if len(pods.Items) != 1 {
+				return nil, fmt.Errorf("instance %s has %d member Pods, want 1", instance.Name, len(pods.Items))
+			}
+			return &pods.Items[0], nil
 		}
 		// The CRD update restarts the informers, so the first member Pods can
 		// lag the instance creation; wait for each one instead of assuming it.
@@ -231,7 +300,10 @@ var _ = Describe("RoleInstance CRD skew during RecreatePod rollouts", func() {
 					return fmt.Errorf("instance %s is missing the strategy-derived grace carrier, got %q",
 						name, instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey])
 				}
-				pod := instancePod(instance)
+				pod, err := instancePod(instance)
+				if err != nil {
+					return err
+				}
 				if pod.Spec.Containers[0].Image != "nginx:2.0" {
 					return fmt.Errorf("instance %s pod is still at the old image", name)
 				}

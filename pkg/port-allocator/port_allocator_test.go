@@ -562,7 +562,32 @@ func TestValidateReferencesResolvable(t *testing.T) {
 
 	t.Run("resolvable reference passes", func(t *testing.T) {
 		instance := newInstance("http")
+		instance.Annotations = map[string]string{"ri-0-target-0.http": "31000"}
 		require.NoError(t, ValidateReferencesResolvable(instance))
+	})
+
+	t.Run("size-zero target component fails closed before any deletion", func(t *testing.T) {
+		instance := newInstance("http")
+		zero := int32(0)
+		instance.Spec.Components[0].Size = &zero
+		err := ValidateReferencesResolvable(instance)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "with size 0")
+	})
+
+	t.Run("missing allocated reference value fails closed", func(t *testing.T) {
+		instance := newInstance("http")
+		err := ValidateReferencesResolvable(instance)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no allocated port")
+	})
+
+	t.Run("invalid allocated reference value fails closed", func(t *testing.T) {
+		instance := newInstance("http")
+		instance.Annotations = map[string]string{"ri-0-target-0.http": "0"}
+		err := ValidateReferencesResolvable(instance)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid port value")
 	})
 
 	t.Run("removed target allocation fails closed", func(t *testing.T) {

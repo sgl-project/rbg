@@ -23,7 +23,7 @@ roles:
 | Type | Description | Use Case |
 |------|-------------|----------|
 | `RecreatePod` | Delete old pods before creating new ones | Stateful workloads, GPU pods |
-| `InPlaceIfPossible` | Update pod spec without recreation if possible | Image updates, resource changes |
+| `InPlaceIfPossible` | Update pod spec without recreation if possible | Image updates, pod metadata changes |
 | `InPlaceOnly` | **Deprecated.** Not separately implemented; behaves identically to `InPlaceIfPossible` | Use `InPlaceIfPossible` instead |
 
 ### RecreatePod Strategy
@@ -112,7 +112,7 @@ the matching markers are removed before requesting deletion.
 
 ### InPlaceIfPossible Strategy
 
-Updates pods in-place when only certain fields change (image, resources). Faster updates with less disruption:
+Updates pods in-place when only certain fields change (container images and pod metadata). Faster updates with less disruption:
 
 ```yaml
 rolloutStrategy:
