@@ -75,6 +75,11 @@ const (
 	// reconciling. Phase 3 asserts the cutoff leaves the StatefulSet and its
 	// pod untouched while the RBG reports the InvalidSpec blocker.
 	fxFrozen = "up-frozen"
+	// fxFrozenSet is the set-level counterpart of fxFrozen: a RoleBasedGroupSet whose
+	// groupTemplate still names the removed StatefulSet workload type. The from-release
+	// reconciles it normally, so the hop meets a set with a real running child; the
+	// upgraded controller freezes the set instead of converging it.
+	fxFrozenSet = "up-frozen-set"
 	// fxV1alpha1Set is a RoleBasedGroupSet written through v1alpha1. Its conversion
 	// shares convertSpecV1alpha1ToV2 with RoleBasedGroup, so the shape the webhook
 	// writes is the same code and only the RoleBasedGroup half was covered.
@@ -399,6 +404,26 @@ func buildLegacyStrategyEmptyFixture(ns string) *workloadsv1alpha2.RoleBasedGrou
 				WithRollingUpdate(workloadsv1alpha2.RollingUpdate{}).
 				Obj(),
 		}).Obj()
+}
+
+// buildFrozenSetFixture is the set-level counterpart of buildFrozenDeprecatedFixture:
+// the from-release reconciles the set and its child normally, and the upgraded
+// controller freezes the set instead. Phase 3 asserts the set-level blocker,
+// observedGeneration and child identity across the hop.
+func buildFrozenSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSet {
+	set := wrappersv2.BuildBasicRoleBasedGroupSet(fxFrozenSet, ns).WithReplicas(1).Obj()
+	set.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{
+		wrappersv2.BuildStandaloneRole(frozenRole).
+			WithReplicas(1).
+			WithWorkload("apps/v1", "StatefulSet").
+			Obj(),
+	}
+	return set
+}
+
+// frozenSetChildName is the child RoleBasedGroup the frozen set fixture produces.
+func frozenSetChildName() string {
+	return setChildName(fxFrozenSet)
 }
 
 // buildLegacySetFixture stores a RoleBasedGroupSet whose GroupTemplate role carries

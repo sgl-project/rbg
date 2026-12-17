@@ -112,6 +112,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// frozenSTSBefore is fxFrozen's StatefulSet as the from-release left
 		// it. The frozen fixture's own phase 3 spec compares against it.
 		frozenSTSBefore *appsv1.StatefulSet
+		// frozenSet is the set-level counterpart of fxFrozen: a RoleBasedGroupSet
+		// whose groupTemplate still names a removed workload type. It is created
+		// under the from-release, which reconciles it normally.
+		frozenSet *workloadsv1alpha2.RoleBasedGroupSet
 	)
 
 	ginkgo.BeforeAll(
@@ -124,6 +128,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			legacyDiscovery = buildLegacyDiscoveryFixture(f.Namespace)
 			legacySet = buildV1alpha1SetFixture(f.Namespace)
 			legacySetV2 = buildLegacySetFixture(f.Namespace)
+			frozenSet = buildFrozenSetFixture(f.Namespace)
 			exclusiveGroup = createExclusiveTopologyFixture(f, fromProfile().exclusiveTopologyFromLabel)
 		},
 	)
@@ -193,6 +198,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(f.Client.Create(f.Ctx, legacy)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, legacySet)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, legacySetV2)).To(gomega.Succeed())
+			gomega.Expect(f.Client.Create(f.Ctx, frozenSet)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, pending)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, legacyDiscovery)).To(gomega.Succeed())
 
@@ -204,6 +210,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			f.ExpectRbgSetV2Equal(rbgSet)
 			f.ExpectRbgSetV2Equal(engineRuntimeSet)
 			f.ExpectRbgSetV2Equal(legacySetV2)
+			f.ExpectRbgSetV2Equal(frozenSet)
 			f.ExpectRbgEqual(legacy)
 			f.ExpectRbgSetEqual(legacySet)
 
@@ -496,6 +503,65 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		checkNoRestarts(fs, frozenPodsBefore, frozenPodsAfter)
 		checkPodMetadataStable(fs, frozenPodsBefore, frozenPodsAfter)
 		fs.report()
+	})
+
+	ginkgo.It("[phase 3] freezes a RoleBasedGroupSet whose template names a removed workload type", func() {
+		// The set-level counterpart of the RBG freeze above. The upgraded controller
+		// has to record the blocker and advance observedGeneration on the set, and it
+		// must do so without rolling, patching or un-freezing the child the
+		// from-release created.
+		frozenChildBefore, found := before[frozenSetChildName()]
+		gomega.Expect(found).To(gomega.BeTrue(), "the frozen set's child is missing from the pre-upgrade snapshot")
+
+		frozenSetNow := &workloadsv1alpha2.RoleBasedGroupSet{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxFrozenSet}, frozenSetNow)).To(gomega.Succeed())
+			ready := apimeta.FindStatusCondition(frozenSetNow.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+			g.Expect(ready).NotTo(gomega.BeNil(), "frozen set carries no Ready condition")
+			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
+			g.Expect(ready.Reason).To(gomega.Equal(constants.ProgressingReasonInvalidSpec))
+			g.Expect(ready.Message).To(gomega.ContainSubstring("removed in v0.10.0"))
+			g.Expect(frozenSetNow.Status.ObservedGeneration).To(gomega.Equal(frozenSetNow.Generation),
+				"the set freeze must advance observedGeneration, not skip the status write")
+			g.Expect(frozenSetNow.Status.Replicas).To(gomega.Equal(int32(1)),
+				"the counts still follow the child while the set is frozen")
+		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
+
+		// A set that never rolled has no Rolling condition to replace, so the freeze
+		// must not invent one.
+		gomega.Expect(apimeta.FindStatusCondition(
+			frozenSetNow.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))).To(gomega.BeNil())
+
+		// The child the from-release created survives untouched: same object, same
+		// generation, same spec. A frozen set cannot recreate a child, so a rewrite
+		// here would be permanent.
+		frozenChild := &workloadsv1alpha2.RoleBasedGroup{}
+		gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{
+			Namespace: f.Namespace, Name: frozenSetChildName(),
+		}, frozenChild)).To(gomega.Succeed())
+		gomega.Expect(frozenChild.UID).To(gomega.Equal(frozenChildBefore.RBGUID), "the frozen set replaced its child")
+		gomega.Expect(frozenChild.Generation).To(gomega.Equal(frozenChildBefore.Generation),
+			"the frozen set rewrote its child")
+		gomega.Expect(specJSONMap(frozenChild.Spec)).To(gomega.Equal(frozenChildBefore.Spec),
+			"the frozen set patched its child's spec")
+
+		// The workload behind the child and its pod are the ones the from-release left.
+		role := frozenChild.Spec.Roles[0]
+		stsName := frozenChild.GetWorkloadName(&role)
+		sts, err := f.Clientset.AppsV1().StatefulSets(f.Namespace).Get(f.Ctx, stsName, metav1.GetOptions{})
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		gomega.Expect(sts.Spec.Template.Spec.Containers).ToNot(gomega.BeEmpty())
+
+		afterPods := listPodFactsForRole(gomega.Default, f, frozenChild, role.Name)
+		frozenSetPods := &findings{}
+		checkNoPodChurn(frozenSetPods,
+			roleSnapshot(frozenSetChildName(), role.Name, frozenChildBefore.Roles[role.Name]),
+			roleSnapshot(frozenSetChildName(), role.Name, afterPods))
+		beforeSetPods := map[string]RBGSnapshot{frozenSetChildName(): {Roles: frozenChildBefore.Roles}}
+		afterSetPods := map[string]RBGSnapshot{frozenSetChildName(): {Roles: map[string]map[string]PodFacts{role.Name: afterPods}}}
+		checkNoRestarts(frozenSetPods, beforeSetPods, afterSetPods)
+		checkPodMetadataStable(frozenSetPods, beforeSetPods, afterSetPods)
+		frozenSetPods.report()
 	})
 
 	ginkgo.It("[phase 3] migrates the generated exclusive topology selector", func() {

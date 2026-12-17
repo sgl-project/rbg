@@ -190,13 +190,12 @@ func v080Profile() *releaseProfile {
 // The same hop also touches sets that never freeze: a non-rolling set gains observedGeneration on
 // its stored Ready condition once, because the status writer now records it.
 //
-// This record is documentation only. No fixture in this suite carries a removed workload type on
-// a RoleBasedGroupSet, so nothing in the suite would fail if a future controller rolled, patched
-// or un-froze such a set's children. The suite can carry that check: captureAll snapshots the
-// RoleBasedGroupSets themselves (generation, spec, labels), and phase 3 already asserts
-// conditions and observedGeneration on the objects it snapshots, as it does for the RBG-level
-// freeze that fxFrozen pins. What is missing is the set fixture and the assertions that compare
-// it across the hop, not the machinery.
+// fxFrozenSet is the fixture that pins this: a RoleBasedGroupSet whose groupTemplate names the
+// removed StatefulSet workload type, created under the from-release so the hop meets it with a
+// real child. Its phase 3 spec asserts the set-level blocker, the advanced observedGeneration and
+// the counts, and then compares the child across the hop: same UID, same generation, same spec,
+// and the same pods with no restarts, so a future controller that rolled, patched or un-froze the
+// child fails there.
 
 // strategyHealRewrites is what every supported hop has in common: neither v0.7.0
 // nor v0.8.0 normalized the legacy update strategy spellings, so both store them
