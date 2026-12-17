@@ -300,10 +300,10 @@ upgrader on both installs and upgrades. It fails the release while:
 | --- | ----------- | ------- |
 | `cutoffCheck.enabled` | Render and run the cutoff-check hook | `true` |
 | `cutoffCheck.timeout` | Timeout for the `/kubectl-rbg check cutoff` command | `2m` |
-| `cutoffCheck.activeDeadlineSeconds` | Deadline for the whole Job | `300` |
+| `cutoffCheck.activeDeadlineSeconds` | Deadline for the whole Job | `600` |
 | `cutoffCheck.ttlSecondsAfterFinished` | TTL for finished Jobs | `259200` |
 | `cutoffCheck.backoffLimit` | Job retries before failure | `3` |
-| `cutoffCheck.imagePullSecrets` | Overrides `controller.imagePullSecrets` and `global.imagePullSecrets` for the Job | `[]` |
+| `cutoffCheck.imagePullSecrets` | Overrides `controller.imagePullSecrets` and `global.imagePullSecrets` when the key is set; an empty list renders no pull secrets | `[]` |
 | `cutoffCheck.tolerations` / `cutoffCheck.nodeSelector` | Pod scheduling for the Job | `[{operator: Exists}]` / `{}` |
 
 The Job uses its own ServiceAccount and a read-only ClusterRole (get on the six
@@ -311,9 +311,11 @@ CRDs it inspects, list on RoleBasedGroups and RoleBasedGroupSets) and is
 rendered independently of `crdUpgrade.enabled`. On a fresh install the CRDs do
 not exist yet, so the gate passes and CRD installation proceeds.
 
-Like every Helm hook it does not run with `--no-hooks` or through
-`helm template | kubectl apply`. In that case run the same check manually
-before upgrading:
+Like every Helm hook it does not run with `--no-hooks`. And when piping
+`helm template` to `kubectl apply`, pass `--no-hooks`: the rendered cutoff Job
+would otherwise be applied as an ordinary resource, so it runs without Helm's
+hook semantics and cannot gate the release. In either case run the same check
+manually before upgrading:
 
 ```bash
 kubectl rbg check cutoff

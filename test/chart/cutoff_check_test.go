@@ -17,8 +17,11 @@ limitations under the License.
 package chart
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -207,6 +210,21 @@ func TestCutoffCheckInheritsControllerImagePullSecrets(t *testing.T) {
 	}
 }
 
+func TestCutoffCheckEmptyImagePullSecretsClearInheritance(t *testing.T) {
+	valuesFile := filepath.Join(t.TempDir(), "values.yaml")
+	emptyList := "controller:\n  imagePullSecrets:\n    - name: private-registry\ncutoffCheck:\n  imagePullSecrets: []\n"
+	if err := os.WriteFile(valuesFile, []byte(emptyList), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	objs := splitObjects(t, renderChart(t, "-f", valuesFile))
+
+	job := decodeJob(t, findObject(t, objs, "Job", cutoffCheckJobName))
+	if len(job.Spec.Template.Spec.ImagePullSecrets) != 0 {
+		t.Fatalf("cutoff-check imagePullSecrets = %v, want none",
+			job.Spec.Template.Spec.ImagePullSecrets)
+	}
+}
+
 func TestCutoffCheckRendersZeroTTL(t *testing.T) {
 	objs := splitObjects(t, renderChart(t, "--set", "cutoffCheck.ttlSecondsAfterFinished=0"))
 
@@ -216,6 +234,28 @@ func TestCutoffCheckRendersZeroTTL(t *testing.T) {
 	}
 	if *job.Spec.TTLSecondsAfterFinished != 0 {
 		t.Fatalf("cutoff-check ttlSecondsAfterFinished = %d, want 0", *job.Spec.TTLSecondsAfterFinished)
+	}
+}
+
+func TestCutoffCheckDeadlineCoversRetryBudget(t *testing.T) {
+	objs := splitObjects(t, renderChart(t))
+
+	job := decodeJob(t, findObject(t, objs, "Job", cutoffCheckJobName))
+	deadline := job.Spec.ActiveDeadlineSeconds
+	if deadline == nil {
+		t.Fatal("cutoff-check Job has no activeDeadlineSeconds")
+	}
+	timeout, err := time.ParseDuration("2m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backoffLimit := *job.Spec.BackoffLimit
+	// The deadline must cover every retry the backoff budget allows, plus
+	// scheduling and image pull, so a slow API server surfaces as the CLI
+	// check error rather than the opaque Job deadline.
+	if *deadline <= int64(timeout.Seconds())*int64(backoffLimit+1) {
+		t.Fatalf("cutoff-check activeDeadlineSeconds=%d does not cover timeout=%s x (backoffLimit=%d + 1)",
+			*deadline, timeout, backoffLimit)
 	}
 }
 

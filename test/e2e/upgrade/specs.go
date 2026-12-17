@@ -19,6 +19,7 @@ package upgrade
 import (
 	"fmt"
 	"maps"
+	"os/exec"
 	"slices"
 	"sort"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -278,6 +280,47 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	// ---------------------------------------------------------------------------
 	// Phase 2: perform the upgrade.
 	// ---------------------------------------------------------------------------
+
+	ginkgo.It(
+		"[phase 2] rejects the upgrade with the cutoff gate while pre-cutoff state remains", func() {
+			// The default hop keeps exactly the state the gate exists to reject:
+			// the frozen deprecated-role fixture and the v1alpha1-only
+			// Instance/InstanceSet CRDs. Run one gated upgrade attempt here,
+			// before the compatibility hop, and prove the release is blocked
+			// before the controller or CRDs can move.
+			controllerBefore, err := managerPodNames(f)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			ginkgo.By("attempting the upgrade with the cutoff gate enabled")
+			args := []string{
+				"upgrade", helmRelease(), chartPath(),
+				"--namespace", controllerNamespace(),
+				"--set", "controller.image.repository=" + toRepo(),
+				"--set", "controller.image.tag=" + toTag(),
+				"--set", "controller.image.pullPolicy=IfNotPresent",
+				"--set", "cutoffCheck.enabled=true",
+				"--timeout", "5m",
+			}
+			out, err := exec.Command("helm", args...).CombinedOutput()
+			ginkgo.GinkgoWriter.Printf("gated upgrade output:\n%s\n", out)
+			gomega.Expect(err).To(gomega.HaveOccurred(), "the cutoff gate must fail the upgrade on pre-cutoff state")
+			gomega.Expect(string(out)).To(gomega.ContainSubstring("cutoff-check"), "the upgrade failed before reaching the cutoff hook")
+
+			ginkgo.By("verifying the cutoff hook reported the pre-cutoff state")
+			jobLogs := cutoffCheckJobLogs(f)
+			gomega.Expect(jobLogs).To(gomega.ContainSubstring(fxFrozen), "the gate did not report the deprecated-role fixture")
+			gomega.Expect(jobLogs).To(gomega.ContainSubstring("instances.workloads.x-k8s.io"),
+				"the gate did not report the removed v1alpha1-only Instance CRD")
+
+			ginkgo.By("verifying the controller and CRD bundle were not changed")
+			controllerAfter, err := managerPodNames(f)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(controllerAfter).To(gomega.Equal(controllerBefore),
+				"the blocked upgrade must not roll the controller")
+			gomega.Expect(fromProfile().newBundleMarker.present(f)).To(gomega.BeFalse(),
+				"the blocked upgrade must not run the CRD upgrader before the gate")
+		},
+	)
 
 	ginkgo.It(
 		"[phase 2] upgrades the release to the version under test", func() {
@@ -1698,6 +1741,40 @@ func setFirstRoleStrategyType(rbg *unstructured.Unstructured, value string) erro
 // Identity is the name plus the UID, not the name alone: a RoleInstanceSet gives its pods
 // stable names, so a replaced pod comes back under the name it had and counting names
 // would report a finished rollout as one that never started.
+// cutoffCheckJobLogs returns the concatenated pod logs of the most recent
+// cutoff-check hook Job. The Job's delete policy keeps it on failure, which is
+// the only state this helper is read from.
+func cutoffCheckJobLogs(f *framework.Framework) string {
+	ns := controllerNamespace()
+	jobs := &batchv1.JobList{}
+	gomega.Expect(f.Client.List(f.Ctx, jobs, client.InNamespace(ns))).To(gomega.Succeed())
+
+	var cutoffJobs []batchv1.Job
+	for i := range jobs.Items {
+		if strings.HasPrefix(jobs.Items[i].Name, cutoffCheckJobPrefix) {
+			cutoffJobs = append(cutoffJobs, jobs.Items[i])
+		}
+	}
+	gomega.Expect(cutoffJobs).NotTo(gomega.BeEmpty(), "no cutoff-check Job was created")
+	sort.Slice(cutoffJobs, func(i, j int) bool {
+		return cutoffJobs[i].CreationTimestamp.Time.Before(cutoffJobs[j].CreationTimestamp.Time)
+	})
+	job := &cutoffJobs[len(cutoffJobs)-1]
+
+	pods := &corev1.PodList{}
+	gomega.Expect(f.Client.List(f.Ctx, pods, client.InNamespace(ns),
+		client.MatchingLabels{"job-name": job.Name})).To(gomega.Succeed())
+	gomega.Expect(pods.Items).NotTo(gomega.BeEmpty(), "cutoff-check Job %s has no pods", job.Name)
+
+	var logs strings.Builder
+	for i := range pods.Items {
+		podLogs, err := f.GetPodLogs(ns, pods.Items[i].Name)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "could not read cutoff-check pod %s", pods.Items[i].Name)
+		logs.WriteString(podLogs)
+	}
+	return logs.String()
+}
+
 func countSurvivors(before, after map[string]PodFacts) int {
 	survivors := 0
 	for name, old := range before {

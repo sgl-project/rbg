@@ -119,7 +119,7 @@ cutoffCheck:
   # Deadline for the whole Job, including image pull and scheduling. Keep it
   # greater than timeout * (backoffLimit + 1) plus image pull time, so a slow
   # API server surfaces as the CLI check error instead of the Job deadline.
-  activeDeadlineSeconds: 300
+  activeDeadlineSeconds: 600
   # Time-to-live (TTL) for cutoff-check jobs after completion. Default is
   # 259200 seconds (3 days).
   ttlSecondsAfterFinished: 259200
@@ -128,9 +128,9 @@ cutoffCheck:
   # flakes. Default is 3.
   backoffLimit: 3
   # imagePullSecrets overrides controller.imagePullSecrets and
-  # global.imagePullSecrets for the cutoff-check Job when set. The Job reuses
-  # the controller image, which ships /kubectl-rbg.
-  imagePullSecrets: []
+  # global.imagePullSecrets for the cutoff-check Job when the key is set. Set
+  # it to an empty list to render no pull secrets at all. The Job reuses the
+  # controller image, which ships /kubectl-rbg.
   # Tolerations for cutoff-check Job pod
   tolerations:
     - operator: Exists

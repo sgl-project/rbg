@@ -27,9 +27,16 @@ spec:
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.cutoffCheck.imagePullSecrets | default .Values.controller.imagePullSecrets | default (.Values.global).imagePullSecrets }}
+      {{- if hasKey .Values.cutoffCheck "imagePullSecrets" }}
+      {{- with .Values.cutoffCheck.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- else }}
+      {{- with .Values.controller.imagePullSecrets | default (.Values.global).imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- end }}
       {{- with .Values.cutoffCheck.tolerations }}
       tolerations:

@@ -303,8 +303,10 @@ release while any RoleBasedGroup or RoleBasedGroupSet template role still declar
 type other than RoleInstanceSet, while the removed v1alpha1-only Instance/InstanceSet CRDs
 still exist, or while any dual-version CRD still records `v1alpha1` in
 `status.storedVersions`. Run the identical check manually with `kubectl rbg check cutoff` when
-installing through a path that skips Helm hooks, such as `--no-hooks` or
-`helm template | kubectl apply`.
+installing with `--no-hooks`, or when piping `helm template` to
+`kubectl apply` (pass `--no-hooks` there too: the rendered cutoff Job would
+otherwise run as an ordinary resource, without the hook semantics that gate
+the release).
 
 ## Risks and failure modes
 
