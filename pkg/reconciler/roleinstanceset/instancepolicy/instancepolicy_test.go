@@ -117,6 +117,39 @@ func TestSyncSetOwnedAnnotations(t *testing.T) {
 	}
 }
 
+func TestSyncOwnerUIDLabel(t *testing.T) {
+	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+		Name:      "s-0",
+		Namespace: "default",
+		Labels: map[string]string{
+			"user-label":                  "keep",
+			constants.RBGOwnerUIDLabelKey: "rbg-old",
+		},
+	}}
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name:      "s",
+		Namespace: "default",
+		Labels: map[string]string{
+			constants.RBGOwnerUIDLabelKey: "rbg-uid-1",
+		},
+	}}
+
+	SyncOwnerUIDLabel(instance, set)
+
+	if instance.Labels[constants.RBGOwnerUIDLabelKey] != "rbg-uid-1" {
+		t.Fatal("the owner-UID label present on the set must be copied to the instance")
+	}
+	if instance.Labels["user-label"] != "keep" {
+		t.Fatal("labels outside the set-owned set must be preserved")
+	}
+
+	set.Labels = nil
+	SyncOwnerUIDLabel(instance, set)
+	if _, ok := instance.Labels[constants.RBGOwnerUIDLabelKey]; ok {
+		t.Fatal("the owner-UID label removed from the set must be removed from the instance")
+	}
+}
+
 func TestSyncUpdatePolicyAnnotation(t *testing.T) {
 	stamp := &workloadsv1alpha2.RoleInstanceUpdatePolicy{
 		Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,

@@ -128,20 +128,38 @@ func EffectiveUpdatePolicy(instance *workloadsv1alpha2.RoleInstance) workloadsv1
 }
 
 // PropagateControllerState returns a post-patch callback for propagated
-// spec moves. It re-stamps the controller-owned update-policy snapshot and
-// set-owned annotations and fills missing or stale port annotations, so an
-// instance that keeps its identity never carries controller state from an
-// older set revision. An unfillable port allocation aborts the move before
-// the half-moved spec is persisted.
+// spec moves. It re-stamps the controller-owned update-policy snapshot,
+// set-owned annotations and the in-place-scheduling owner-UID label, and fills
+// missing or stale port annotations, so an instance that keeps its identity
+// never carries controller state from an older set revision. An unfillable
+// port allocation aborts the move before the half-moved spec is persisted.
 func PropagateControllerState(set *workloadsv1alpha2.RoleInstanceSet) func(*workloadsv1alpha2.RoleInstance) error {
 	policy := RenderUpdatePolicy(&set.Spec.UpdateStrategy)
 	return func(updated *workloadsv1alpha2.RoleInstance) error {
 		updated.Spec.UpdatePolicy = policy.DeepCopy()
 		SyncUpdatePolicyAnnotation(updated, policy)
 		SyncSetOwnedAnnotations(updated, set)
+		SyncOwnerUIDLabel(updated, set)
 		SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
 		return portallocator.EnsurePortsForInstance(updated, set)
 	}
+}
+
+// SyncOwnerUIDLabel copies the RBG owner-UID label from the set to the
+// instance and removes a stale copy when the set no longer carries it. The
+// node-binding store keys recorded bindings by that UID; an instance created
+// before in-place scheduling was enabled never received the label at creation
+// time, so the node affinity for Required-mode replacement Pods is injected
+// only after this re-sync.
+func SyncOwnerUIDLabel(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet) {
+	if instance.Labels == nil {
+		instance.Labels = make(map[string]string)
+	}
+	if v, ok := set.Labels[constants.RBGOwnerUIDLabelKey]; ok {
+		instance.Labels[constants.RBGOwnerUIDLabelKey] = v
+		return
+	}
+	delete(instance.Labels, constants.RBGOwnerUIDLabelKey)
 }
 
 // setOwnedAnnotations are the annotations the RoleInstanceSet controller

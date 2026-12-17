@@ -109,6 +109,9 @@ func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-set",
 			Namespace: "default",
+			Labels: map[string]string{
+				constants.RBGOwnerUIDLabelKey: "rbg-uid",
+			},
 			Annotations: map[string]string{
 				constants.RoleInplaceUpdateGracePeriodSecondsKey: "30",
 			},
@@ -145,6 +148,10 @@ func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 	}
 	if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "30" {
 		t.Fatalf("expected the set-owned grace annotation re-synced to 30, got %q", instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey])
+	}
+	if instance.Labels[constants.RBGOwnerUIDLabelKey] != "rbg-uid" {
+		t.Fatalf("expected the RBG owner-UID label copied from the set to the moved instance, got %q",
+			instance.Labels[constants.RBGOwnerUIDLabelKey])
 	}
 	if _, ok := instance.Labels[constants.RoleInstanceDeleteLabelKey]; ok {
 		t.Fatal("identity-preserving RecreatePod must not set the specified-delete label")
