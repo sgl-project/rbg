@@ -120,7 +120,10 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// deleted with cascade=orphan. The recheck is read-only, and it only reads when an orphan is
 	// in the listing.
 	if err := r.recheckGroupSetForListedOrphans(ctx, rbgset, rbglist.Items); err != nil {
-		return ctrl.Result{}, err
+		// A set deleted since the listing has no children left to adopt or delete, so the reconcile
+		// stops quietly instead of requeueing an object that no longer exists. The guard errors the
+		// helper returns for a replaced or deleting parent stay real errors.
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
 	// 3. Calculate the difference between the desired state and the current state to determine which RBGs to create or delete.

@@ -128,6 +128,22 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			legacyDiscovery = buildLegacyDiscoveryFixture(f.Namespace)
 			legacySet = buildV1alpha1SetFixture(f.Namespace)
 			legacySetV2 = buildLegacySetFixture(f.Namespace)
+			// The set-level freeze is an intended status change for stored pre-v0.10.0 RoleBasedGroupSets,
+			// and the counterpart of the RBG freeze that fxFrozen pins in phase 3. On the first reconcile
+			// after the upgrade a set whose template still names a workload type v0.10.0 cannot reconcile
+			// gains Ready=False
+			// with reason InvalidSpec and an advancing observedGeneration, and its children are neither
+			// rolled nor patched for that generation; the counts still follow them.
+			//
+			// The same hop also touches sets that never freeze: a non-rolling set gains observedGeneration on
+			// its stored Ready condition once, because the status writer now records it.
+			//
+			// fxFrozenSet is the fixture that pins this: a RoleBasedGroupSet whose groupTemplate names the
+			// removed StatefulSet workload type, created under the from-release so the hop meets it with a
+			// real child. Its phase 3 spec asserts the set-level blocker, the advanced observedGeneration and
+			// the counts, and then compares the child across the hop: same UID, same generation, same spec,
+			// and the same pods with no restarts, so a future controller that rolled, patched or un-froze the
+			// child fails there.
 			frozenSet = buildFrozenSetFixture(f.Namespace)
 			exclusiveGroup = createExclusiveTopologyFixture(f, fromProfile().exclusiveTopologyFromLabel)
 		},

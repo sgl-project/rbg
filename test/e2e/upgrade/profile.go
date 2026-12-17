@@ -181,22 +181,6 @@ func v080Profile() *releaseProfile {
 	}
 }
 
-// The set-level freeze is an intended status change for stored pre-v0.10.0 RoleBasedGroupSets,
-// and the counterpart of the RBG freeze that fxFrozen pins in phase 3. On the first reconcile
-// after the upgrade a set whose template still names a removed workload type gains Ready=False
-// with reason InvalidSpec and an advancing observedGeneration, and its children are neither
-// rolled nor patched for that generation; the counts still follow them.
-//
-// The same hop also touches sets that never freeze: a non-rolling set gains observedGeneration on
-// its stored Ready condition once, because the status writer now records it.
-//
-// fxFrozenSet is the fixture that pins this: a RoleBasedGroupSet whose groupTemplate names the
-// removed StatefulSet workload type, created under the from-release so the hop meets it with a
-// real child. Its phase 3 spec asserts the set-level blocker, the advanced observedGeneration and
-// the counts, and then compares the child across the hop: same UID, same generation, same spec,
-// and the same pods with no restarts, so a future controller that rolled, patched or un-froze the
-// child fails there.
-
 // strategyHealRewrites is what every supported hop has in common: neither v0.7.0
 // nor v0.8.0 normalized the legacy update strategy spellings, so both store them
 // verbatim and the upgraded controller heals them the same way.
