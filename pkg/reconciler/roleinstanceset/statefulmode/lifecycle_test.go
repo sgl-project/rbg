@@ -35,6 +35,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instancelifecycle "sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/readiness"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 )
 
 const preDeleteHoldLabel = "consumer.example/held"
@@ -381,4 +382,59 @@ func TestStaleSurgeDrainPreservesBaseRolloutBudget(t *testing.T) {
 	require.NoError(t, c.Update(context.Background(), staleSurge))
 	h.reconcile(t, base0, base1, readySurge, staleSurge)
 	h.assertDeleted(t, staleSurge.Name)
+}
+
+// On a fill error, a failed restore of a retained instance stops the pass
+// before any replica is created, as on the normal path: a transient lifecycle
+// write failure must not coincide with creating the slots that did fill.
+func TestRestoreFailureStopsCreationWhenFillFails(t *testing.T) {
+	h := newRollbackTestHarness(t, "fill-restore", 3, 2, 0)
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	withPortConfig(t, h.set, portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped})
+	update, err := newRevision(h.set, 2, ptr.To[int32](0))
+	require.NoError(t, err)
+	require.NotEqual(t, current.Name, update.Name)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, update.Name
+	retained := h.instance(1, current.Name, true)
+	instancelifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStatePreparingDelete)(retained)
+	c := holdPreDelete(t, h, false, retained)
+	patchErr := errors.New("lifecycle patch failed")
+	h.control.lifecycleControl = instancelifecycle.New(interceptor.NewClient(c, interceptor.Funcs{
+		Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+			require.Equal(t, retained.Name, obj.GetName())
+			return patchErr
+		},
+	}))
+
+	_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, update, 0,
+		[]*workloadsv1alpha2.RoleInstance{retained}, []*appsv1.ControllerRevision{current, update})
+
+	require.ErrorIs(t, err, patchErr)
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	require.Empty(t, h.objects.created)
+	require.Empty(t, h.objects.deleted)
+}
+
+// On a fill error, a failed refresh of a created instance stops the pass before
+// any replica is created, as on the normal path.
+func TestRefreshFailureStopsCreationWhenFillFails(t *testing.T) {
+	h := newRollbackTestHarness(t, "fill-refresh", 3, 2, 0)
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	withPortConfig(t, h.set, portallocator.PortAllocation{Name: "dist-port", Env: "DIST_PORT", Scope: portallocator.RoleScoped})
+	update, err := newRevision(h.set, 2, ptr.To[int32](0))
+	require.NoError(t, err)
+	require.NotEqual(t, current.Name, update.Name)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, update.Name
+	refreshErr := errors.New("refresh failed")
+	h.control.inplaceControl = &fakeInplaceControl{refreshErr: refreshErr}
+
+	_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, update, 0,
+		[]*workloadsv1alpha2.RoleInstance{h.instance(1, current.Name, true)}, []*appsv1.ControllerRevision{current, update})
+
+	require.ErrorIs(t, err, refreshErr)
+	require.ErrorIs(t, err, portallocator.ErrRoleScopedPortNotFound)
+	require.Empty(t, h.objects.created)
+	require.Empty(t, h.objects.deleted)
 }

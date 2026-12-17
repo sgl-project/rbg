@@ -43,7 +43,7 @@ func TestNewVersionedInstanceIdentityIsPerOrdinal(t *testing.T) {
 	const replicas = 2
 	instances := make([]*workloadsv1alpha2.RoleInstance, replicas)
 	for ordinal := range instances {
-		instances[ordinal] = newVersionedInstance(set, set, "current-rev", "update-rev", ordinal, ordinal)
+		instances[ordinal] = mustNewVersionedInstance(t, set, set, "current-rev", "update-rev", ordinal, ordinal)
 	}
 
 	for ordinal, instance := range instances {
@@ -240,7 +240,7 @@ func TestStatefulPartitionPercentRoundsUp(t *testing.T) {
 			}
 
 			for position := 0; position < int(tt.replicas); position++ {
-				instance := newVersionedInstance(set, set, "current-rev", "update-rev", position, position)
+				instance := mustNewVersionedInstance(t, set, set, "current-rev", "update-rev", position, position)
 				want := "update-rev"
 				if position < tt.want {
 					want = "current-rev"

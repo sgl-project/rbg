@@ -48,9 +48,9 @@ func TestSparseMembershipRecoveryAndPartition(t *testing.T) {
 	require.NoError(t, err)
 	updateSet, err := ApplyRevision(h.set, h.intermediate)
 	require.NoError(t, err)
-	restored := newVersionedInstance(currentSet, updateSet, h.current.Name, h.intermediate.Name, 2, 1)
+	restored := mustNewVersionedInstance(t, currentSet, updateSet, h.current.Name, h.intermediate.Name, 2, 1)
 	require.Equal(t, h.current.Name, getInstanceRevision(restored))
-	newest := newVersionedInstance(currentSet, updateSet, h.current.Name, h.intermediate.Name, 4, 2)
+	newest := mustNewVersionedInstance(t, currentSet, updateSet, h.current.Name, h.intermediate.Name, 4, 2)
 	require.Equal(t, h.intermediate.Name, getInstanceRevision(newest))
 	require.Equal(t, "4", newest.Labels[constants.RoleInstanceIndexLabelKey])
 }

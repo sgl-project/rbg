@@ -30,6 +30,11 @@ type AllocateStrategy string
 // Callers can use errors.Is() to check for this specific condition.
 var ErrPortAllocatorDisabled = errors.New("port allocator is not enabled")
 
+// ErrRoleScopedPortNotFound is returned when a RoleScoped allocation has no
+// port in the RoleInstanceSet annotations, for example because it was added
+// after the set was created.
+var ErrRoleScopedPortNotFound = errors.New("role-scoped port not found in RoleInstanceSet annotations")
+
 // Singleton pattern, always initialized to ensure IsEnabled() can be queried safely.
 var portAllocator = &PortAllocator{
 	enabled: false,
@@ -42,6 +47,9 @@ type PortAllocator struct {
 	strategy AllocateStrategy
 	pa       PortAllocatorInterface
 	client   client.Client
+	// startPort and portRange are the configured range; portRange 0 means unknown.
+	startPort int32
+	portRange int32
 }
 
 type PortAllocatorInterface interface {
@@ -49,7 +57,16 @@ type PortAllocatorInterface interface {
 	Start(client client.Client) error
 	// Release releases a port, input the port to release
 	Release(port int32) error
-	// AllocateBatch allocates multiple ports, input the number of ports to allocate, output the list of allocated port numbers
+	// AllocateBatch allocates multiple ports, input the number of ports to allocate, output the list of allocated port numbers.
+	// Implementations must follow three invariants that the callers rely on:
+	//   - a call that returns a nil error returns exactly num ports;
+	//   - every returned port lies in [startPort, startPort+portRange) as passed to the factory;
+	//   - the ports returned by a single call are distinct.
+	// A call that cannot satisfy them must return an error instead.
+	// The last two guarantee that a batch of N+R ports, where R is the largest number of
+	// in-range reserved ports of any one protocol, always yields at least N ports outside
+	// the reserved ports of each protocol. Reserved ports are counted per protocol, not
+	// across protocols: TCP and UDP can each reserve R ports.
 	AllocateBatch(num int32) ([]int32, error)
 }
 
@@ -77,7 +94,23 @@ func AllocateBatch(num int32) ([]int32, error) {
 	if portAllocator == nil || !IsEnabled() {
 		return nil, ErrPortAllocatorDisabled
 	}
-	return portAllocator.pa.AllocateBatch(num)
+	ports, err := portAllocator.pa.AllocateBatch(num)
+	if err != nil {
+		return nil, err
+	}
+	if int32(len(ports)) != num {
+		return nil, fmt.Errorf("port allocator returned %d ports, %d requested", len(ports), num)
+	}
+	return ports, nil
+}
+
+// inAllocatorRange reports whether port lies in the configured port range, so
+// AllocateBatch can return it. It reports true when the range is unknown.
+func inAllocatorRange(port int32) bool {
+	if portAllocator == nil || portAllocator.portRange <= 0 {
+		return true
+	}
+	return port >= portAllocator.startPort && port-portAllocator.startPort < portAllocator.portRange
 }
 
 func HasPolicy(policy AllocateStrategy) bool {
@@ -120,6 +153,8 @@ func (alloc *PortAllocator) configure(client client.Client, strategy AllocateStr
 		return fmt.Errorf("failed to create port allocator instance: %w", err)
 	}
 	alloc.pa = pa
+	alloc.startPort = startPort
+	alloc.portRange = portRange
 	alloc.enabled = true
 	return nil
 }

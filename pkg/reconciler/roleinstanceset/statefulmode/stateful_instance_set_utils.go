@@ -119,8 +119,14 @@ func getInstanceRevision(instance *workloadsv1alpha2.RoleInstance) string {
 	return instance.Labels[apps.ControllerRevisionHashLabelKey]
 }
 
-// newVersionedInstance creates a new Instance for set with specific revision
-func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string, ordinal, position int) *workloadsv1alpha2.RoleInstance {
+// newVersionedInstance creates a new Instance for set with specific revision.
+// It returns every port allocation error for the instance: PodScoped ports that
+// cannot be allocated, an unparsable port allocator config, and RoleScoped
+// ports that are missing from the set or invalid. Allocation only happens here,
+// so an instance created without its ports would never get them, and failing
+// lets the next reconcile retry the empty slot; none of these is safe to treat
+// as non-fatal.
+func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string, ordinal, position int) (*workloadsv1alpha2.RoleInstance, error) {
 
 	// Determine which set to use based on ordinal and update strategy
 	useUpdateRevision := false
@@ -214,9 +220,11 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 		instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] = v
 	}
 
-	portallocator.AllocatePortsForInstance(instance, currentSet)
+	if err := portallocator.AllocatePortsForInstance(instance, currentSet); err != nil {
+		return nil, fmt.Errorf("failed to allocate ports for RoleInstance %s: %w", instance.Name, err)
+	}
 
-	return instance
+	return instance, nil
 }
 
 // topology captures all the rolling-update sizing decisions for a single

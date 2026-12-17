@@ -521,10 +521,16 @@ func TestComputeTopology(t *testing.T) {
 type fakeInstanceObjectManager struct {
 	created      []string
 	deleted      []string
+	beforeCreate func(*workloadsv1alpha2.RoleInstance) error
 	beforeDelete func(*workloadsv1alpha2.RoleInstance) error
 }
 
 func (f *fakeInstanceObjectManager) CreateInstance(_ context.Context, instance *workloadsv1alpha2.RoleInstance) error {
+	if f.beforeCreate != nil {
+		if err := f.beforeCreate(instance); err != nil {
+			return err
+		}
+	}
 	f.created = append(f.created, instance.Name)
 	return nil
 }
@@ -570,6 +576,7 @@ type fakeInplaceControl struct {
 	updateCalls      int
 	canUpdateInPlace bool
 	beforeUpdate     func()
+	refreshErr       error
 }
 
 func (f *fakeInplaceControl) CanUpdateInPlace(_, _ *apps.ControllerRevision, _ *instanceinplace.UpdateOptions) bool {
@@ -584,7 +591,7 @@ func (f *fakeInplaceControl) Update(_ *workloadsv1alpha2.RoleInstance, _, _ *app
 	return instanceinplace.UpdateResult{InPlaceUpdate: f.canUpdateInPlace}
 }
 func (f *fakeInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance, _ *instanceinplace.UpdateOptions) instanceinplace.RefreshResult {
-	return instanceinplace.RefreshResult{}
+	return instanceinplace.RefreshResult{RefreshErr: f.refreshErr}
 }
 
 func TestApplyTargetUpdateRecreatePodSkipsInPlace(t *testing.T) {
@@ -2297,7 +2304,7 @@ func TestNewVersionedInstanceDoesNotShareComponentTemplateLabels(t *testing.T) {
 	// later instance has overwritten the shared map of an earlier one.
 	instances := make([]*workloadsv1alpha2.RoleInstance, 0, 3)
 	for ord := 0; ord < 3; ord++ {
-		instances = append(instances, newVersionedInstance(set, set, "rev-1", "rev-1", ord, ord))
+		instances = append(instances, mustNewVersionedInstance(t, set, set, "rev-1", "rev-1", ord, ord))
 	}
 
 	for ord, inst := range instances {

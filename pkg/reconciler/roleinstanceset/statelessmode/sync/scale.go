@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
+	pkgutils "sigs.k8s.io/rbgs/pkg/utils"
 )
 
 const (
@@ -201,10 +202,16 @@ func (rc *realControl) createInstances(
 ) (bool, error) {
 	// new all instance need to create
 	coreControl := core.New(updateSet)
-	newInstances, err := coreControl.NewVersionedInstances(currentSet, updateSet, currentRevision, updateRevision,
+	// A port allocation error still returns the instances that could be built;
+	// they are created and the error is returned with any creation error.
+	// A scale-out that fails (allocation or Create error) reports modified
+	// even when nothing was created, so the reconciler skips the update pass:
+	// otherwise Update could specified-delete a ready old-revision instance
+	// whose update-revision replacement was not created.
+	newInstances, allocErr := coreControl.NewVersionedInstances(currentSet, updateSet, currentRevision, updateRevision,
 		expectedCreations, expectedCurrentCreations, availableIDs)
-	if err != nil {
-		return false, err
+	if len(newInstances) == 0 {
+		return allocErr != nil, allocErr
 	}
 
 	instancesCreationChan := make(chan *workloadsv1alpha2.RoleInstance, len(newInstances))
@@ -215,7 +222,7 @@ func (rc *realControl) createInstances(
 
 	var created int64
 	successInstanceNames := sync.Map{}
-	_, err = utils.DoItSlowly(len(newInstances), initialBatchSize, func() error {
+	_, err := utils.DoItSlowly(len(newInstances), initialBatchSize, func() error {
 		instance := <-instancesCreationChan
 
 		gs := updateSet
@@ -242,10 +249,9 @@ func (rc *realControl) createInstances(
 		}
 	}
 
-	if created == 0 {
-		return false, err
-	}
-	return true, err
+	// One line: the message goes into the Progressing condition and event.
+	err = pkgutils.JoinErrorsOneLine(allocErr, err)
+	return created > 0 || err != nil, err
 }
 
 func (rc *realControl) createOneInstance(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) error {

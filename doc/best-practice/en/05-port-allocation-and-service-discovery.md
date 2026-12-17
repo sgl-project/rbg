@@ -443,6 +443,8 @@ customComponentsPattern:
 | `protocol` | string | No | Container port protocol: `TCP` (default), `UDP`, or `SCTP` |
 | `annotationKey` | string | No | Additionally inject into Pod annotation with this key (optional) |
 
+> **Note**: `RoleScoped` ports are allocated only when the RoleInstanceSet is created and stored on it as the annotation `<component>.<port-name>`. A `RoleScoped` allocation added to an existing set has no such annotation, so creating new instances of that component fails with `role-scoped port not found in RoleInstanceSet annotations`, reported on the set's `Progressing` condition and as a Warning event; existing instances keep running. To recover, add the `<component>.<port-name>` annotation with a free port in the allocator range to the RoleInstanceSet (updates keep it), or recreate the set so every `RoleScoped` port is allocated.
+
 
 ### Referencing Ports from Other Components
 

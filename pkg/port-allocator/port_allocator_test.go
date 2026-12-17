@@ -81,7 +81,7 @@ func TestPodScopedPortAllocation(t *testing.T) {
 		},
 	}
 
-	annotations, err := AllocatePodScopedPorts(config, podName)
+	annotations, err := allocatePodScopedPorts(config, podName, nil)
 	require.NoError(t, err)
 	assert.Len(t, annotations, 2)
 
@@ -141,7 +141,7 @@ func TestInjectPortsIntoPod(t *testing.T) {
 		},
 	}
 
-	podAnnotations, err := AllocatePodScopedPorts(config, pod.Name)
+	podAnnotations, err := allocatePodScopedPorts(config, pod.Name, nil)
 	require.NoError(t, err)
 
 	roleScopedAnnotations, err := AllocateRoleScopedPorts(config, "leader")
@@ -192,7 +192,7 @@ func TestInjectPortsIntoPodWithoutHostNetworkOmitsHostPort(t *testing.T) {
 			{Name: "metrics", Env: "METRICS_PORT", Scope: PodScoped, Protocol: corev1.ProtocolUDP},
 		},
 	}
-	annotations, err := AllocatePodScopedPorts(config, pod.Name)
+	annotations, err := allocatePodScopedPorts(config, pod.Name, nil)
 	require.NoError(t, err)
 
 	instance := &workloadsv1alpha2.RoleInstance{
@@ -229,7 +229,7 @@ func TestInjectPortsIntoPodUsesConfiguredProtocol(t *testing.T) {
 			{Name: "metrics", Env: "METRICS_PORT", Scope: PodScoped, Protocol: corev1.ProtocolUDP},
 		},
 	}
-	annotations, err := AllocatePodScopedPorts(config, pod.Name)
+	annotations, err := allocatePodScopedPorts(config, pod.Name, nil)
 	require.NoError(t, err)
 
 	instance := &workloadsv1alpha2.RoleInstance{
@@ -339,7 +339,7 @@ func TestMultiplePodsPodScopedPorts(t *testing.T) {
 	portMap := make(map[string]string)
 	for i := 0; i < 5; i++ {
 		podName := "test-pod-" + strconv.Itoa(i)
-		annotations, err := AllocatePodScopedPorts(config, podName)
+		annotations, err := allocatePodScopedPorts(config, podName, nil)
 		require.NoError(t, err)
 
 		key := FormatPodScopedPortKey(podName, "grpc-port")

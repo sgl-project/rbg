@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
+	pkgutils "sigs.k8s.io/rbgs/pkg/utils"
 )
 
 const (
@@ -78,38 +79,58 @@ func (c *commonControl) IsReadyToScale() bool {
 	return true
 }
 
+// NewVersionedInstances builds the instances to create: expectedCurrentCreations
+// of the current revision, then the rest of the update revision. A port
+// allocation failure stops only the revision it happens in (the rest of that
+// revision shares its template and would fail the same way), so a broken
+// update revision does not hold back a scale-up of the current revision. The
+// instances that were built are returned with the error; when both revisions
+// fail, both errors are returned, joined on one line. The caller creates the
+// instances and surfaces the error.
 func (c *commonControl) NewVersionedInstances(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet,
 	currentRevision, updateRevision string,
 	expectedCreations, expectedCurrentCreations int,
 	availableIDs []string,
 ) ([]*workloadsv1alpha2.RoleInstance, error) {
-	var newInstances []*workloadsv1alpha2.RoleInstance
 	if expectedCreations <= expectedCurrentCreations {
-		newInstances = c.newVersionedInstances(currentSet, currentRevision, expectedCreations, &availableIDs)
-	} else {
-		newInstances = c.newVersionedInstances(currentSet, currentRevision, expectedCurrentCreations, &availableIDs)
-		newInstances = append(newInstances, c.newVersionedInstances(updateSet, updateRevision, expectedCreations-expectedCurrentCreations, &availableIDs)...)
+		return c.newVersionedInstances(currentSet, currentRevision, expectedCreations, &availableIDs)
 	}
-	return newInstances, nil
+	newInstances, currentErr := c.newVersionedInstances(currentSet, currentRevision, expectedCurrentCreations, &availableIDs)
+	updateInstances, updateErr := c.newVersionedInstances(updateSet, updateRevision, expectedCreations-expectedCurrentCreations, &availableIDs)
+	newInstances = append(newInstances, updateInstances...)
+	// Both errors are kept (each names its revision) so errors.Is matches either
+	// cause, on one line for the Progressing condition and Warning event.
+	return newInstances, pkgutils.JoinErrorsOneLine(currentErr, updateErr)
 }
 
-func (c *commonControl) newVersionedInstances(set *workloadsv1alpha2.RoleInstanceSet, revision string, replicas int, availableIDs *[]string) []*workloadsv1alpha2.RoleInstance {
+// newVersionedInstances builds up to replicas instances of one revision. It
+// stops at the first port allocation failure and returns the instances built
+// before it along with the error.
+func (c *commonControl) newVersionedInstances(set *workloadsv1alpha2.RoleInstanceSet, revision string, replicas int, availableIDs *[]string) ([]*workloadsv1alpha2.RoleInstance, error) {
 	var newInstances []*workloadsv1alpha2.RoleInstance
 	for i := 0; i < replicas; i++ {
 		if len(*availableIDs) == 0 {
-			return newInstances
+			return newInstances, nil
 		}
 		id := (*availableIDs)[0]
 		*availableIDs = (*availableIDs)[1:]
 
 		instance, _ := GenInstanceFromTemplate(&set.Spec.RoleInstanceTemplate, set, metav1.NewControllerRef(set, utils.ControllerKind))
-		c.injectNewVersionedInstances(instance, set, revision, id)
+		if err := c.injectNewVersionedInstances(instance, set, revision, id); err != nil {
+			return newInstances, err
+		}
 		newInstances = append(newInstances, instance)
 	}
-	return newInstances
+	return newInstances, nil
 }
 
-func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet, revision string, id string) {
+// injectNewVersionedInstances fills in the instance's identity and allocates its
+// ports. Every allocation error is returned: PodScoped ports that cannot be
+// allocated, an unparsable port allocator config, and RoleScoped ports that are
+// missing from the set or invalid. Allocation only happens at creation, so a
+// failure is returned rather than creating an instance that would never get
+// its ports; none of these is safe to treat as non-fatal.
+func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet, revision string, id string) error {
 	// inject metadata
 	instance.Name = generateInstanceName(set.Name, id)
 	instance.Namespace = set.Namespace
@@ -123,7 +144,13 @@ func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.
 	// inject spec
 	inplaceupdate.InjectVersionedRoleInstanceSpec(instance)
 
-	portallocator.AllocatePortsForInstance(instance, set)
+	// The candidate's name is not in the error: its ID is regenerated on every
+	// retry because it is never created, which would change the Progressing
+	// message and defeat the Warning event dedup on a persistent failure.
+	if err := portallocator.AllocatePortsForInstance(instance, set); err != nil {
+		return fmt.Errorf("failed to allocate ports for a new RoleInstance of revision %s: %w", revision, err)
+	}
+	return nil
 }
 
 func (c *commonControl) IsInstanceUpdatePaused(instance *workloadsv1alpha2.RoleInstance) bool {
