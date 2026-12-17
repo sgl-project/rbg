@@ -3098,6 +3098,38 @@ func TestRoleBasedGroupSetReconciler_UnresolvableStrategyKeepsTheExpectedBatch(t
 	assert.EqualValues(t, got.Generation, got.Status.ObservedGeneration)
 }
 
+func TestRoleBasedGroupSetReconciler_FrozenScaleDownSkipsATerminatingChild(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.RolloutStrategy = nil
+	set.Spec.Replicas = ptr.To(int32(1))
+	// The child this path deleted last time is still in the listing until its foreground deletion
+	// completes, so the next reconcile must not queue it again.
+	terminating := frozenTestChild(set, "frozen-2")
+	terminating.Labels[constants.GroupSetIndexLabelKey] = "2"
+	deletedAt := metav1.Now()
+	terminating.DeletionTimestamp = &deletedAt
+	terminating.Finalizers = []string{"foregroundDeletion"}
+
+	deletes := 0
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, terminating).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok {
+					deletes++
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+	assert.Zero(t, deletes, "a child that is already terminating must not be deleted again")
+}
+
 func TestRoleBasedGroupSetReconciler_FrozenCheckpointClampCountsAPreservedBrokenLabelChild(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))

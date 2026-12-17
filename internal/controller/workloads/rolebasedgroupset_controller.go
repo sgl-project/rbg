@@ -511,6 +511,12 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 			continue
 		}
 		if frozen {
+			// A child that is already terminating stays out of the delete queue: the frozen deletes
+			// use foreground propagation, so it keeps appearing in the listing until GC finishes,
+			// and re-queueing it would pay a live parent read and a no-op DELETE on every reconcile.
+			if !rbg.DeletionTimestamp.IsZero() {
+				continue
+			}
 			// The frozen paths never adopt, repair or patch a child, so only the filing ordinal
 			// matters here.
 			if index, keep := frozenIndex(rbg); keep {
