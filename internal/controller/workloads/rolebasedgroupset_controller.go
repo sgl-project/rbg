@@ -130,20 +130,24 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	desiredReplicas := int(*rbgset.Spec.Replicas)
-	var rbgsToCreate []*workloadsv1alpha2.RoleBasedGroup
-
-	// Determine which RBGs need to be created.
-	for i := 0; i < desiredReplicas; i++ {
-		if _, exists := existingRBGs[i]; !exists {
-			rbg := newRBGForSet(rbgset, i)
-			rbgsToCreate = append(rbgsToCreate, rbg)
-		}
-	}
 
 	// Determine which RBGs need to be deleted (e.g., index is out of bounds of desired replicas).
+	// This runs before the create list is built because the frozen path returns straight after the
+	// scale-down and never creates a child, so building that list for it would be wasted work.
 	for index, rbg := range existingRBGs {
 		if index >= desiredReplicas {
 			rbgsToDelete = append(rbgsToDelete, rbg)
+		}
+	}
+
+	var rbgsToCreate []*workloadsv1alpha2.RoleBasedGroup
+	// Determine which RBGs need to be created.
+	if !frozen {
+		for i := 0; i < desiredReplicas; i++ {
+			if _, exists := existingRBGs[i]; !exists {
+				rbg := newRBGForSet(rbgset, i)
+				rbgsToCreate = append(rbgsToCreate, rbg)
+			}
 		}
 	}
 
