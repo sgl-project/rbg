@@ -194,6 +194,9 @@ Put this notice in the v0.10.0 release notes before publishing. Link to the
 > 1. **API storage:** Check all four dual-version CRDs: `RoleBasedGroup`, `RoleBasedGroupSet`,
 >    `RoleBasedGroupScalingAdapter`, and `ClusterEngineRuntimeProfile`. After rewriting the
 >    objects through `v1alpha2`, each CRD's `status.storedVersions` must be `["v1alpha2"]`.
+>    The v1alpha1-only `instances` and `instancesets` CRDs are not part of that rewrite: a
+>    cluster that still carries them keeps serving `v1alpha1` for those two kinds until they
+>    are deleted by hand, as the migration guide describes.
 > 2. **Workload selectors:** Run the role inventory in the migration guide. No RoleBasedGroup
 >    role or RoleBasedGroupSet template may still select a deprecated workload type. Migrate
 >    those roles to `RoleInstanceSet` before the upgrade.
