@@ -3098,6 +3098,47 @@ func TestRoleBasedGroupSetReconciler_UnresolvableStrategyKeepsTheExpectedBatch(t
 	assert.EqualValues(t, got.Generation, got.Status.ObservedGeneration)
 }
 
+func TestRoleBasedGroupSetReconciler_FrozenNonRollingMarkerPrecedesTheDeletes(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.RolloutStrategy = nil
+	set.Spec.Replicas = ptr.To(int32(1))
+	// Stored progress from before the rollout strategy was dropped: the frozen path replaces it.
+	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), Status: metav1.ConditionTrue,
+		Reason: "RolloutInProgress", Message: "Updating RoleBasedGroups to revision old",
+	})
+	outOfRange := frozenTestChild(set, "frozen-2")
+	outOfRange.Labels[constants.GroupSetIndexLabelKey] = "2"
+
+	// The permanent delete fails, so this reconcile returns before anything after the scale-down
+	// could run. The marker has to be durable already: it is the only evidence that the stored
+	// checkpoint can predate a frozen shrink.
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, outOfRange).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if rbg, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok && rbg.Name == "frozen-2" {
+					return apierrors.NewInternalError(fmt.Errorf("transient delete failure"))
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.Error(t, err, "the delete failure ends this reconcile")
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	rolling := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
+	require.NotNil(t, rolling)
+	assert.Equal(t, metav1.ConditionFalse, rolling.Status,
+		"the frozen marker has to be written before the permanent deletes, not after them")
+	assert.Equal(t, constants.RollingFrozenInvalidSpec, rolling.Reason)
+}
+
 func TestRoleBasedGroupSetReconciler_FrozenDeleteToleratesADeletedParent(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))

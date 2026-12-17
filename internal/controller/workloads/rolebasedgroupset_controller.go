@@ -147,6 +147,19 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 	}
 
+	// A frozen set that still carries a Rolling condition loses it before the deletes below, which
+	// are permanent. The FrozenInvalidSpec marker is the only durable evidence that the stored
+	// checkpoint can predate a frozen shrink, so a crash between a delete and a later write would
+	// lose the clamp for good. A non-rolling set that never rolled has no condition, and the normal
+	// path removes it, so it must not gain one here.
+	if frozen {
+		if meta.FindStatusCondition(rbgset.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling)) != nil {
+			if err := r.markFrozenRollingCondition(ctx, rbgset); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
 	// 4. Perform operations in optimized order.
 	// First, scale down to avoid unnecessary updates on RBGs that will be deleted.
 	if len(rbgsToDelete) > 0 {
@@ -171,14 +184,6 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// created or patched for this generation. Deletes above still ran, so the set can shrink, and
 	// the counts are refreshed because they have to follow the children even while frozen.
 	if frozen {
-		// A set that stored Rolling=True and then dropped its rollout strategy keeps a condition
-		// that reads as progress, so an existing condition is replaced. A non-rolling set that
-		// never rolled has none, and the normal path removes it, so it must not gain one here.
-		if meta.FindStatusCondition(rbgset.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling)) != nil {
-			if err := r.markFrozenRollingCondition(ctx, rbgset); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
 		// A non-rolling set has no partition to resolve, so zero is the real value, not an unknown one.
 		noPartition := int32(0)
 		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, rbgset, &noPartition)
