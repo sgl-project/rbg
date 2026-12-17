@@ -2948,6 +2948,51 @@ func TestRoleBasedGroupSetReconciler_FrozenRollingScaleDownSkipsAChangedChild(t 
 	assert.Equal(t, "FrozenInvalidSpec", rolling.Reason)
 }
 
+func TestRoleBasedGroupSetReconciler_FillMissingBaseOrdinalsKeepsNormalRevisionSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stale bool
+		want  string
+	}{
+		{name: "a missing ordinal on a set that was never frozen is a replacement", want: "rbgs-current"},
+		{name: "a checkpoint that predates a frozen shrink makes the ordinal new scale-out", stale: true, want: "rbgs-update"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			set := frozenTestSet("normal", 7)
+			set.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
+				constants.RoleInstanceSetWorkloadType
+			set.Spec.Replicas = ptr.To(int32(3))
+			set.Annotations = map[string]string{groupSetReplicasAnnotation: "3"}
+
+			// Ordinals 0 and 1 exist and the checkpoint counts three, so ordinal 2 is either a
+			// replacement for a group that existed before or, after a frozen shrink removed it, new
+			// scale-out. Only the frozen case may read the checkpoint as stale.
+			existing := map[int]*workloadsv1alpha2.RoleBasedGroup{}
+			for index := 0; index < 2; index++ {
+				child := frozenTestChild(set, fmt.Sprintf("normal-%d", index))
+				child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
+				existing[index] = child
+			}
+			current := &groupSetRevision{name: "rbgs-current", template: set.Spec.GroupTemplate.DeepCopy()}
+			update := &groupSetRevision{name: "rbgs-update", template: set.Spec.GroupTemplate.DeepCopy()}
+
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).Build()
+			r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+			ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+			_, err := r.fillMissingGroupSetBaseOrdinals(
+				ctx, set, existing, 3, groupSetRolloutLimits{partition: 3}, current, update, 10, tc.stale)
+			require.NoError(t, err)
+
+			created := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "normal-2", Namespace: "default"}, created))
+			assert.Equal(t, tc.want, created.Labels[constants.GroupSetRevisionLabelKey])
+		})
+	}
+}
+
 func TestRoleBasedGroupSetReconciler_FrozenNonRollingScaleDownSkipsAChangedChild(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))

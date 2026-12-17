@@ -253,6 +253,9 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 	if set.Spec.RolloutStrategy == nil {
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
+	// Whether the stored checkpoint can predate a frozen scale-down is decided here, before any
+	// writer in this reconcile can replace the condition that records it.
+	checkpointStale := groupSetCheckpointPredatesFrozenShrink(set)
 	// Use the live set for the freeze decision, just as for rollout writes. A cached
 	// valid template must not bypass the guard after the live set has changed.
 	frozen, err := r.freezeOnDeprecatedTemplate(ctx, set)
@@ -325,7 +328,7 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 	if err := r.updateRollingGroupSetStatus(ctx, set, children, current, update, limits); err != nil {
 		return ctrl.Result{}, err
 	}
-	changed, reconcileErr := r.syncRollingGroupSet(ctx, set, children, current, update, limits)
+	changed, reconcileErr := r.syncRollingGroupSet(ctx, set, children, current, update, limits, checkpointStale)
 	children, err = r.listRollingGroupSetChildren(ctx, set)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -347,7 +350,7 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 
 func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
-	current, update *groupSetRevision, limits groupSetRolloutLimits,
+	current, update *groupSetRevision, limits groupSetRolloutLimits, checkpointStale bool,
 ) (bool, error) {
 	replicas := int(*set.Spec.Replicas)
 	existing, ready, changed, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, replicas, limits, true, nil)
@@ -356,7 +359,7 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 	}
 
 	capacity := replicas + limits.maxSurge - len(children.Items)
-	changed, err = r.fillMissingGroupSetBaseOrdinals(ctx, set, existing, replicas, limits, current, update, capacity)
+	changed, err = r.fillMissingGroupSetBaseOrdinals(ctx, set, existing, replicas, limits, current, update, capacity, checkpointStale)
 	if err != nil || changed {
 		return changed, err
 	}
@@ -531,6 +534,20 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	return existing, ready, changed, nil
 }
 
+// groupSetCheckpointPredatesFrozenShrink reports whether the stored observed-replicas checkpoint can
+// count ordinals that a frozen scale-down removed. The frozen path cannot rewrite the checkpoint,
+// because admission rejects a patch of the set's main resource while the template names a removed
+// workload type, so the annotation keeps counting those ordinals until the first non-frozen
+// reconcile records it again. The blocker the freeze wrote marks exactly that window: the normal
+// status writer replaces it only after the base ordinals are complete. A set without the blocker is
+// reconciled exactly as it was before the freeze existed, so a child missing for any other reason
+// stays a replacement at the current revision.
+func groupSetCheckpointPredatesFrozenShrink(set *workloadsv1alpha2.RoleBasedGroupSet) bool {
+	blocker := meta.FindStatusCondition(set.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	return blocker != nil && blocker.Status == metav1.ConditionFalse &&
+		blocker.Reason == constants.ProgressingReasonInvalidSpec
+}
+
 // fillMissingGroupSetBaseOrdinals creates the base groups whose ordinals are not currently
 // occupied. An ordinal below the partition that already existed is rebuilt at the current
 // revision; anything new — scale-out, or a gap above the partition — is built at the update
@@ -538,14 +555,16 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 func (r *RoleBasedGroupSetReconciler) fillMissingGroupSetBaseOrdinals(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet,
 	existing map[int]*workloadsv1alpha2.RoleBasedGroup, replicas int, limits groupSetRolloutLimits,
-	current, update *groupSetRevision, capacity int,
+	current, update *groupSetRevision, capacity int, checkpointStale bool,
 ) (bool, error) {
 	// The checkpoint cannot be rewritten while the set is frozen: a patch of the set's main
 	// resource is rejected by admission for a template that names a removed workload type, so the
 	// frozen paths must not depend on that write. It is clamped here instead, to the base ordinals
-	// that are still present. After a frozen shrink the ordinals it removed are new scale-out, not
-	// replacements, so a regrow must build them from the update revision. A set with no children at
-	// all keeps the stored count: nothing exists to clamp it against, and the checkpoint is the only
+	// that are still present, because after a frozen shrink the ordinals it removed are new
+	// scale-out rather than replacements. The clamp is gated: a set that was never frozen has to
+	// select revisions exactly as it did before this path existed, so a child that is missing for
+	// any other reason stays a replacement at the current revision. A set with no children at all
+	// keeps the stored count: nothing exists to clamp it against, and the checkpoint is the only
 	// record of the ordinals it is about to rebuild.
 	present := 0
 	for index := range existing {
@@ -559,7 +578,7 @@ func (r *RoleBasedGroupSetReconciler) fillMissingGroupSetBaseOrdinals(
 		if err := r.recordGroupSetReplicas(ctx, set, observedReplicas); err != nil {
 			return false, err
 		}
-	} else if present > 0 {
+	} else if present > 0 && checkpointStale {
 		observedReplicas = min(observedReplicas, present)
 	}
 	changed := false

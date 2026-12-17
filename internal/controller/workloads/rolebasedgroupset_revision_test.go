@@ -1070,7 +1070,7 @@ func TestSyncRollingGroupSet_OversizedSurgeConverges(t *testing.T) {
 			children := &workloadsv1alpha2.RoleBasedGroupList{}
 			for step := 0; step < 12; step++ {
 				require.NoError(t, c.List(ctx, children, client.InNamespace(set.Namespace)))
-				_, err := r.syncRollingGroupSet(ctx, set, children, current, update, limits)
+				_, err := r.syncRollingGroupSet(ctx, set, children, current, update, limits, false)
 				require.NoError(t, err)
 				require.NoError(t, c.List(ctx, children, client.InNamespace(set.Namespace)))
 				ready, surge := 0, 0
@@ -1289,7 +1289,7 @@ func revisionTestSync(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloa
 	require.NoError(t, err)
 	children, err := r.listRollingGroupSetChildren(ctx, set)
 	require.NoError(t, err)
-	changed, err := r.syncRollingGroupSet(ctx, set, children, current, update, limits)
+	changed, err := r.syncRollingGroupSet(ctx, set, children, current, update, limits, false)
 	require.NoError(t, err)
 	children, err = r.listRollingGroupSetChildren(ctx, set)
 	require.NoError(t, err)
