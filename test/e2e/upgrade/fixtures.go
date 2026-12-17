@@ -22,11 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 
-	"sigs.k8s.io/rbgs/api/workloads/constants"
-	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/utils"
-	wrappersv1 "sigs.k8s.io/rbgs/test/wrappers/v1alpha1"
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
@@ -43,42 +40,12 @@ const (
 	fxCustom           = "up-cc"
 	fxSet              = "up-set"
 	fxEngineRuntimeSet = "up-ert"
-	fxV1alpha1         = "up-v1a1"
-	// fxLegacyStrategy stores the v1alpha1 spelling "Recreate" of the update
-	// strategy type, and fxLegacyStrategyEmpty stores an explicit empty string.
-	// v0.7.0's CRDs had no enum on that field, so both are values only objects
-	// written before the upgrade can carry; the enum the new CRDs add rejects any
-	// later write that keeps them. Phase 3 asserts the upgrade leaves the stored
-	// values alone, and phase 4 proves the mutating webhook heals them on the next
-	// real write.
-	fxLegacyStrategy      = "up-legacy"
-	fxLegacyStrategyEmpty = "up-legacy-empty"
-	// fxLegacySet is a RoleBasedGroupSet whose GroupTemplate carries the v1alpha1
-	// spelling "Recreate" of the update strategy type. Unlike the standalone
-	// fxLegacyStrategy fixture, its child is produced by the RBGS controller, which
-	// copies the template verbatim -- so a legacy value reaches the child even though
-	// no RoleBasedGroupSet defaulter ever ran on that child.
-	fxLegacySet = "up-legacy-set"
-	// fxLegacyDiscovery is a direct RoleBasedGroup pinned to the retired legacy
-	// discovery mode. The from-release does not write its ConfigMap; the upgraded
-	// controller must create it, label it for the cache selector, and own it.
-	fxLegacyDiscovery = "up-legacy-disc"
 	// fxPending never becomes ready, and fxMidRoll is half-rolled when the upgrade
 	// lands. Both exist because every other fixture is converged and quiet by the
 	// time the upgrade starts, which is the one cluster state an upgrade is least
 	// likely to arrive in.
 	fxPending = "up-pend"
 	fxMidRoll = "up-mid"
-	// fxFrozen still carries a deprecated StatefulSet role. It is created under
-	// the from-release, which reconciles it normally, so the upgrade meets a
-	// running legacy workload -- the population v0.10.0 freezes instead of
-	// reconciling. Phase 3 asserts the cutoff leaves the StatefulSet and its
-	// pod untouched while the RBG reports the InvalidSpec blocker.
-	fxFrozen = "up-frozen"
-	// fxV1alpha1Set is a RoleBasedGroupSet written through v1alpha1. Its conversion
-	// shares convertSpecV1alpha1ToV2 with RoleBasedGroup, so the shape the webhook
-	// writes is the same code and only the RoleBasedGroup half was covered.
-	fxV1alpha1Set = "up-v1a1s"
 
 	sharedTemplateName = "shared-tpl"
 
@@ -89,10 +56,6 @@ const (
 
 	midRollReplicas = 3
 	midRollRole     = "roller"
-	// frozenRole is the deprecated StatefulSet role of fxFrozen, and
-	// frozenWorkload is the StatefulSet the from-release renders for it.
-	frozenRole     = "legacy"
-	frozenWorkload = "up-frozen-legacy"
 	// midRollPartition is how many of fxMidRoll's instances phase 2 pins at the old
 	// revision when it changes the template. Rolling the remaining
 	// midRollReplicas-midRollPartition and then halting is what holds the fixture
@@ -104,27 +67,30 @@ const (
 	roleA = "lead"
 	roleB = "follow"
 
-	// lwpRole is the role of the fxLwp fixture. Named because the v0.7.0 profile's
-	// recorded rewrites have to name the shared Service in front of it.
+	// lwsRole and lwpRole are the roles of the fxLws and fxLwp fixtures. The v0.7.0
+	// profile's recorded rewrites have to name the shared Services in front of them.
+	lwsRole = "lws"
 	lwpRole = "lwp"
-
-	// v1alpha1LwsRole is the role of the v1alpha1 fixture that converts to a
-	// LeaderWorkerPattern, which is the branch the conversion changes touch.
-	v1alpha1LwsRole = "lw"
 )
 
-// The fixtures below are created against the v0.7.0 CRDs using the current Go types.
-// The apiserver prunes any field the v0.7.0 schema does not know, silently. So no
-// fixture may use a field introduced after v0.7.0, or it would be dropped and the
-// spec under test would not be the spec that was written.
+// The fixtures below are created against the selected from-release's v1alpha2 CRDs
+// using the current Go types. Every role resolves to a RoleInstanceSet: this suite
+// covers the v1alpha2 upgrade population without deprecated workload types or
+// compatibility annotations.
 //
-// Two concrete bans:
-//   - RestartPolicyConfig. Use WithLegacyRestartPolicy, which writes the deprecated
-//     restartPolicy string, the shape v0.7.0 actually stored. Setting the config
-//     struct would be pruned, and then phase 3 could not distinguish "defaulting
-//     added the field" from "we wrote it ourselves".
-//   - RoleBasedGroupWarmup. Its CRD does not exist in v0.7.0 at all. Phase 4 creates
-//     one after the upgrade instead.
+// The apiserver prunes any field the from-release schema does not know, silently.
+// So no fixture may use a field introduced after that release, or it would be
+// dropped and the spec under test would not be the spec that was written.
+// Concrete bans:
+//   - RestartPolicyConfig on the v0.7.0 hop. Use WithLegacyRestartPolicy, which
+//     writes the deprecated restartPolicy string, the shape v0.7.0 actually
+//     stored. The prune probe guards this hop only; v0.8.0 already knows the
+//     field, so there is no probe to watch on that hop.
+//   - RoleBasedGroupWarmup on the v0.7.0 hop. Its CRD does not exist there at
+//     all. Phase 4 creates one after the upgrade instead.
+//   - RoleBasedGroupSet RolloutStrategy on both hops. Neither v0.7.0 nor v0.8.0
+//     knows the field, so setting it would silently store a different set than
+//     the fixture code describes.
 //
 // Gang scheduling is excluded on purpose. Its pods stay Pending until the whole gang
 // can be placed, which on a single-node Kind cluster is the top source of flakes, and
@@ -149,40 +115,7 @@ func buildFixtures(ns string) []*workloadsv1alpha2.RoleBasedGroup {
 		buildScalingAdapterFixture(ns),
 		buildCustomComponentsFixture(ns),
 		buildMidRolloutFixture(ns),
-		buildLegacyStrategyFixture(ns),
-		buildFrozenDeprecatedFixture(ns),
 	}
-}
-
-// buildFrozenDeprecatedFixture is the one fixture that keeps a deprecated
-// workload role across the hop. The from-release reconciles it as a
-// StatefulSet; the upgraded controller rejects the role in preCheck, so its
-// phase 3 spec observes the frozen-not-reconciled contract end to end: the
-// StatefulSet, its pod and the RBG's stored spec all survive, while the RBG
-// surfaces an InvalidSpec Progressing blocker and advances observedGeneration.
-func buildFrozenDeprecatedFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
-	return wrappersv2.BuildBasicRoleBasedGroup(fxFrozen, ns).
-		WithRoles([]workloadsv1alpha2.RoleSpec{
-			wrappersv2.BuildStandaloneRole(frozenRole).
-				WithReplicas(1).
-				WithWorkload("apps/v1", "StatefulSet").
-				Obj(),
-		}).Obj()
-}
-
-// buildLegacyDiscoveryFixture is a direct legacy RBG, not a RoleBasedGroupSet
-// child, so the upgrade suite can observe the one-hop ConfigMap rewrite that
-// KEP-576 promises for every pre-existing legacy RBG.
-func buildLegacyDiscoveryFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
-	return wrappersv2.BuildBasicRoleBasedGroup(fxLegacyDiscovery, ns).
-		WithAnnotations(map[string]string{
-			constants.DiscoveryConfigModeAnnotationKey: "legacy",
-		}).
-		WithRoles([]workloadsv1alpha2.RoleSpec{
-			wrappersv2.BuildStandaloneRole(legacyDiscoveryRole).
-				WithReplicas(1).
-				Obj(),
-		}).Obj()
 }
 
 // buildStandaloneFixture is the baseline: default RoleInstanceSet workload, an
@@ -224,19 +157,17 @@ func buildStatefulSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 func buildLWSFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 	return wrappersv2.BuildBasicRoleBasedGroup(fxLws, ns).
 		WithRoles([]workloadsv1alpha2.RoleSpec{
-			wrappersv2.BuildLeaderWorkerRole("lws").
+			wrappersv2.BuildLeaderWorkerRole(lwsRole).
 				WithReplicas(1).
 				WithSize(2).
 				Obj(),
 		}).Obj()
 }
 
-// buildLeaderWorkerPatternFixture pins the deprecated restartPolicy string, which is
-// the shape v0.7.0 stored. The new CRD adds restartPolicyConfig alongside it, so this
-// is the fixture that would surface a rollout if reading the old shape through the new
-// schema perturbed the spec the controller hashes. Phase 3 asserts restartPolicyConfig
-// stays nil -- it carries no parent-level default, so the apiserver has nothing to
-// materialize -- while the churn assertions confirm no pod moved.
+// buildLeaderWorkerPatternFixture pins the deprecated restartPolicy string. Phase 3
+// asserts restartPolicyConfig stays nil -- it carries no parent-level default, so the
+// apiserver has nothing to materialize -- while the churn assertions confirm no pod
+// moved.
 func buildLeaderWorkerPatternFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 	return wrappersv2.BuildBasicRoleBasedGroup(fxLwp, ns).
 		WithRoles([]workloadsv1alpha2.RoleSpec{
@@ -254,6 +185,12 @@ func buildLeaderWorkerPatternFixture(ns string) *workloadsv1alpha2.RoleBasedGrou
 func sharedServiceName(rbgName, roleName string) string {
 	rbg := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: rbgName}}
 	return rbg.GetServiceName(&workloadsv1alpha2.RoleSpec{Name: roleName})
+}
+
+// setChildName is the name of the only child RoleBasedGroup a single-replica set
+// fixture produces, following the controller's <set>-<index> scheme.
+func setChildName(setName string) string {
+	return setName + "-0"
 }
 
 // buildDependenciesFixture covers role ordering plus roleTemplates and templateRef,
@@ -297,7 +234,7 @@ func buildScalingAdapterFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 }
 
 // buildCustomComponentsFixture is the pattern with the largest defaulting surface in
-// the new CRDs. It is hand-built rather than wrapped because there is no wrapper for
+// the CRDs. It is hand-built rather than wrapped because there is no wrapper for
 // CustomComponentsPattern.
 //
 // Two replicas, not one: each replica is a RoleInstance carrying its own copy of both
@@ -316,9 +253,10 @@ func buildCustomComponentsFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 				Replicas: ptr.To(int32(2)),
 				Pattern: workloadsv1alpha2.Pattern{
 					CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
-						// Only the deprecated string field, for the same reason as
-						// buildLeaderWorkerPatternFixture.
-						RestartPolicy: workloadsv1alpha2.RestartPolicyNone, //nolint:staticcheck // v0.7.0 wire shape on purpose
+						// The deprecated string field is still a valid from-release stored
+						// shape, and this fixture keeps it from being silently folded
+						// into restartPolicyConfig by the upgrade.
+						RestartPolicy: workloadsv1alpha2.RestartPolicyNone, //nolint:staticcheck // deprecated field on purpose
 						Components: []workloadsv1alpha2.InstanceComponent{
 							buildComponent("leader"),
 							buildComponent("worker"),
@@ -364,94 +302,6 @@ func buildMidRolloutFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 		}).Obj()
 }
 
-// legacyStrategyRole is the role of both legacy-strategy fixtures. It is shared so
-// the recorded RoleInstanceSet repair in snapshot.go names the right owner.
-const legacyStrategyRole = "worker"
-
-// legacyDiscoveryRole is the role of the direct legacy discovery fixture.
-const legacyDiscoveryRole = "legacy-disc"
-
-// buildLegacyStrategyFixture stores the v1alpha1 spelling "Recreate" of the update
-// strategy type, which v0.7.0's enum-less CRD accepted and its controller copied
-// verbatim into the RoleInstanceSet. One replica, because the strategy type only
-// shapes how a rollout proceeds and nothing here rolls.
-func buildLegacyStrategyFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
-	return wrappersv2.BuildBasicRoleBasedGroup(fxLegacyStrategy, ns).
-		WithRoles([]workloadsv1alpha2.RoleSpec{
-			wrappersv2.BuildStandaloneRole(legacyStrategyRole).
-				WithReplicas(1).
-				WithRollingUpdate(workloadsv1alpha2.RollingUpdate{
-					Type: workloadsv1alpha2.LegacyRecreateUpdateStrategyType,
-				}).
-				Obj(),
-		}).Obj()
-}
-
-// buildLegacyStrategyEmptyFixture is the same shape with the type left unset. It is
-// written through an unstructured object in phase 1 so that an explicit `type: ""`
-// really is stored: the typed client's omitempty tags would drop the field, and an
-// absent field is not the stored empty value phase 3 claims to preserve.
-func buildLegacyStrategyEmptyFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
-	return wrappersv2.BuildBasicRoleBasedGroup(fxLegacyStrategyEmpty, ns).
-		WithRoles([]workloadsv1alpha2.RoleSpec{
-			wrappersv2.BuildStandaloneRole(legacyStrategyRole).
-				WithReplicas(1).
-				WithRollingUpdate(workloadsv1alpha2.RollingUpdate{}).
-				Obj(),
-		}).Obj()
-}
-
-// buildLegacySetFixture stores a RoleBasedGroupSet whose GroupTemplate role carries
-// the v1alpha1 "Recreate" spelling of the update strategy type. v0.7.0's enum-less
-// CRD accepted it and its RBGS controller copied it verbatim into the child, which
-// is how a legacy value can survive in a child no defaulter ever ran on.
-//
-// Phase 3 asserts the upgrade leaves both the template and the child alone; phase 4
-// then heals the child and the template on writes and requires the RBGS controller
-// to keep the children quiet instead of re-issuing updates forever.
-func buildLegacySetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSet {
-	set := wrappersv2.BuildBasicRoleBasedGroupSet(fxLegacySet, ns).WithReplicas(1).Obj()
-	set.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{
-		wrappersv2.BuildStandaloneRole(legacyStrategyRole).
-			WithReplicas(1).
-			WithRollingUpdate(workloadsv1alpha2.RollingUpdate{
-				Type: workloadsv1alpha2.LegacyRecreateUpdateStrategyType,
-			}).
-			Obj(),
-	}
-	return set
-}
-
-// legacySetChildName is the name of the child RoleBasedGroup the legacy-set fixture
-// produces, computed through the same <set>-<index> scheme the controller uses.
-func legacySetChildName() string {
-	return setChildName(fxLegacySet)
-}
-
-// setChildName is the name of the only child RoleBasedGroup a single-replica set
-// fixture produces, following the controller's <set>-<index> scheme.
-func setChildName(setName string) string {
-	return setName + "-0"
-}
-
-// legacySetChildRISName is the name of the RoleInstanceSet the legacy-set fixture's
-// child owns, computed through the same production helper the controller uses so the
-// recorded generation bump in snapshot.go cannot drift from the real object.
-func legacySetChildRISName() string {
-	child := wrappersv2.BuildBasicRoleBasedGroup(legacySetChildName(), "x").Obj()
-	role := wrappersv2.BuildStandaloneRole(legacyStrategyRole).Obj()
-	return child.GetWorkloadName(&role)
-}
-
-// legacyStrategyRISName is the name of the RoleInstanceSet the legacy-strategy
-// fixtures own, computed through the same production helper the controller uses so
-// the recorded generation bump in snapshot.go cannot drift from the real object.
-func legacyStrategyRISName() string {
-	rbg := wrappersv2.BuildBasicRoleBasedGroup(fxLegacyStrategy, "x")
-	role := wrappersv2.BuildStandaloneRole(legacyStrategyRole).Obj()
-	return rbg.GetWorkloadName(&role)
-}
-
 // buildPendingFixture never becomes ready: its pod cannot be scheduled anywhere.
 //
 // A Pending pod is state the upgrade must leave alone just as much as a Running one, and
@@ -488,10 +338,8 @@ func buildComponent(name string) workloadsv1alpha2.InstanceComponent {
 // child RBG is picked up by captureAll like any other, since captureAll lists the
 // namespace rather than taking a fixture list.
 //
-// The role carries a rollingUpdate block without a type, the shape the v0.8.0
-// rolling-update guide shows and the v0.8.0 set controller copied verbatim into
-// the child. The upgrade must leave that child alone: an unset type is not a
-// legacy spelling, so the update-strategy heal has nothing to rewrite.
+// The role carries a rollingUpdate block without a type, so the set exercises an
+// unset update strategy rather than relying on the API default.
 func buildSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSet {
 	set := wrappersv2.BuildBasicRoleBasedGroupSet(fxSet, ns).WithReplicas(1).Obj()
 	set.Spec.GroupTemplate.Spec.Roles = []workloadsv1alpha2.RoleSpec{
@@ -515,60 +363,6 @@ func buildEngineRuntimeSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSe
 			WithEngineRuntime([]workloadsv1alpha2.EngineRuntime{
 				{ProfileName: utils.DefaultEngineRuntimeProfileName},
 			}).
-			Obj(),
-	}
-	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
-		Type: workloadsv1alpha2.InPlaceUpdateStrategyType,
-	}
-	return set
-}
-
-// buildV1alpha1Fixture is created through the pre-upgrade v1alpha1 API. After the
-// upgrade it is read only as v1alpha2, but the pre-upgrade write still exercises
-// conversion. Its pods are labelled like any other RBG's and captureAll sees it.
-//
-// The second role exists because the v1alpha1 conversion changes in this release are on
-// the LeaderWorkerPattern and CustomComponents branches of convertRoleV1alpha1ToV2; a
-// standalone role reaches neither. Its restartPolicy is deliberately left unset: the two
-// releases disagree only about the empty value, so an unset field is the one input that
-// can convert to a different v1alpha2 shape than v0.7.0 stored.
-//
-// The CustomComponents branch is left to the conversion unit tests, because no v1alpha1
-// role that reaches it can run on either version. v1alpha1's workload field defaults to
-// apps/v1 StatefulSet at the apiserver, the conversion turns that default into the
-// role-workload-type annotation, and a role the StatefulSet reconciler is handed with a
-// components pattern has no role-level template to build a pod from. So there are no
-// pods of such a role for this suite to watch across the upgrade.
-func buildV1alpha1Fixture(ns string) *workloadsv1alpha1.RoleBasedGroup {
-	// The shared v1alpha1 wrappers default to RoleInstanceSet. Keep that default:
-	// v0.10.0 rejects deprecated workload types on upgrade.
-	return wrappersv1.BuildBasicRoleBasedGroup(fxV1alpha1, ns).
-		WithRoles([]workloadsv1alpha1.RoleSpec{
-			wrappersv1.BuildBasicRole("legacy").
-				WithReplicas(1).
-				Obj(),
-			wrappersv1.BuildLeaderWorkerRole(v1alpha1LwsRole).
-				WithReplicas(1).
-				Obj(),
-		}).Obj()
-}
-
-// buildV1alpha1SetFixture is a RoleBasedGroupSet created through the pre-upgrade
-// v1alpha1 API.
-//
-// RoleBasedGroupSet.ConvertTo delegates to convertSpecV1alpha1ToV2, the same function
-// the RoleBasedGroup conversion uses, so anything the webhook rewrites on a
-// RoleBasedGroup it also rewrites here -- and only the RoleBasedGroup half of that
-// shared path was covered. Its template holds an LWS role for the same reason as the
-// second role of buildV1alpha1Fixture: that is the branch the conversion changes touch.
-//
-// The child RoleBasedGroup it produces is stored as v1alpha2 and labelled like any
-// other, so captureAll picks it up without being told about it.
-func buildV1alpha1SetFixture(ns string) *workloadsv1alpha1.RoleBasedGroupSet {
-	set := wrappersv1.BuildBasicRoleBasedGroupSet(fxV1alpha1Set, ns).WithReplicas(1).Obj()
-	set.Spec.Template.Roles = []workloadsv1alpha1.RoleSpec{
-		wrappersv1.BuildLeaderWorkerRole(v1alpha1LwsRole).
-			WithReplicas(1).
 			Obj(),
 	}
 	return set

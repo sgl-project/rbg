@@ -34,15 +34,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/e2e/framework"
-	wrappersv1 "sigs.k8s.io/rbgs/test/wrappers/v1alpha1"
+	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
 // crdGroupSuffix identifies the CRDs this suite owns. Matching on the group rather
 // than a hardcoded list keeps teardown correct when a release adds or drops a kind,
-// and it does not catch the LeaderWorkerSet CRDs the cluster is expected to provide:
-// those live in leaderworkerset.x-k8s.io.
+// and it does not catch the LeaderWorkerSet CRDs: those live in
+// leaderworkerset.x-k8s.io.
 const crdGroupSuffix = ".workloads.x-k8s.io"
 
 // servingProbeName is the throwaway object waitFromReleaseServing submits. It never
@@ -83,6 +83,20 @@ func requireCleanCluster(f *framework.Framework) {
 			ginkgo.Skip(bin + " not found in PATH; skipping the upgrade suite")
 			return
 		}
+	}
+
+	// A pre-v0.10 default image cannot be this chart's upgrade target. The v0.9.x
+	// crd-upgrade image still ships the removed instances/instancesets CRD files,
+	// which this chart's CRD-upgrade RBAC no longer names, and the v0.9.x controller
+	// does not perform the v0.10 cutoff this suite asserts. Skip with the precise
+	// reason instead of failing ten minutes later inside the pre-upgrade hook; the
+	// release bump that repoints the chart defaults clears this check on its own.
+	if os.Getenv("RBGS_TO_TAG") == "" && strings.HasPrefix(toTag(), "v0.9.") {
+		ginkgo.Skip(fmt.Sprintf(
+			"the chart's default controller image %s:%s predates the v0.10.0 cutoff; "+
+				"set RBGS_TO_TAG to a built image or wait for the release bump",
+			toRepo(), toTag()))
+		return
 	}
 
 	if err := requireUpgradeTarget(); err != nil {
@@ -235,39 +249,35 @@ func verifyOnFromRelease(f *framework.Framework) {
 		ns, managerDeploymentName, deploy.Status.ReadyReplicas)
 }
 
-// waitFromReleaseServing waits until the freshly installed controller actually serves
-// its webhooks. The probe uses v1alpha1: this is the pre-upgrade phase of the suite,
-// where every supported from-release serves v1alpha1 and stores v1alpha2, so the
-// create must go through the conversion webhook. v0.7.0 has no admission webhook
-// configuration at all, and a v1alpha2 probe there would be stored directly without
-// reaching the controller -- the gate would pass while the webhook server was still
-// starting.
+// waitFromReleaseServing waits until the from-release accepts a v1alpha2 write.
+// This suite's premise is that its fixtures are already v1alpha2 RoleInstanceSet
+// objects, so the probe uses the same API the fixture creation will use.
 //
 // `helm install --wait` returns once the Deployment reports Available, which is weaker
-// than the webhook server on 9443 accepting connections. The gap is short but real, and
-// it lands on the first v1alpha1 write: that goes through the conversion webhook and
-// fails with `connection refused` when it loses the race.
+// than the controller being ready to accept the next write. For v0.8.0 that write
+// reaches the admission webhooks; v0.7.0 ships no admission webhook configuration, so
+// there the probe proves the v1alpha2 schema is served while the Deployment gate above
+// remains the controller-readiness gate.
 //
 // The probe is a dry-run create, so nothing is persisted and there is nothing to clean
-// up, while the apiserver still runs the from-release conversion and validation exactly
-// as it would for a real write. Both webhooks declare sideEffects: None, which is what
-// makes a dry-run request admissible for them.
+// up, while the apiserver still applies the from-release schema validation (and the
+// admission webhooks on v0.8.0) exactly as it would for a real write.
 func waitFromReleaseServing(f *framework.Framework) {
-	probe := wrappersv1.BuildBasicRoleBasedGroup(servingProbeName, f.Namespace).
+	probe := wrappersv2.BuildBasicRoleBasedGroup(servingProbeName, f.Namespace).
 		WithRoles(
-			[]workloadsv1alpha1.RoleSpec{
-				wrappersv1.BuildBasicRole("probe").WithReplicas(1).Obj(),
+			[]workloadsv1alpha2.RoleSpec{
+				wrappersv2.BuildStandaloneRole("probe").WithReplicas(1).Obj(),
 			},
 		).Obj()
 
-	ginkgo.By("waiting for the " + fromTag() + " webhooks to serve")
+	ginkgo.By("waiting for the " + fromTag() + " API to serve")
 	gomega.Eventually(
 		func(g gomega.Gomega) {
 			g.Expect(f.Client.Create(f.Ctx, probe.DeepCopy(), client.DryRunAll)).To(gomega.Succeed())
 		}, gateTimeout, gateInterval,
 	).Should(gomega.Succeed(),
-		"the %s controller never accepted a v1alpha1 RoleBasedGroup, so its conversion or validating "+
-			"webhook is not serving", fromTag())
+		"the %s API never accepted a v1alpha2 RoleBasedGroup, so the from-release is not serving",
+		fromTag())
 }
 
 // teardownFromRelease removes everything the suite installed, so the next run finds
@@ -376,7 +386,7 @@ every object of those kinds. To clear an existing install:
   helm uninstall %[3]s --namespace %[4]s
   for c in $(kubectl get crd -o name | grep %[5]s); do kubectl delete "$c"; done
 
-The cluster also needs the LeaderWorkerSet CRDs and these four images reachable from it.
+The cluster needs these four images reachable from it.
 The two being upgraded TO come from the chart's own default values, so they need no
 build and no override:
 

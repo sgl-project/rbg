@@ -29,11 +29,12 @@ import (
 
 // releaseProfile is everything the suite needs to know about the release it is
 // upgrading FROM. The hop is the same experiment for every supported release --
-// install the old release, build a running world on it, upgrade, assert nothing
-// moved -- but the releases differ in how they are installed, in what proves the
-// upgrade landed, and in what the hop itself is expected to change.
+// install the old release, build a running world of v1alpha2 RoleInstanceSet
+// objects, upgrade, assert nothing moved -- but the releases differ in how they
+// are installed, in what proves the upgrade landed, and in what the hop itself is
+// expected to change.
 type releaseProfile struct {
-	// installValues are the helm --set arguments for the release's OWN values
+	// installValues are the Helm --set arguments for the release's OWN values
 	// layout. The chart moved every top-level value under controller.* between
 	// v0.7.0 and v0.8.0 and has no values schema, so a path from the wrong
 	// layout is accepted as an inert key and the chart's defaults silently
@@ -101,8 +102,6 @@ func fromProfile() *releaseProfile {
 
 // v070Profile is the v0.7.0 -> current hop.
 func v070Profile() *releaseProfile {
-	rewrites := strategyHealRewrites()
-
 	// KEP 260 flips the default of sharedServiceSelection: v0.7.0 treated an
 	// unset field as All, and the current release resolves it to LeaderOnly for
 	// RoleInstanceSet leader-worker roles. The controller then patches the
@@ -112,14 +111,22 @@ func v070Profile() *releaseProfile {
 	// case for endpoints and tells affected workloads to set
 	// sharedServiceSelection: All.
 	//
-	// This suite cannot say whether that is the right default, only that it is
-	// what the upgrade does. The entry is the fixture's own Service, so a role
-	// whose selector is narrowed anywhere else still fails. v0.8.0 already
-	// resolves the unset field to LeaderOnly, so its profile records nothing
-	// here.
-	rewrites.leaderOnlyServices = map[string]bool{sharedServiceName(fxLwp, lwpRole): true}
-	rewrites.discoveryConfigChildren = setChildDiscoveryConfigChildren()
-	rewrites.discoveryConfigRBGs = setDirectDiscoveryConfigRBGs()
+	// Both leader-worker fixtures leave the field unset, so both shared Services
+	// are narrowed. The entries are the fixtures' own Services, so a role whose
+	// selector is narrowed anywhere else still fails. v0.8.0 already resolves the
+	// unset field to LeaderOnly, so its profile records nothing here.
+	rewrites := recordedRewrites{
+		engineRuntimeLabelPins: map[string]bool{
+			fxScaling:          true,
+			fxEngineRuntimeSet: true,
+		},
+		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
+		leaderOnlyServices: map[string]bool{
+			sharedServiceName(fxLws, lwsRole): true,
+			sharedServiceName(fxLwp, lwpRole): true,
+		},
+		discoveryConfigChildren: map[string]bool{setChildName(fxSet): true},
+	}
 
 	return &releaseProfile{
 		installValues: []string{
@@ -150,9 +157,14 @@ func v070Profile() *releaseProfile {
 
 // v080Profile is the v0.8.0 -> current hop.
 func v080Profile() *releaseProfile {
-	rewrites := strategyHealRewrites()
-	rewrites.discoveryConfigChildren = setChildDiscoveryConfigChildren()
-	rewrites.discoveryConfigRBGs = setDirectDiscoveryConfigRBGs()
+	rewrites := recordedRewrites{
+		engineRuntimeLabelPins: map[string]bool{
+			fxScaling:          true,
+			fxEngineRuntimeSet: true,
+		},
+		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
+		discoveryConfigChildren: map[string]bool{setChildName(fxSet): true},
+	}
 
 	return &releaseProfile{
 		installValues: []string{
@@ -165,6 +177,13 @@ func v080Profile() *releaseProfile {
 			"--set", "crdUpgrade.image.repository=" + fromCRDUpgradeRepo(),
 			"--set", "crdUpgrade.image.tag=" + fromTag(),
 			"--set", "crdUpgrade.image.pullPolicy=IfNotPresent",
+			// v0.8.0 defaults to two manager replicas without a readiness probe on
+			// the webhook port, so the Service routes to both pods while one of them
+			// is still not listening: the serving probe passes, and a later create
+			// that kube-proxy routes to the other pod gets connection refused. One
+			// replica makes the Service's endpoints all-or-nothing, which is what
+			// the probe below actually waits for.
+			"--set", "controller.replicaCount=1",
 			"--set", "controller.features.portAllocator.enabled=true",
 		},
 		pullSecretPath: "global.imagePullSecrets",
@@ -179,80 +198,6 @@ func v080Profile() *releaseProfile {
 		rewrites:                   rewrites,
 		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
 	}
-}
-
-// strategyHealRewrites is what every supported hop has in common: neither v0.7.0
-// nor v0.8.0 normalized the legacy update strategy spellings, so both store them
-// verbatim and the upgraded controller heals them the same way.
-//
-// RoleInstanceSet and RoleInstance generations were both 1 while the reconciler
-// rewrote the stored restartPolicy string into restartPolicyConfig. That rewrite
-// moved the RoleInstanceSet revision hash and rolled every role on upgrade, and
-// the RoleInstance bump was its consequence: only the resulting in-place update
-// reached the code that adds the RoleInstanceInPlaceUpdateReady gate. With the
-// reconciler no longer touching the template, both kinds are left alone
-// entirely, so neither belongs here.
-func strategyHealRewrites() recordedRewrites {
-	return recordedRewrites{
-		// Both supported from-releases store engineRuntimes without the reserved
-		// has-engine-runtimes label. The upgraded controller backfills that label on
-		// exactly these referencing objects and must not move anything else.
-		engineRuntimeLabelPins: map[string]bool{
-			fxScaling:          true,
-			fxEngineRuntimeSet: true,
-		},
-		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
-		specRewrites: map[string]func(map[string]any) error{
-			// The legacy-strategy fixture stores the v1alpha1 spelling "Recreate"
-			// of the update strategy type, which the old release copied verbatim
-			// into the RoleInstanceSet. The new RoleInstanceSet CRD enum rejects
-			// that value, so the mutating webhook heals it to "RecreatePod" on
-			// the first write the upgraded controller sends. The heal is a
-			// one-off -- the next apply is a no-op.
-			"RoleInstanceSet/" + legacyStrategyRISName(): healStoredStrategyType,
-			// The legacy-set fixture's child owns its own RoleInstanceSet, which
-			// the old release also wrote with the legacy spelling copied verbatim
-			// from the template, so it is healed on the upgraded controller's
-			// first reconcile too.
-			"RoleInstanceSet/" + legacySetChildRISName(): healStoredStrategyType,
-			// The same heal reaches the child RoleBasedGroup itself: the RBGS
-			// controller re-applies the child from its groupTemplate with the
-			// strategy type normalized, so the stored child spec changes on its
-			// first reconcile. A top-level RoleBasedGroup has no writer above it,
-			// so up-legacy keeps the legacy spelling -- only the child is
-			// re-applied.
-			"RoleBasedGroup/" + legacySetChildName(): healRoleStrategyTypes,
-		},
-
-		// Healing the child's stored spec moved the RBG-layer revision hash, so
-		// the controller stamps one new revision for it. The hash moves but no
-		// pod does: the RoleInstanceSet layer is repaired in place and its
-		// revision is stable, which the RoleInstanceSet entries above assert
-		// through content. No revision may be removed, and any count other than
-		// one is still reported with its content diff.
-		revisionAdds: map[string]int{
-			legacySetChildName(): 1,
-		},
-	}
-}
-
-// setChildDiscoveryConfigChildren records the RoleBasedGroupSet children whose
-// discovery ConfigMap the upgrade must resume maintaining (#603). KEP-576 removed
-// the mode selector, so the observable contract is the ConfigMap itself rather than
-// an annotation rewrite.
-func setChildDiscoveryConfigChildren() map[string]bool {
-	return map[string]bool{
-		setChildName(fxSet):         true,
-		legacySetChildName():        true,
-		setChildName(fxV1alpha1Set): true,
-	}
-}
-
-// setDirectDiscoveryConfigRBGs records the direct legacy RBGs whose ConfigMap
-// must be created by the upgraded controller. The suite runs once for every
-// supported from-release, so both hops exercise the same one-hop rewrite.
-func setDirectDiscoveryConfigRBGs() map[string]bool {
-	return map[string]bool{fxLegacyDiscovery: true}
 }
 
 // risStrategyEnumPresent reports whether the RoleInstanceSet CRD constrains

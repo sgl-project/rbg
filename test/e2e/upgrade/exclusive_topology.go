@@ -36,7 +36,7 @@ type exclusiveTopologySnapshot struct {
 	pod *corev1.Pod
 }
 
-func createExclusiveTopologyFixture(f *framework.Framework, legacyLabel string) *workloadsv1alpha2.RoleBasedGroup {
+func createExclusiveTopologyFixture(f *framework.Framework, selectorKey string) *workloadsv1alpha2.RoleBasedGroup {
 	// The upgraded anti-affinity would block the rest of the fixtures on a single node.
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "up-exclusive-"}}
 	gomega.Expect(f.Client.Create(f.Ctx, ns)).To(gomega.Succeed())
@@ -44,8 +44,9 @@ func createExclusiveTopologyFixture(f *framework.Framework, legacyLabel string) 
 
 	rbg := wrappersv2.BuildBasicRoleBasedGroup("up-exclusive", ns.Name).
 		WithAnnotations(map[string]string{constants.GroupExclusiveTopologyKey: corev1.LabelHostname}).Obj()
-	// Let the old scheduler rules match the first Pod so the fixture is running before upgrade.
-	rbg.Spec.Roles[0].GetTemplate().Labels = map[string]string{legacyLabel: rbg.GenGroupUniqueKey()}
+	// Seed the group's own selector label so the affinity rules can place the
+	// first Pod before the upgrade.
+	rbg.Spec.Roles[0].GetTemplate().Labels = map[string]string{selectorKey: rbg.GenGroupUniqueKey()}
 	gomega.Expect(f.Client.Create(f.Ctx, rbg)).To(gomega.Succeed())
 	return rbg
 }

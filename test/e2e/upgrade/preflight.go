@@ -14,41 +14,31 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package upgrade is a standalone e2e suite that proves an install of a supported
-// release -- v0.7.0 or v0.8.0, selected by RBGS_FROM_GIT_TAG -- can be upgraded to
-// the version under test without disturbing already-running RBG pods.
+// Package upgrade is a standalone e2e suite that proves an install of v0.7.0 or
+// v0.8.0 can be upgraded to the version under test without disturbing
+// already-running RoleInstanceSet workloads.
 //
 // Every other e2e suite installs the version under test from scratch, so none of
 // them can catch an upgrade-only regression. The regression this suite exists to
-// catch is "upgrading disturbs what is already running", which has four plausible
+// catch is "upgrading disturbs what is already running", which has three plausible
 // causes in this codebase:
 //
-//   - The inputs to the revision hash change. The hash helper itself only moved
-//     between packages, but the RoleInstanceSet template the controller builds is
-//     assembled fresh each release: since v0.8.0 it carries restartPolicyConfig
-//     where v0.7.0 carried the restartPolicy string. A template that serializes
+//   - The inputs to the revision hash change. The RoleInstanceSet template is
+//     assembled fresh by each controller release, so a template that serializes
 //     differently makes the new controller read every stored spec as modified.
-//   - A new CRD default. The apiserver applies structural defaults on read, so a new
-//     default on a field whose parent object is present silently changes the spec the
-//     new controller sees. Phase 4 sees this: the v1alpha1 write path materializes
-//     restartPolicyConfig, and the apiserver then fills in the delay fields defaulted
-//     inside it.
-//   - The v1alpha1 conversion webhook writing a different v1alpha2 shape than the
-//     from-release's webhook did, which lands on any object created or updated
-//     through v1alpha1.
-//   - A controller-side default changing, which rewrites the resources derived from
-//     an object whose own spec nobody touched. sharedServiceSelection is the v0.7.0
-//     hop's example: v0.7.0 read an unset field as All, the current release resolves
-//     it to LeaderOnly, and the shared Service selector is patched in place
-//     accordingly. v0.8.0 already resolves it to LeaderOnly, so that hop records no
-//     such change.
+//   - A new CRD default. The apiserver applies structural defaults on read, so a
+//     new default on a field whose parent object is present silently changes the
+//     spec the new controller sees.
+//   - A controller-side default changing, which rewrites the resources derived
+//     from an object whose own spec nobody touched.
 //
-// The first three show up as pod churn. The fourth does not touch a pod at all -- it
-// removes the worker endpoints from a Service that keeps its name, its UID and its
-// cluster IP -- which is why the assertions reach past pod identity to the pods'
-// labels, the Services in front of them and the endpoints behind those. What differs
-// between the two hops -- the values layout, the new-bundle marker, and the rewrites
-// the hop is recorded to perform -- lives in profile.go.
+// The first two show up as pod churn. The third can break the path to the pods
+// without touching them -- a controller-side default that rewrites a Service
+// selector in place leaves the Service's name, UID and cluster IP intact while it
+// quietly matches nothing -- which is why the assertions reach past pod identity
+// to the pods' labels, the Services in front of them and the endpoints behind
+// those. The from-release's values, new-bundle marker, and recorded rewrites live
+// in profile.go.
 //
 // The assertions are deliberately strict, down to owner generations and
 // ControllerRevision names. They are detectors: when one fires, the finding belongs
@@ -91,8 +81,8 @@ limitations under the License.
 // upgrade.
 //
 // What this suite does NOT prove:
-//   - Only the v0.7.0 -> current and v0.8.0 -> current single hops, one per run.
-//     Nothing about older releases, and nothing about hopping twice in a row.
+//   - Only the selected v0.7.0 or v0.8.0 -> current single hop. Nothing about
+//     releases older than v0.7.0, and nothing about hopping twice in a row.
 //   - Nothing about storage version migration: both versions store v1alpha2. If a
 //     future release changes the storage version, this suite will not cover it.
 //   - Single node, and nothing about leader election. The chart ships
@@ -101,7 +91,8 @@ limitations under the License.
 //     holds the lease. Nothing about multi-node scheduling either, or rollout behavior
 //     under real load.
 //   - Only the field combinations in fixtures.go. Gang scheduling, GPU/model
-//     workloads, PVC-backed roles and large LeaderWorkerSet sizes are excluded.
+//     workloads, PVC-backed roles and large leader-worker pattern sizes are
+//     excluded.
 //   - The observation ends when two samples taken settleDuration apart agree, so it
 //     bounds what is seen: a regression that only rolls pods on a later periodic resync
 //     would not be caught here.
@@ -248,10 +239,12 @@ func chartDefault(pick func(*chartValues) string) string {
 // toRepo and toTag identify the controller image to upgrade to, and default to what
 // the chart in the working tree ships.
 //
-// Those defaults are the case worth testing. At release time the chart already carries
-// the images being published, so an upgrade with no overrides at all is exactly the
-// `helm upgrade` a user will run. RBGS_TO_* exists for a locally built image, which the
-// chart cannot know about.
+// CI sets RBGS_TO_TAG to images built from the tree under test: until the v0.10.0
+// release bump lands, the chart's default tags are the stale v0.9.0 ones, and a
+// v0.9.0 crd-upgrade image cannot pass this chart's CRD-upgrade RBAC (it still
+// ships the removed instances/instancesets CRD files, which the whitelist no
+// longer names). At release time the chart carries the published images again,
+// and a leg with no overrides is exactly the `helm upgrade` a user will run.
 func toRepo() string {
 	return envOr("RBGS_TO_REPO", chartDefault(func(v *chartValues) string {
 		return v.Controller.Image.Repository
