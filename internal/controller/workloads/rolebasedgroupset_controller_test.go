@@ -2958,7 +2958,12 @@ func TestRoleBasedGroupSetReconciler_FrozenSetMarksRollingWhenTheStoredStrategyI
 		Reason: "RolloutInProgress", Message: "Updating RoleBasedGroups to revision old",
 	})
 
-	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithStatusSubresource(set).Build()
+	// A child the set keeps: its count still has to reach the status, because this reconcile is the
+	// only writer that runs while the stored strategy stays unresolvable.
+	child := frozenTestChild(set, "frozen-0")
+	child.Labels[constants.GroupSetIndexLabelKey] = "0"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
 	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
 	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
@@ -2971,6 +2976,10 @@ func TestRoleBasedGroupSetReconciler_FrozenSetMarksRollingWhenTheStoredStrategyI
 	assert.Equal(t, metav1.ConditionFalse, rolling.Status)
 	assert.Equal(t, "FrozenInvalidSpec", rolling.Reason,
 		"a frozen set must not keep Rolling=True next to Ready=False/InvalidSpec")
+	assert.Equal(t, int32(1), got.Status.Replicas,
+		"the counts have to follow the children even when the stored strategy cannot be resolved")
+	assert.EqualValues(t, got.Generation, got.Status.ObservedGeneration,
+		"the status must not claim the current generation without having read the children")
 }
 
 func TestChildOrdinalInBudget(t *testing.T) {
@@ -3003,7 +3012,7 @@ func TestChildOrdinalInBudget(t *testing.T) {
 	}
 }
 
-func TestRoleBasedGroupSetReconciler_FrozenShrinkClampsTheReplicaCheckpoint(t *testing.T) {
+func TestRoleBasedGroupSetReconciler_FrozenShrinkThenRegrowUsesTheUpdateRevision(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
@@ -3015,9 +3024,7 @@ func TestRoleBasedGroupSetReconciler_FrozenShrinkClampsTheReplicaCheckpoint(t *t
 	set.Status.CurrentRevision = "rbgs-current"
 	set.Annotations = map[string]string{groupSetReplicasAnnotation: "3"}
 
-	// A stored current revision and the three children the set had before the shrink.
 	currentTemplate := normalizedGroupSetTemplate(set.Spec.GroupTemplate.DeepCopy())
-	currentTemplate.Spec.Roles[0].Name = "worker"
 	data, err := json.Marshal(currentTemplate)
 	require.NoError(t, err)
 	currentRevision := &appsv1.ControllerRevision{
@@ -3034,17 +3041,47 @@ func TestRoleBasedGroupSetReconciler_FrozenShrinkClampsTheReplicaCheckpoint(t *t
 	}
 	objects := append([]client.Object{set, currentRevision}, children...)
 
-	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).Build()
+	// Admission as the cluster runs it: every update or patch of the set's main resource goes
+	// through the same validator the webhook installs, and it rejects any write while the template
+	// names a removed workload type. A frozen path that needs such a write cannot converge.
+	admissionDenials := 0
+	validate := func(ctx context.Context, obj client.Object) error {
+		live, ok := obj.(*workloadsv1alpha2.RoleBasedGroupSet)
+		if !ok {
+			return nil
+		}
+		if _, err := (&workloadsv1alpha2.RoleBasedGroupSetValidator{}).ValidateUpdate(ctx, live.DeepCopy(), live); err != nil {
+			admissionDenials++
+			return err
+		}
+		return nil
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if err := validate(ctx, obj); err != nil {
+					return err
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if err := validate(ctx, obj); err != nil {
+					return err
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
 	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
 	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
 	key := types.NamespacedName{Name: "frozen", Namespace: "default"}
+
 	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-	require.NoError(t, err)
+	require.NoError(t, err, "a frozen reconcile must not need a write that admission rejects")
 
 	shrunk := &workloadsv1alpha2.RoleBasedGroupSet{}
 	require.NoError(t, fc.Get(ctx, key, shrunk))
-	assert.Equal(t, "1", shrunk.Annotations[groupSetReplicasAnnotation],
-		"the checkpoint has to follow the children a frozen shrink leaves behind")
+	assert.Equal(t, "3", shrunk.Annotations[groupSetReplicasAnnotation],
+		"the frozen path leaves the checkpoint alone rather than patching the set's main resource")
 
 	// Repair the template and regrow. The ordinals the freeze removed are new scale-out, so they
 	// have to be built at the update revision rather than at the stored current one and then rolled.

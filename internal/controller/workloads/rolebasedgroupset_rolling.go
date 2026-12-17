@@ -268,6 +268,12 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 			if markErr := r.markFrozenRollingCondition(ctx, set); markErr != nil {
 				return ctrl.Result{}, markErr
 			}
+			// This reconcile is the only writer that runs while the strategy stays unresolvable, so
+			// the counts and the observed generation have to be published here rather than left
+			// stale under a condition that claims the current generation.
+			if countErr := r.refreshFrozenSetCounts(ctx, set, 0); countErr != nil {
+				return ctrl.Result{}, countErr
+			}
 		}
 		return ctrl.Result{}, err
 	}
@@ -290,13 +296,6 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		_, _, _, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, int(*set.Spec.Replicas), limits, false,
 			func() error { return r.recheckGroupSetBeforeFrozenDelete(ctx, set) })
 		if err != nil {
-			return ctrl.Result{}, err
-		}
-		// A frozen shrink never reaches fillMissingGroupSetBaseOrdinals, so the checkpoint that
-		// tells a later regrow which ordinals are replacements is clamped here. Without it, ordinals
-		// below the partition and below the stale count would be recreated at the old current
-		// revision after the template is fixed, and then rolled again.
-		if err := r.clampGroupSetReplicasToSurviving(ctx, set, children.Items, int(*set.Spec.Replicas)); err != nil {
 			return ctrl.Result{}, err
 		}
 		// A set frozen mid-rollout must not keep Rolling=True/RolloutInProgress with stale
@@ -537,17 +536,27 @@ func (r *RoleBasedGroupSetReconciler) fillMissingGroupSetBaseOrdinals(
 	existing map[int]*workloadsv1alpha2.RoleBasedGroup, replicas int, limits groupSetRolloutLimits,
 	current, update *groupSetRevision, capacity int,
 ) (bool, error) {
+	// The checkpoint cannot be rewritten while the set is frozen: a patch of the set's main
+	// resource is rejected by admission for a template that names a removed workload type, so the
+	// frozen paths must not depend on that write. It is clamped here instead, to the base ordinals
+	// that are still present. After a frozen shrink the ordinals it removed are new scale-out, not
+	// replacements, so a regrow must build them from the update revision. A set with no children at
+	// all keeps the stored count: nothing exists to clamp it against, and the checkpoint is the only
+	// record of the ordinals it is about to rebuild.
+	present := 0
+	for index := range existing {
+		if index < replicas {
+			present = max(present, index+1)
+		}
+	}
 	observedReplicas, err := strconv.Atoi(set.Annotations[groupSetReplicasAnnotation])
 	if err != nil {
-		observedReplicas = 0
-		for index := range existing {
-			if index < replicas {
-				observedReplicas = max(observedReplicas, index+1)
-			}
-		}
+		observedReplicas = present
 		if err := r.recordGroupSetReplicas(ctx, set, observedReplicas); err != nil {
 			return false, err
 		}
+	} else if present > 0 {
+		observedReplicas = min(observedReplicas, present)
 	}
 	changed := false
 	baseCreated := true
@@ -758,35 +767,6 @@ func (r *RoleBasedGroupSetReconciler) deleteRollingGroupSetChild(ctx context.Con
 	return client.IgnoreNotFound(r.client.Delete(ctx, child,
 		client.PropagationPolicy(metav1.DeletePropagationForeground),
 		client.Preconditions{UID: &child.UID, ResourceVersion: &child.ResourceVersion}))
-}
-
-// clampGroupSetReplicasToSurviving lowers the observed-replicas checkpoint to the children that
-// survived a frozen scale-down. It only ever lowers it: the frozen path creates nothing, so a
-// count below the survivors is already stale in the safe direction.
-func (r *RoleBasedGroupSetReconciler) clampGroupSetReplicasToSurviving(
-	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children []workloadsv1alpha2.RoleBasedGroup,
-	limit int,
-) error {
-	stored, err := strconv.Atoi(set.Annotations[groupSetReplicasAnnotation])
-	if err != nil {
-		// Nothing recorded yet; fillMissingGroupSetBaseOrdinals derives the count from the
-		// children when it first needs it.
-		return nil
-	}
-	surviving := 0
-	for i := range children {
-		child := &children[i]
-		if !metav1.IsControlledBy(child, set) || !child.DeletionTimestamp.IsZero() {
-			continue
-		}
-		if index, ok := childOrdinalInBudget(set, child, limit); ok && index+1 > surviving {
-			surviving = index + 1
-		}
-	}
-	if stored <= surviving {
-		return nil
-	}
-	return r.recordGroupSetReplicas(ctx, set, surviving)
 }
 
 func (r *RoleBasedGroupSetReconciler) recordGroupSetReplicas(
