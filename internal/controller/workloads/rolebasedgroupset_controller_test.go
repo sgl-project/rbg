@@ -2949,47 +2949,114 @@ func TestRoleBasedGroupSetReconciler_FrozenRollingScaleDownSkipsAChangedChild(t 
 }
 
 func TestRoleBasedGroupSetReconciler_FillMissingBaseOrdinalsKeepsNormalRevisionSelection(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		stale bool
-		want  string
-	}{
-		{name: "a missing ordinal on a set that was never frozen is a replacement", want: "rbgs-current"},
-		{name: "a checkpoint that predates a frozen shrink makes the ordinal new scale-out", stale: true, want: "rbgs-update"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			require.NoError(t, clientgoscheme.AddToScheme(scheme))
-			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
-			set := frozenTestSet("normal", 7)
-			set.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
-				constants.RoleInstanceSetWorkloadType
-			set.Spec.Replicas = ptr.To(int32(3))
-			set.Annotations = map[string]string{groupSetReplicasAnnotation: "3"}
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("normal", 7)
+	set.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
+		constants.RoleInstanceSetWorkloadType
+	set.Spec.Replicas = ptr.To(int32(3))
+	set.Annotations = map[string]string{groupSetReplicasAnnotation: "3"}
 
-			// Ordinals 0 and 1 exist and the checkpoint counts three, so ordinal 2 is either a
-			// replacement for a group that existed before or, after a frozen shrink removed it, new
-			// scale-out. Only the frozen case may read the checkpoint as stale.
-			existing := map[int]*workloadsv1alpha2.RoleBasedGroup{}
-			for index := 0; index < 2; index++ {
-				child := frozenTestChild(set, fmt.Sprintf("normal-%d", index))
-				child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
-				existing[index] = child
-			}
-			current := &groupSetRevision{name: "rbgs-current", template: set.Spec.GroupTemplate.DeepCopy()}
-			update := &groupSetRevision{name: "rbgs-update", template: set.Spec.GroupTemplate.DeepCopy()}
+	// Ordinals 0 and 1 exist and the checkpoint counts three, so ordinal 2 is a replacement for a
+	// group that existed before, not new scale-out: a set that was never frozen keeps rebuilding it
+	// at the current revision.
+	existing := map[int]*workloadsv1alpha2.RoleBasedGroup{}
+	for index := 0; index < 2; index++ {
+		child := frozenTestChild(set, fmt.Sprintf("normal-%d", index))
+		child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
+		existing[index] = child
+	}
+	current := &groupSetRevision{name: "rbgs-current", template: set.Spec.GroupTemplate.DeepCopy()}
+	update := &groupSetRevision{name: "rbgs-update", template: set.Spec.GroupTemplate.DeepCopy()}
 
-			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).Build()
-			r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
-			ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
-			_, err := r.fillMissingGroupSetBaseOrdinals(
-				ctx, set, existing, 3, groupSetRolloutLimits{partition: 3}, current, update, 10, tc.stale)
-			require.NoError(t, err)
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.fillMissingGroupSetBaseOrdinals(ctx, set, existing, 3, groupSetRolloutLimits{partition: 3}, current, update, 10)
+	require.NoError(t, err)
 
-			created := &workloadsv1alpha2.RoleBasedGroup{}
-			require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "normal-2", Namespace: "default"}, created))
-			assert.Equal(t, tc.want, created.Labels[constants.GroupSetRevisionLabelKey])
-		})
+	created := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "normal-2", Namespace: "default"}, created))
+	assert.Equal(t, "rbgs-current", created.Labels[constants.GroupSetRevisionLabelKey],
+		"a missing below-partition ordinal on a set that was never frozen is a replacement at the current revision")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenCheckpointClampSurvivesAnEarlyReturn(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+		Type: workloadsv1alpha2.RecreateStrategyType, Partition: ptr.To(intstr.FromInt(3)),
+	}
+	set.Status.CurrentRevision = "rbgs-current"
+	set.Annotations = map[string]string{groupSetReplicasAnnotation: "3"}
+
+	data, err := json.Marshal(normalizedGroupSetTemplate(set.Spec.GroupTemplate.DeepCopy()))
+	require.NoError(t, err)
+	currentRevision := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "rbgs-current", Namespace: "default"},
+		Data:       runtime.RawExtension{Raw: data},
+	}
+	require.NoError(t, controllerutil.SetControllerReference(set, currentRevision, scheme))
+	objects := []client.Object{set, currentRevision}
+	for index := 0; index < 3; index++ {
+		child := frozenTestChild(set, fmt.Sprintf("frozen-%d", index))
+		child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
+		child.Labels[constants.GroupSetRevisionLabelKey] = "rbgs-current"
+		objects = append(objects, child)
+	}
+
+	// The first regrow attempt fails while creating a child, so the reconcile returns before it can
+	// fill the base. The clamp must already be stored by then, or the next reconcile sees no
+	// evidence of the freeze and rebuilds the ordinals at the old current revision.
+	failCreate := true
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if rbg, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok && rbg.Name == "frozen-1" && failCreate {
+					failCreate = false
+					return apierrors.NewInternalError(fmt.Errorf("transient create failure"))
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	key := types.NamespacedName{Name: "frozen", Namespace: "default"}
+
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err, "the frozen reconcile must not need a write that admission rejects")
+
+	repaired := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, repaired))
+	repaired.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
+		constants.RoleInstanceSetWorkloadType
+	repaired.Spec.Replicas = ptr.To(int32(3))
+	repaired.Generation = set.Generation + 1
+	require.NoError(t, fc.Update(ctx, repaired))
+
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.Error(t, err, "the create failure ends this reconcile before the base is filled")
+
+	clamped := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, clamped))
+	assert.Equal(t, "1", clamped.Annotations[groupSetReplicasAnnotation],
+		"the clamp has to be stored before the reconcile can return early")
+
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	regrown := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, regrown))
+	for index := 1; index <= 2; index++ {
+		child := &workloadsv1alpha2.RoleBasedGroup{}
+		require.NoError(t, fc.Get(ctx, types.NamespacedName{
+			Name: fmt.Sprintf("frozen-%d", index), Namespace: "default",
+		}, child), "the regrow has to recreate ordinal %d", index)
+		assert.Equal(t, regrown.Status.UpdateRevision, child.Labels[constants.GroupSetRevisionLabelKey],
+			"the clamp has to survive the early return, so a regrown ordinal is still new scale-out")
 	}
 }
 
