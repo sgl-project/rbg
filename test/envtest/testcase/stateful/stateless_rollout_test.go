@@ -235,6 +235,51 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 		for name, instance := range instances {
 			Expect(instance.UID).To(Equal(initial[name].UID), "stateless RoleInstance identities survive the rollout")
 		}
+
+		By("holding the first rollback Pod unready under maxUnavailable=1")
+		updateRolloutSpec(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) {
+			current.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+			current.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:1.0"
+		})
+		moved := func() []string {
+			var result []string
+			current := listInstances()
+			Expect(current).To(HaveLen(2))
+			for _, name := range names {
+				Expect(current[name]).NotTo(BeNil())
+				Expect(current[name].UID).To(Equal(initial[name].UID))
+				if current[name].Spec.Components[0].Template.Spec.Containers[0].Image == "nginx:1.0" {
+					result = append(result, name)
+				}
+			}
+			return result
+		}
+		for i := range names {
+			var next []string
+			Eventually(func() int {
+				next = moved()
+				return len(next)
+			}, timeout, interval).Should(Equal(i + 1))
+			var key types.NamespacedName
+			Eventually(func() bool {
+				for _, name := range next {
+					pod, err := instancePod(initial[name])
+					if err == nil && pod.DeletionTimestamp == nil && pod.Spec.Containers[0].Image == "nginx:1.0" && !podutil.IsPodReady(pod) {
+						key = client.ObjectKeyFromObject(pod)
+						return true
+					}
+				}
+				return false
+			}, timeout, interval).Should(BeTrue())
+			if i == 0 {
+				Consistently(moved, 2*time.Second, interval).Should(Equal(next))
+			}
+			Expect(setPodReady(key, true)).To(Succeed())
+		}
+		awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
+			return current.Status.ReadyReplicas == 2 && current.Status.CurrentRevision == initialRevision &&
+				current.Status.UpdateRevision == initialRevision
+		})
 	})
 
 	It("keeps the promised identity mix for a stateless maxSurge rollout", func() {

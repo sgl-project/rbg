@@ -68,6 +68,16 @@ Two paths still replace the RoleInstance object itself:
   restart budgets and no member Pod runs with template state derived from the
   old group size.
 
+When an instance moves to a new revision, state follows these rules.
+
+| State | Lifetime across an update |
+| --- | --- |
+| Instance UID and restart history | Survive a spec move. A replacement starts a new instance. |
+| Update policy and set-owned annotations | Refreshed from the set when the spec moves. |
+| Role-scoped ports | Follow the set's current assignment. |
+| Pod-scoped ports | Retain assignments by Pod name and port name. References follow the declared scope even if an old annotation remains. |
+| In-place restart baselines | Apply only to the observed Pod UID. |
+
 The instance-level behavior is carried by `spec.updatePolicy` on each
 RoleInstance. It is a controller-owned snapshot rendered from the set-level
 update strategy, not part of the revision template, so changing the strategy

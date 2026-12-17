@@ -18,6 +18,7 @@ package inplaceupdate
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -110,9 +111,20 @@ func (c *realControl) Refresh(instance *workloadsv1alpha2.RoleInstance, opts *Up
 	return RefreshResult{RefreshErr: err}
 }
 
+func (c *realControl) currentInstance(instance *workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+	clone, err := c.clientAdapter.GetRoleInstance(instance.Namespace, instance.Name)
+	if err != nil {
+		return nil, err
+	}
+	if clone.UID != instance.UID || clone.DeletionTimestamp != nil {
+		return nil, fmt.Errorf("roleinstance %s/%s was replaced or is terminating", instance.Namespace, instance.Name)
+	}
+	return clone, nil
+}
+
 func (c *realControl) updateCondition(instance *workloadsv1alpha2.RoleInstance, condition workloadsv1alpha2.RoleInstanceCondition) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		clone, err := c.clientAdapter.GetRoleInstance(instance.Namespace, instance.Name)
+		clone, err := c.currentInstance(instance)
 		if err != nil {
 			return err
 		}
@@ -179,7 +191,7 @@ func (c *realControl) Update(instance *workloadsv1alpha2.RoleInstance, oldRevisi
 // annotation, the spec replacement, and the post-patch funcs. The returned
 // clone is ready to persist; a validation caller discards it instead.
 func (c *realControl) prepareRoleInstanceClone(instance *workloadsv1alpha2.RoleInstance, spec *UpdateSpec, opts *UpdateOptions) (*workloadsv1alpha2.RoleInstance, error) {
-	clone, err := c.clientAdapter.GetRoleInstance(instance.Namespace, instance.Name)
+	clone, err := c.currentInstance(instance)
 	if err != nil {
 		return nil, err
 	}

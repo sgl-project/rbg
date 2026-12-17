@@ -50,11 +50,21 @@ func newRandomAllocator(startPort, portRange int32) (PortAllocatorInterface, err
 }
 
 func (alloc *RandomAllocator) AllocateBatch(num int32) ([]int32, error) {
+	return alloc.allocateExcluding(num, nil)
+}
+
+func (alloc *RandomAllocator) allocateExcluding(num int32, excluded map[int32]bool) ([]int32, error) {
 	if num <= 0 {
 		return []int32{}, nil
 	}
-	if num > alloc.portRange {
-		return nil, fmt.Errorf("requested %d ports, but only %d available in range", num, alloc.portRange)
+	available := alloc.portRange
+	for port := range excluded {
+		if port >= alloc.startPort && port-alloc.startPort < alloc.portRange {
+			available--
+		}
+	}
+	if num > available {
+		return nil, fmt.Errorf("requested %d ports, but only %d available in range", num, available)
 	}
 
 	alloc.mu.Lock()
@@ -67,7 +77,7 @@ func (alloc *RandomAllocator) AllocateBatch(num int32) ([]int32, error) {
 		var port int32
 		for {
 			port = alloc.startPort + alloc.rand.Int31n(alloc.portRange)
-			if !used[port] {
+			if !used[port] && !excluded[port] {
 				break
 			}
 		}

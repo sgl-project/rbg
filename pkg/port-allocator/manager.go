@@ -140,22 +140,13 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 			return fmt.Errorf("invalid reference %s: %w", ref.From, err)
 		}
 
-		refPodName := GetReferencePodName(instance, refComponentName)
-		if refPodName == "" {
-			return fmt.Errorf("cannot determine pod name for reference %s", ref.From)
+		key, err := referenceKey(instance, refComponentName, portName)
+		if err != nil {
+			return err
 		}
-
-		// The referenced port is PodScoped (keyed by the target pod) or
-		// RoleScoped (keyed by the target component), as component discovery
-		// resolves portRefs.
-		key := FormatPodScopedPortKey(refPodName, portName)
 		portValue, exists := portAnnotations[key]
 		if !exists {
-			roleKey := FormatRoleScopedPortKey(refComponentName, portName)
-			if portValue, exists = portAnnotations[roleKey]; !exists {
-				return fmt.Errorf("referenced port not found: %s (keys: %s, %s)", ref.From, key, roleKey)
-			}
-			key = roleKey
+			return fmt.Errorf("referenced port not found: %s (key: %s)", ref.From, key)
 		}
 
 		// Validate like allocations so a corrupted or hand-edited annotation
@@ -168,6 +159,47 @@ func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstanc
 	}
 
 	return nil
+}
+
+// referenceKey follows the current declaration even when the previous scope's
+// annotation survives a spec move. Legacy annotation-only callers have no target template.
+func referenceKey(instance *workloadsv1alpha2.RoleInstance, component, name string) (string, error) {
+	podKey := FormatPodScopedPortKey(GetReferencePodName(instance, component), name)
+	roleKey := FormatRoleScopedPortKey(component, name)
+	for i := range instance.Spec.Components {
+		target := &instance.Spec.Components[i]
+		if target.Name != component {
+			continue
+		}
+		cfg, err := ParsePortAllocatorConfigFromTemplate(&target.Template)
+		if err != nil {
+			return "", err
+		}
+		if cfg == nil {
+			break
+		}
+		return declaredReferenceKey(instance, target, cfg, name)
+	}
+	if _, ok := instance.Annotations[podKey]; !ok {
+		return roleKey, nil
+	}
+	return podKey, nil
+}
+
+func declaredReferenceKey(instance *workloadsv1alpha2.RoleInstance, target *workloadsv1alpha2.RoleInstanceComponent, cfg *PortAllocatorConfig, name string) (string, error) {
+	for _, allocation := range cfg.Allocations {
+		if allocation.Name != name {
+			continue
+		}
+		if allocation.Scope == RoleScoped {
+			return FormatRoleScopedPortKey(target.Name, name), nil
+		}
+		if instanceutil.GetComponentSize(target) == 0 {
+			return "", fmt.Errorf("component %s with size 0 cannot provide pod-scoped allocation %s", target.Name, name)
+		}
+		return FormatPodScopedPortKey(GetReferencePodName(instance, target.Name), name), nil
+	}
+	return "", fmt.Errorf("component %s no longer declares port %s", target.Name, name)
 }
 
 // parsePortValue parses an annotated port value and rejects zero and values
@@ -229,11 +261,10 @@ func PodMissingAllocatedPorts(pod *corev1.Pod, instance *workloadsv1alpha2.RoleI
 		if err != nil {
 			return false, fmt.Errorf("invalid reference %s: %w", ref.From, err)
 		}
-		refPodName := GetReferencePodName(instance, refComponentName)
-		if refPodName == "" {
-			return false, fmt.Errorf("cannot determine pod name for reference %s", ref.From)
+		key, err := referenceKey(instance, refComponentName, portName)
+		if err != nil {
+			return false, err
 		}
-		key := FormatPodScopedPortKey(refPodName, portName)
 		portValue, exists := instance.Annotations[key]
 		if !exists {
 			return false, fmt.Errorf("referenced port not found: %s (key: %s)", ref.From, key)
@@ -315,49 +346,13 @@ func ValidateReferencesResolvable(instance *workloadsv1alpha2.RoleInstance) erro
 				return fmt.Errorf("reference %s targets component %s, which declares no port-allocator config",
 					ref.From, refComponentName)
 			}
-			// The injector resolves a reference through the pod-scoped key of
-			// the target's first member and falls back to the target's
-			// role-scoped key, so an allocation in either scope satisfies the
-			// reference. Validation must accept exactly the same set.
-			podScopedTarget, roleScopedTarget := false, false
-			for _, alloc := range refConfig.Allocations {
-				if alloc.Name != portName {
-					continue
-				}
-				switch alloc.Scope {
-				case PodScoped:
-					podScopedTarget = true
-				case RoleScoped:
-					roleScopedTarget = true
-				}
+			key, err := declaredReferenceKey(instance, components[refComponentName], refConfig, portName)
+			if err != nil {
+				return fmt.Errorf("reference %s: %w", ref.From, err)
 			}
-			if !podScopedTarget && !roleScopedTarget {
-				return fmt.Errorf("reference %s targets an allocation %s that component %s no longer declares",
-					ref.From, portName, refComponentName)
-			}
-			// The target must also be able to provide the port. A purely
-			// pod-scoped target needs a member Pod to carry the allocation: a
-			// size-0 component never receives the pod-scoped annotation, and a
-			// missing or invalid value would otherwise surface only when
-			// createPods fails, after a deletion path has already removed
-			// healthy member Pods. A role-scoped target needs no Pod.
-			if podScopedTarget && !roleScopedTarget {
-				if refComponent, exists := components[refComponentName]; !exists || instanceutil.GetComponentSize(refComponent) == 0 {
-					return fmt.Errorf("reference %s targets component %s with size 0, which cannot provide pod-scoped allocation %s",
-						ref.From, refComponentName, portName)
-				}
-			}
-			// Resolve the value exactly as InjectPortsIntoPod does: the
-			// pod-scoped key first, then the role-scoped fallback.
-			refPodName := GetReferencePodName(instance, refComponentName)
-			key := FormatPodScopedPortKey(refPodName, portName)
 			portValue, exists := instance.Annotations[key]
 			if !exists {
-				roleKey := FormatRoleScopedPortKey(refComponentName, portName)
-				if portValue, exists = instance.Annotations[roleKey]; !exists {
-					return fmt.Errorf("reference %s has no allocated port on the instance (key: %s)",
-						ref.From, key)
-				}
+				return fmt.Errorf("reference %s has no allocated port on the instance (key: %s)", ref.From, key)
 			}
 			if _, err := parsePortValue(portValue); err != nil {
 				return fmt.Errorf("reference %s has an invalid port value (key: %s): %w", ref.From, key, err)
@@ -561,7 +556,7 @@ func AllocateMissingRoleScopedPorts(existing map[string]string, config *PortAllo
 		missing = append(missing, alloc)
 	}
 	if len(missing) > 0 {
-		ports, err := AllocateBatch(int32(len(missing)))
+		ports, err := allocateMissing(len(missing), result)
 		if err != nil {
 			return nil, fmt.Errorf("failed to allocate role-scoped ports: %w", err)
 		}
@@ -713,16 +708,22 @@ func EnsurePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSe
 			if len(podScopedAllocs) == 0 {
 				continue
 			}
+			assigned := CollectRoleScopedPortsFromInstanceSet(instanceSet.Annotations, component.Name, config)
+			if assigned == nil {
+				assigned = make(map[string]string)
+			}
 			missing := make([]PortAllocation, 0, len(podScopedAllocs))
 			for _, alloc := range podScopedAllocs {
-				if _, exists := instance.Annotations[FormatPodScopedPortKey(podName, alloc.Name)]; !exists {
+				key := FormatPodScopedPortKey(podName, alloc.Name)
+				if value, exists := instance.Annotations[key]; exists {
+					assigned[key] = value
+				} else {
 					missing = append(missing, alloc)
 				}
 			}
-			if len(missing) == 0 {
-				continue
-			}
-			ports, err := AllocateBatch(int32(len(missing)))
+			// A new role port can also collide with a retained Pod assignment
+			// when no new Pod ports are requested. Reject that move before persistence.
+			ports, err := allocateMissing(len(missing), assigned)
 			if err != nil {
 				return fmt.Errorf("failed to allocate pod-scoped ports for %s: %w", podName, err)
 			}

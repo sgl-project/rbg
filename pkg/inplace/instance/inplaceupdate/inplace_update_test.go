@@ -75,6 +75,40 @@ func (f *fakeRevisionAdapter) WriteRevisionHash(obj metav1.Object, hash string) 
 	}
 }
 
+func TestAbortWritesToReplacedOrDeletingInstance(t *testing.T) {
+	original := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", UID: "old"}}
+	for _, state := range []string{"replaced", "deleting"} {
+		t.Run(state, func(t *testing.T) {
+			current := original.DeepCopy()
+			if state == "replaced" {
+				current.UID = "new"
+			} else {
+				now := metav1.Now()
+				current.DeletionTimestamp = &now
+			}
+			control := &realControl{clientAdapter: &fakeClientAdapter{
+				getRoleInstanceFunc: func(_, _ string) (*workloadsv1alpha2.RoleInstance, error) {
+					return current.DeepCopy(), nil
+				},
+				updateRoleInstanceStatusFunc: func(*workloadsv1alpha2.RoleInstance) error {
+					t.Fatal("unexpected status write")
+					return nil
+				},
+				updateRoleInstanceFunc: func(*workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+					t.Fatal("unexpected spec write")
+					return nil, nil
+				},
+			}}
+			if err := control.updateCondition(original, workloadsv1alpha2.RoleInstanceCondition{Status: corev1.ConditionFalse}); err == nil {
+				t.Fatal("expected status update to abort")
+			}
+			if _, err := control.updateRoleInstanceInPlace(original, &UpdateSpec{}, SetOptionsDefaults(&UpdateOptions{})); err == nil {
+				t.Fatal("expected spec update to abort")
+			}
+		})
+	}
+}
+
 func TestRealControlRefresh(t *testing.T) {
 	tests := []struct {
 		name     string

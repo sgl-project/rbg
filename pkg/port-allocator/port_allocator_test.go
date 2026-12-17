@@ -376,6 +376,40 @@ func TestAllocateMissingRoleScopedPorts(t *testing.T) {
 	}, allocated)
 }
 
+func TestIncrementalAllocationExcludesActivePorts(t *testing.T) {
+	previous := portAllocator
+	t.Cleanup(func() { portAllocator = previous })
+	pa, err := newRandomAllocator(31000, 3)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: pa}
+	assigned := map[string]string{"pod": "31000", "role": "31001", "outside": "32000"}
+	ports, err := allocateMissing(1, assigned)
+	require.NoError(t, err)
+	require.Equal(t, []int32{31002}, ports)
+	_, err = allocateMissing(2, assigned)
+	require.ErrorContains(t, err, "only 1 available")
+
+	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Name: "s-0"}}
+	size := int32(1)
+	instance.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "worker", Size: &size,
+		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			PortAllocatorAnnotationKey: `{"allocations":[
+				{"name":"http","env":"HTTP","scope":"PodScoped"},
+				{"name":"metrics","env":"METRICS","scope":"PodScoped"},
+				{"name":"rpc","env":"RPC","scope":"RoleScoped"}]}`,
+		}}},
+	}}
+	pod := GetReferencePodName(instance, "worker")
+	instance.Annotations = map[string]string{FormatPodScopedPortKey(pod, "http"): "31000"}
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	set.Annotations = map[string]string{"worker.rpc": "31001"}
+	require.NoError(t, EnsurePortsForInstance(instance, set))
+	require.Equal(t, "31002", instance.Annotations[FormatPodScopedPortKey(pod, "metrics")])
+	set.Annotations["worker.rpc"] = "31000"
+	require.ErrorContains(t, EnsurePortsForInstance(instance.DeepCopy(), set), "already assigned")
+}
+
 func TestEnsurePortsForInstanceKeepsExistingAssignments(t *testing.T) {
 	portAllocator = newTestAllocator(30000, 2768)
 
@@ -597,12 +631,41 @@ func TestValidateReferencesResolvable(t *testing.T) {
 		assert.Contains(t, err.Error(), "no longer declares")
 	})
 
+	t.Run("scope changes follow the declared target even with both keys", func(t *testing.T) {
+		instance := newInstance("http")
+		podKey := FormatPodScopedPortKey(GetReferencePodName(instance, "target"), "http")
+		instance.Annotations = map[string]string{podKey: "31001"}
+		set := &workloadsv1alpha2.RoleInstanceSet{}
+		set.Annotations = map[string]string{"target.http": "32002"}
+		cfg, err := ParsePortAllocatorConfigFromTemplate(&instance.Spec.Components[1].Template)
+		require.NoError(t, err)
+		for _, step := range []struct{ scope, want string }{
+			{"RoleScoped", "32002"},
+			{"PodScoped", "31001"},
+			{"RoleScoped", "32002"},
+		} {
+			instance.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] =
+				`{"allocations":[{"name":"http","env":"TARGET_PORT","scope":"` + step.scope + `"}]}`
+			require.NoError(t, EnsurePortsForInstance(instance, set))
+			require.NoError(t, ValidateReferencesResolvable(instance))
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "consumer"}}}}
+			require.NoError(t, InjectPortsIntoPod(pod, instance, cfg, "consumer"))
+			require.Equal(t, step.want, pod.Spec.Containers[0].Env[0].Value)
+			missing, err := PodMissingAllocatedPorts(pod, instance, cfg, "consumer")
+			require.NoError(t, err)
+			require.False(t, missing)
+			pod.Spec.Containers[0].Env[0].Value = "30000"
+			missing, err = PodMissingAllocatedPorts(pod, instance, cfg, "consumer")
+			require.NoError(t, err)
+			require.True(t, missing)
+		}
+	})
+
 	t.Run("role-scoped target resolves through the role-scoped key", func(t *testing.T) {
 		instance := newInstance("http")
 		instance.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] =
 			`{"allocations":[{"name":"http","env":"TARGET_PORT","scope":"RoleScoped"}]}`
-		// The injector falls back from the pod-scoped key to the role-scoped
-		// key, so an allocated role-scoped value satisfies the reference.
+		// A role-scoped target needs only the component key.
 		instance.Annotations = map[string]string{"target.http": "31000"}
 		require.NoError(t, ValidateReferencesResolvable(instance))
 	})
