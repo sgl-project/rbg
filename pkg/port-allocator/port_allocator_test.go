@@ -597,13 +597,23 @@ func TestValidateReferencesResolvable(t *testing.T) {
 		assert.Contains(t, err.Error(), "no longer declares")
 	})
 
-	t.Run("role-scoped target allocation fails closed", func(t *testing.T) {
+	t.Run("role-scoped target resolves through the role-scoped key", func(t *testing.T) {
+		instance := newInstance("http")
+		instance.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] =
+			`{"allocations":[{"name":"http","env":"TARGET_PORT","scope":"RoleScoped"}]}`
+		// The injector falls back from the pod-scoped key to the role-scoped
+		// key, so an allocated role-scoped value satisfies the reference.
+		instance.Annotations = map[string]string{"target.http": "31000"}
+		require.NoError(t, ValidateReferencesResolvable(instance))
+	})
+
+	t.Run("role-scoped target without an allocated value fails closed", func(t *testing.T) {
 		instance := newInstance("http")
 		instance.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] =
 			`{"allocations":[{"name":"http","env":"TARGET_PORT","scope":"RoleScoped"}]}`
 		err := ValidateReferencesResolvable(instance)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no longer declares")
+		assert.Contains(t, err.Error(), "no allocated port")
 	})
 
 	t.Run("missing target component config fails closed", func(t *testing.T) {

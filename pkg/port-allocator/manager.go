@@ -269,13 +269,15 @@ func RemovedPortInjections(oldConfig, newConfig *PortAllocatorConfig) bool {
 }
 
 // ValidateReferencesResolvable reports whether every reference declared by
-// any component config still targets a PodScoped allocation declared by the
-// referenced component in the same RoleInstance spec. Pod-scoped instance
-// annotations are never pruned when an allocation is removed, so a surviving
-// reference to a removed allocation would keep resolving against the stale
-// annotation key and silently inject an obsolete port value into new Pods.
-// Callers should run this before deleting Pods so the invalid configuration
-// fails closed while the old Pods survive.
+// any component config still targets an allocation declared by the referenced
+// component in the same RoleInstance spec, in the pod-scoped or role-scoped
+// scope InjectPortsIntoPod resolves, and whether the instance already carries
+// a present, valid value for that key. Instance port annotations are never
+// pruned when an allocation is removed, so a surviving reference to a removed
+// allocation would keep resolving against the stale annotation key and
+// silently inject an obsolete port value into new Pods. Callers should run
+// this before deleting Pods so the invalid configuration fails closed while
+// the old Pods survive.
 func ValidateReferencesResolvable(instance *workloadsv1alpha2.RoleInstance) error {
 	if instance == nil {
 		return nil
@@ -313,26 +315,40 @@ func ValidateReferencesResolvable(instance *workloadsv1alpha2.RoleInstance) erro
 				return fmt.Errorf("reference %s targets component %s, which declares no port-allocator config",
 					ref.From, refComponentName)
 			}
-			found := false
+			// The injector resolves a reference through the pod-scoped key of
+			// the target's first member and falls back to the target's
+			// role-scoped key, so an allocation in either scope satisfies the
+			// reference. Validation must accept exactly the same set.
+			podScopedTarget, roleScopedTarget := false, false
 			for _, alloc := range refConfig.Allocations {
-				if alloc.Scope == PodScoped && alloc.Name == portName {
-					found = true
-					break
+				if alloc.Name != portName {
+					continue
+				}
+				switch alloc.Scope {
+				case PodScoped:
+					podScopedTarget = true
+				case RoleScoped:
+					roleScopedTarget = true
 				}
 			}
-			if !found {
-				return fmt.Errorf("reference %s targets a pod-scoped allocation %s that component %s no longer declares",
+			if !podScopedTarget && !roleScopedTarget {
+				return fmt.Errorf("reference %s targets an allocation %s that component %s no longer declares",
 					ref.From, portName, refComponentName)
 			}
-			// The target must also be able to provide the port. A size-0
-			// component never receives a pod-scoped annotation, and a missing
-			// or invalid value would otherwise surface only when createPods
-			// fails, after a deletion path has already removed healthy member
-			// Pods. Resolve the value the same way InjectPortsIntoPod does.
-			if refComponent, exists := components[refComponentName]; !exists || instanceutil.GetComponentSize(refComponent) == 0 {
-				return fmt.Errorf("reference %s targets component %s with size 0, which cannot provide pod-scoped allocation %s",
-					ref.From, refComponentName, portName)
+			// The target must also be able to provide the port. A purely
+			// pod-scoped target needs a member Pod to carry the allocation: a
+			// size-0 component never receives the pod-scoped annotation, and a
+			// missing or invalid value would otherwise surface only when
+			// createPods fails, after a deletion path has already removed
+			// healthy member Pods. A role-scoped target needs no Pod.
+			if podScopedTarget && !roleScopedTarget {
+				if refComponent, exists := components[refComponentName]; !exists || instanceutil.GetComponentSize(refComponent) == 0 {
+					return fmt.Errorf("reference %s targets component %s with size 0, which cannot provide pod-scoped allocation %s",
+						ref.From, refComponentName, portName)
+				}
 			}
+			// Resolve the value exactly as InjectPortsIntoPod does: the
+			// pod-scoped key first, then the role-scoped fallback.
 			refPodName := GetReferencePodName(instance, refComponentName)
 			key := FormatPodScopedPortKey(refPodName, portName)
 			portValue, exists := instance.Annotations[key]
