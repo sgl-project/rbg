@@ -193,7 +193,11 @@ hook applies the CRD changes; migration completeness is the operator's responsib
 While old controller Pods terminate, the API server may briefly reject admission requests until
 the webhook Service stops routing to them. These rejections do not modify RBG workloads; retry the
 request. The manager Deployment has no preStop drain, so controller Pods terminate in the default
-grace period.
+grace period. This is a behavior change relative to v0.9.0, which shipped the drain (#587): v0.10.0
+removes the 5 s preStop sleep and returns `terminationGracePeriodSeconds` to the Kubernetes default
+of 30 s, so admission rejections during controller Pod termination become possible again. On
+clusters where endpoint propagation is slow, restore the drain with a post-renderer or a kustomize
+patch that re-adds the preStop sleep and sets a grace period of at least the sleep plus 30 s.
 
 With `--reuse-values`, Helm keeps the old release's values in place of the new chart's defaults, so
 an upgrade from a chart without `controller.podDisruptionBudget` and
