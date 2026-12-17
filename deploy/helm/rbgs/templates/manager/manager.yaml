@@ -84,6 +84,9 @@ spec:
             {{- toYaml .Values.controller.securityContext | nindent 12 }}
           image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.controller.image.pullPolicy | default "IfNotPresent" }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           {{- if $pprof.enabled }}
           ports:
             - name: pprof
@@ -110,6 +113,11 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
+      # The manager writes webhook TLS certificates under /tmp, so the
+      # container's root filesystem can stay read-only.
+      volumes:
+        - name: tmp
+          emptyDir: {}
       {{- with .Values.controller.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

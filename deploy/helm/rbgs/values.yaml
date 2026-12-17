@@ -47,15 +47,21 @@ controller:
   podDisruptionBudget:
     enabled: true
   podAnnotations: {}
-  podSecurityContext: {}
-  # fsGroup: 2000
-  securityContext: {}
-  # capabilities:
-  #   drop:
-  #   - ALL
-  # readOnlyRootFilesystem: true
-  # runAsNonRoot: true
-  # runAsUser: 1000
+  # podSecurityContext and securityContext match the Kubernetes restricted
+  # pod security standard. The manager image already runs as UID 65532;
+  # runAsNonRoot additionally rejects an image that regresses to root.
+  # Add pod-level fields such as fsGroup through podSecurityContext.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
   # tuning holds controller runtime tuning parameters.
   tuning:
     # The number of concurrent reconcile workers per controller.

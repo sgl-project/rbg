@@ -29,6 +29,9 @@ spec:
         app.kubernetes.io/name: rbgs
     spec:
       serviceAccountName: controller-sa
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       # The preStop sleep delays SIGTERM by 5s, so the webhooks keep serving
       # while the Pod leaves the webhook Service's endpoints. The grace period
       # covers that sleep plus the manager's 30s graceful shutdown (5 + 30).
@@ -48,6 +51,17 @@ spec:
             - /manager
           image: controller:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           lifecycle:
             # Needs /bin/sleep in the image. Switch to preStop.sleep once
             # Kubernetes 1.30 is the minimum.
@@ -73,6 +87,11 @@ spec:
             requests:
               cpu: 100m
               memory: 256Mi
+      # The manager writes webhook TLS certificates under /tmp, so the
+      # container's root filesystem can stay read-only.
+      volumes:
+        - name: tmp
+          emptyDir: {}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
