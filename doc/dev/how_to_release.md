@@ -201,8 +201,12 @@ Put this notice in the v0.10.0 release notes before publishing. Link to the
 >    role or RoleBasedGroupSet template may still select a deprecated workload type. Migrate
 >    those roles to `RoleInstanceSet` before the upgrade.
 >
-> The upgrade does not check whether either migration is complete. If either check fails,
-> stay on v0.9.0 and finish that migration before applying the new CRDs or upgrading Helm.
+> The upgrade does not check whether either migration is complete, but the two failures look
+> different afterwards. A missed workload-selector migration fails closed: the stored
+> RoleBasedGroup or RoleBasedGroupSet gains an `InvalidSpec` `Progressing` blocker,
+> "reconciliation is blocked: deprecated workload type", and its children are left alone. A
+> missed API-storage migration gives no such signal. If either check fails, stay on v0.9.0 and
+> finish that migration before applying the new CRDs or upgrading Helm.
 
 ### CI Validation
 
