@@ -426,9 +426,13 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 			// revision member is a crash replacement and is cleaned immediately,
 			// while an outdated member goes through the same deletion-gate
 			// decision, so a gated dependency's Failed Pod is not removed while
-			// a dependent's old generation still runs.
-			diff.toDeletePods = append(diff.toDeletePods,
-				gatedFailedPodDeletions(inactivePods, updateRevision, deletionGates, topoMap, orphanComponentPods, updateWaveDeletes)...)
+			// a dependent's old generation still runs. A deferred member marks
+			// the diff blocked so the requeue backstop still applies when a
+			// gate Pod gets stuck terminating.
+			failedDeletions, failedDeletionBlocked := gatedFailedPodDeletions(
+				inactivePods, updateRevision, deletionGates, topoMap, orphanComponentPods, updateWaveDeletes)
+			diff.toDeletePods = append(diff.toDeletePods, failedDeletions...)
+			diff.gatedDeletionBlocked = diff.gatedDeletionBlocked || failedDeletionBlocked
 		}
 	}
 
@@ -522,8 +526,9 @@ func gatedOrphanComponentDeletions(
 // generation Pods.
 func gatedFailedPodDeletions(inactivePods []*v1.Pod, updateRevision *apps.ControllerRevision,
 	deletionGates map[string][]string, topoMap map[string]*instancecore.ComponentPodGroup,
-	orphaned map[string][]*v1.Pod, updateWaveDeletes sets.Set[string]) []*v1.Pod {
+	orphaned map[string][]*v1.Pod, updateWaveDeletes sets.Set[string]) ([]*v1.Pod, bool) {
 	var toDeletePods []*v1.Pod
+	blockedAny := false
 	for _, p := range inactivePods {
 		if p.Status.Phase != v1.PodFailed || p.DeletionTimestamp != nil {
 			continue
@@ -539,9 +544,11 @@ func gatedFailedPodDeletions(inactivePods []*v1.Pod, updateRevision *apps.Contro
 		}
 		if allDependentsDeleted(deletionGates[componentName], topoMap, orphaned, updateWaveDeletes) {
 			toDeletePods = append(toDeletePods, p)
+		} else {
+			blockedAny = true
 		}
 	}
-	return toDeletePods
+	return toDeletePods, blockedAny
 }
 
 // collectFailedPodDeletions queues non-terminating Failed Pods for deletion
