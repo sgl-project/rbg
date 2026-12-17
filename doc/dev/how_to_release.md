@@ -188,25 +188,29 @@ Put this notice in the v0.10.0 release notes before publishing. Link to the
 [manual migration guide](../migration-v1alpha1-to-v1alpha2.md) for the commands and recovery steps.
 
 > **Breaking change for upgrades:** v0.10.0 stops serving `v1alpha1` and reconciles only
-> `RoleInstanceSet` workloads. Complete the migration on v0.9.0 before upgrading. Verify both
-> checks independently:
+> `RoleInstanceSet` workloads. Complete the migration on v0.9.0 before upgrading. Two checks
+> decide whether it is done:
 >
-> 1. **API storage:** Check all four dual-version CRDs: `RoleBasedGroup`, `RoleBasedGroupSet`,
->    `RoleBasedGroupScalingAdapter`, and `ClusterEngineRuntimeProfile`. After rewriting the
->    objects through `v1alpha2`, each CRD's `status.storedVersions` must be `["v1alpha2"]`.
->    The v1alpha1-only `instances` and `instancesets` CRDs are not part of that rewrite: a
->    cluster that still carries them keeps serving `v1alpha1` for those two kinds until they
->    are deleted by hand, as the migration guide describes.
-> 2. **Workload selectors:** Run the role inventory in the migration guide. No RoleBasedGroup
->    role or RoleBasedGroupSet template may still select a deprecated workload type. Migrate
->    those roles to `RoleInstanceSet` before the upgrade.
+> 1. **API storage:** For all four dual-version CRDs (`RoleBasedGroup`, `RoleBasedGroupSet`,
+>    `RoleBasedGroupScalingAdapter`, `ClusterEngineRuntimeProfile`), each CRD's
+>    `status.storedVersions` must be `["v1alpha2"]` once its objects have been rewritten through
+>    `v1alpha2`. The v1alpha1-only `instances` and `instancesets` CRDs are not part of that
+>    rewrite: a cluster that still carries them keeps serving `v1alpha1` for those two kinds
+>    until they are deleted by hand, as the migration guide describes.
+> 2. **Workload selectors:** No RoleBasedGroup role or RoleBasedGroupSet template may still
+>    select a deprecated workload type. Migrate those roles to `RoleInstanceSet`.
 >
-> The upgrade does not check whether either migration is complete, but the two failures look
-> different afterwards. A missed workload-selector migration fails closed: the stored
-> RoleBasedGroup or RoleBasedGroupSet gains an `InvalidSpec` `Progressing` blocker,
-> "reconciliation is blocked: deprecated workload type", and its children are left alone. A
-> missed API-storage migration gives no such signal. If either check fails, stay on v0.9.0 and
-> finish that migration before applying the new CRDs or upgrading Helm.
+> Both checks are enforced automatically by the chart's `cutoffCheck` hook, which runs on every
+> Helm install and upgrade before the CRD upgrader and fails the release while either check
+> fails. Inspect a failed gate in the logs of the `rbgs-cutoff-check-` Job.
+>
+> The manual `kubectl rbg check cutoff` covers the paths the hook cannot reach: `--no-hooks`, and
+> `helm template | kubectl apply`. Run it there before applying the new CRDs. On those paths a
+> missed workload-selector migration fails closed after the upgrade: the stored RoleBasedGroup or
+> RoleBasedGroupSet gains an `InvalidSpec` `Progressing` blocker, "reconciliation is blocked:
+> deprecated workload type", and its children are left alone. A missed API-storage migration
+> gives no such signal. If either check fails, stay on v0.9.0 and finish that migration before
+> applying the new CRDs or upgrading Helm.
 
 ### CI Validation
 
