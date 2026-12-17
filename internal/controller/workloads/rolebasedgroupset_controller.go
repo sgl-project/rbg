@@ -179,7 +179,9 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 				return ctrl.Result{}, err
 			}
 		}
-		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, rbgset, 0)
+		// A non-rolling set has no partition to resolve, so zero is the real value, not an unknown one.
+		noPartition := int32(0)
+		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, rbgset, &noPartition)
 	}
 
 	// Filter out RBGs that are going to be deleted from update candidates
@@ -319,7 +321,7 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 // and Status.ReadyReplicas stale while ObservedGeneration claims the current generation. Only the
 // counts and the observed generation are written, so the InvalidSpec Ready condition survives.
 func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
-	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, partition int32,
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, partition *int32,
 ) error {
 	logger := log.FromContext(ctx)
 	owned, err := r.listOwnedGroupSetChildren(ctx, rbgset)
@@ -391,9 +393,15 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 		}
 		currentReplicas++
 	}
+	// With no resolved partition the expected batch is unknown, so the last known value is kept
+	// rather than recomputed from a partition this reconcile never had. A set with no stored
+	// rollout has no batch to keep and publishes zero.
 	expectedUpdatedReplicas := int32(0)
 	if rolloutTracked {
-		expectedUpdatedReplicas = max(int32(0), *rbgset.Spec.Replicas-partition)
+		expectedUpdatedReplicas = rbgset.Status.ExpectedUpdatedReplicas
+		if partition != nil {
+			expectedUpdatedReplicas = max(int32(0), *rbgset.Spec.Replicas-*partition)
+		}
 	}
 	// The comparison runs against the object the write reads, not the informer's copy: a reconcile
 	// that starts before the previous status write is applied would otherwise see a change and

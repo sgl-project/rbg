@@ -3060,6 +3060,44 @@ func TestRoleBasedGroupSetReconciler_FrozenCheckpointClampSurvivesAnEarlyReturn(
 	}
 }
 
+func TestRoleBasedGroupSetReconciler_UnresolvableStrategyKeepsTheExpectedBatch(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(4))
+	// The partition resolves; the field after it does not, so the strategy never resolved as a
+	// whole and the reconcile has no partition to publish an expected batch from.
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+		Type:      workloadsv1alpha2.RecreateStrategyType,
+		Partition: ptr.To(intstr.FromInt(2)),
+		MaxSurge:  ptr.To(intstr.FromString("not-a-number")),
+	}
+	set.Status.UpdateRevision = "rbgs-update"
+	set.Status.ExpectedUpdatedReplicas = 2
+
+	children := make([]client.Object, 0, 2)
+	for index := 0; index < 2; index++ {
+		child := frozenTestChild(set, fmt.Sprintf("frozen-%d", index))
+		child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
+		children = append(children, child)
+	}
+	objects := append([]client.Object{set}, children...)
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.Error(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	assert.Equal(t, int32(2), got.Status.Replicas, "the counts still follow the children")
+	assert.Equal(t, int32(2), got.Status.ExpectedUpdatedReplicas,
+		"with no resolved partition the last known expected batch is kept, not recomputed as spec.replicas")
+	assert.EqualValues(t, got.Generation, got.Status.ObservedGeneration)
+}
+
 func TestRoleBasedGroupSetReconciler_FrozenCheckpointClampCountsAPreservedBrokenLabelChild(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))

@@ -295,8 +295,9 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		}
 		// This reconcile is the only writer that runs while the strategy stays unresolvable, so the
 		// counts and the observed generation have to be published here rather than left stale under
-		// a condition that claims the current generation.
-		if countErr := r.refreshFrozenSetCounts(ctx, set, 0); countErr != nil {
+		// a condition that claims the current generation. The partition is nil because the strategy
+		// never resolved: a fabricated one would publish an expected batch the set does not have.
+		if countErr := r.refreshFrozenSetCounts(ctx, set, nil); countErr != nil {
 			return ctrl.Result{}, countErr
 		}
 		return ctrl.Result{}, err
@@ -330,7 +331,8 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, set, int32(limits.partition))
+		partition := int32(limits.partition)
+		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, set, &partition)
 	}
 	adopted, err := r.adoptGroupSetOrphans(ctx, set, children)
 	if err != nil {

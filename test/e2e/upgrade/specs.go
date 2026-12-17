@@ -344,6 +344,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// Its own phase 3 spec asserts that change and everything it must not
 			// touch.
 			mutated = append(mutated, fxFrozen)
+			// The same cutoff reaches the set fixture's child, which is a deprecated-role
+			// RoleBasedGroup in its own right: its Ready condition is replaced by the blocker too.
+			// The set's own phase 3 spec asserts that child's UID, generation, spec and pods.
+			mutated = append(mutated, frozenSetChildName())
 
 			// Asserted rather than reported: the partition holds the fixture here for as
 			// long as it takes, so the upgrade cannot have missed the half-rolled state.
