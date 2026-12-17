@@ -462,9 +462,12 @@ stays the desired batch, `spec.replicas - partition`, and the child-derived coun
 (`replicas`, `readyReplicas`, `currentReplicas`, `updatedReplicas`, `updatedReadyReplicas`)
 keep following the children the set keeps, so a frozen scale-down stays consistent. While frozen, `Ready` reports the `InvalidSpec` blocker
 even though the surviving children keep serving; `Ready` reports serving capacity only on a
-set that is not frozen. The reason clears when the template is fixed: on a set with a rollout
+set that is not frozen. The reason clears when the template is fixed: on a set with a resolvable rollout
 strategy the next reconcile writes `True/RolloutInProgress` or a completion reason as usual, and
-on a set without one the status writer removes the `Rolling` condition.
+on a set without one the status writer removes the `Rolling` condition. A set whose stored
+strategy still cannot be resolved (the webhooks-off case) instead gets
+`False/InvalidSpec` from the same reconcile, because the rollout cannot proceed until the
+strategy is fixed too.
 Full completion requires `updatedReplicas == readyReplicas == replicas ==
 spec.replicas`, after surge has gone; only then is current advanced to update.
 A nonzero partition does not prohibit full completion if all base groups already
