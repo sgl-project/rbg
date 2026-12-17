@@ -47,9 +47,13 @@ controller:
   podDisruptionBudget:
     enabled: true
   podAnnotations: {}
-  # podSecurityContext and securityContext match the Kubernetes restricted
-  # pod security standard. The manager image already runs as UID 65532;
-  # runAsNonRoot additionally rejects an image that regresses to root.
+  # podSecurityContext and securityContext satisfy the Kubernetes restricted
+  # pod security standard (seccompProfile, runAsNonRoot, no privilege
+  # escalation, all capabilities dropped) and additionally set a read-only
+  # root filesystem, which is hardening beyond that standard. The security
+  # context pins the manager to UID 65532, the user the image declares, so an
+  # image that regresses to root is overridden rather than run as root;
+  # runAsNonRoot rejects a values override that sets runAsUser: 0.
   # Add pod-level fields such as fsGroup through podSecurityContext.
   podSecurityContext:
     seccompProfile:

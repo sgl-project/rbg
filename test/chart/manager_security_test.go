@@ -22,7 +22,9 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -32,10 +34,11 @@ const (
 
 // assertManagerSecurityContext checks that the manager Pod meets the container
 // and seccomp requirements of the Kubernetes restricted pod security standard.
-// The manager image already runs as UID 65532; runAsNonRoot is also a runtime
-// guard so an image that regresses to root fails to start. The root filesystem
-// is read-only, and /tmp is an emptyDir because the webhook cert manager writes
-// its TLS files there.
+// The security context pins the manager to UID 65532, the user the image
+// declares; runAsNonRoot guards against a values override that sets
+// runAsUser: 0. The root filesystem is read-only, which is hardening beyond
+// the restricted standard, and /tmp is an emptyDir because the webhook cert
+// manager writes its TLS files there.
 func assertManagerSecurityContext(t *testing.T, deploy appsv1.Deployment) {
 	t.Helper()
 	spec := deploy.Spec.Template.Spec
@@ -58,11 +61,28 @@ func assertManagerSecurityContext(t *testing.T, deploy appsv1.Deployment) {
 	if len(spec.Containers) != 1 {
 		t.Fatalf("expected one manager container, got %d", len(spec.Containers))
 	}
-	c := spec.Containers[0]
+	assertHardenedContainerSecurityContext(t, spec.Containers[0])
 
+	c := spec.Containers[0]
+	var mount *corev1.VolumeMount
+	for i := range c.VolumeMounts {
+		if c.VolumeMounts[i].Name == managerScratchVol {
+			mount = &c.VolumeMounts[i]
+		}
+	}
+	if mount == nil || mount.MountPath != "/tmp" {
+		t.Errorf("volumeMounts = %+v, want %q mounted at /tmp", c.VolumeMounts, managerScratchVol)
+	}
+}
+
+// assertHardenedContainerSecurityContext checks the container-level security
+// context shared by the manager Deployment and the hook Jobs that render the
+// same defaults.
+func assertHardenedContainerSecurityContext(t *testing.T, c corev1.Container) {
+	t.Helper()
 	sc := c.SecurityContext
 	if sc == nil {
-		t.Fatalf("manager container has no securityContext")
+		t.Fatalf("%s container has no securityContext", c.Name)
 	}
 	if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
 		t.Errorf("runAsNonRoot = %+v, want true", sc.RunAsNonRoot)
@@ -79,16 +99,19 @@ func assertManagerSecurityContext(t *testing.T, deploy appsv1.Deployment) {
 	if sc.Capabilities == nil || len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" {
 		t.Errorf("capabilities = %+v, want drop [ALL]", sc.Capabilities)
 	}
+}
 
-	var mount *corev1.VolumeMount
-	for i := range c.VolumeMounts {
-		if c.VolumeMounts[i].Name == managerScratchVol {
-			mount = &c.VolumeMounts[i]
-		}
+func jobFrom(t *testing.T, manifest, name string) batchv1.Job {
+	t.Helper()
+	obj, ok := splitObjects(t, manifest)["Job/"+name]
+	if !ok {
+		t.Fatalf("Job %q not found", name)
 	}
-	if mount == nil || mount.MountPath != "/tmp" {
-		t.Errorf("volumeMounts = %+v, want %q mounted at /tmp", c.VolumeMounts, managerScratchVol)
+	var job batchv1.Job
+	if err := yaml.Unmarshal([]byte(obj.raw), &job); err != nil {
+		t.Fatalf("unmarshal Job: %v", err)
 	}
+	return job
 }
 
 // TestChartManagerSecurityContext covers the Helm install path.
@@ -116,4 +139,22 @@ func TestChartManagerSecurityContextOverride(t *testing.T) {
 		*c.SecurityContext.ReadOnlyRootFilesystem {
 		t.Errorf("readOnlyRootFilesystem from values = %+v, want false", c.SecurityContext)
 	}
+}
+
+// TestChartPodLabelMigrationSecurityContext checks that the pre-upgrade
+// migration hook Job intentionally inherits the hardened
+// controller.podSecurityContext and controller.securityContext defaults.
+// The migrate CLI writes nothing to the filesystem, so the Job needs no
+// writable scratch volume.
+func TestChartPodLabelMigrationSecurityContext(t *testing.T) {
+	job := jobFrom(t, renderChart(t, "--set", "podLabelMigration.enabled=true"), "rbgs-pod-label-migration-1")
+	spec := job.Spec.Template.Spec
+	if spec.SecurityContext == nil || spec.SecurityContext.SeccompProfile == nil ||
+		spec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("pod securityContext = %+v, want seccompProfile RuntimeDefault", spec.SecurityContext)
+	}
+	if len(spec.Containers) != 1 {
+		t.Fatalf("expected one migrate container, got %d", len(spec.Containers))
+	}
+	assertHardenedContainerSecurityContext(t, spec.Containers[0])
 }
