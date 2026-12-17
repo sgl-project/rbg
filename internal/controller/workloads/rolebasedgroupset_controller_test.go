@@ -2982,6 +2982,54 @@ func TestRoleBasedGroupSetReconciler_FrozenSetMarksRollingWhenTheStoredStrategyI
 		"the status must not claim the current generation without having read the children")
 }
 
+func TestRoleBasedGroupSetReconciler_RepairedSetReplacesTheTemplateBlockerWhenTheStrategyIsInvalid(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("repaired", 8)
+	// The template was repaired, so nothing freezes this set any more; the stored strategy is
+	// still unresolvable (webhooks off), which is the only thing blocking the rollout now.
+	set.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
+		constants.RoleInstanceSetWorkloadType
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: "Unsupported"}
+	// What the last frozen reconcile left behind: a blocker about a template that has since been
+	// repaired, and a Rolling condition describing a freeze that was lifted.
+	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupSetReady), Status: metav1.ConditionFalse,
+		Reason:  constants.ProgressingReasonInvalidSpec,
+		Message: "spec.groupTemplate.spec.roles[0]: workload type removed in v0.10.0",
+	})
+	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), Status: metav1.ConditionFalse,
+		Reason:  constants.RollingFrozenInvalidSpec,
+		Message: "Rollout is frozen: the group template names a workload type removed in v0.10.0.",
+	})
+	child := frozenTestChild(set, "repaired-0")
+	child.Labels[constants.GroupSetIndexLabelKey] = "0"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "repaired", Namespace: "default"}})
+	require.ErrorContains(t, err, "unsupported RoleBasedGroupSet rollout strategy")
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "repaired", Namespace: "default"}, got))
+	ready := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Contains(t, ready.Message, "unsupported RoleBasedGroupSet rollout strategy",
+		"the blocker has to describe the strategy that still blocks the rollout, not the repaired template")
+	rolling := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
+	require.NotNil(t, rolling)
+	assert.Equal(t, metav1.ConditionFalse, rolling.Status)
+	assert.NotEqual(t, constants.RollingFrozenInvalidSpec, rolling.Reason,
+		"a repaired template must not keep a condition that claims the set is still frozen")
+	assert.Equal(t, int32(1), got.Status.Replicas,
+		"the counts have to follow the children even when the stored strategy cannot be resolved")
+	assert.EqualValues(t, got.Generation, got.Status.ObservedGeneration)
+}
+
 func TestChildOrdinalInBudget(t *testing.T) {
 	set := frozenTestSet("frozen", 7)
 	for _, tc := range []struct {

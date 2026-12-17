@@ -268,12 +268,16 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 			if markErr := r.markFrozenRollingCondition(ctx, set); markErr != nil {
 				return ctrl.Result{}, markErr
 			}
-			// This reconcile is the only writer that runs while the strategy stays unresolvable, so
-			// the counts and the observed generation have to be published here rather than left
-			// stale under a condition that claims the current generation.
-			if countErr := r.refreshFrozenSetCounts(ctx, set, 0); countErr != nil {
-				return ctrl.Result{}, countErr
-			}
+		} else if markErr := r.markUnresolvableStrategyCondition(ctx, set, err); markErr != nil {
+			// The template is repaired, so the blocker the freeze wrote now describes something that
+			// no longer blocks anything; the strategy is what does.
+			return ctrl.Result{}, markErr
+		}
+		// This reconcile is the only writer that runs while the strategy stays unresolvable, so the
+		// counts and the observed generation have to be published here rather than left stale under
+		// a condition that claims the current generation.
+		if countErr := r.refreshFrozenSetCounts(ctx, set, 0); countErr != nil {
+			return ctrl.Result{}, countErr
 		}
 		return ctrl.Result{}, err
 	}
@@ -812,6 +816,49 @@ func (r *RoleBasedGroupSetReconciler) groupSetPartitionReady(
 		}
 	}
 	return ready == int(*set.Spec.Replicas)-partition
+}
+
+// markUnresolvableStrategyCondition replaces the blocker that described a frozen template once the
+// template is repaired but the stored rollout strategy still cannot be resolved. The set is no
+// longer frozen, so keeping the frozen wording would claim a template that names a removed workload
+// type when it no longer does, and the stale Rolling condition would keep describing a freeze that
+// was lifted. What blocks the rollout now is the strategy itself.
+func (r *RoleBasedGroupSetReconciler) markUnresolvableStrategyCondition(
+	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, strategyErr error,
+) error {
+	conditions := []metav1.Condition{
+		{
+			Type: string(workloadsv1alpha2.RoleBasedGroupSetReady), Status: metav1.ConditionFalse,
+			Reason: constants.ProgressingReasonInvalidSpec, Message: strategyErr.Error(),
+			ObservedGeneration: set.Generation,
+		},
+		{
+			Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), Status: metav1.ConditionFalse,
+			Reason:             constants.ProgressingReasonInvalidSpec,
+			Message:            "Rollout cannot proceed: the stored rollout strategy cannot be resolved.",
+			ObservedGeneration: set.Generation,
+		},
+	}
+	// Compare the semantic fields, not the whole condition: the stored ones carry a
+	// LastTransitionTime the local copy does not, so a DeepEqual gate never matches.
+	changed := false
+	for _, condition := range conditions {
+		existing := meta.FindStatusCondition(set.Status.Conditions, condition.Type)
+		if existing == nil || existing.Status != condition.Status || existing.Reason != condition.Reason ||
+			existing.Message != condition.Message || existing.ObservedGeneration != condition.ObservedGeneration {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return r.writeFrozenStatus(ctx, set, func(latest *workloadsv1alpha2.RoleBasedGroupSet) bool {
+		written := false
+		for i := range conditions {
+			written = meta.SetStatusCondition(&latest.Status.Conditions, conditions[i]) || written
+		}
+		return written
+	})
 }
 
 // markFrozenRollingCondition reports that the rollout is frozen rather than in progress. The
