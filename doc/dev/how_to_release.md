@@ -206,11 +206,16 @@ Put this notice in the v0.10.0 release notes before publishing. Link to the
 >
 > The manual `kubectl rbg check cutoff` covers the paths the hook cannot reach: `--no-hooks`, and
 > `helm template | kubectl apply`. Run it there before applying the new CRDs. On those paths a
-> missed workload-selector migration fails closed after the upgrade: the stored RoleBasedGroup or
-> RoleBasedGroupSet gains an `InvalidSpec` `Progressing` blocker, "reconciliation is blocked:
-> deprecated workload type", and its children are left alone. A missed API-storage migration
-> gives no such signal. If either check fails, stay on v0.9.0 and finish that migration before
-> applying the new CRDs or upgrading Helm.
+> missed workload-selector migration fails closed after the upgrade, and the signal is on the
+> RoleBasedGroup: an RBG whose role still names a deprecated workload type reports
+> `Progressing=True` with reason `InvalidSpec`, and `Ready=False` with the message
+> "reconciliation is blocked: deprecated workload type". A RoleBasedGroupSet has no such
+> blocker, only `Ready` and `Rolling` conditions: it reports `Ready=False` with reason
+> `ReplicasNotReady` while its child stays blocked, so the child's conditions are where to look.
+> With the webhooks enabled, admission also rejects any update to such a set, so it can only be
+> changed through the migration. A missed API-storage migration gives no signal at all. If
+> either check fails, stay on v0.9.0 and finish that migration before applying the new CRDs or
+> upgrading Helm.
 
 ### CI Validation
 
