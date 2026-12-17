@@ -317,14 +317,17 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		children.Items = slices.DeleteFunc(children.Items, func(child workloadsv1alpha2.RoleBasedGroup) bool {
 			return !metav1.IsControlledBy(&child, set)
 		})
+		// A set frozen mid-rollout must not keep Rolling=True/RolloutInProgress with stale
+		// revisions: that contradicts Ready=False/InvalidSpec and reads as progress. The marker is
+		// written before the deletes below, because it is also the only evidence that the stored
+		// checkpoint can predate a frozen shrink: the deletes are irreversible, so a crash between
+		// them and this write would leave the shrink unrecorded and the clamp lost for good.
+		if err := r.markFrozenRollingCondition(ctx, set); err != nil {
+			return ctrl.Result{}, err
+		}
 		_, _, _, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, int(*set.Spec.Replicas), limits, false,
 			func() error { return r.recheckGroupSetBeforeFrozenDelete(ctx, set) })
 		if err != nil {
-			return ctrl.Result{}, err
-		}
-		// A set frozen mid-rollout must not keep Rolling=True/RolloutInProgress with stale
-		// revisions: that contradicts Ready=False/InvalidSpec and reads as progress.
-		if err := r.markFrozenRollingCondition(ctx, set); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, r.refreshFrozenSetCounts(ctx, set, int32(limits.partition))
@@ -849,7 +852,11 @@ func (r *RoleBasedGroupSetReconciler) recordFrozenGroupSetCheckpoint(
 		if !metav1.IsControlledBy(child, set) || !child.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if index, valid := groupSetOrdinal(set, child); valid && index < limit {
+		// The survivors are the children the frozen deletes keep, so they are placed by the same
+		// rule: a preserved child with a broken index label is still a base ordinal that exists,
+		// and counting it by groupSetOrdinal instead would drop it and leave the checkpoint
+		// counting the ordinals the shrink removed.
+		if index, ok := childOrdinalInBudget(set, child, limit); ok {
 			present = max(present, index+1)
 		}
 	}
