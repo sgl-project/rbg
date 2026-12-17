@@ -200,12 +200,13 @@ Put this notice in the v0.10.0 release notes before publishing. Link to the
 > 2. **Workload selectors:** No RoleBasedGroup role or RoleBasedGroupSet template may still
 >    select a deprecated workload type. Migrate those roles to `RoleInstanceSet`.
 >
-> Both checks are enforced automatically by the chart's `cutoffCheck` hook, which runs on every
-> Helm install and upgrade before the CRD upgrader and fails the release while either check
-> fails. Inspect a failed gate in the logs of the `rbgs-cutoff-check-` Job.
+> Both checks are enforced automatically by the chart's `cutoffCheck` hook, which runs by default
+> on every Helm install and upgrade before the CRD upgrader and fails the release while either
+> check fails. Inspect a failed gate in the logs of the `rbgs-cutoff-check-` Job.
 >
-> The manual `kubectl rbg check cutoff` covers the paths the hook cannot reach: `--no-hooks`, and
-> `helm template | kubectl apply`. Run it there before applying the new CRDs. On those paths a
+> The manual `kubectl rbg check cutoff` covers the paths the hook cannot reach: `--no-hooks`,
+> `helm template | kubectl apply`, and a release installed with `cutoffCheck.enabled=false`. Run
+> it there before applying the new CRDs. On those paths a
 > missed workload-selector migration fails closed after the upgrade, and the signal is on the
 > RoleBasedGroup: an RBG whose role still names a deprecated workload type reports
 > `Progressing=True` with reason `InvalidSpec` and the preCheck error ("unsupported workload
