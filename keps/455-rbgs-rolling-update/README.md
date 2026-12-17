@@ -443,7 +443,9 @@ condition determine when its update has completed.
 
 `Rolling` distinguishes `True/RolloutInProgress`, `False/PartitionComplete`,
 and `False/RolloutComplete`, and `False/FrozenInvalidSpec` for a set whose group
-template still names a workload type removed in v0.10.0. That last reason appears on the
+template still names a workload type v0.10.0 cannot reconcile, whether that type was removed in
+v0.10.0 or is simply unsupported; the `Ready` condition carries the validation error that names
+it. That last reason appears on the
 first reconcile after the upgrade for such a stored set, replacing the stored `Rolling`
 condition whatever its reason was, `False/RolloutComplete` and `False/PartitionComplete`
 included. While it is set no child is created, adopted, label-repaired or patched. An

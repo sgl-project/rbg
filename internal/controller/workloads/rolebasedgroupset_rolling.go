@@ -965,7 +965,8 @@ func (r *RoleBasedGroupSetReconciler) markFrozenRollingCondition(
 	frozen := metav1.Condition{
 		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), ObservedGeneration: set.Generation,
 		Status: metav1.ConditionFalse, Reason: constants.RollingFrozenInvalidSpec,
-		Message: "Rollout is frozen: the group template names a workload type removed in v0.10.0.",
+		Message: "Rollout is frozen: the group template names a workload type v0.10.0 cannot " +
+			"reconcile. The Ready condition carries the validation error.",
 	}
 	// Compare the semantic fields, not the whole condition: the stored one carries a
 	// LastTransitionTime the local copy does not, so a DeepEqual gate never matches.

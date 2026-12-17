@@ -92,7 +92,7 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return r.reconcileRollingGroupSet(ctx, req.NamespacedName)
 	}
 
-	// A template that still names a workload type removed in v0.10.0 fails admission on every
+	// A template that still names a workload type v0.10.0 cannot reconcile fails admission on every
 	// child write, so this set would retry forever with nothing in status to explain it. Record
 	// the blocker once per generation and stop converging children; the scale-down below still
 	// runs so the set can shrink.
@@ -324,7 +324,7 @@ func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 		)
 	}
 	logger.Info(
-		"RoleBasedGroupSet template names a removed workload type; skipping child convergence",
+		"RoleBasedGroupSet template names a workload type v0.10.0 cannot reconcile; skipping child convergence",
 		"reason", validationErr.Error(),
 	)
 	return true, nil

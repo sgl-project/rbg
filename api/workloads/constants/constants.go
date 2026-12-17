@@ -119,8 +119,9 @@ const (
 	// ProgressingReasonInvalidSpec reports a persisted invalid spec.
 	ProgressingReasonInvalidSpec = "InvalidSpec"
 	// RollingFrozenInvalidSpec is the RoleBasedGroupSet Rolling reason while the set is frozen:
-	// the group template still names a workload type removed in v0.10.0, so no child write can
-	// succeed and the rollout cannot advance. The frozen paths replace any stored Rolling
+	// the group template still names a workload type v0.10.0 cannot reconcile, whether it was
+	// removed in v0.10.0 or is simply unsupported, so no child write can succeed and the rollout
+	// cannot advance. The Ready condition carries the validation error that names the type. The frozen paths replace any stored Rolling
 	// condition with it, RolloutInProgress, RolloutComplete and PartitionComplete included, since
 	// none of them describes a rollout that cannot run. It clears when the template is fixed: a
 	// set whose rollout strategy resolves writes RolloutInProgress or a completion reason again,

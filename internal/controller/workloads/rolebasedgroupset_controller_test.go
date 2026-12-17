@@ -3458,7 +3458,7 @@ func TestRoleBasedGroupSetReconciler_RepairedSetReplacesTheTemplateBlockerWhenTh
 	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
 		Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), Status: metav1.ConditionFalse,
 		Reason:  constants.RollingFrozenInvalidSpec,
-		Message: "Rollout is frozen: the group template names a workload type removed in v0.10.0.",
+		Message: "Rollout is frozen: the group template names a workload type v0.10.0 cannot reconcile.",
 	})
 	child := frozenTestChild(set, "repaired-0")
 	child.Labels[constants.GroupSetIndexLabelKey] = "0"
