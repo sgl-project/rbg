@@ -167,9 +167,8 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// 4. Perform operations in optimized order.
 	// First, scale down to avoid unnecessary updates on RBGs that will be deleted.
 	if len(rbgsToDelete) > 0 {
-		// A frozen delete is permanent, and the status write's guard runs only after the child is
-		// gone, so the parent is read live right before each delete. Steady-state reconciles pay
-		// nothing.
+		// A frozen delete is permanent, and no status-write guard can protect the delete itself, so
+		// the parent is read live right before each delete. Steady-state reconciles pay nothing.
 		var beforeDelete func() error
 		if frozen {
 			beforeDelete = func() error { return r.recheckGroupSetBeforeFrozenDelete(ctx, rbgset) }
@@ -252,15 +251,22 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 }
 
 // freezeOnDeprecatedTemplate records an InvalidSpec blocker on the set when its template still
-// names a workload type removed in v0.10.0, and reports whether the reconcile has to stop
-// converging children. The warning event is gated on the generation, so a permanently invalid
-// object emits it once instead of on every backoff retry.
+// names a workload type v0.10.0 cannot reconcile, and reports whether the reconcile has to stop
+// converging children. Both admission-rejection classes are covered: a type removed in v0.10.0 and
+// a type that is simply unsupported, since either one fails every child write. The warning event is
+// gated on the generation, so a permanently invalid object emits it once instead of on every
+// backoff retry.
 func (r *RoleBasedGroupSetReconciler) freezeOnDeprecatedTemplate(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
 ) (bool, error) {
 	validationErr := workloadsv1alpha2.ValidateNoDeprecatedWorkloadTypes(
 		"spec.groupTemplate.spec.roles", rbgset.Spec.GroupTemplate.Spec.Roles,
 	)
+	if unsupportedErr := workloadsv1alpha2.ValidateNoUnsupportedWorkloadTypes(
+		"spec.groupTemplate.spec.roles", rbgset.Spec.GroupTemplate.Spec.Roles,
+	); unsupportedErr != nil {
+		validationErr = utilerrors.NewAggregate([]error{validationErr, unsupportedErr})
+	}
 	if validationErr == nil {
 		return false, nil
 	}
@@ -346,6 +352,13 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	// them and clears both stored revisions on the non-rolling path, so a set with an empty
 	// status.updateRevision never had one and must keep reporting zeros rather than a pending
 	// rollout; a set that did store one keeps the per-revision classification below.
+	// A stored update revision is the only record of a rollout that reached this set, so it alone
+	// decides whether the rollout counters are tracked: with none, the counters are untracked and
+	// expectedUpdatedReplicas stays zero rather than being computed from a partition this path never
+	// resolved. A set whose strategy was removed while frozen still stores its revision (reachable
+	// only with the webhooks off, since admission rejects that spec update), so it keeps publishing
+	// the counters until it is repaired and the non-rolling status writer zeroes them and clears the
+	// revisions.
 	rolloutTracked := rbgset.Status.UpdateRevision != ""
 	updateRevision := rbgset.Status.UpdateRevision
 	// The classification has to agree with the rolling path, so the stored update revision is read
@@ -462,7 +475,9 @@ func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
 			return nil
 		}
 		if err := r.client.Status().Update(ctx, latest); err != nil {
-			return err
+			// The set can be deleted between the read above and this write; requeueing it with
+			// backoff would only repeat the same read.
+			return client.IgnoreNotFound(err)
 		}
 		rbgset.Status = latest.Status
 		rbgset.ResourceVersion = latest.ResourceVersion
@@ -600,7 +615,7 @@ func (r *RoleBasedGroupSetReconciler) filterOwnedItems(
 
 // recheckGroupSetBeforeFrozenDelete re-reads the set immediately before a delete that a frozen set
 // cannot undo. The cached copy can predate a cascade=orphan deletion, a replacement or a template
-// fix, and the UID/generation guard in the frozen status write only runs after the child is gone.
+// fix, and no status-write guard can protect the delete itself.
 func (r *RoleBasedGroupSetReconciler) recheckGroupSetBeforeFrozenDelete(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
 ) error {
@@ -706,9 +721,10 @@ func (r *RoleBasedGroupSetReconciler) scaleDown(
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			if apierrors.IsConflict(err) {
-				// The preconditions failed, so this is not the child that was listed. Leaving it
-				// in place is the safe outcome for a set that cannot recreate it.
+			// Only the frozen caller sends preconditions, so only it can see a conflict that means
+			// "this is not the child that was listed". Leaving that child in place is the safe
+			// outcome for a set that cannot recreate it.
+			if beforeDelete != nil && apierrors.IsConflict(err) {
 				logger.Info("Frozen scale-down skipped a RoleBasedGroup that changed since the listing",
 					"name", rbg.Name)
 				continue

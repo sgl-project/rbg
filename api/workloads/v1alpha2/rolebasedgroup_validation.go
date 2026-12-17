@@ -920,6 +920,14 @@ func ValidateDiscoveryConfigVersion(rbg *RoleBasedGroup) error {
 	)
 }
 
+// ValidateNoUnsupportedWorkloadTypes is the reconciler-facing form of
+// validateNoUnsupportedWorkloadTypes. Admission rejects both this class and the deprecated one on
+// every child write, so a controller that only reported the deprecated class would leave a stored
+// set with an unsupported type retrying those writes forever.
+func ValidateNoUnsupportedWorkloadTypes(fieldPath string, roles []RoleSpec) error {
+	return validateNoUnsupportedWorkloadTypes(fieldPath, roles)
+}
+
 // ValidateNoDeprecatedWorkloadTypes is the reconciler-facing form of
 // validateNoDeprecatedWorkloadTypes, which admission calls. A stored object written before the
 // v0.10.0 cutoff keeps failing admission on every child write, so a controller has to report it

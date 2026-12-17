@@ -3139,6 +3139,35 @@ func TestRoleBasedGroupSetReconciler_FrozenNonRollingMarkerPrecedesTheDeletes(t 
 	assert.Equal(t, constants.RollingFrozenInvalidSpec, rolling.Reason)
 }
 
+func TestRoleBasedGroupSetReconciler_UnsupportedWorkloadTypeFreezesTheSet(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+	// Admission rejects this class on every child write too, so a set that stores it has the same
+	// problem as one storing a removed type: no blocker, and a write that fails forever.
+	set.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] = "apps/v1/DaemonSet"
+	child := frozenTestChild(set, "frozen-0")
+	child.Labels[constants.GroupSetIndexLabelKey] = "0"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, child).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+	ready := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	require.NotNil(t, ready, "an unsupported workload type has to be reported on the set")
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Equal(t, constants.ProgressingReasonInvalidSpec, ready.Reason)
+	assert.Contains(t, ready.Message, "not supported")
+	assert.EqualValues(t, got.Generation, got.Status.ObservedGeneration)
+	assert.Equal(t, int32(1), got.Status.Replicas, "the counts still follow the child")
+}
+
 func TestRoleBasedGroupSetReconciler_FrozenDeleteToleratesADeletedParent(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
