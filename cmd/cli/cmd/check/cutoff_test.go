@@ -264,6 +264,45 @@ func TestCutoffCheckerRestartDiscardsFindingsFromExpiredWalk(t *testing.T) {
 		"the restarted walk must replace, not duplicate, findings from the expired walk")
 }
 
+func TestCutoffCheckerSetRestartDiscardsFindingsFromExpiredWalk(t *testing.T) {
+	out := &bytes.Buffer{}
+	rbgClient := fakerbgclient.NewSimpleClientset()
+	deprecated := groupSet("default", "demo-set", role("inference", constants.StatefulSetWorkloadType))
+	expired := apierrors.NewResourceExpired("list continuation token expired")
+	calls := 0
+	rbgClient.PrependReactor("list", "rolebasedgroupsets", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		calls++
+		if calls == 1 {
+			// The first page reports a finding and hands back a token.
+			list := &workloadsv1alpha2.RoleBasedGroupSetList{
+				ListMeta: metav1.ListMeta{Continue: "expired-token"},
+				Items:    []workloadsv1alpha2.RoleBasedGroupSet{*deprecated},
+			}
+			return true, list, nil
+		}
+		if calls == 2 {
+			return true, nil, expired
+		}
+		// The restart returns the same set again; it must be reported once.
+		list := &workloadsv1alpha2.RoleBasedGroupSetList{
+			Items: []workloadsv1alpha2.RoleBasedGroupSet{*deprecated},
+		}
+		return true, list, nil
+	})
+	checker := &cutoffChecker{
+		crds:   dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), crd(roleBasedGroupSetCRD, "v1alpha2")).Resource(crdGVR),
+		groups: rbgClient.WorkloadsV1alpha2().RoleBasedGroups(""),
+		sets:   rbgClient.WorkloadsV1alpha2().RoleBasedGroupSets(""),
+		out:    out,
+	}
+
+	err := checker.run(context.Background())
+
+	require.Error(t, err)
+	assert.Equal(t, 1, strings.Count(err.Error(), "RoleBasedGroupSet default/demo-set"),
+		"the restarted set walk must replace, not duplicate, findings from the expired walk")
+}
+
 func TestCutoffCheckerFailsWhenListExpiresTwice(t *testing.T) {
 	out := &bytes.Buffer{}
 	rbgClient := fakerbgclient.NewSimpleClientset()

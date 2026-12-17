@@ -284,7 +284,7 @@ kubectl get customresourcedefinition \
 此后才可升级到 `0.10.0`。v0.10.0 停止 serve v1alpha1 且只 reconcile RoleInstanceSet
 workload 类型；迁移是否完成由操作者负责，控制器不检查集群是如何到达当前状态的。
 
-v0.10.0 的 Helm chart 会在 CRD upgrader 之前执行相同的就绪检查：`cutoffCheck` hook
+v0.10.0 的 Helm chart 会在 CRD upgrader 之前执行其可观察的就绪条件检查：`cutoffCheck` hook
 （默认启用，且独立于 `crdUpgrade.enabled`）在任何 RoleBasedGroup 或
 RoleBasedGroupSet 模板 Role 仍声明 RoleInstanceSet 以外的 workload type、被移除的
 v1alpha1-only Instance/InstanceSet CRD 仍然存在、或任一双版本 CRD 的

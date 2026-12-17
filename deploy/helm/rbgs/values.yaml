@@ -116,7 +116,9 @@ cutoffCheck:
   enabled: true
   # Overall timeout for the cutoff check command running inside the Job.
   timeout: 2m
-  # Deadline for the whole Job, including image pull and scheduling.
+  # Deadline for the whole Job, including image pull and scheduling. Keep it
+  # greater than timeout * (backoffLimit + 1) plus image pull time, so a slow
+  # API server surfaces as the CLI check error instead of the Job deadline.
   activeDeadlineSeconds: 300
   # Time-to-live (TTL) for cutoff-check jobs after completion. Default is
   # 259200 seconds (3 days).

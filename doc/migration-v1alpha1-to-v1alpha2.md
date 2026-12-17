@@ -297,7 +297,7 @@ Only then upgrade to `0.10.0`. v0.10.0 stops serving v1alpha1 and only reconcile
 RoleInstanceSet workload type; the migration is the operator's responsibility, and the
 controller does not gate on how the cluster arrived at its current state.
 
-The v0.10.0 Helm chart enforces the same readiness before the CRD upgrader runs: its
+The v0.10.0 Helm chart enforces the readiness conditions it can observe before the CRD upgrader runs: its
 `cutoffCheck` hook (enabled by default, and independent of `crdUpgrade.enabled`) fails the
 release while any RoleBasedGroup or RoleBasedGroupSet template role still declares a workload
 type other than RoleInstanceSet, while the removed v1alpha1-only Instance/InstanceSet CRDs
