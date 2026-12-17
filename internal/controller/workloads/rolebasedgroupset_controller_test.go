@@ -3206,6 +3206,9 @@ func TestRoleBasedGroupSetReconciler_RepairedSetReplacesTheTemplateBlockerWhenTh
 	set.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
 		constants.RoleInstanceSetWorkloadType
 	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{Type: "Unsupported"}
+	// A checkpoint of three against a set whose frozen scale-down left one child: the clamp can
+	// only be recorded while the FrozenInvalidSpec marker below is still the evidence for it.
+	set.Annotations = map[string]string{groupSetReplicasAnnotation: "3"}
 	// What the last frozen reconcile left behind: a blocker about a template that has since been
 	// repaired, and a Rolling condition describing a freeze that was lifted.
 	meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
@@ -3242,6 +3245,8 @@ func TestRoleBasedGroupSetReconciler_RepairedSetReplacesTheTemplateBlockerWhenTh
 	assert.Equal(t, int32(1), got.Status.Replicas,
 		"the counts have to follow the children even when the stored strategy cannot be resolved")
 	assert.EqualValues(t, got.Generation, got.Status.ObservedGeneration)
+	assert.Equal(t, "1", got.Annotations[groupSetReplicasAnnotation],
+		"the clamp has to be recorded before the frozen marker is replaced, or every later reconcile reads the stale count as a real one")
 }
 
 func TestChildOrdinalInBudget(t *testing.T) {

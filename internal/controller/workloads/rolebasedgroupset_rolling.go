@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
@@ -271,10 +272,26 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 			if markErr := r.markFrozenRollingCondition(ctx, set); markErr != nil {
 				return ctrl.Result{}, markErr
 			}
-		} else if markErr := r.markUnresolvableStrategyCondition(ctx, set, err); markErr != nil {
+		} else {
+			// The template is repaired but the strategy still cannot be resolved, so the freeze is
+			// over. Record the checkpoint clamp while the FrozenInvalidSpec marker is still the
+			// evidence for it: the write below replaces that marker, and every later reconcile
+			// would then read the stale annotation as a real one and rebuild the ordinals the
+			// freeze removed at the current revision.
+			if checkpointStale {
+				children, listErr := r.listOwnedGroupSetChildren(ctx, set)
+				if listErr != nil {
+					return ctrl.Result{}, listErr
+				}
+				if recordErr := r.recordFrozenGroupSetCheckpoint(ctx, set, children); recordErr != nil {
+					return ctrl.Result{}, recordErr
+				}
+			}
 			// The template is repaired, so the blocker the freeze wrote now describes something that
 			// no longer blocks anything; the strategy is what does.
-			return ctrl.Result{}, markErr
+			if markErr := r.markUnresolvableStrategyCondition(ctx, set, err); markErr != nil {
+				return ctrl.Result{}, markErr
+			}
 		}
 		// This reconcile is the only writer that runs while the strategy stays unresolvable, so the
 		// counts and the observed generation have to be published here rather than left stale under
@@ -787,6 +804,30 @@ func (r *RoleBasedGroupSetReconciler) deleteRollingGroupSetChild(ctx context.Con
 	return client.IgnoreNotFound(r.client.Delete(ctx, child,
 		client.PropagationPolicy(metav1.DeletePropagationForeground),
 		client.Preconditions{UID: &child.UID, ResourceVersion: &child.ResourceVersion}))
+}
+
+// listOwnedGroupSetChildren lists the set's children live, keeping only the ones it controls.
+//
+// A live list, not the cache: on the rolling path the cached list still holds the children this
+// reconcile just deleted. Only owned children count, because the frozen paths refuse to adopt
+// orphans, so counting an adoptable one would report a child the set does not manage.
+func (r *RoleBasedGroupSetReconciler) listOwnedGroupSetChildren(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
+) ([]workloadsv1alpha2.RoleBasedGroup, error) {
+	selector, _ := labels.Parse(fmt.Sprintf("%s=%s", constants.GroupSetNameLabelKey, rbgset.Name))
+	var rbglist workloadsv1alpha2.RoleBasedGroupList
+	if err := r.apiReader.List(
+		ctx, &rbglist, client.InNamespace(rbgset.Namespace), client.MatchingLabelsSelector{Selector: selector},
+	); err != nil {
+		return nil, err
+	}
+	var owned []workloadsv1alpha2.RoleBasedGroup
+	for i := range rbglist.Items {
+		if metav1.IsControlledBy(&rbglist.Items[i], rbgset) {
+			owned = append(owned, rbglist.Items[i])
+		}
+	}
+	return owned, nil
 }
 
 // recordFrozenGroupSetCheckpoint persists the checkpoint a frozen scale-down could not write: it

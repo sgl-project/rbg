@@ -322,21 +322,9 @@ func (r *RoleBasedGroupSetReconciler) refreshFrozenSetCounts(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, partition int32,
 ) error {
 	logger := log.FromContext(ctx)
-	selector, _ := labels.Parse(fmt.Sprintf("%s=%s", constants.GroupSetNameLabelKey, rbgset.Name))
-	// A live list, not the cache: on the rolling path the cached list still holds the children
-	// this reconcile just deleted. Only owned children count, because the frozen paths refuse to
-	// adopt orphans, so counting an adoptable one would report a child the set does not manage.
-	var rbglist workloadsv1alpha2.RoleBasedGroupList
-	if err := r.apiReader.List(
-		ctx, &rbglist, client.InNamespace(rbgset.Namespace), client.MatchingLabelsSelector{Selector: selector},
-	); err != nil {
+	owned, err := r.listOwnedGroupSetChildren(ctx, rbgset)
+	if err != nil {
 		return err
-	}
-	var owned []workloadsv1alpha2.RoleBasedGroup
-	for i := range rbglist.Items {
-		if metav1.IsControlledBy(&rbglist.Items[i], rbgset) {
-			owned = append(owned, rbglist.Items[i])
-		}
 	}
 
 	replicas := int32(len(owned))
