@@ -554,6 +554,10 @@ func (f *fakeStatefulStatusUpdater) UpdateInstanceSetStatus(_ context.Context, s
 	return nil
 }
 
+func (f *fakeStatefulStatusUpdater) ReportRevisionError(_ context.Context, _ *workloadsv1alpha2.RoleInstanceSet, _ []*workloadsv1alpha2.RoleInstance, cause error) error {
+	return cause
+}
+
 func (f *fakeStatefulStatusUpdater) PersistRolloutReplacementState(_ context.Context, set *workloadsv1alpha2.RoleInstanceSet, state *workloadsv1alpha2.RolloutReplacementState) error {
 	f.persistCalls++
 	if f.persistErr != nil {

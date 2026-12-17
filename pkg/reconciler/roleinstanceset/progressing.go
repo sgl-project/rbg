@@ -245,10 +245,29 @@ func ReportSetDegradedObservationError(ctx context.Context, c client.Client, set
 	if !SetDegradedObservationIncomplete(set, &updated.Status, "cannot confirm recovery state of owned RoleInstances") {
 		return cause
 	}
+	return patchSetDegraded(ctx, c, nil, set, updated, cause)
+}
+
+// ReportSetRevisionError publishes a complete recovery observation even when
+// revision resolution prevents computing rollout status.
+func ReportSetRevisionError(ctx context.Context, c client.Client, recorder record.EventRecorder, set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance, cause error) error {
+	if set.DeletionTimestamp != nil {
+		return cause
+	}
+	updated := set.DeepCopy()
+	ApplySetDegradedCondition(set, &updated.Status, instances)
+	if !InconsistentConditions(set.Status.Conditions, updated.Status.Conditions) {
+		return cause
+	}
+	return patchSetDegraded(ctx, c, recorder, set, updated, cause)
+}
+
+func patchSetDegraded(ctx context.Context, c client.Client, recorder record.EventRecorder, set, updated *workloadsv1alpha2.RoleInstanceSet, cause error) error {
 	// A stale observation must not overwrite more recent exhaustion or rollout status.
 	if err := c.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
-		return errors.Join(cause, fmt.Errorf("report incomplete RoleInstanceSet recovery observation: %w", err))
+		return errors.Join(cause, fmt.Errorf("report RoleInstanceSet recovery observation: %w", err))
 	}
+	EmitSetDegradedEvent(recorder, updated, set.Status.Conditions, &updated.Status)
 	return cause
 }
 
