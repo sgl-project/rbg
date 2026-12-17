@@ -440,7 +440,9 @@ func (r *RoleBasedGroupSetReconciler) writeFrozenStatus(
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &workloadsv1alpha2.RoleBasedGroupSet{}
 		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), latest); err != nil {
-			return err
+			// A deleted set needs no status write, and requeueing it with backoff only repeats the
+			// same read.
+			return client.IgnoreNotFound(err)
 		}
 		if latest.UID != rbgset.UID || latest.Generation != rbgset.Generation {
 			return fmt.Errorf("RoleBasedGroupSet %s changed during reconciliation", rbgset.Name)
@@ -595,7 +597,10 @@ func (r *RoleBasedGroupSetReconciler) recheckGroupSetBeforeFrozenDelete(
 ) error {
 	fresh := &workloadsv1alpha2.RoleBasedGroupSet{}
 	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), fresh); err != nil {
-		return err
+		// A set deleted between the cached read and this guard has nothing left to protect: the
+		// children go with it, so there is nothing to fail and requeue for. The guard errors below
+		// stay real errors.
+		return client.IgnoreNotFound(err)
 	}
 	if fresh.UID != rbgset.UID || fresh.Generation != rbgset.Generation || !fresh.DeletionTimestamp.IsZero() {
 		return fmt.Errorf(

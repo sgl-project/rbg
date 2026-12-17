@@ -3098,6 +3098,30 @@ func TestRoleBasedGroupSetReconciler_UnresolvableStrategyKeepsTheExpectedBatch(t
 	assert.EqualValues(t, got.Generation, got.Status.ObservedGeneration)
 }
 
+func TestRoleBasedGroupSetReconciler_FrozenDeleteToleratesADeletedParent(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.RolloutStrategy = nil
+	set.Spec.Replicas = ptr.To(int32(1))
+	outOfRange := frozenTestChild(set, "frozen-2")
+	outOfRange.Labels[constants.GroupSetIndexLabelKey] = "2"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, outOfRange).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+
+	// The set is deleted between the cached read and the guard that runs just before the delete,
+	// which is what the live re-read sees.
+	gone := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, gone))
+	require.NoError(t, fc.Delete(ctx, gone))
+
+	require.NoError(t, r.recheckGroupSetBeforeFrozenDelete(ctx, set),
+		"a set that no longer exists must not be requeued with backoff")
+}
+
 func TestRoleBasedGroupSetReconciler_FrozenScaleDownSkipsATerminatingChild(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
