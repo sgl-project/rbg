@@ -463,7 +463,7 @@ func (r *RoleBasedGroupReconciler) finishReconcile(
 	}
 
 	r.recorder.Event(rbg, corev1.EventTypeNormal, Succeed, "ReconcileSucceed")
-	// RI or LWS children can finish without changing their parent's aggregate
+	// RoleInstance children can finish without changing their parent's aggregate
 	// counts. Recheck the barrier even when no workload status event is emitted.
 	request := rbg.Annotations[constants.RolloutRequestAnnotationKey]
 	if request != "" && request != rbg.Status.ObservedRolloutRequest {

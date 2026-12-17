@@ -47,7 +47,8 @@ const (
 	gateTimeout  = 5 * time.Minute
 	gateInterval = 2 * time.Second
 
-	crdUpgradeJobPrefix = "rbgs-crds-upgrade-"
+	crdUpgradeJobPrefix  = "rbgs-crds-upgrade-"
+	cutoffCheckJobPrefix = "rbgs-cutoff-check-"
 )
 
 func newCRDObject() *unstructured.Unstructured {
@@ -92,6 +93,12 @@ func runHelmUpgrade(f *framework.Framework, extraSets ...string) *batchv1.Job {
 		// feature off, and every assertion in this suite reads what the interval
 		// changed as something the upgrade did.
 		"--set", "controller.features.portAllocator.enabled=true",
+		// The upgrade-compatibility hops deliberately keep pre-cutoff state
+		// (frozen deprecated-role fixtures and the v1alpha1-only Instance/
+		// InstanceSet CRDs). The cutoff gate itself is covered by the negative
+		// gate spec in specs.go; these hops assert upgrade compatibility
+		// rather than readiness, so they must not be blocked by the gate.
+		"--set", "cutoffCheck.enabled=false",
 	}
 	args = append(args, imagePullSecretSets()...)
 	if scope := os.Getenv("RBGS_POD_CACHE_SCOPE"); scope != "" {
