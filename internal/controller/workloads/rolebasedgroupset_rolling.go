@@ -538,14 +538,14 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 // count ordinals that a frozen scale-down removed. The frozen path cannot rewrite the checkpoint,
 // because admission rejects a patch of the set's main resource while the template names a removed
 // workload type, so the annotation keeps counting those ordinals until the first non-frozen
-// reconcile records it again. The blocker the freeze wrote marks exactly that window: the normal
-// status writer replaces it only after the base ordinals are complete. A set without the blocker is
-// reconciled exactly as it was before the freeze existed, so a child missing for any other reason
-// stays a replacement at the current revision.
+// reconcile records it again. The FrozenInvalidSpec condition the freeze wrote marks exactly that
+// window, and the caller reads it before the normal status writer replaces it. A set that carries no
+// such condition is reconciled exactly as it was before the freeze existed, so a child missing for
+// any other reason stays a replacement at the current revision.
 func groupSetCheckpointPredatesFrozenShrink(set *workloadsv1alpha2.RoleBasedGroupSet) bool {
-	blocker := meta.FindStatusCondition(set.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
-	return blocker != nil && blocker.Status == metav1.ConditionFalse &&
-		blocker.Reason == constants.ProgressingReasonInvalidSpec
+	frozen := meta.FindStatusCondition(set.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
+	return frozen != nil && frozen.Status == metav1.ConditionFalse &&
+		frozen.Reason == constants.RollingFrozenInvalidSpec
 }
 
 // fillMissingGroupSetBaseOrdinals creates the base groups whose ordinals are not currently
