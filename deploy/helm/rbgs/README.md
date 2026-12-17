@@ -190,11 +190,10 @@ kubectl delete -f config/crd/bases/
 [v1alpha1 migration](../../../doc/migration-v1alpha1-to-v1alpha2.md). The CRD upgrade
 hook applies the CRD changes; migration completeness is the operator's responsibility.
 
-Controller rollouts drain admission traffic: each old manager Pod sleeps 5s in a preStop hook
-before SIGTERM (`terminationGracePeriodSeconds: 35`). An upgrade that picks this up rolls only the
-controller Pods, which take about 5s longer to terminate; RBG workloads are not affected. On large
-clusters where endpoint propagation takes longer, raise both with a post-renderer or kustomize
-patch; keep the grace period at least the sleep plus 30s.
+While old controller Pods terminate, the API server may briefly reject admission requests until
+the webhook Service stops routing to them. These rejections do not modify RBG workloads; retry the
+request. The manager Deployment has no preStop drain, so controller Pods terminate in the default
+grace period.
 
 With `--reuse-values`, Helm keeps the old release's values in place of the new chart's defaults, so
 an upgrade from a chart without `controller.podDisruptionBudget` and
