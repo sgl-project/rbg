@@ -1,7 +1,9 @@
-{{- with .Values.controller.securityContext }}
-{{- if and .runAsNonRoot (hasKey . "runAsUser") (eq (toString .runAsUser) "0") }}
-{{- fail "controller.securityContext.runAsUser=0 conflicts with runAsNonRoot=true. Use a non-zero UID or explicitly set controller.securityContext.runAsNonRoot=false if running as root is intentional." }}
-{{- end }}
+{{- /* Container fields override the Pod even when explicitly set to 0 or false. */}}
+{{- $pod := .Values.controller.podSecurityContext | default dict }}
+{{- $container := .Values.controller.securityContext | default dict }}
+{{- $effective := mustMergeOverwrite (dict) (pick $pod "runAsUser" "runAsNonRoot") (pick $container "runAsUser" "runAsNonRoot") }}
+{{- if and $effective.runAsNonRoot (eq (toString $effective.runAsUser) "0") }}
+{{- fail "Effective runAsUser=0 conflicts with runAsNonRoot=true. Set controller.securityContext.runAsUser to a non-zero UID or explicitly set controller.securityContext.runAsNonRoot=false if running as root is intentional." }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment

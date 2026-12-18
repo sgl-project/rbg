@@ -114,6 +114,12 @@ choose another non-zero UID. If root is required and cluster policy permits
 it, explicitly set `controller.securityContext.runAsNonRoot: false`.
 Both the cutoff check and pod label migration Jobs inherit these settings.
 
+The new container UID default also overrides `controller.podSecurityContext.runAsUser`.
+If you previously set only a Pod UID such as 1000, set
+`controller.securityContext.runAsUser: 1000` to keep that identity. Removing
+a container field with `null` lets it inherit the corresponding Pod setting.
+The chart checks the effective UID and non-root policy after inheritance.
+
 | Key | Description | Default |
 | --- | ----------- | ------- |
 | `controller.replicaCount` | Number of controller replicas (leader election is enabled) | `2` |
@@ -131,7 +137,7 @@ Both the cutoff check and pod label migration Jobs inherit these settings.
 | `controller.podDisruptionBudget.enabled` | Create a PodDisruptionBudget for the controller pods (`maxUnavailable: 1`, `unhealthyPodEvictionPolicy: AlwaysAllow`). With `controller.replicaCount` above 1 on a single-node cluster, a drain evicts one pod and then waits, because its replacement cannot schedule on the cordoned node; to take that node down, set `false` before the drain, or delete the controller pod left on that node and run the drain again. With one replica, the budget allows evicting the only pod, so neither is needed | `true` |
 | `controller.podAnnotations` | Controller pod annotations | `{}` |
 | `controller.podSecurityContext` | Controller pod security context. The default sets `seccompProfile: RuntimeDefault`; add pod-level fields such as `fsGroup` here | `{"seccompProfile":{"type":"RuntimeDefault"}}` |
-| `controller.securityContext` | Controller container security context. The default matches the Kubernetes restricted pod security standard (`runAsNonRoot`, `runAsUser: 65532`, `allowPrivilegeEscalation: false`, drop all capabilities) and additionally sets a read-only root filesystem, which is hardening beyond that standard; the chart mounts an `emptyDir` at `/tmp` for webhook certificates. Hook Jobs (see `podLabelMigration`) inherit these defaults too | see `values.yaml` |
+| `controller.securityContext` | Controller container security context. The default matches the Kubernetes restricted pod security standard (`runAsNonRoot`, `runAsUser: 65532`, `allowPrivilegeEscalation: false`, drop all capabilities) and additionally sets a read-only root filesystem, which is hardening beyond that standard. The chart mounts an `emptyDir` at `/tmp` for webhook certificates. The `cutoffCheck` and `podLabelMigration` Jobs inherit the security context | see `values.yaml` |
 | `controller.tuning.maxConcurrentReconciles` | Concurrent reconcile workers per controller | `10` |
 | `controller.tuning.kubeApiQPS` | Max QPS from the controller to the API server | `20` |
 | `controller.tuning.kubeApiBurst` | Max burst for throttle to the API server (should be > QPS) | `30` |

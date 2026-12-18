@@ -72,8 +72,8 @@ func assertManagerSecurityContext(t *testing.T, deploy appsv1.Deployment) {
 			mount = &c.VolumeMounts[i]
 		}
 	}
-	if mount == nil || mount.MountPath != "/tmp" {
-		t.Errorf("volumeMounts = %+v, want %q mounted at /tmp", c.VolumeMounts, managerScratchVol)
+	if mount == nil || mount.MountPath != "/tmp" || mount.ReadOnly {
+		t.Errorf("volumeMounts = %+v, want %q writable at /tmp", c.VolumeMounts, managerScratchVol)
 	}
 }
 
@@ -135,18 +135,25 @@ func TestKustomizeManagerSecurityContext(t *testing.T) {
 func TestChartManagerRootOverride(t *testing.T) {
 	requireHelm(t)
 	const root = "controller.securityContext.runAsUser=0"
-	for _, values := range []string{root, root + ",controller.securityContext.runAsNonRoot=true"} {
+	for _, values := range []string{
+		root,
+		root + ",controller.securityContext.runAsNonRoot=true",
+		"controller.securityContext.runAsUser=null,controller.podSecurityContext.runAsUser=0",
+		root + ",controller.securityContext.runAsNonRoot=null,controller.podSecurityContext.runAsNonRoot=true",
+		root + ",controller.podSecurityContext.runAsUser=1000",
+	} {
 		out, err := exec.Command("helm", "template", "rbgs", chartDir(t), "--is-upgrade", "--set", values).CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "controller.securityContext.runAsNonRoot=false") {
 			t.Fatalf("expected actionable root conflict for %s, got %v: %s", values, err, out)
 		}
 	}
-	manifest := renderChart(t, "--set", root+",controller.securityContext.runAsNonRoot=false")
+	manifest := renderChart(t, "--set", root+",controller.securityContext.runAsNonRoot=false,controller.podSecurityContext.runAsNonRoot=true")
 	sc := deploymentFrom(t, manifest, managerDeploymentName).Spec.Template.Spec.Containers[0].SecurityContext
 	if sc == nil || sc.RunAsUser == nil || *sc.RunAsUser != 0 || sc.RunAsNonRoot == nil || *sc.RunAsNonRoot {
 		t.Fatalf("explicit root override was not preserved: %+v", sc)
 	}
 	renderChart(t, "--set", "controller.securityContext.runAsUser=null")
+	renderChart(t, "--set", "controller.podSecurityContext.runAsUser=0,controller.securityContext.runAsUser=1000")
 }
 
 // TestChartManagerSecurityContextOverride checks that values still win over the
