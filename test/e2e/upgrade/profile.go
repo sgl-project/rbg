@@ -118,8 +118,9 @@ func fromProfile() *releaseProfile {
 // one cannot leave the others behind.
 var supportedFromTags = []string{"v0.7.0", "v0.8.0", "v0.9.0"}
 
-// Both releases store legacy strategy values. Only the named objects below
-// may change when the upgraded controller reconciles them.
+// v0.7.0 and v0.8.0 store legacy strategy values; v0.9.0's defaulters normalize the
+// spelling on write, which is why v090Profile does not use this. Only the named objects
+// below may change when the upgraded controller reconciles them.
 func strategyHealRewrites() recordedRewrites {
 	return recordedRewrites{
 		discoveryConfigChildren: map[string]bool{setChildName(fxSet): true, legacySetChildName(): true},

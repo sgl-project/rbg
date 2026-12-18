@@ -387,8 +387,9 @@ jobs:
   # exclusive topology migration expects pod replacement. The other two jobs install
   # one version from scratch, so neither can see an upgrade-only regression.
   #
-  # Both releases upgrade to source-built images. A separate v0.8.0 leg
-  # exercises the chart defaults, and another enables Pod cache migration.
+  # Every leg upgrades to images built from this checkout except the v0.8.0 published
+  # one, which exercises the chart defaults; a second v0.8.0 leg enables Pod cache
+  # migration.
   #
   # One value is not a chart default: the suite enables portAllocator, on the
   # from-release install and on the upgrade alike, which is how the other e2e

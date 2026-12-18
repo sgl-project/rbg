@@ -493,13 +493,18 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		fmt.Sprintf("[phase 3] leaves the stored update strategy type of %s objects as it was written", fromGitTag()), func() {
-			// The new CRDs add an enum to the update strategy type that rejects both
-			// values these fixtures store. Any write back of the stored object --
-			// controller-driven or not -- would therefore 422 on the new CRDs and
-			// silently stop every later write to the role, while the object itself
-			// stays broken. That the values survive the upgrade untouched is what
-			// lets the mutating webhook heal them on the user's next write instead,
+			// The new CRDs add an enum to the update strategy type that rejects the raw
+			// v1alpha1 spellings. On v0.7.0 and v0.8.0 both fixtures store one, so any
+			// write back of the stored object -- controller-driven or not -- would 422 on
+			// the new CRDs and silently stop every later write to the role, while the
+			// object itself stays broken; that the values survive the upgrade untouched is
+			// what lets the mutating webhook heal them on the user's next write instead,
 			// which phase 4 exercises.
+			//
+			// A leg whose defaulter normalized the spelling on write
+			// (normalizesStrategyTypeOnWrite) stores values the enum accepts, so there is
+			// no heal to preserve and nothing here can 422: the assertion then proves the
+			// weaker, still worthwhile thing, that the hop did not rewrite what it found.
 			legacyRBG := &workloadsv1alpha2.RoleBasedGroup{}
 			gomega.Expect(
 				f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxLegacyStrategy}, legacyRBG),
@@ -541,6 +546,11 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// on the upgraded controller's first reconcile. Asserting the healed value
 			// rather than "unchanged" keeps a second rewrite, or a rewrite to anything
 			// else, a failure.
+			//
+			// On a leg whose defaulter normalized the spelling on write
+			// (normalizesStrategyTypeOnWrite) both sides are stored normalized already, so
+			// nothing diverges and nothing heals: the assertion then pins that the hop left
+			// both the template and the child at the value the from-release wrote.
 			set := &workloadsv1alpha2.RoleBasedGroupSet{}
 			gomega.Expect(
 				f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxLegacySet}, set),
@@ -561,8 +571,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(child.Spec.Roles[0].RolloutStrategy).ToNot(gomega.BeNil())
 			gomega.Expect(child.Spec.Roles[0].RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 			gomega.Expect(child.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				gomega.Equal(workloadsv1alpha2.RecreatePodUpdateStrategyType),
-				"the stored legacy strategy type in the child RoleBasedGroup was not healed",
+				gomega.Equal(storedLegacyStrategyType()),
+				"the child RoleBasedGroup does not carry the value this release stores for the legacy spelling",
 			)
 		},
 	)
@@ -921,6 +931,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// (webhooks off). The controller must normalize before comparing and before
 			// assigning into children so the healed child is left alone, and the children
 			// must stay quiet once the template itself heals.
+			//
+			// A leg whose defaulter normalized the spelling on write
+			// (normalizesStrategyTypeOnWrite) never reaches the diverged state: the
+			// template and the child are both stored normalized, so the heal step below is a
+			// no-op there. What the spec still proves on that leg is the property it exists
+			// for -- the controller does not re-update a child whose normalized value already
+			// matches its template -- so it runs rather than skips, with that narrower claim.
 			children := childRBGNames(f, fxLegacySet)
 			gomega.Expect(children).To(
 				gomega.HaveLen(1), "the legacy set has no child RoleBasedGroup, so there is nothing to observe",
