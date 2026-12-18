@@ -673,6 +673,27 @@ func TestUpdateInstanceRecreatePodWithLifecycleKeepsReplacement(t *testing.T) {
 	}
 }
 
+func TestSurgeWaitsForSharedPort(t *testing.T) {
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "ports", Namespace: "default"}}
+	set.Spec.Replicas = ptr.To[int32](1)
+	set.Spec.UpdateStrategy.MaxSurge = ptr.To(intstr.FromInt32(1))
+	set.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+	current := set.DeepCopy()
+	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	set.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		"rolebasedgroup.workloads.x-k8s.io/port-allocator": `{"allocations":[{"name":"rpc","scope":"RoleScoped","env":"RPC"}]}`,
+	}
+	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+		Name: "ports-old", Labels: map[string]string{apps.ControllerRevisionHashLabelKey: "old"},
+	}}
+	instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"}}
+	rc := &realControl{recorder: record.NewFakeRecorder(10)}
+	scaled, err := rc.Scale(current, set, "old", "new", []*workloadsv1alpha2.RoleInstance{instance})
+	if scaled || err == nil || !strings.Contains(err.Error(), "worker.rpc") {
+		t.Fatalf("missing shared port must prevent surge creation, got scaled=%v err=%v", scaled, err)
+	}
+}
+
 func TestUpdateInstanceRecreatePodSkipsInPlace(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)

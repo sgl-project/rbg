@@ -146,6 +146,20 @@ func TestReplacementWaitsForSharedPort(t *testing.T) {
 	}
 	require.ErrorContains(t, apply(), "worker.rpc")
 	require.Empty(t, manager.deleted)
+	// A pre-delete hook can drain the target before applyTargetUpdate runs.
+	hooked := set.DeepCopy()
+	hooked.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+	hooked.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceSetLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceSetLifecycleHook{MarkNotReady: true},
+	}
+	instances := []*workloadsv1alpha2.RoleInstance{target}
+	_, err := control.progressUpdate(context.Background(), hooked, &workloadsv1alpha2.RoleInstanceSetStatus{},
+		old, next, []*apps.ControllerRevision{old, next}, instances, instances, 0,
+		topology{replicas: 1, endOrdinal: 1, surgeStart: 1, maxUnavailable: 1})
+	require.ErrorContains(t, err, "worker.rpc")
+	require.Empty(t, manager.deleted)
+	require.True(t, isHealthy(target))
+
 	set.Annotations = map[string]string{"worker.rpc": "31000"}
 	require.NoError(t, apply())
 	require.Contains(t, manager.deleted, target.Name)

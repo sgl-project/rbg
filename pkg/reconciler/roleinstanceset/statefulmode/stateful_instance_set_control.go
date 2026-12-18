@@ -799,7 +799,11 @@ func (ssc *defaultStatefulInstanceSetControl) progressUpdate(
 		if isTerminating(target) {
 			continue
 		}
-		if set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType {
+		if set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType && set.Spec.Lifecycle != nil && set.Spec.Lifecycle.PreDelete != nil {
+			// The hook may take a serving instance out of rotation immediately.
+			if err := portallocator.ValidateReplacementPorts(set); err != nil {
+				return status, err
+			}
 			blocked, err := ssc.prepareDelete(set, target)
 			if err != nil {
 				return status, err
