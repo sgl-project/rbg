@@ -5728,21 +5728,6 @@ func Test_CalculateNextRollingTarget_SequentialAdvanceMovesOnlyTheSlowestRole(t 
 		"the opt-in is what lets a follower advance in the same round")
 }
 
-// mergedStrategiesFor is the merge the renderer applies for a policy, which is the input the
-// aggregate reads. The tests go through the same merge the reconcile uses instead of a second
-// copy of it, so a divergence between rendering and reporting fails here.
-func mergedStrategiesFor(
-	t *testing.T,
-	rbg *workloadsv1alpha2.RoleBasedGroup,
-	policy *workloadsv1alpha2.CoordinatedPolicy,
-) map[string]workloadsv1alpha2.RollingUpdate {
-	t.Helper()
-	merged, err := (&RoleBasedGroupReconciler{}).CalculateRollingUpdateForAllCoordination(
-		context.Background(), rbg, policy, nil, nil)
-	require.NoError(t, err)
-	return merged
-}
-
 // Test_EffectiveRolePartitions_KeepsThePinOfARoleWithoutSpecReplicas covers a role that omits
 // spec.replicas, which defaults to 1. The guard used to skip such a role, leaving no entry, and
 // the step partition then overwrote the user's partition for it.
