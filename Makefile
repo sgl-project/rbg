@@ -148,8 +148,10 @@ test-e2e-cutoff: ## Run the v1alpha1-cutoff e2e suite.
 # from-release, creates the fixtures, waits out a full helm upgrade, then settles
 # before asserting.
 # The hop is selected with RBGS_FROM_GIT_TAG (v0.7.0 or v0.8.0, default
-# v0.7.0); the suite derives the matching published image tag from it. CI's
-# matrix passes both explicitly.
+# v0.7.0); the suite derives the matching published image tag from it. Every
+# fixture is a v1alpha2 RoleBasedGroup running a RoleInstanceSet workload, with
+# no deprecated workload type or compatibility annotation. CI's matrix passes
+# the tag and image explicitly.
 .PHONY: test-e2e-upgrade
 test-e2e-upgrade: ## Run the upgrade-compatibility e2e suite (RBGS_FROM_GIT_TAG=v0.8.0 for that hop; default v0.7.0).
 	# 60m, not 40m: the five readiness gates can spend 5m each on top of the

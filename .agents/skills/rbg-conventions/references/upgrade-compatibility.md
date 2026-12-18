@@ -12,7 +12,7 @@ this way is a blocker.
 - it is scoped to one release hop and happens once
 - it is documented in the upgrade notes
 - it is recorded in `test/e2e/upgrade/profile.go`, as the `sharedServiceSelection` narrowing and
-  the legacy strategy healing are today
+  the reserved-label backfills are today
 
 ## How revisions are computed on `main`
 
@@ -57,8 +57,8 @@ re-serializes it, so pure serialization drift of identical content (for example
 
 ## How an upgrade disturbs running workloads
 
-The package doc of `test/e2e/upgrade/preflight.go` lists four causes in this codebase. Reviews added two
-more.
+The package doc of `test/e2e/upgrade/preflight.go` lists three causes for the supported
+v1alpha2/RoleInstanceSet upgrade population. This page adds three more general review causes.
 
 1. **Hash inputs change.** The controller renders a different template for an unchanged role. For
    example, the RoleInstanceSet template gained `restartPolicyConfig` in v0.8.0 next to the old
@@ -129,8 +129,11 @@ more.
      delays to the defaults and drops `activateAfter`. For customComponentsPattern roles the write
      is rejected outright. See VC-5 in [verification-cases.md](verification-cases.md); tracked in
      #580.
-   - The upgrade suite tolerates the flip only because its v1alpha1 round-trip fixtures are
-     reconciled into LeaderWorkerSets (`foldRestartPolicyShape` in `snapshot.go`).
+   - The v0.10.0 cutoff stops serving v1alpha1, so after the upgrade this flip cannot reach a
+     stored object through the API. Test the round trip itself only on a cluster still serving
+     v1alpha1 -- a v0.9.x CRD set, or a future release that re-serves it -- with
+     `scripts/v1alpha1-roundtrip.sh`; see VC-5 in
+     [verification-cases.md](verification-cases.md).
    - For any new field, test the full v1alpha2 → v1alpha1 → v1alpha2 round trip
      (`scripts/v1alpha1-roundtrip.sh`).
 6. **Guard with tests.**
@@ -174,7 +177,15 @@ more.
   The v0.10.0 cutoff removed Deployment/StatefulSet/LWS role types and the
   `--enable-deprecated-workload-types` gate (#524): stored mixed-backend objects are frozen behind
   an InvalidSpec blocker and their legacy workloads are left untouched for operator migration, not
-  reconciled or cleaned up by the controller.
+  reconciled or cleaned up by the controller. v0.10.0 also gates the supported upgrade path on a
+  clean cluster (#738): the cutoff pre-upgrade check refuses to run while any deprecated workload
+  or v1alpha1 resource remains, so a supported upgrade never meets a running deprecated workload.
+  The upgrade suite therefore treats that population as absent by contract, not as an untested
+  blind spot. The controller-side freeze stays as defense for install paths that skip hooks
+  (--no-hooks, `helm template | kubectl apply`, the kubectl manifests) and is covered by the
+  controller unit tests; `kubectl rbg check cutoff` and the
+  `scripts/rbg-fixtures.sh --with-deprecated` + `rbg-snapshot.sh` + `rbg-compare.sh` flow remain
+  the manual verification for those paths.
 
 ## How to verify
 
@@ -192,13 +203,19 @@ more.
    - So must the RoleInstanceSet revisions and the Pods' `controller-revision-hash` labels.
      Metadata-only template changes are applied in place, and UIDs alone would miss them (VC-3).
    - `scripts/rbg-fixtures.sh`, `scripts/rbg-snapshot.sh` and `scripts/rbg-compare.sh` automate
-     this. `rbg-fixtures.sh --with-deprecated` adds StatefulSet and Deployment roles; LeaderWorkerSet
-     roles need `make test-e2e-upgrade`. See [verification-cases.md](verification-cases.md) for the
-     procedure and its safety rules.
+     this. `rbg-fixtures.sh --with-deprecated` adds StatefulSet and Deployment roles. See
+     [verification-cases.md](verification-cases.md) for the procedure and its safety rules.
 4. **`make test-e2e-upgrade`.** This standalone suite needs a cluster with no rbgs install; it
    installs the from-release itself and deletes the CRDs on teardown.
-   - `RBGS_FROM_GIT_TAG` picks the hop: `v0.7.0` (default) or `v0.8.0`.
-   - By default it upgrades to the chart's *published* images. To test your build:
+   - `RBGS_FROM_GIT_TAG` picks the hop: `v0.7.0` (default) or `v0.8.0`. `profile.go` rejects
+     another tag before the install runs, and a tag that does not exist fails while exporting its
+     chart.
+   - Every fixture is written as v1alpha2 and resolves to a RoleInstanceSet. The suite does not
+     cover deprecated workload types or their compatibility annotations; use the scripts above on
+     a disposable cluster for those objects.
+   - The exclusive topology fixture expects a new Pod and revision when the affinity selector
+     changes from group hash to group UID. The RoleInstanceSet must retain its UID.
+   - With no image overrides the suite uses the chart's published defaults. To test your own build:
      - Set `RBGS_TO_REPO` and `RBGS_TO_TAG` for the controller.
      - If the CRDs or the CRD upgrader changed, also set `RBGS_CRD_UPGRADE_REPO`. It does not fall
        back to `RBGS_TO_REPO`. Set `RBGS_CRD_UPGRADE_TAG` too if its tag differs; otherwise it falls
@@ -209,10 +226,11 @@ more.
    - `PodFacts` in `snapshot.go` lists what must survive the upgrade.
    - An intentional rewrite is recorded per hop in `profile.go`. Never loosen a detector to make a
      finding go away.
-5. **`/release-test`.** A maintainer comment runs `main`'s workflow on the PR head. Its published
-   legs upgrade to the chart's default images, so they validate a release, not unreleased
-   controller code. Only its `pod-cache` leg builds the PR's images, and upgrades from v0.8.0 with
-   the Pod cache settings above.
+5. **`/release-test`.** A maintainer comment runs `main`'s workflow on the PR head.
+   Both releases upgrade to source-built images. Two more v0.8.0 runs exercise the
+   chart's published defaults and the source build with Pod cache migration.
+   Both hops cover stored v1alpha2 update strategy values (`Recreate` and an explicit
+   empty string) that pass cutoff and normalize on the next write.
 6. **Know what the suite does not prove** (see the package doc in `preflight.go`):
    - downgrade, or the old controller reading objects after the new CRDs land
    - releases older than v0.7.0, and multi-hop upgrades

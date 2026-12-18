@@ -29,11 +29,12 @@ import (
 
 // releaseProfile is everything the suite needs to know about the release it is
 // upgrading FROM. The hop is the same experiment for every supported release --
-// install the old release, build a running world on it, upgrade, assert nothing
-// moved -- but the releases differ in how they are installed, in what proves the
-// upgrade landed, and in what the hop itself is expected to change.
+// install the old release, build a running world of v1alpha2 RoleInstanceSet
+// objects, upgrade, assert nothing moved -- but the releases differ in how they
+// are installed, in what proves the upgrade landed, and in what the hop itself is
+// expected to change.
 type releaseProfile struct {
-	// installValues are the helm --set arguments for the release's OWN values
+	// installValues are the Helm --set arguments for the release's OWN values
 	// layout. The chart moved every top-level value under controller.* between
 	// v0.7.0 and v0.8.0 and has no values schema, so a path from the wrong
 	// layout is accepted as an inert key and the chart's defaults silently
@@ -99,101 +100,11 @@ func fromProfile() *releaseProfile {
 	return nil
 }
 
-// v070Profile is the v0.7.0 -> current hop.
-func v070Profile() *releaseProfile {
-	rewrites := strategyHealRewrites()
-
-	// KEP 260 flips the default of sharedServiceSelection: v0.7.0 treated an
-	// unset field as All, and the current release resolves it to LeaderOnly for
-	// RoleInstanceSet leader-worker roles. The controller then patches the
-	// selector of the shared Service in place, which drops every worker pod IP
-	// from its EndpointSlice without touching a pod.
-	// keps/260-leaderonly-service/README.md:251 records this as the breaking
-	// case for endpoints and tells affected workloads to set
-	// sharedServiceSelection: All.
-	//
-	// This suite cannot say whether that is the right default, only that it is
-	// what the upgrade does. The entry is the fixture's own Service, so a role
-	// whose selector is narrowed anywhere else still fails. v0.8.0 already
-	// resolves the unset field to LeaderOnly, so its profile records nothing
-	// here.
-	rewrites.leaderOnlyServices = map[string]bool{sharedServiceName(fxLwp, lwpRole): true}
-	rewrites.discoveryConfigChildren = setChildDiscoveryConfigChildren()
-	rewrites.discoveryConfigRBGs = setDirectDiscoveryConfigRBGs()
-
-	return &releaseProfile{
-		installValues: []string{
-			// The v0.7.0 value paths, which are NOT the current ones: every
-			// top-level key moved under controller.* afterwards.
-			"--set", "image.repository=" + fromRepo(),
-			"--set", "image.tag=" + fromTag(),
-			"--set", "image.pullPolicy=IfNotPresent",
-			"--set", "crdUpgrade.repository=" + fromCRDUpgradeRepo(),
-			"--set", "crdUpgrade.tag=" + fromTag(),
-			"--set", "crdUpgrade.imagePullPolicy=IfNotPresent",
-			"--set", "portAllocator.enabled=true",
-		},
-		// v0.7.0 keeps imagePullSecrets top-level; both the manager and the
-		// crd-upgrade Job template read it.
-		pullSecretPath: "imagePullSecrets",
-		newBundleMarker: bundleMarker{
-			description: "CRD " + warmupCRDName,
-			present: func(f *framework.Framework) (bool, error) {
-				return crdExists(f, warmupCRDName)
-			},
-		},
-		prunesRestartPolicyConfig:  true,
-		rewrites:                   rewrites,
-		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
-	}
-}
-
-// v080Profile is the v0.8.0 -> current hop.
-func v080Profile() *releaseProfile {
-	rewrites := strategyHealRewrites()
-	rewrites.discoveryConfigChildren = setChildDiscoveryConfigChildren()
-	rewrites.discoveryConfigRBGs = setDirectDiscoveryConfigRBGs()
-
-	return &releaseProfile{
-		installValues: []string{
-			// v0.8.0 already uses the current controller.* layout. The values
-			// are still passed explicitly, because the chart defaults to the
-			// images of its own release while the suite pins exact ones.
-			"--set", "controller.image.repository=" + fromRepo(),
-			"--set", "controller.image.tag=" + fromTag(),
-			"--set", "controller.image.pullPolicy=IfNotPresent",
-			"--set", "crdUpgrade.image.repository=" + fromCRDUpgradeRepo(),
-			"--set", "crdUpgrade.image.tag=" + fromTag(),
-			"--set", "crdUpgrade.image.pullPolicy=IfNotPresent",
-			"--set", "controller.features.portAllocator.enabled=true",
-		},
-		pullSecretPath: "global.imagePullSecrets",
-		// The warmup CRD already exists in v0.8.0, so it cannot mark this hop.
-		// The strategy type enum on the RoleInstanceSet CRD is what the new
-		// bundle adds: v0.8.0's CRDs accept any string there.
-		newBundleMarker: bundleMarker{
-			description: "the update strategy type enum on CRD " + risCRDName,
-			present:     risStrategyEnumPresent,
-		},
-		prunesRestartPolicyConfig:  false,
-		rewrites:                   rewrites,
-		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
-	}
-}
-
-// strategyHealRewrites is what every supported hop has in common: neither v0.7.0
-// nor v0.8.0 normalized the legacy update strategy spellings, so both store them
-// verbatim and the upgraded controller heals them the same way.
-//
-// RoleInstanceSet and RoleInstance generations were both 1 while the reconciler
-// rewrote the stored restartPolicy string into restartPolicyConfig. That rewrite
-// moved the RoleInstanceSet revision hash and rolled every role on upgrade, and
-// the RoleInstance bump was its consequence: only the resulting in-place update
-// reached the code that adds the RoleInstanceInPlaceUpdateReady gate. With the
-// reconciler no longer touching the template, both kinds are left alone
-// entirely, so neither belongs here.
+// Both releases store legacy strategy values. Only the named objects below
+// may change when the upgraded controller reconciles them.
 func strategyHealRewrites() recordedRewrites {
 	return recordedRewrites{
+		discoveryConfigChildren: map[string]bool{setChildName(fxSet): true, legacySetChildName(): true},
 		// Both supported from-releases store engineRuntimes without the reserved
 		// has-engine-runtimes label. The upgraded controller backfills that label on
 		// exactly these referencing objects and must not move anything else.
@@ -236,23 +147,89 @@ func strategyHealRewrites() recordedRewrites {
 	}
 }
 
-// setChildDiscoveryConfigChildren records the RoleBasedGroupSet children whose
-// discovery ConfigMap the upgrade must resume maintaining (#603). KEP-576 removed
-// the mode selector, so the observable contract is the ConfigMap itself rather than
-// an annotation rewrite.
-func setChildDiscoveryConfigChildren() map[string]bool {
-	return map[string]bool{
-		setChildName(fxSet):         true,
-		legacySetChildName():        true,
-		setChildName(fxV1alpha1Set): true,
+func v070Profile() *releaseProfile {
+	// KEP 260 flips the default of sharedServiceSelection: v0.7.0 treated an
+	// unset field as All, and the current release resolves it to LeaderOnly for
+	// RoleInstanceSet leader-worker roles. The controller then patches the
+	// selector of the shared Service in place, which drops every worker pod IP
+	// from its EndpointSlice without touching a pod.
+	// keps/260-leaderonly-service/README.md:251 records this as the breaking
+	// case for endpoints and tells affected workloads to set
+	// sharedServiceSelection: All.
+	//
+	// Both leader-worker fixtures leave the field unset, so both shared Services
+	// are narrowed. The entries are the fixtures' own Services, so a role whose
+	// selector is narrowed anywhere else still fails. v0.8.0 already resolves the
+	// unset field to LeaderOnly, so its profile records nothing here.
+	rewrites := strategyHealRewrites()
+	rewrites.leaderOnlyServices = map[string]bool{
+		sharedServiceName(fxLws, lwsRole): true,
+		sharedServiceName(fxLwp, lwpRole): true,
+	}
+
+	return &releaseProfile{
+		installValues: []string{
+			// The v0.7.0 value paths, which are NOT the current ones: every
+			// top-level key moved under controller.* afterwards.
+			"--set", "image.repository=" + fromRepo(),
+			"--set", "image.tag=" + fromTag(),
+			"--set", "image.pullPolicy=IfNotPresent",
+			"--set", "crdUpgrade.repository=" + fromCRDUpgradeRepo(),
+			"--set", "crdUpgrade.tag=" + fromTag(),
+			"--set", "crdUpgrade.imagePullPolicy=IfNotPresent",
+			"--set", "portAllocator.enabled=true",
+		},
+		// v0.7.0 keeps imagePullSecrets top-level; both the manager and the
+		// crd-upgrade Job template read it.
+		pullSecretPath: "imagePullSecrets",
+		newBundleMarker: bundleMarker{
+			description: "CRD " + warmupCRDName,
+			present: func(f *framework.Framework) (bool, error) {
+				return crdExists(f, warmupCRDName)
+			},
+		},
+		prunesRestartPolicyConfig:  true,
+		rewrites:                   rewrites,
+		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
 	}
 }
 
-// setDirectDiscoveryConfigRBGs records the direct legacy RBGs whose ConfigMap
-// must be created by the upgraded controller. The suite runs once for every
-// supported from-release, so both hops exercise the same one-hop rewrite.
-func setDirectDiscoveryConfigRBGs() map[string]bool {
-	return map[string]bool{fxLegacyDiscovery: true}
+// v080Profile is the v0.8.0 -> current hop.
+func v080Profile() *releaseProfile {
+	rewrites := strategyHealRewrites()
+
+	return &releaseProfile{
+		installValues: []string{
+			// v0.8.0 already uses the current controller.* layout. The values
+			// are still passed explicitly, because the chart defaults to the
+			// images of its own release while the suite pins exact ones.
+			"--set", "controller.image.repository=" + fromRepo(),
+			"--set", "controller.image.tag=" + fromTag(),
+			"--set", "controller.image.pullPolicy=IfNotPresent",
+			"--set", "crdUpgrade.image.repository=" + fromCRDUpgradeRepo(),
+			"--set", "crdUpgrade.image.tag=" + fromTag(),
+			"--set", "crdUpgrade.image.pullPolicy=IfNotPresent",
+			// v0.8.0 defaults to two manager replicas without a readiness probe on
+			// the webhook port, so the Service routes to both pods while one of them
+			// is still not listening: the serving probe passes, and a later create
+			// that kube-proxy routes to the other pod gets connection refused. One
+			// replica makes the Service's endpoints all-or-nothing, which is what
+			// the probe below actually waits for.
+			"--set", "controller.replicaCount=1",
+			"--set", "controller.features.portAllocator.enabled=true",
+		},
+		pullSecretPath: "global.imagePullSecrets",
+		// The warmup CRD already exists in v0.8.0, so it cannot mark this hop.
+		// The strategy type enum on the RoleInstanceSet CRD is what the new
+		// bundle adds: v0.8.0's CRDs accept any string there.
+		newBundleMarker: bundleMarker{
+			description: "the update strategy type enum on CRD " + risCRDName,
+			present:     risStrategyEnumPresent,
+		},
+		prunesRestartPolicyConfig:  false,
+		rewrites:                   rewrites,
+		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
+	}
 }
 
 // risStrategyEnumPresent reports whether the RoleInstanceSet CRD constrains
