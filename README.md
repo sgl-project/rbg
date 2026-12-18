@@ -301,13 +301,16 @@ The supported source for a v0.10.0 upgrade is **v0.9.0, with the
 cluster older than v0.9.0 upgrades to v0.9.0 first and then to v0.10.0.
 
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
-from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises all three
-multi-hop rewrites: the KEP-260 shared Service selector default, the KEP-576 discovery
-ConfigMap rewrite, and group-unique-hash to group-uid. The v0.8.0 leg exercises the last two
-only, because v0.8.0 already resolves the shared Service selection to LeaderOnly but still
-writes the discovery ConfigMap the old way and still derives the exclusive-topology selector
-from group-unique-hash. The v0.9.0 leg exercises none of them: it is the production hop and
-asserts that the upgrade moves nothing.
+from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
+rewrites: the KEP-260 shared Service selector default and group-unique-hash to group-uid. The
+v0.8.0 leg exercises the second only, because v0.8.0 already resolves the shared Service
+selection to LeaderOnly but still derives the exclusive-topology selector from group-unique-hash.
+Neither of those legs expects the discovery ConfigMap to be rewritten: a RoleBasedGroupSet child
+created before the KEP-576 annotation existed keeps its v1alpha1 content, which is what the KEP
+requires of an existing unannotated object, and the legs check the guarantee instead -- that each
+child's ConfigMap stays readable in the format the child declares, and that it keeps following the
+template when the role is scaled later. The v0.9.0 leg exercises none of the rewrites: it is the
+production hop and asserts that the upgrade moves nothing.
 
 Run it against a disposable cluster with no existing RBG install: the suite installs and
 uninstalls the chart itself, and its teardown deletes the RBG CRDs, so anything else in the

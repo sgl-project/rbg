@@ -270,8 +270,9 @@ func v090Profile() *releaseProfile {
 	// assertions to expect that. That is a fact about the fixtures, not about every object a
 	// v0.9.0 cluster can hold: an object written while those webhooks were off, or carried over
 	// from an earlier release without ever being rewritten, can still store a legacy value, and
-	// the controller still heals one it meets (TestClusterEngineRuntimeProfileLabelBackfillSkipsLegacyStrategyObjects
-	// covers that path). v0.9.0 also backfills the
+	// the controller still heals one it meets: TestRoleBasedGroupSetReconciler_needsUpdate_HealsStoredLegacyStrategy
+	// covers the child RoleBasedGroup path and TestRoleInstanceSetReconciler_NormalizesLegacyUpdateStrategyType
+	// the child RoleInstanceSet path. v0.9.0 also backfills the
 	// engine-runtime label, generates the exclusive-topology selector from group-uid and
 	// already renders the KEP-576 discovery ConfigMap the current way, so none of those are
 	// rewrites either.

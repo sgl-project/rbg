@@ -1430,6 +1430,13 @@ func expectSetChildDiscoveryConfigFollowsScale(f *framework.Framework, setName, 
 		gomega.Equal(1), "the fixture's role is expected to start with one instance",
 	)
 
+	// The format is captured before the scale and checked after it. KEP-576 keeps an existing
+	// unannotated set on the legacy content, so a replica-only update must not restamp the
+	// annotation; comparing the payload against the child's own annotation afterwards would
+	// accept a switch that moved both together, which is exactly what a defaulting bug looks
+	// like. The last snapshot comparison runs before this scale, so it cannot see it either.
+	declaredBefore, payloadBefore := discoveryConfigFormat(gomega.Default, f, childName)
+
 	ginkgo.By("scaling " + roleName + " to 2 in the template of " + setName)
 	gomega.Expect(
 		retry.RetryOnConflict(
@@ -1453,6 +1460,11 @@ func expectSetChildDiscoveryConfigFollowsScale(f *framework.Framework, setName, 
 			g.Expect(discoveryRoleSizes(g, f, childName)[roleName]).To(
 				gomega.Equal(2), "the discovery ConfigMap of %s was not updated", childName,
 			)
+			declaredAfter, payloadAfter := discoveryConfigFormat(g, f, childName)
+			g.Expect(declaredAfter).To(gomega.Equal(declaredBefore),
+				"a replica-only update changed the discovery format %s declares", childName)
+			g.Expect(payloadAfter).To(gomega.Equal(payloadBefore),
+				"a replica-only update changed the format of the discovery ConfigMap of %s", childName)
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.Succeed())
 
@@ -1484,6 +1496,38 @@ func discoveryRoleSizes(g gomega.Gomega, f *framework.Framework, rbgName string)
 	sizes, err := discoverySizesFromPayload([]byte(cm.Data["config.yaml"]), declared)
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "the discovery ConfigMap of %s is not usable", rbgName)
 	return sizes
+}
+
+// discoveryConfigFormat returns the format a RoleBasedGroup declares for its discovery content
+// and the format its ConfigMap is actually written in, with an absent annotation or header read
+// as the pre-KEP-576 form.
+func discoveryConfigFormat(
+	g gomega.Gomega, f *framework.Framework, rbgName string,
+) (declared, payload constants.DiscoveryConfigVersion) {
+	cm := &corev1.ConfigMap{}
+	g.Expect(
+		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, cm),
+	).To(gomega.Succeed(), "RoleBasedGroup %s has no discovery ConfigMap", rbgName)
+	rbg := &workloadsv1alpha2.RoleBasedGroup{}
+	g.Expect(
+		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, rbg),
+	).To(gomega.Succeed())
+
+	declared = constants.DiscoveryConfigVersionV1Alpha1
+	if annotation := rbg.Annotations[constants.DiscoveryConfigVersionAnnotationKey]; annotation != "" {
+		declared = constants.DiscoveryConfigVersion(annotation)
+	}
+	var header struct {
+		APIVersion string `json:"apiVersion"`
+	}
+	g.Expect(yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &header)).To(
+		gomega.Succeed(), "the discovery ConfigMap of %s does not parse", rbgName,
+	)
+	payload = constants.DiscoveryConfigVersion(header.APIVersion)
+	if payload == "" {
+		payload = constants.DiscoveryConfigVersionV1Alpha1
+	}
+	return declared, payload
 }
 
 // discoverySizesFromPayload decodes a discovery payload that is expected to be in the declared
