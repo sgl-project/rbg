@@ -31,10 +31,11 @@ import (
 func TestUpgradeToCurrent(t *testing.T) {
 	gomega.RegisterFailHandler(ginkgo.Fail)
 
-	f := framework.NewFramework(true)
+	f := framework.NewLazyFramework(true)
 
 	ginkgo.BeforeSuite(
 		func() {
+			f.Initialize()
 			requireCleanCluster(f)
 			installFromRelease(f)
 			verifyOnFromRelease(f)
@@ -74,11 +75,11 @@ func TestUpgradeToCurrent(t *testing.T) {
 			// phases sharing one set of fixtures, so deleting them in between would
 			// destroy what is measured.
 			//
-			// It also DeleteAllOf's RoleBasedGroupWarmup, whose CRD only exists once
-			// the upgrade has landed, so calling it after an earlier failure raises a
-			// NoKindMatchError that shows up as a second failure and hides the first.
-			// Skipping it then costs nothing: the deferred namespace delete removes
-			// every namespaced fixture anyway.
+			// It also DeleteAllOf's RoleBasedGroupWarmup, whose CRD may not exist
+			// until the upgrade has landed, so calling it after an earlier failure
+			// can raise a NoKindMatchError that shows up as a second failure and
+			// hides the first. Skipping it then costs nothing: the deferred
+			// namespace delete removes every namespaced fixture anyway.
 			if exists, err := crdExists(f, warmupCRDName); err == nil && exists {
 				f.AfterEach()
 			}

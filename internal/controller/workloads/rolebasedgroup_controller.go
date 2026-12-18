@@ -423,7 +423,6 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlockers, gangErr)
 	}
 
-
 	// Step 7: Reconcile roles. Even a failed role must not prevent cleanup of
 	// workloads removed from the spec.
 	// KEP-531: render outcomes are warning events only, never conditions

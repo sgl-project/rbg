@@ -6107,7 +6107,6 @@ func Test_HeldStrategiesForRules_KeepsATighterUserPartition(t *testing.T) {
 		"a role with no pin of its own is held at its observed mix")
 }
 
-
 // Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole pins the documented
 // consequence of excluding zero-rendered roles: a two-role rule left with one rendered role has
 // no second progress to measure a band against, so it gets no skew target and the surviving role

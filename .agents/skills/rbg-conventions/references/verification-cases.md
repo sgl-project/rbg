@@ -183,8 +183,8 @@ Deployment role from `fixtures/rbg-deprecated-fixtures.yaml`.
   `--enable-deprecated-workload-types` and rejects every new use of a deprecated type. Run the
   deprecated fixtures only for verifying an old controller or a v0.9-to-v0.10 upgrade leg; a
   current controller freezes them with an InvalidSpec blocker and leaves their workloads untouched.
-- LeaderWorkerSet roles also need the LWS controller. Cover them with `make test-e2e-upgrade` on a
-  disposable cluster.
+- LeaderWorkerSet roles also need the LWS controller. Run them on a disposable cluster; the
+  upgrade suite itself does not cover a native LeaderWorkerSet backend.
 
 ## Testing the scripts
 
