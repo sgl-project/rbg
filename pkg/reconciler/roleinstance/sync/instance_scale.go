@@ -147,6 +147,8 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	// A planned create may be skipped because an inactive Pod still owns
 	// the name. No create event will wake the blocked deletion in that case.
 	if diffRes.waitForDeletionGate {
+		klog.V(2).InfoS("Waiting for dependent Pods to disappear before scale deletion",
+			"instance", klog.KObj(updateInstance), "requeueAfter", DeletionGateRequeueAfter)
 		return false, DeletionGateRequeueAfter, nil
 	}
 	return false, 0, nil
