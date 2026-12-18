@@ -1139,11 +1139,11 @@ func expectSetChildMaintainsDiscoveryConfig(f *framework.Framework, name string)
 	gomega.Expect(child.HasStatefulRole()).To(
 		gomega.BeTrue(), "set child %s has no stateful role, so it has no discovery ConfigMap to observe", name,
 	)
-	config := discoveryConfig(gomega.Default, f, name)
+	sizes := discoveryRoleSizes(gomega.Default, f, name)
 	for i := range child.Spec.Roles {
 		role := &child.Spec.Roles[i]
 		if workloadsv1alpha2.IsStatefulRole(role) {
-			gomega.Expect(config.Roles).To(
+			gomega.Expect(sizes).To(
 				gomega.HaveKey(role.Name), "the discovery ConfigMap of %s does not list role %s", name, role.Name,
 			)
 		}
@@ -1402,7 +1402,7 @@ func expectSetChildDiscoveryConfigFollowsScale(f *framework.Framework, setName, 
 	gomega.Expect(f.Client.Get(f.Ctx, setKey, set)).To(gomega.Succeed())
 	gomega.Expect(set.Spec.GroupTemplate.Spec.Roles).To(gomega.HaveLen(1))
 	roleName := set.Spec.GroupTemplate.Spec.Roles[0].Name
-	gomega.Expect(discoveryConfig(gomega.Default, f, childName).Roles[roleName].Size).To(
+	gomega.Expect(discoveryRoleSizes(gomega.Default, f, childName)[roleName]).To(
 		gomega.Equal(1), "the fixture's role is expected to start with one instance",
 	)
 
@@ -1426,7 +1426,7 @@ func expectSetChildDiscoveryConfigFollowsScale(f *framework.Framework, setName, 
 			child := &workloadsv1alpha2.RoleBasedGroup{}
 			g.Expect(f.Client.Get(f.Ctx, childKey, child)).To(gomega.Succeed())
 			g.Expect(child.Spec.Roles[0].Replicas).To(gomega.Equal(ptr.To(int32(2))))
-			g.Expect(discoveryConfig(g, f, childName).Roles[roleName].Size).To(
+			g.Expect(discoveryRoleSizes(g, f, childName)[roleName]).To(
 				gomega.Equal(2), "the discovery ConfigMap of %s was not updated", childName,
 			)
 		}, utils.Timeout, utils.Interval,
@@ -1434,19 +1434,52 @@ func expectSetChildDiscoveryConfigFollowsScale(f *framework.Framework, setName, 
 
 }
 
-// discoveryConfig reads the discovery ConfigMap of one RoleBasedGroup, which is named
-// after the group, and parses the config.yaml its pods mount.
-func discoveryConfig(g gomega.Gomega, f *framework.Framework, rbgName string) discovery.ClusterConfig {
+// discoveryRoleSizes reads the discovery ConfigMap of one RoleBasedGroup, which is named
+// after the group, and returns the member count of every role it lists.
+//
+// The ConfigMap's own apiVersion decides the shape, exactly as the controller reads it:
+// KEP-576's compact v1 form carries a role list with a member count, and the pre-KEP-576
+// form carries the roles keyed by name with the instances enumerated. A reader that
+// assumed one shape fails on the other, which is what the v0.9.0 leg hit when its set
+// child's ConfigMap was compact.
+func discoveryRoleSizes(g gomega.Gomega, f *framework.Framework, rbgName string) map[string]int {
 	cm := &corev1.ConfigMap{}
 	g.Expect(
 		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, cm),
 	).To(gomega.Succeed(), "RoleBasedGroup %s has no discovery ConfigMap", rbgName)
 
-	var config discovery.ClusterConfig
-	g.Expect(yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &config)).To(
+	data := []byte(cm.Data["config.yaml"])
+	var header struct {
+		APIVersion string `json:"apiVersion"`
+	}
+	g.Expect(yaml.Unmarshal(data, &header)).To(
 		gomega.Succeed(), "the discovery ConfigMap of %s does not parse", rbgName,
 	)
-	return config
+
+	// v1 is the only versioned shape; the pre-KEP-576 form carries no apiVersion at all,
+	// which is why the controller's own readers treat "not v1" as the legacy form rather
+	// than matching a version string.
+	if constants.DiscoveryConfigVersion(header.APIVersion) == constants.DiscoveryConfigVersionV1 {
+		var compact discovery.CompactConfig
+		g.Expect(yaml.UnmarshalStrict(data, &compact)).To(
+			gomega.Succeed(), "the compact discovery ConfigMap of %s does not parse", rbgName,
+		)
+		sizes := make(map[string]int, len(compact.Roles))
+		for i := range compact.Roles {
+			sizes[compact.Roles[i].Name] = compact.Roles[i].Members
+		}
+		return sizes
+	}
+
+	var config discovery.ClusterConfig
+	g.Expect(yaml.UnmarshalStrict(data, &config)).To(
+		gomega.Succeed(), "the pre-KEP-576 discovery ConfigMap of %s does not parse", rbgName,
+	)
+	sizes := make(map[string]int, len(config.Roles))
+	for name, role := range config.Roles {
+		sizes[name] = role.Size
+	}
+	return sizes
 }
 
 // childRBGNames returns the sorted names of the RoleBasedGroups a RoleBasedGroupSet owns.
