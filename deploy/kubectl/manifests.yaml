@@ -9013,8 +9013,9 @@ spec:
                               x-kubernetes-int-or-string: true
                             parallelAdvance:
                               description: |-
-                                ParallelAdvance lets roles advance together within maxSkew. Off by default, which keeps
-                                the pacing every earlier release had: only the slowest role advances in a round.
+                                ParallelAdvance lets roles advance together within maxSkew, and only changes pacing when
+                                maxSkew is set; without a band every role already advances on its own budget. Off by
+                                default.
                               type: boolean
                             partition:
                               anyOf:

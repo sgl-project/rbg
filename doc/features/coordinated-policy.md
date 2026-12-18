@@ -178,8 +178,8 @@ measured and is not reported on the RoleBasedGroup. Size the rule from the sum, 
 
 ### Upgrade Notes
 
-Four things an existing `CoordinatedPolicy` may already do resolve differently on this
-controller. None needs an edit to the object, and all four change a rollout that is in flight
+Five things an existing `CoordinatedPolicy` may already do resolve differently on this
+controller. None needs an edit to the object, and all five change a rollout that is in flight
 when the controller is upgraded.
 
 - A numeric `maxSkew`, written `maxSkew: 2` or `maxSkew: "2"`, is a band of two replicas
@@ -204,18 +204,19 @@ when the controller is upgraded.
   discarded the error and rolled with a budget of 0, which stalls the rollout when `maxSurge`
   is 0, and the stateful child failed its reconcile. The value is the same budget, so no
   instance is restarted, but a rollout that was stalled on the upgrade can now proceed.
+- A role that renders with a different replica count than its spec, because coordinated
+  scaling moved it, resolves both its partition and its update ceiling from the count it
+  actually renders with.
 
 The parallel advance is not one of them: it is opt-in through `parallelAdvance: true`, so an
-object that does not set it keeps moving one role per round. Setting it on a rule that is
+object that does not set it keeps moving one role per round. The flag only changes pacing when
+`maxSkew` is set: without a band every role already rolls on its own `maxUnavailable` budget, so
+`parallelAdvance: true` on a rule with no `maxSkew` is accepted and changes nothing. Setting it on a rule that is
 already rolling makes every coordinated role advance in the same round instead of one role at
 a time, so the aggregate that can be unavailable at once is the sum of each role's resolved `maxUnavailable` multiplied by its Pods per replica, with a stateful role that has no surge allowance counting at least one instance.
 Enable it deliberately: a percentage `maxSkew` rollout that moved a
 single role per round can then move all of them, which raises the peak disruption of a rollout
 in flight.
-
-A role that renders with a different replica count than its spec, because coordinated
-scaling moved it, resolves both its partition and the update ceiling from the count it
-actually renders with.
 
 ## Coordinated Scaling
 

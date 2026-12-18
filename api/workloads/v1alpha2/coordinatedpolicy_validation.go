@@ -195,7 +195,9 @@ func ValidateCoordinatedPolicyRollingUpdate(policy *CoordinatedPolicy) error {
 // validatePositiveMaxSkew rejects a maxSkew that cannot bound a band of at least one replica. A
 // count below 1 and a percentage that resolves to zero both produce a zero-width band, which the
 // controller can only hold: the slowest role never has room to advance, so every round fails with
-// "maxSkew cannot be satisfied" and the rule stays held for as long as the value stands.
+// "maxSkew cannot be satisfied" and the rule stays held for as long as the value stands. A
+// negative value is left to the grammar check, which already rejects it, so a single field
+// produces a single message.
 func validatePositiveMaxSkew(maxSkew intstr.IntOrString) error {
 	value := maxSkew.IntVal
 	if maxSkew.Type == intstr.String {
@@ -205,6 +207,11 @@ func validatePositiveMaxSkew(maxSkew intstr.IntOrString) error {
 			return nil
 		}
 		value = int32(parsed)
+	}
+	if value < 0 {
+		// The grammar check already reported a negative value; the range check owns only the
+		// values it can add something to, so one bad field yields one message.
+		return nil
 	}
 	if value < 1 {
 		return fmt.Errorf("%q must be at least 1: a narrower band cannot let any role advance", maxSkew.String())

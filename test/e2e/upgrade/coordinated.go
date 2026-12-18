@@ -221,7 +221,8 @@ func releaseChangedInputsRollout(f *framework.Framework, rbg *workloadsv1alpha2.
 	}
 }
 
-// assertChangedInputsHeld checks the hop against the three inputs whose interpretation changed.
+// assertChangedInputsHeld checks the hop against the two inputs whose interpretation changed:
+// the integer maxSkew and the percentage role partition.
 // It pins bounds rather than an exact split, because the split the from-release reaches depends
 // on the release: the percentage partition may now let exactly the headroom it leaves move, the
 // integer maxSkew bounds how far the free role may run ahead, and nothing the from-release

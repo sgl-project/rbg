@@ -164,8 +164,13 @@ type RollingUpdateCoordinationStrategy struct {
 	// +kubebuilder:validation:XIntOrString
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 
-	// ParallelAdvance lets roles advance together within maxSkew. Off by default, which keeps
-	// the pacing every earlier release had: only the slowest role advances in a round.
+	// ParallelAdvance lets roles advance together within maxSkew, and only changes pacing when
+	// maxSkew is set; without a band every role already advances on its own budget. Off by
+	// default.
+	//
+	// Off keeps the pacing every earlier release had: only the slowest role advances in a
+	// round. A rule without maxSkew accepts the flag and is unchanged by it, rather than
+	// rejecting the combination.
 	//
 	// Roles that advance together each apply their own maxUnavailable in the same round, so
 	// the aggregate a coordination can take down at once is the sum of the per-role budgets

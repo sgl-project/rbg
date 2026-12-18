@@ -4510,11 +4510,16 @@ func Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling(t *testing.T)
 		require.Equal(t, int32(3), strategies[role].Partition.IntVal,
 			"role %s from the broken rule must be frozen at its observed mix", role)
 	}
-	for _, role := range []string{"c", "d"} {
-		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
-		require.Less(t, strategies[role].Partition.IntVal, int32(4),
-			"role %s from the healthy rule must keep its computed partition", role)
-	}
+	// Pinned, not bounded: the slowest-role pick is deterministic (getFastestAndSlowestRole
+	// tie-breaks by name), so the healthy rule must render d at 3 and c at 2 or 3. A bound
+	// alone would also pass for a regression that dropped both to partition 0 and rolled the
+	// whole roles.
+	require.NotNil(t, strategies["d"].Partition, "role d has no partition")
+	require.Equal(t, int32(3), strategies["d"].Partition.IntVal,
+		"role d from the healthy rule must keep the partition the band derives")
+	require.NotNil(t, strategies["c"].Partition, "role c has no partition")
+	require.Contains(t, []int32{2, 3}, strategies["c"].Partition.IntVal,
+		"role c from the healthy rule must keep the partition the band derives")
 
 	select {
 	case event := <-recorder.Events:
@@ -4767,11 +4772,16 @@ func Test_CalculateRollingUpdateForAllCoordination_UnrelatedInvalidPartitionIsIg
 	r := &RoleBasedGroupReconciler{}
 	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
 	require.NoError(t, err, "a partition on a role outside the coordination must not fail it")
-	for _, role := range []string{"a", "b"} {
-		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
-		require.Less(t, strategies[role].Partition.IntVal, int32(4),
-			"role %s must keep its computed partition", role)
-	}
+	// Pinned, not bounded: the slowest-role pick is deterministic (getFastestAndSlowestRole
+	// tie-breaks by name), so an assertion that only required a value below the replica count
+	// would also pass for a regression that dropped both roles to partition 0 and rolled them
+	// in full.
+	require.NotNil(t, strategies["a"].Partition, "role a has no partition")
+	require.Equal(t, int32(2), strategies["a"].Partition.IntVal,
+		"role a must keep the partition the band derives from its observed count")
+	require.NotNil(t, strategies["b"].Partition, "role b has no partition")
+	require.Equal(t, int32(3), strategies["b"].Partition.IntVal,
+		"role b must keep the partition the band derives from its observed count")
 }
 
 // Test_CalculateRollingUpdateForAllCoordination_HoldUsesTheRenderedReplicas covers the hold
@@ -5173,11 +5183,16 @@ func Test_CalculateRollingUpdateForAllCoordination_InvalidRuleDoesNotStopTheRest
 		require.Equal(t, int32(3), strategies[role].Partition.IntVal,
 			"role %s from the broken rule must be frozen at its observed mix", role)
 	}
-	for _, role := range []string{"c", "d"} {
-		require.NotNil(t, strategies[role].Partition, "role %s has no partition", role)
-		require.Less(t, strategies[role].Partition.IntVal, int32(4),
-			"role %s from the healthy rule must keep its computed partition", role)
-	}
+	// Pinned, not bounded: the slowest-role pick is deterministic (getFastestAndSlowestRole
+	// tie-breaks by name), so the healthy rule must render d at 3 and c at 2 or 3. A bound
+	// alone would also pass for a regression that dropped both to partition 0 and rolled the
+	// whole roles.
+	require.NotNil(t, strategies["d"].Partition, "role d has no partition")
+	require.Equal(t, int32(3), strategies["d"].Partition.IntVal,
+		"role d from the healthy rule must keep the partition the band derives")
+	require.NotNil(t, strategies["c"].Partition, "role c has no partition")
+	require.Contains(t, []int32{2, 3}, strategies["c"].Partition.IntVal,
+		"role c from the healthy rule must keep the partition the band derives")
 }
 
 // Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp pins the upgrade
@@ -6444,4 +6459,117 @@ func Test_calculateRollingUpdateForPolicyRule_HoldErrorsAreOrdered(t *testing.T)
 	}
 	require.Less(t, strings.Index(first, `role "decode"`), strings.Index(first, `role "prefill"`),
 		"the held roles are named in sorted order")
+}
+
+// Test_CalculateRollingUpdateForPolicyRule_PartitionWithoutMaxSkewKeepsTheRolePin covers the
+// path where the merged pin has no skew-derived target to merge into. A rule that sets
+// partition but no maxSkew produces no next target, and the init loop rendered the raw rule
+// partition for every role it covers, so a role pinned tighter than the rule rolled past its
+// own pin: a role at 4 of 4 with the rule at partition 0 rendered partition 0 and rolled all
+// four instances, even though the merged pin for that role was 4.
+func Test_CalculateRollingUpdateForPolicyRule_PartitionWithoutMaxSkewKeepsTheRolePin(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	rulePartition := intstr.FromInt32(0)
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "pinned",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						Type: workloadsv1alpha2.RollingUpdateStrategyType,
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+							Partition: ptr.To(intstr.FromInt32(4)),
+						},
+					},
+				},
+				{Name: "free", Replicas: replicas(4)},
+			},
+		},
+	}
+	policyRule := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "no-skew",
+		Roles: []string{"pinned", "free"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+				Partition: &rulePartition,
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "pinned", Replicas: 4, UpdatedReplicas: 4, ReadyReplicas: 4},
+		{Name: "free", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 0},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
+	require.NoError(t, err)
+
+	require.NotNil(t, strategies["pinned"].Partition, "role pinned has no partition")
+	require.Equal(t, int32(4), strategies["pinned"].Partition.IntVal,
+		"a rule with no maxSkew must not roll a role past the pin on the role itself")
+	require.NotNil(t, strategies["free"].Partition, "role free has no partition")
+	require.Equal(t, int32(0), strategies["free"].Partition.IntVal,
+		"the rule's own partition still applies to a role that sets none")
+}
+
+// Test_CalculateRollingUpdateForAllCoordination_NegativeStoredPartitionHolds covers the
+// fail-open edge on a stored partition. Admission rejects a negative partition, but a value
+// written while the webhooks were off is still in etcd, and the shared parser clamps it to
+// zero: the rule would roll every covered role in full with no hold and no warning, unlike
+// every other unreadable value. It is treated as unreadable now, so the rule holds.
+func Test_CalculateRollingUpdateForAllCoordination_NegativeStoredPartitionHolds(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkewTen := intstr.FromString("10%")
+	negative := intstr.FromString("-1")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "a",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						Type: workloadsv1alpha2.RollingUpdateStrategyType,
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+							Partition: &negative,
+						},
+					},
+				},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:  "rule",
+					Roles: []string{"a", "b"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &maxSkewTen},
+					},
+				},
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	r := &RoleBasedGroupReconciler{
+		client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build(),
+		recorder: record.NewFakeRecorder(10),
+	}
+
+	_, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	require.Error(t, err, "a stored negative partition must hold the rule, not clamp to a full roll")
+	require.Contains(t, err.Error(), "must not be negative")
 }

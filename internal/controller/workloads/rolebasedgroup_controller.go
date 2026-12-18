@@ -2414,6 +2414,29 @@ func heldStrategiesForRules(
 	return held, stderrors.Join(holdErrs...)
 }
 
+// rejectNegativePartition reports a stored partition the admission check would refuse. The
+// shared parser clamps a negative value to zero, which would roll the covered roles in full
+// with no hold and no warning, so a negative value written while the webhooks were off is
+// treated like any other unreadable partition: the caller holds the rule instead.
+func rejectNegativePartition(partition *intstr.IntOrString) error {
+	if partition == nil {
+		return nil
+	}
+	value := int32(partition.IntVal)
+	if partition.Type == intstr.String {
+		parsed, err := strconv.Atoi(strings.TrimSuffix(partition.StrVal, "%"))
+		if err != nil {
+			// The grammar is the parser's business; it reports unreadable strings itself.
+			return nil
+		}
+		value = int32(parsed)
+	}
+	if value < 0 {
+		return fmt.Errorf("%q must not be negative", partition.String())
+	}
+	return nil
+}
+
 // effectiveRolePartitions returns the partition that applies to each coordinated role once
 // every rule is merged, which is the largest partition any rule sets for that role. A
 // percentage resolves against the replica count the role will render with, so the partition
@@ -2452,6 +2475,11 @@ func effectiveRolePartitions(
 		}
 		if role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil &&
 			role.RolloutStrategy.RollingUpdate.Partition != nil {
+			if err := rejectNegativePartition(role.RolloutStrategy.RollingUpdate.Partition); err != nil {
+				unreadable.Insert(role.Name)
+				parseErrs = append(parseErrs, fmt.Errorf("role %q: %w", role.Name, err))
+				continue
+			}
 			partition, err := utils.CalculatePartitionReplicas(role.RolloutStrategy.RollingUpdate.Partition, &rendered)
 			if err != nil {
 				unreadable.Insert(role.Name)
@@ -2594,6 +2622,9 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 			strategy.MaxUnavailable = ruleMaxUnavailable
 		}
 		if policyRule.Strategy.RollingUpdate.Partition != nil {
+			if err := rejectNegativePartition(policyRule.Strategy.RollingUpdate.Partition); err != nil {
+				return nil, err
+			}
 			rendered := renderedReplicas(rbg, role.Name, scalingTargets)
 			partition, err := utils.CalculatePartitionReplicas(policyRule.Strategy.RollingUpdate.Partition, &rendered)
 			if err != nil {
@@ -2641,23 +2672,39 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		if !coordinationRoles.Has(role.Name) {
 			continue
 		}
-		updatedTarget, ok := nextRollingTarget[role.Name]
-		if !ok {
-			continue
-		}
 		strategy := strategyRollingUpdate[role.Name]
 
 		// finalPartition is the user-settings target partition that should be respected by any coordination.
-		finalPartition := finalPartitions[role.Name]
+		// It is the merged pin: the tightest of the role's own partition and every rule partition
+		// covering it, capped at the rendered count.
+		rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+		if rendered <= 0 {
+			continue
+		}
+		finalPartition := min(finalPartitions[role.Name], rendered)
+
+		updatedTarget, ok := nextRollingTarget[role.Name]
+		if !ok {
+			// No skew-derived target for this role: the rule sets a partition without a
+			// maxSkew, or its band has no targets because fewer than two roles render. The
+			// init loop above rendered the raw rule partition, so the merged pin has to be
+			// applied here too -- otherwise a role pinned tighter than the rule renders the
+			// looser value and rolls past its own pin.
+			current := int32(0)
+			if strategy.Partition != nil {
+				current = int32(strategy.Partition.IntValue())
+			}
+			if finalPartition > current {
+				strategy.Partition = ptr.To(intstr.FromInt32(finalPartition))
+			}
+			strategyRollingUpdate[role.Name] = strategy
+			continue
+		}
 
 		// stepPartition is the calculated partition based on the maxSkew. It is measured
 		// against the replica count the role will render with, so a scaling target below the
 		// spec count does not pin the whole role: a partition at or above the rendered count
 		// reverses a partially updated rollout instead of pausing it.
-		rendered := renderedReplicas(rbg, role.Name, scalingTargets)
-		if rendered <= 0 {
-			continue
-		}
 		stepPartition := max(rendered-updatedTarget, 0)
 		strategy.Partition = ptr.To(intstr.FromInt32(min(max(stepPartition, finalPartition), rendered)))
 		strategyRollingUpdate[role.Name] = strategy
