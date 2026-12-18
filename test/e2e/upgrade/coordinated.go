@@ -274,6 +274,10 @@ func assertChangedInputsHeld(
 		chgPinned: headroom,
 		chgPlain:  headroom + chgMaxSkew,
 	} {
+		// The bound is only meaningful over the full pre-hop roster: an empty or partial
+		// snapshot would satisfy it without looking at anything.
+		gomega.Expect(at[role]).To(gomega.HaveLen(map[string]int{chgPinned: chgPinnedReplicas, chgPlain: chgPlainReplicas}[role]),
+			"the pre-hop snapshot of %s does not hold its full roster", role)
 		current := listPodFactsForRole(gomega.Default, f, target, role)
 		moved := 0
 		for name, was := range at[role] {
