@@ -3268,6 +3268,31 @@ func TestRBGBlockerJoinedMessageKeepsTheOwnMessageNearTheLimit(t *testing.T) {
 		"a diagnostic the budget has room for must not be truncated to make space for a clause")
 }
 
+// TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary covers a standalone summary that
+// fills the budget. The full-list shortcut must not apply to it: when a child read then fails the
+// caller appends "; observation incomplete", and a summary at exactly the limit loses that
+// diagnostic, which KEP-502 requires.
+func TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary(t *testing.T) {
+	roles := make([]string, 761)
+	for i := range roles {
+		roles[i] = fmt.Sprintf("%040d", i)
+	}
+	summary := rbgBlockerMessage(workloadconstants.ProgressingReasonRestartBudgetExceeded, roles, 0)
+	require.Less(t, len(summary), rbgMessageByteLimit,
+		"a standalone summary keeps headroom for the suffix that follows it")
+
+	entry := &metav1.Condition{
+		Status:  metav1.ConditionTrue,
+		Reason:  workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		Message: summary,
+	}
+	retained := childDerivedBlockerForObservationFailure(entry, stderrors.New("roleinstancesets.workloads.x-k8s.io is unavailable"))
+	require.NotNil(t, retained)
+	require.LessOrEqual(t, len(retained.Message), rbgMessageByteLimit)
+	require.Contains(t, retained.Message, observationIncompleteSuffixSeparator,
+		"the incomplete-observation diagnostic has to survive a near-limit summary")
+}
+
 // TestPreCheckBlockerNewFailureIsNotSuppressedByASeparatorInTheStoredError covers a bare
 // validation error that was cut right after a separator of its own. The fragment behind that
 // separator is a single "a", which is also how the next failure starts, so reading it as the

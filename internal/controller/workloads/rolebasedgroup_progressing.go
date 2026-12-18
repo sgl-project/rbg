@@ -88,7 +88,11 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 	// none of the room belongs to an omission clause. Reserving that room first would drop a role
 	// the joined text has space for and spend its bytes on "; and N more" instead, which costs
 	// the end of the diagnostic the budget was meant to keep.
-	if len(sorted) > 0 {
+	// The shortcut only applies when a message follows the summary. A standalone summary keeps the
+	// headroom the sampling path leaves: the caller may append "; observation incomplete" to it
+	// when a child read fails, and a summary that fills the budget exactly would lose that
+	// diagnostic entirely.
+	if reserve > 0 && len(sorted) > 0 {
 		if full := message + " " + strings.Join(sorted, ", "); len(full)+reserve <= rbgMessageByteLimit {
 			return full
 		}
