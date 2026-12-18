@@ -143,7 +143,9 @@ it falls back to its CRD schema default if it has one, and is unset otherwise. `
 defaults to `1`, so a patch that updates one field of a role silently scales that role down. Fields without a schema default
 are dropped outright: omitting `dependencies` silently changes the order roles start in, and
 dropping a role annotation such as `rbg.workloads.x-k8s.io/role-workload-type` changes which
-workload type renders the role.
+workload type renders the role. That key is deprecated and conversion-managed: the `v1alpha1` to
+`v1alpha2` conversion writes it, new uses are rejected in v0.10.0, and it is not a role annotation
+to maintain by hand. See the [v1alpha1 migration guide](../migration-v1alpha1-to-v1alpha2.md).
 
 ```bash
 # The RBG has only this one role, and it currently has replicas: 5. This patch does not
@@ -162,6 +164,10 @@ unintended scale-down. A role that is bound to a scaling adapter is the exceptio
 replica count is authoritative, the controller writes it back, and it reports the drift with a
 `ReplicasOverriddenByAdapter` warning event naming the role and the adapter.
 
+Read the stored roles before composing the patch (`kubectl get rbg my-rbg -o yaml`), so the
+replacement array is built from what each role actually carries. Reading them afterwards only
+shows the result of the patch, and the fields it dropped are already gone.
+
 Two ways to avoid it:
 
 - Send every role in `spec.roles`, and every field each role uses, in the replacement array.
@@ -177,9 +183,6 @@ Two ways to avoid it:
   stored order differs from what you expected. Use `add` rather than `replace` for a field the
   stored role may not have at all, such as `/spec/roles/0/rolloutStrategy`: `replace` fails
   when the path does not exist.
-
-Read the roles back after a merge patch (`kubectl get rbg my-rbg -o yaml`) if you are unsure
-which fields the stored roles carried.
 
 ## Examples
 
