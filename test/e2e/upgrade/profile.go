@@ -78,6 +78,14 @@ type releaseProfile struct {
 	// none.
 	normalizesStrategyTypeOnWrite bool
 
+	// acceptsNewDeprecatedWorkloadRoles reports whether the from-release's admission
+	// webhook accepts a role CREATED with a deprecated workload type. v0.9.0 deprecates
+	// those types and refuses new uses of them; its compatibility flag only grandfathers
+	// roles that already existed, so it cannot be used to seed one on a v0.9.0 install.
+	// A leg that refuses them is given a fixture set built only from RoleInstanceSet
+	// roles. v0.7.0 and v0.8.0 predate the gate and accept every workload type.
+	acceptsNewDeprecatedWorkloadRoles bool
+
 	// exclusiveTopologyFromLabel is the generated selector key in the from-release.
 	// Its replacement is allowed to roll only the isolated exclusive-topology fixture.
 	exclusiveTopologyFromLabel string
@@ -160,10 +168,11 @@ func v070Profile() *releaseProfile {
 				return crdExists(f, warmupCRDName)
 			},
 		},
-		prunesRestartPolicyConfig:     true,
-		normalizesStrategyTypeOnWrite: false,
-		rewrites:                      rewrites,
-		exclusiveTopologyFromLabel:    constants.GroupUniqueHashLabelKey,
+		prunesRestartPolicyConfig:         true,
+		normalizesStrategyTypeOnWrite:     false,
+		acceptsNewDeprecatedWorkloadRoles: true,
+		rewrites:                          rewrites,
+		exclusiveTopologyFromLabel:        constants.GroupUniqueHashLabelKey,
 	}
 }
 
@@ -194,10 +203,11 @@ func v080Profile() *releaseProfile {
 			description: "the update strategy type enum on CRD " + risCRDName,
 			present:     risStrategyEnumPresent,
 		},
-		prunesRestartPolicyConfig:     false,
-		normalizesStrategyTypeOnWrite: false,
-		rewrites:                      rewrites,
-		exclusiveTopologyFromLabel:    constants.GroupUniqueHashLabelKey,
+		prunesRestartPolicyConfig:         false,
+		normalizesStrategyTypeOnWrite:     false,
+		acceptsNewDeprecatedWorkloadRoles: true,
+		rewrites:                          rewrites,
+		exclusiveTopologyFromLabel:        constants.GroupUniqueHashLabelKey,
 	}
 }
 
@@ -250,7 +260,14 @@ func v090Profile() *releaseProfile {
 		// phase-1 prune probe to watch disappear.
 		prunesRestartPolicyConfig:     false,
 		normalizesStrategyTypeOnWrite: true,
-		rewrites:                      rewrites,
+		// v0.9.0's webhook refuses a role created with a deprecated workload type even
+		// with controller.deprecatedWorkloadTypes.enabled=true: the flag keeps accepting
+		// roles that already used the type before the upgrade, it does not accept a new
+		// use. Its fixtures are therefore built only from RoleInstanceSet roles, and the
+		// deprecated-type coverage stays on the v0.7.0 and v0.8.0 legs, where the type is
+		// still accepted on creation.
+		acceptsNewDeprecatedWorkloadRoles: false,
+		rewrites:                          rewrites,
 		// v0.9.0 already generates the exclusive-topology selector from group-uid.
 		exclusiveTopologyFromLabel: constants.GroupUIDLabelKey,
 	}

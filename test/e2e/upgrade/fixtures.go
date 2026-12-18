@@ -128,19 +128,41 @@ const (
 //
 // The never-ready fixture is not in here: phase 1 waits for readiness on everything
 // this returns, and that fixture exists precisely because it never gets there.
-func buildFixtures(ns string) []*workloadsv1alpha2.RoleBasedGroup {
-	return []*workloadsv1alpha2.RoleBasedGroup{
-		buildStandaloneFixture(ns),
-		buildDeploymentFixture(ns),
-		buildStatefulSetFixture(ns),
-		buildLWSFixture(ns),
+//
+// The three deprecated-workload fixtures are only part of the set on a from-release
+// whose admission webhook still accepts a role created with a deprecated workload type.
+// v0.9.0 refuses one, so a v0.9.0 install cannot hold a freshly created Deployment,
+// StatefulSet or LeaderWorkerSet role and phase 1 has nothing to create there; see
+// releaseProfile.acceptsNewDeprecatedWorkloadRoles.
+func buildFixtures(ns string, p *releaseProfile) []*workloadsv1alpha2.RoleBasedGroup {
+	fixtures := []*workloadsv1alpha2.RoleBasedGroup{buildStandaloneFixture(ns)}
+	if p.acceptsNewDeprecatedWorkloadRoles {
+		fixtures = append(fixtures,
+			buildDeploymentFixture(ns),
+			buildStatefulSetFixture(ns),
+			buildLWSFixture(ns),
+		)
+	}
+	return append(fixtures,
 		buildLeaderWorkerPatternFixture(ns),
 		buildDependenciesFixture(ns),
 		buildScalingAdapterFixture(ns),
 		buildCustomComponentsFixture(ns),
 		buildMidRolloutFixture(ns),
 		buildLegacyStrategyFixture(ns),
+	)
+}
+
+// deprecatedWorkloadTarget names the fixture a spec should disturb when it needs a
+// fixture to disturb rather than the deprecated workload type itself. On a leg whose
+// webhook refuses new deprecated-type roles the fixture set has none of them, so the
+// RoleInstanceSet baseline stands in; the spec's subject is the upgraded controller's
+// behaviour, not the workload type.
+func deprecatedWorkloadTarget(deprecatedFixture string) string {
+	if fromProfile().acceptsNewDeprecatedWorkloadRoles {
+		return deprecatedFixture
 	}
+	return fxStandalone
 }
 
 // buildLegacyDiscoveryFixture is a direct legacy RBG, not a RoleBasedGroupSet
@@ -517,22 +539,27 @@ func buildEngineRuntimeSetFixture(ns string) *workloadsv1alpha2.RoleBasedGroupSe
 // role-workload-type annotation, and a role the StatefulSet reconciler is handed with a
 // components pattern has no role-level template to build a pod from. So there are no
 // pods of such a role for this suite to watch across the upgrade.
-func buildV1alpha1Fixture(ns string) *workloadsv1alpha1.RoleBasedGroup {
+func buildV1alpha1Fixture(ns string, p *releaseProfile) *workloadsv1alpha1.RoleBasedGroup {
 	// The shared v1alpha1 wrappers default to RoleInstanceSet since the 0.9.0
 	// admission gate, but this fixture must recreate what a pre-upgrade install
 	// actually stored: deprecated workload types. Select them explicitly so the
 	// upgrade suite keeps covering deprecated-type reconciliation and the
 	// historical conversion branches.
+	//
+	// On a leg whose webhook refuses new deprecated-type roles the explicit
+	// selection is dropped and the roles keep the RoleInstanceSet default: v0.9.0
+	// rejects the object outright, and the conversion branches this fixture exists
+	// for are reached by the pattern, not by the workload type.
+	legacyRole := wrappersv1.BuildBasicRole("legacy").WithReplicas(1)
+	lwsRole := wrappersv1.BuildLeaderWorkerRole(v1alpha1LwsRole).WithReplicas(1)
+	if p.acceptsNewDeprecatedWorkloadRoles {
+		legacyRole = legacyRole.WithWorkload(workloadsv1alpha1.StatefulSetWorkloadType)
+		lwsRole = lwsRole.WithWorkload(workloadsv1alpha1.LeaderWorkerSetWorkloadType)
+	}
 	return wrappersv1.BuildBasicRoleBasedGroup(fxV1alpha1, ns).
 		WithRoles([]workloadsv1alpha1.RoleSpec{
-			wrappersv1.BuildBasicRole("legacy").
-				WithReplicas(1).
-				WithWorkload(workloadsv1alpha1.StatefulSetWorkloadType).
-				Obj(),
-			wrappersv1.BuildLeaderWorkerRole(v1alpha1LwsRole).
-				WithReplicas(1).
-				WithWorkload(workloadsv1alpha1.LeaderWorkerSetWorkloadType).
-				Obj(),
+			legacyRole.Obj(),
+			lwsRole.Obj(),
 		}).Obj()
 }
 
@@ -546,13 +573,15 @@ func buildV1alpha1Fixture(ns string) *workloadsv1alpha1.RoleBasedGroup {
 //
 // The child RoleBasedGroup it produces is stored as v1alpha2 and labelled like any
 // other, so captureAll picks it up without being told about it.
-func buildV1alpha1SetFixture(ns string) *workloadsv1alpha1.RoleBasedGroupSet {
+func buildV1alpha1SetFixture(ns string, p *releaseProfile) *workloadsv1alpha1.RoleBasedGroupSet {
 	set := wrappersv1.BuildBasicRoleBasedGroupSet(fxV1alpha1Set, ns).WithReplicas(1).Obj()
-	set.Spec.Template.Roles = []workloadsv1alpha1.RoleSpec{
-		wrappersv1.BuildLeaderWorkerRole(v1alpha1LwsRole).
-			WithReplicas(1).
-			WithWorkload(workloadsv1alpha1.LeaderWorkerSetWorkloadType).
-			Obj(),
+	role := wrappersv1.BuildLeaderWorkerRole(v1alpha1LwsRole).WithReplicas(1)
+	// The deprecated workload type is dropped for the same reason as in
+	// buildV1alpha1Fixture: the leg that refuses new deprecated-type roles cannot
+	// create this set with one, and the conversion branch under test is the pattern.
+	if p.acceptsNewDeprecatedWorkloadRoles {
+		role = role.WithWorkload(workloadsv1alpha1.LeaderWorkerSetWorkloadType)
 	}
+	set.Spec.Template.Roles = []workloadsv1alpha1.RoleSpec{role.Obj()}
 	return set
 }

@@ -111,13 +111,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.BeforeAll(
 		func() {
-			rbgs = buildFixtures(f.Namespace)
+			rbgs = buildFixtures(f.Namespace, fromProfile())
 			rbgSet = buildSetFixture(f.Namespace)
 			engineRuntimeSet = buildEngineRuntimeSetFixture(f.Namespace)
-			legacy = buildV1alpha1Fixture(f.Namespace)
+			legacy = buildV1alpha1Fixture(f.Namespace, fromProfile())
 			pending = buildPendingFixture(f.Namespace)
 			legacyDiscovery = buildLegacyDiscoveryFixture(f.Namespace)
-			legacySet = buildV1alpha1SetFixture(f.Namespace)
+			legacySet = buildV1alpha1SetFixture(f.Namespace, fromProfile())
 			legacySetV2 = buildLegacySetFixture(f.Namespace)
 			exclusiveGroup = createExclusiveTopologyFixture(f, fromProfile().exclusiveTopologyFromLabel)
 		},
@@ -316,19 +316,25 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
 				gomega.Expect(logs).To(gomega.ContainSubstring("candidates=0 patched=0 failed=0 dry-run=false check=true"))
-				for _, workload := range []struct {
-					fixture string
-					kind    string
-					paths   []string
-				}{
-					{fxDeploy, "Deployment", []string{"spec.template"}},
-					{fxSts, "StatefulSet", []string{"spec.template"}},
-					{fxLws, "LeaderWorkerSet", []string{"spec.leaderWorkerTemplate.leaderTemplate", "spec.leaderWorkerTemplate.workerTemplate"}},
-				} {
-					rbg := findFixture(rbgs, workload.fixture)
-					name := rbg.GetWorkloadName(&rbg.Spec.Roles[0])
-					for _, path := range workload.paths {
-						gomega.Expect(logs).To(gomega.ContainSubstring(fmt.Sprintf("unmarked template %s %s/%s (%s)", workload.kind, rbg.Namespace, name, path)))
+				// The report is about the deprecated workload types, so it only has
+				// anything to say on a leg that still creates them. A from-release whose
+				// webhook refuses new deprecated-type roles has no such template in the
+				// cluster, and the candidates=0 line above is the whole expectation.
+				if fromProfile().acceptsNewDeprecatedWorkloadRoles {
+					for _, workload := range []struct {
+						fixture string
+						kind    string
+						paths   []string
+					}{
+						{fxDeploy, "Deployment", []string{"spec.template"}},
+						{fxSts, "StatefulSet", []string{"spec.template"}},
+						{fxLws, "LeaderWorkerSet", []string{"spec.leaderWorkerTemplate.leaderTemplate", "spec.leaderWorkerTemplate.workerTemplate"}},
+					} {
+						rbg := findFixture(rbgs, workload.fixture)
+						name := rbg.GetWorkloadName(&rbg.Spec.Roles[0])
+						for _, path := range workload.paths {
+							gomega.Expect(logs).To(gomega.ContainSubstring(fmt.Sprintf("unmarked template %s %s/%s (%s)", workload.kind, rbg.Namespace, name, path)))
+						}
 					}
 				}
 				gomega.Expect(logs).NotTo(gomega.ContainSubstring("WARNING: Pod label migration"))
@@ -666,7 +672,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		"[phase 4] still recreates a pod that is deleted after the upgrade", func() {
-			target := findFixture(rbgs, fxDeploy)
+			target := findFixture(rbgs, deprecatedWorkloadTarget(fxDeploy))
 			roleName := target.Spec.Roles[0].Name
 			mutated = append(mutated, target.Name)
 
@@ -1124,7 +1130,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// A shallow check on purpose: the point is that the new API surface is
 			// reachable on an upgraded cluster, not that warmup works -- the main e2e
 			// suite owns that.
-			target := findFixture(rbgs, fxSts)
+			target := findFixture(rbgs, deprecatedWorkloadTarget(fxSts))
 			warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
 				ObjectMeta: metav1.ObjectMeta{Namespace: f.Namespace, Name: "up-warmup"},
 				Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
