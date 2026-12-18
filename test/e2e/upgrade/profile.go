@@ -264,10 +264,14 @@ func v090Profile() *releaseProfile {
 	//
 	// v0.9.0 ships a defaulter for all three kinds that carry the update strategy type --
 	// RoleBasedGroup, RoleBasedGroupSet and RoleInstanceSet -- and each maps the v1alpha1
-	// spellings ("" and "Recreate") to the current enum values on write. A v0.9.0 cluster
-	// therefore holds no stored legacy value for the upgrade to heal, so there is no spec
-	// rewrite here: the fixtures are created already normalized, and normalizesStrategyTypeOnWrite
-	// tells the phase-1 and phase-3 assertions to expect that. v0.9.0 also backfills the
+	// spellings ("" and "Recreate") to the current enum values on write. The fixtures this hop
+	// creates through those webhooks are therefore stored normalized, so there is no spec
+	// rewrite for this hop to record: normalizesStrategyTypeOnWrite tells the phase-1 and phase-3
+	// assertions to expect that. That is a fact about the fixtures, not about every object a
+	// v0.9.0 cluster can hold: an object written while those webhooks were off, or carried over
+	// from an earlier release without ever being rewritten, can still store a legacy value, and
+	// the controller still heals one it meets (TestClusterEngineRuntimeProfileLabelBackfillSkipsLegacyStrategyObjects
+	// covers that path). v0.9.0 also backfills the
 	// engine-runtime label, generates the exclusive-topology selector from group-uid and
 	// already renders the KEP-576 discovery ConfigMap the current way, so none of those are
 	// rewrites either.

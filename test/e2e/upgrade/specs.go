@@ -443,6 +443,11 @@ func RunUpgradeSpecs(f *framework.Framework) {
 					"this hop has no legacy selector to migrate, so the pod must not be replaced")
 				g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(
 					gomega.Equal(exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
+				// A container that restarts and recovers keeps the pod's UID and its revision
+				// label, so those two assertions pass over it. This fixture is also outside the
+				// captureAll restart comparison, so the counts are checked here.
+				g.Expect(podContainerRestarts(after.pod)).To(gomega.Equal(podContainerRestarts(exclusiveBefore.pod)),
+					"this hop has no legacy selector to migrate, so no container may restart")
 				return
 			}
 			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision))
@@ -547,10 +552,12 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// rather than "unchanged" keeps a second rewrite, or a rewrite to anything
 			// else, a failure.
 			//
-			// On a leg whose defaulter normalized the spelling on write
-			// (normalizesStrategyTypeOnWrite) both sides are stored normalized already, so
-			// nothing diverges and nothing heals: the assertion then pins that the hop left
-			// both the template and the child at the value the from-release wrote.
+			// The child is normalized on every leg, by different means: on v0.7.0 and v0.8.0
+			// the upgraded controller re-applies it with the healed value, which the snapshot
+			// comparison records as a spec rewrite, and on a leg whose defaulter normalized the
+			// spelling on write (normalizesStrategyTypeOnWrite) it is stored normalized already.
+			// The child assertion is therefore the same on all three legs; only the template,
+			// which has no writer above it, keeps the release's own stored value.
 			set := &workloadsv1alpha2.RoleBasedGroupSet{}
 			gomega.Expect(
 				f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxLegacySet}, set),
@@ -571,8 +578,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(child.Spec.Roles[0].RolloutStrategy).ToNot(gomega.BeNil())
 			gomega.Expect(child.Spec.Roles[0].RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 			gomega.Expect(child.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				gomega.Equal(storedLegacyStrategyType()),
-				"the child RoleBasedGroup does not carry the value this release stores for the legacy spelling",
+				gomega.Equal(workloadsv1alpha2.RecreatePodUpdateStrategyType),
+				"the child RoleBasedGroup does not carry the normalized strategy type the set controller applies",
 			)
 		},
 	)
@@ -1473,10 +1480,23 @@ func discoveryRoleSizes(g gomega.Gomega, f *framework.Framework, rbgName string)
 		gomega.Succeed(), "the discovery ConfigMap of %s does not parse", rbgName,
 	)
 
-	// v1 is the only versioned shape; the pre-KEP-576 form carries no apiVersion at all,
-	// which is why the controller's own readers treat "not v1" as the legacy form rather
-	// than matching a version string.
-	if constants.DiscoveryConfigVersion(header.APIVersion) == constants.DiscoveryConfigVersionV1 {
+	// The format the child is supposed to be written in comes from the child's own annotation,
+	// not from the payload. Reading the payload's own apiVersion would let an unexpected format
+	// migration pass: an upgraded controller that wrote the compact form for an unannotated
+	// child would be decoded with the compact decoder, and the membership and scaling counts
+	// below would still match. An absent annotation is the pre-KEP-576 form.
+	rbg := &workloadsv1alpha2.RoleBasedGroup{}
+	g.Expect(
+		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, rbg),
+	).To(gomega.Succeed())
+	expected := constants.DiscoveryConfigVersionV1Alpha1
+	if declared := rbg.Annotations[constants.DiscoveryConfigVersionAnnotationKey]; declared != "" {
+		expected = constants.DiscoveryConfigVersion(declared)
+	}
+	g.Expect(constants.DiscoveryConfigVersion(header.APIVersion)).To(gomega.Equal(expected),
+		"the discovery ConfigMap of %s is not written in the format its object declares", rbgName)
+
+	if expected == constants.DiscoveryConfigVersionV1 {
 		var compact discovery.CompactConfig
 		g.Expect(yaml.UnmarshalStrict(data, &compact)).To(
 			gomega.Succeed(), "the compact discovery ConfigMap of %s does not parse", rbgName,
@@ -1497,6 +1517,17 @@ func discoveryRoleSizes(g gomega.Gomega, f *framework.Framework, rbgName string)
 		sizes[name] = role.Size
 	}
 	return sizes
+}
+
+// podContainerRestarts returns the per-container restart counts of a pod, so a container that
+// restarted and recovered in place is visible where pod identity and the revision label are not.
+func podContainerRestarts(pod *corev1.Pod) map[string]int32 {
+	counts := make(map[string]int32, len(pod.Status.ContainerStatuses))
+	for i := range pod.Status.ContainerStatuses {
+		status := &pod.Status.ContainerStatuses[i]
+		counts[status.Name] = status.RestartCount
+	}
+	return counts
 }
 
 // childRBGNames returns the sorted names of the RoleBasedGroups a RoleBasedGroupSet owns.

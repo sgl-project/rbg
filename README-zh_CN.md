@@ -302,8 +302,13 @@ RBG 集成生态组件用于生产级 LLM 推理：
 选择器默认值、KEP-576 discovery ConfigMap 改写、group-unique-hash 改为 group-uid。
 v0.8.0 这一跳只触发后两项，因为 v0.8.0 已经把共享 Service 的选择解析为 LeaderOnly，但仍然
 按旧方式写入 discovery ConfigMap，并且仍然用 group-unique-hash 生成独占拓扑的选择器。
-v0.9.0 这一跳不触发其中任何一项：它是生产升级路径，用于验证已完成迁移的集群在升级后不会
-移动任何工作负载（仅回填 has-scaling-adapter 标签）。
+v0.9.0 这一跳不触发其中任何一项：它是生产升级路径，用于验证升级后不会移动任何工作负载
+（仅回填 has-scaling-adapter 标签）。
+
+测试套件不能替代迁移指南中的前置条件。阶段 2 会刻意保留只提供 v1alpha1 的 CRD，先验证
+cutoff 校验会拒绝升级，然后关闭该校验，让兼容性测试得以继续；而迁移指南要求删除这些 CRD，
+未完成该步骤的集群不是升级对象。各跳验证的是 v1alpha2 RoleInstanceSet 工作负载及其对象在
+升级过程中的稳定性，这也是已完成迁移的集群实际运行的内容。
 
 ---
 

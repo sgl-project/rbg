@@ -307,7 +307,14 @@ ConfigMap rewrite, and group-unique-hash to group-uid. The v0.8.0 leg exercises 
 only, because v0.8.0 already resolves the shared Service selection to LeaderOnly but still
 writes the discovery ConfigMap the old way and still derives the exclusive-topology selector
 from group-unique-hash. The v0.9.0 leg exercises none of them: it is the production hop and
-asserts that the upgrade moves nothing on a cluster that has completed the migration.
+asserts that the upgrade moves nothing.
+
+The suite is not a substitute for the migration guide's prerequisite. Phase 2 keeps the
+v1alpha1-only CRDs in place on purpose, verifies that the cutoff gate refuses the upgrade while
+they are there, and then disables that gate so the compatibility run can proceed; the guide
+requires those CRDs to be removed, and a cluster that has not done it is not an upgrade target.
+What the legs cover is the stability of the v1alpha2 RoleInstanceSet workloads and their
+objects across the hop, which is what a migrated cluster also runs.
 
 ---
 
