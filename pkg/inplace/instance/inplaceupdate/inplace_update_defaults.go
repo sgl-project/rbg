@@ -143,7 +143,7 @@ func defaultCheckInPlaceUpdateCompleted(instance *workloadsv1alpha2.RoleInstance
 // validateReusablePorts exercises the creation-time injector on disposable
 // Pod specs. A matching allocator configuration alone does not guarantee the
 // instance still has its assignments. Never allocate ports during a spec move.
-func validateReusablePorts(instance *workloadsv1alpha2.RoleInstance, spec *UpdateSpec, setAnnotations map[string]string) error {
+func validateReusablePorts(instance *workloadsv1alpha2.RoleInstance, spec *UpdateSpec) error {
 	if spec.NewTemplate == nil {
 		return nil
 	}
@@ -161,12 +161,6 @@ func validateReusablePorts(instance *workloadsv1alpha2.RoleInstance, spec *Updat
 		}
 		if config == nil || len(config.Allocations)+len(config.References) == 0 {
 			continue
-		}
-		for _, alloc := range config.GetRoleScopedAllocations() {
-			key := portallocator.FormatRoleScopedPortKey(component.Name, alloc.Name)
-			if setAnnotations[key] == "" || instance.Annotations[key] != setAnnotations[key] {
-				return fmt.Errorf("role-scoped port %s does not match the RoleInstanceSet assignment", key)
-			}
 		}
 		for id := int32(0); id < inplaceutil.GetComponentSize(component); id++ {
 			pod := &v1.Pod{Spec: *component.Template.Spec.DeepCopy()}

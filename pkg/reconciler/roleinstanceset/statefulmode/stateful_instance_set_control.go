@@ -1376,7 +1376,6 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// propagated spec replacement — including the legacy-lifecycle in-place
 	// path, whose template replacement would otherwise silently drop the
 	// snapshot. Port configuration changes require replacement.
-	opts.SetAnnotations = set.Annotations
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 
 	if currentRevision == nil {

@@ -68,8 +68,8 @@ Three paths still replace the RoleInstance object itself:
   the component names and sizes stay the same.
 - Changes to a component’s port allocator annotation use the creation path
   to allocate ports. For unchanged configurations, the controller checks existing assignments
-  before committing a Pod-affecting update. Missing or invalid assignments and `RoleScoped` values
-  that differ from the RoleInstanceSet allocation block the update until corrected. Policy-only changes skip this check.
+  before committing a Pod-affecting update. Missing or invalid assignments
+  block the update until corrected. Policy-only changes skip this check.
 
 When an instance moves to a new revision, state follows these rules.
 

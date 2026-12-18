@@ -48,9 +48,6 @@ type UpdateResult struct {
 }
 
 type UpdateOptions struct {
-	// SetAnnotations supplies the set's authoritative RoleScoped port assignments.
-	SetAnnotations map[string]string
-
 	GracePeriodSeconds int32
 	AdditionalFuncs    []func(instance *workloadsv1alpha2.RoleInstance)
 
@@ -109,7 +106,7 @@ func (c *realControl) Refresh(instance *workloadsv1alpha2.RoleInstance, opts *Up
 		Status:             v1.ConditionTrue,
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	}
-	err := c.updateCondition(instance, newCondition, nil, nil)
+	err := c.updateCondition(instance, newCondition, nil)
 	return RefreshResult{RefreshErr: err}
 }
 
@@ -124,7 +121,7 @@ func (c *realControl) currentInstance(instance *workloadsv1alpha2.RoleInstance) 
 	return clone, nil
 }
 
-func (c *realControl) updateCondition(instance *workloadsv1alpha2.RoleInstance, condition workloadsv1alpha2.RoleInstanceCondition, spec *UpdateSpec, setAnnotations map[string]string) error {
+func (c *realControl) updateCondition(instance *workloadsv1alpha2.RoleInstance, condition workloadsv1alpha2.RoleInstanceCondition, spec *UpdateSpec) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		clone, err := c.currentInstance(instance)
 		if err != nil {
@@ -132,7 +129,7 @@ func (c *realControl) updateCondition(instance *workloadsv1alpha2.RoleInstance, 
 		}
 
 		if spec != nil {
-			if err := validateReusablePorts(clone, spec, setAnnotations); err != nil {
+			if err := validateReusablePorts(clone, spec); err != nil {
 				return err
 			}
 		}
@@ -171,7 +168,7 @@ func (c *realControl) Update(instance *workloadsv1alpha2.RoleInstance, oldRevisi
 			Status:             v1.ConditionFalse,
 			Reason:             "StartInPlaceUpdate",
 		}
-		if err := c.updateCondition(instance, newCondition, spec, opts.SetAnnotations); err != nil {
+		if err := c.updateCondition(instance, newCondition, spec); err != nil {
 			return UpdateResult{InPlaceUpdate: true, UpdateErr: err}
 		}
 	}
@@ -195,7 +192,7 @@ func (c *realControl) prepareRoleInstanceClone(instance *workloadsv1alpha2.RoleI
 	}
 
 	// Recheck on the fresh object on every retry, before committing the revision.
-	if err := validateReusablePorts(clone, spec, opts.SetAnnotations); err != nil {
+	if err := validateReusablePorts(clone, spec); err != nil {
 		return nil, err
 	}
 

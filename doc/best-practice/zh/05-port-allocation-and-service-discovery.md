@@ -407,7 +407,7 @@ controller:
 | `PodScoped` | 每个 Pod 分配独立的端口值 | 同一组件的多个 Pod 需要不同端口（hostNetwork 场景） |
 | `RoleScoped` | 角色内所有 Pod 共享同一个端口值 | 角色对外暴露统一端口（组件间通信） |
 
-端口在创建 Pod 时注入。修改端口分配注解会替换 RoleInstance 及其 Pod。新的 `RoleScoped` 值只有在重建 Pod 后才会生效。配置不变时，如果缺少端口分配记录，或 `RoleScoped` 值与 RoleInstanceSet 的记录不一致，影响 Pod 的规格更新会暂停，直到分配记录修复。
+端口在创建 Pod 时注入。修改端口分配注解会替换 RoleInstance 及其 Pod。新的 `RoleScoped` 值只有在重建 Pod 后才会生效。配置不变时，如果 RoleInstance 上的端口分配记录缺失或无效，影响 Pod 的规格更新会暂停，直到分配记录修复。
 
 ### 配置端口分配
 
