@@ -64,16 +64,6 @@ var rbgBlockerFamilyPriority = []string{
 // condition-message limit and leaves room for truncation and diagnostic suffixes.
 const rbgMessageByteLimit = 32000
 
-// rbgBlockerOwnMessageBudget caps the room the controller's own message may take in a joined
-// blocker message. Without it an own message close to the whole limit would leave the family
-// summary nothing and the join would overflow, cutting the own text the warning gate matches on.
-const rbgBlockerOwnMessageBudget = rbgMessageByteLimit / 2
-
-// rbgBlockerOwnInMessage is the own message as it appears inside a blocker message.
-func rbgBlockerOwnInMessage(own string) string {
-	return boundConditionMessageTo(own, rbgBlockerOwnMessageBudget)
-}
-
 // rbgBlockerOwnReserve is the room rbgBlockerMessage leaves for the controller's own message when
 // the two are joined, so the own message survives whole and the suffix checks that compare a
 // stored message with it keep matching.
@@ -81,7 +71,7 @@ func rbgBlockerOwnReserve(own string) int {
 	if own == "" {
 		return 0
 	}
-	return len(rbgBlockerOwnMessageSeparator) + len(rbgBlockerOwnInMessage(own))
+	return len(rbgBlockerOwnMessageSeparator) + len(own)
 }
 
 // rbgBlockerMessage summarises a blocker family over roles, leaving reserve bytes for a message
@@ -1192,7 +1182,12 @@ func rbgCurrentBlocker(
 			own := ownMessages[family]
 			message := rbgBlockerMessage(family, roles, rbgBlockerOwnReserve(own))
 			if own != "" {
-				return family, message + rbgBlockerOwnMessageSeparator + rbgBlockerOwnInMessage(own)
+				// The own message is joined whole and only the combined text is bounded, so the
+				// summary gives up room first and the controller's own diagnostic keeps every byte
+				// the budget allows. A message that still does not fit is cut at the tail, which
+				// drops the suffix the warning gate matches on; that repeats the warning, which is
+				// the safe direction for a blocker nobody can confirm.
+				return family, boundConditionMessage(message + rbgBlockerOwnMessageSeparator + own)
 			}
 			return family, message
 		}
@@ -1213,10 +1208,13 @@ const rbgConditionMessageEllipsis = "..."
 // the message through boundConditionMessage, so a blocker long enough to be truncated is
 // compared in its bounded form: comparing the raw text there would stop matching and the warning
 // would re-fire on every retry.
+//
+// A message cut at the tail carries neither form, because the truncation lands inside the own
+// message. That returns false, so the warning repeats rather than being suppressed on a match
+// that cannot be confirmed.
 func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
 	return stored == own || stored == boundConditionMessage(own) ||
-		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own) ||
-		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+rbgBlockerOwnInMessage(own))
+		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own)
 }
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this

@@ -3250,10 +3250,45 @@ func TestRBGCurrentBlockerKeepsTheOwnMessageUnderAHugeRoleList(t *testing.T) {
 		"the second reconcile has to recognise its own blocker in the stored message")
 }
 
-func TestRBGBlockerJoinedMessageFitsWhenTheOwnMessageIsOversized(t *testing.T) {
-	// An aggregate error over thousands of roles can make the own message larger than the whole
-	// condition budget. The composition has to stay inside the limit with the own message still at
-	// the end, or the stored message is bounded again and the warning gate stops matching.
+func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhenItFits(t *testing.T) {
+	// A 200-byte family summary next to a 20,000-byte controller error fits the 32,000-byte
+	// budget, so the own message has to survive whole: cutting it would drop diagnostic text the
+	// budget has room for.
+	own := "spec.groupTemplate.spec.roles[0]: " + strings.Repeat("own-detail ", 2000)
+	require.Greater(t, len(own), 20000)
+	require.Less(t, len(own), rbgMessageByteLimit, "the fixture has to fit the budget on its own")
+
+	observations := make(map[string]risObservation, 3)
+	for _, role := range []string{"prefill", "decode", "encoder"} {
+		observations[role] = risObservation{
+			generation: 3,
+			progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+				Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+				Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+			},
+		}
+	}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.Contains(t, message, "affects 3 roles", "the summary still describes the family")
+	require.True(t, strings.HasSuffix(message, rbgBlockerOwnMessageSeparator+own),
+		"the own message survives whole when the combined text fits")
+
+	persisted := &metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionTrue,
+		Reason: workloadconstants.ProgressingReasonInvalidSpec, Message: message, ObservedGeneration: 4,
+	}
+	require.True(t, preCheckBlockerReported(persisted, 4, own),
+		"the gate recognises the stored message, so the warning does not re-fire")
+}
+
+func TestRBGBlockerJoinedMessageRepeatsTheWarningWhenTruncated(t *testing.T) {
+	// An own message larger than the whole budget cannot be carried at the tail of a bounded
+	// message. The truncation drops the suffix the gate matches on, so the warning repeats
+	// instead of being suppressed on a match that cannot be confirmed.
 	own := "spec.groupTemplate.spec.roles[0]: " + strings.Repeat("own-detail ", rbgMessageByteLimit/11+64)
 	require.Greater(t, len(own), rbgMessageByteLimit, "the fixture has to exceed the whole budget")
 
@@ -3273,13 +3308,11 @@ func TestRBGBlockerJoinedMessageFitsWhenTheOwnMessageIsOversized(t *testing.T) {
 	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
 	require.LessOrEqual(t, len(message), rbgMessageByteLimit, "the composed message has to fit the budget")
 	require.Contains(t, message, "affects 200 roles", "the summary still describes the family")
-	require.True(t, strings.HasSuffix(message, rbgBlockerOwnInMessage(own)),
-		"the own message keeps its bounded form at the end")
 
 	persisted := &metav1.Condition{
 		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionTrue,
 		Reason: workloadconstants.ProgressingReasonInvalidSpec, Message: message, ObservedGeneration: 4,
 	}
-	require.True(t, preCheckBlockerReported(persisted, 4, own),
-		"the gate still recognises the stored message, so the warning does not re-fire")
+	require.False(t, preCheckBlockerReported(persisted, 4, own),
+		"a truncated message cannot confirm the match, so the warning has to repeat")
 }
