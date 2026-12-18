@@ -3314,6 +3314,51 @@ func rbgCarryingCondition(cond *metav1.Condition) *workloadsv1alpha2.RoleBasedGr
 	return rbg
 }
 
+// TestPreCheckBlockerUnchangedWithTheOmittedRoleClause covers the stored blocker the writer
+// actually produces when the controller's own message fills the budget. The summary gives up its
+// room first, so it keeps no role names and states them as "; and N more" instead -- a clause
+// that carries the separator the gate uses to find the boundary. Reading the first separator
+// there takes the clause for the join, extracts "and N more; <error>" as the start of the own
+// message, and replays every buffered warning when the child part flips between the aggregate and
+// the bare error.
+func TestPreCheckBlockerUnchangedWithTheOmittedRoleClause(t *testing.T) {
+	observations := map[string]risObservation{}
+	for _, role := range []string{"prefill", "decode"} {
+		observations[role] = risObservation{
+			generation: 3,
+			progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+				Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+				Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+			},
+		}
+	}
+	// Long enough to take the whole budget, and carrying a separator of its own, so the case
+	// covers both boundaries the gate has to tell apart.
+	own := `annotations "rbg.workloads.x-k8s.io/workload-type" is unsupported: ` +
+		`apps/v1/StatefulSet; detail ` + strings.Repeat("e", rbgMessageByteLimit)
+
+	family, joined := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.Contains(t, joined, "; and ", "the fixture has to keep the omitted-role clause")
+	require.True(t, strings.HasSuffix(joined, rbgConditionMessageEllipsis),
+		"the fixture has to be cut, or it does not exercise the truncated form")
+
+	bare := boundConditionMessage(own)
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(bare, 4)), storedBlocker(joined, 4), own),
+		"the child blocker clearing must not replay the warning")
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(joined, 4)), storedBlocker(bare, 4), own),
+		"the child blocker appearing must not replay the warning either")
+
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(rbgCarryingCondition(storedBlocker(bare, 4)), storedBlocker(joined, 4), own,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: own}})
+	require.Empty(t, recorder.Events, "the flap must not replay the buffered warning")
+}
+
 // TestPreCheckBlockerUnchangedAcrossAChildReadFlap pins the gate against the child part of
 // the message moving underneath an unchanged preCheck failure. The writer stores the
 // child-aggregated "<family> affects roles ...; <own>" form when the RoleInstanceSet read

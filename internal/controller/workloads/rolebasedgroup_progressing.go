@@ -21,6 +21,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -1231,18 +1232,40 @@ func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
 		return false
 	}
 	body := strings.TrimSuffix(stored, rbgConditionMessageEllipsis)
-	// The boundary is the one after the child summary, which is the first separator in the
-	// text: the summary is a family and a list of role names, and neither can contain one. The
-	// own message can, because a validation error echoes an annotation value verbatim, so
-	// searching from the end would take a separator inside the failure for the join and read
-	// the rest of the failure as its start.
-	separator := strings.Index(body, rbgBlockerOwnMessageSeparator)
-	if separator < 0 {
+	boundary := rbgBlockerOwnBoundary(body)
+	if boundary < 0 {
 		return false
 	}
-	tail := body[separator+len(rbgBlockerOwnMessageSeparator):]
+	tail := body[boundary:]
 	return tail != "" && strings.HasPrefix(own, tail)
 }
+
+// rbgBlockerOwnBoundary returns the index just past the separator that joins the child summary to
+// the controller's own message, or -1 when the text carries none.
+//
+// It cannot simply take the first separator. The summary is a family and a list of role names,
+// and when the own message fills the budget the role names do not fit: the writer states them as
+// "; and N more" instead, which is a separator of its own. The own message can carry separators
+// too, because a validation error echoes an annotation value verbatim. The join is therefore the
+// first separator that is not followed by the omitted-role clause.
+func rbgBlockerOwnBoundary(body string) int {
+	from := 0
+	for from < len(body) {
+		idx := strings.Index(body[from:], rbgBlockerOwnMessageSeparator)
+		if idx < 0 {
+			return -1
+		}
+		boundary := from + idx + len(rbgBlockerOwnMessageSeparator)
+		if !rbgOmittedRolesClause.MatchString(body[boundary:]) {
+			return boundary
+		}
+		from = boundary
+	}
+	return -1
+}
+
+// rbgOmittedRolesClause matches the summary's statement about the roles that did not fit.
+var rbgOmittedRolesClause = regexp.MustCompile(`^and [0-9]+ more`)
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
 // reconcile. Unlike the entry blocker it is a current fact, so it needs no
