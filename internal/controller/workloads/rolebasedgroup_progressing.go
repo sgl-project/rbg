@@ -78,7 +78,7 @@ func rbgBlockerOwnReserve(own string) int {
 // rbgBlockerMessage summarises a blocker family over roles, leaving reserve bytes for a message
 // appended after it.
 func rbgBlockerMessage(family string, roles []string, reserve int) string {
-	sorted := sortedCopy(roles)
+	sorted := rbgRoleNamesForSummary(sortedCopy(roles))
 	noun := "roles"
 	if len(sorted) == 1 {
 		noun = "role"
@@ -126,6 +126,20 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 		return boundConditionMessage(full)
 	}
 	return boundConditionMessage(message)
+}
+
+// rbgRoleNamesForSummary renders role names for the summary without the separator that joins the
+// summary to the controller's own message. A role name is only required to be non-empty, so it can
+// contain "; " and a summary built from it would carry a separator the boundary search reads as
+// the join: a role named "prefill; canary" would make "canary; <error>" look like the controller's
+// own segment. The summary is a diagnostic, so the separator inside a name is rewritten rather
+// than escaped, which keeps every other name intact.
+func rbgRoleNamesForSummary(names []string) []string {
+	rendered := make([]string, len(names))
+	for i, name := range names {
+		rendered[i] = strings.ReplaceAll(name, rbgBlockerOwnMessageSeparator, ";")
+	}
+	return rendered
 }
 
 func boundConditionMessage(message string) string {

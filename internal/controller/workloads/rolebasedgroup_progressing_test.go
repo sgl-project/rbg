@@ -3293,6 +3293,33 @@ func TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary(t *testing.T) 
 		"the incomplete-observation diagnostic has to survive a near-limit summary")
 }
 
+// TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin covers a role whose name carries the
+// separator that joins the summary to the controller's own message. A role name only has to be
+// non-empty, so "prefill; canary" is a legal name; rendered verbatim it would put a separator in
+// the summary, and when the child blocker cleared the boundary search would read
+// "canary; <error>" as the controller's own segment and replay the unchanged warning.
+func TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin(t *testing.T) {
+	const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
+	observations := map[string]risObservation{"prefill; canary": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+
+	family, joined := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.NotContains(t, strings.TrimSuffix(joined, rbgBlockerOwnMessageSeparator+own),
+		rbgBlockerOwnMessageSeparator, "the summary must not carry the separator itself")
+
+	// The child blocker clears, so the stored message is the bare own message.
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(boundConditionMessage(own), 4)), storedBlocker(joined, 4), own),
+		"clearing the child blocker must not replay the unchanged warning")
+}
+
 // TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment covers a previous aggregate whose
 // own segment ends with text that a later failure produces exactly. A suffix match would read
 // that as the join and suppress the new warning.
@@ -3434,11 +3461,15 @@ func TestRBGBlockerJoinedMessageDoesNotRepeatTheWarningWhenTruncated(t *testing.
 	require.Empty(t, recorder.Events,
 		"an unchanged truncated blocker must not re-fire the buffered warning")
 
-	// Control: a different blocker in the same generation is a new failure and still warns.
-	changed := storedBlocker(
-		workloadconstants.ProgressingReasonInvalidSpec+" affects 200 roles; role-001 failed too", 4)
-	r.emitPreCheckEvents(rbgCarryingCondition(changed), previous.DeepCopy(), own, []preCheckEvent{
-		{reason: FailedReconcileWorkload, message: "Failed to validate role role-000 declaration, err: oversized"},
+	// Control: a different failure in the same generation is a new blocker and still warns. Both
+	// sides come from the writer and from the error that produced them, so the control cannot pass
+	// just because its inputs disagree.
+	const other = "spec.groupTemplate.spec.roles[1]: workload type is not supported"
+	_, changedMessage := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: other})
+	changed := storedBlocker(changedMessage, 4)
+	r.emitPreCheckEvents(rbgCarryingCondition(changed), previous.DeepCopy(), other, []preCheckEvent{
+		{reason: FailedReconcileWorkload, message: other},
 	})
 	require.Len(t, recorder.Events, 1, "a changed blocker still emits its warning")
 }
