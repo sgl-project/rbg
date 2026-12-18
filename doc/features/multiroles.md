@@ -136,9 +136,10 @@ HPA can target individual roles via RoleBasedGroupScalingAdapter. See [Autoscali
 ## Updating Roles with `kubectl patch`
 
 A JSON merge patch (`kubectl patch --type=merge`) replaces arrays wholesale. Patching
-`spec.roles` therefore replaces the whole roles array, and a field you leave out of a
-replacement role is not carried over from the stored role: it falls back to its CRD schema
-default if it has one, and is unset otherwise. `replicas` defaults to `1`, so a patch that
+`spec.roles` therefore replaces the whole roles array: a role you leave out of the patch is
+removed entirely, together with its workloads, and a field you leave out of a replacement role
+is not carried over from the stored role. Such a field falls back to its CRD schema default if
+it has one, and is unset otherwise. `replicas` defaults to `1`, so a patch that
 updates one field of a role silently scales that role down. Fields without a schema default
 are dropped outright: omitting `dependencies` silently changes the order roles start in, and
 dropping a role annotation such as `rbg.workloads.x-k8s.io/role-workload-type` changes which
@@ -156,8 +157,7 @@ kubectl patch rbg my-rbg --type=merge -p '{"spec":{"roles":[{
 
 Admission cannot reject this: the resulting object is valid, and the API server cannot tell
 "the user wants 1 replica" from "the user left the field out". Pod counts change with no
-warning event; the patch does emit the Normal `SucceedCreateRevision` event every
-`spec.roles` change produces, but nothing flags the unintended scale-down.
+warning event, so nothing flags the unintended scale-down.
 
 Two ways to avoid it:
 
@@ -166,11 +166,14 @@ Two ways to avoid it:
 
   ```bash
   kubectl patch rbg my-rbg --type=json \
-    -p '[{"op": "replace", "path": "/spec/roles/0/replicas", "value": 3}]'
+    -p '[{"op": "test", "path": "/spec/roles/0/name", "value": "worker"},
+         {"op": "replace", "path": "/spec/roles/0/replicas", "value": 3}]'
   ```
 
-  Use `add` rather than `replace` for a field the stored role may not have at all, such as
-  `/spec/roles/0/rolloutStrategy`: `replace` fails when the path does not exist.
+  The `test` operation makes the patch fail instead of modifying the wrong role when the
+  stored order differs from what you expected. Use `add` rather than `replace` for a field the
+  stored role may not have at all, such as `/spec/roles/0/rolloutStrategy`: `replace` fails
+  when the path does not exist.
 
 Read the roles back after a merge patch (`kubectl get rbg my-rbg -o yaml`) if you are unsure
 which fields the stored roles carried.
