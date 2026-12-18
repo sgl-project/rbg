@@ -67,7 +67,9 @@ Three paths still replace the RoleInstance object itself:
   restart budgets and no member Pod runs with template state derived from the
   old group size.
 - Changes to a component’s port allocator annotation use the creation path
-  to allocate ports. Unchanged configurations reuse existing assignments.
+  to allocate ports. For unchanged configurations, the controller checks existing assignments
+  before committing a Pod-affecting update. Missing or invalid assignments
+  block the update until corrected. Policy-only changes skip this check.
 
 When an instance moves to a new revision, state follows these rules.
 

@@ -106,7 +106,7 @@ func (c *realControl) Refresh(instance *workloadsv1alpha2.RoleInstance, opts *Up
 		Status:             v1.ConditionTrue,
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	}
-	err := c.updateCondition(instance, newCondition)
+	err := c.updateCondition(instance, newCondition, nil)
 	return RefreshResult{RefreshErr: err}
 }
 
@@ -121,13 +121,18 @@ func (c *realControl) currentInstance(instance *workloadsv1alpha2.RoleInstance) 
 	return clone, nil
 }
 
-func (c *realControl) updateCondition(instance *workloadsv1alpha2.RoleInstance, condition workloadsv1alpha2.RoleInstanceCondition) error {
+func (c *realControl) updateCondition(instance *workloadsv1alpha2.RoleInstance, condition workloadsv1alpha2.RoleInstanceCondition, spec *UpdateSpec) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		clone, err := c.currentInstance(instance)
 		if err != nil {
 			return err
 		}
 
+		if spec != nil {
+			if err := validateReusablePorts(clone, spec); err != nil {
+				return err
+			}
+		}
 		if hasEqualCondition(clone, &condition) {
 			return nil
 		}
@@ -163,7 +168,7 @@ func (c *realControl) Update(instance *workloadsv1alpha2.RoleInstance, oldRevisi
 			Status:             v1.ConditionFalse,
 			Reason:             "StartInPlaceUpdate",
 		}
-		if err := c.updateCondition(instance, newCondition); err != nil {
+		if err := c.updateCondition(instance, newCondition, spec); err != nil {
 			return UpdateResult{InPlaceUpdate: true, UpdateErr: err}
 		}
 	}
@@ -183,6 +188,11 @@ func (c *realControl) Update(instance *workloadsv1alpha2.RoleInstance, oldRevisi
 func (c *realControl) prepareRoleInstanceClone(instance *workloadsv1alpha2.RoleInstance, spec *UpdateSpec, opts *UpdateOptions) (*workloadsv1alpha2.RoleInstance, error) {
 	clone, err := c.currentInstance(instance)
 	if err != nil {
+		return nil, err
+	}
+
+	// Recheck on the fresh object on every retry, before committing the revision.
+	if err := validateReusablePorts(clone, spec); err != nil {
 		return nil, err
 	}
 

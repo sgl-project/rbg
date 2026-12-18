@@ -130,18 +130,6 @@ func (rc *realControl) Update(
 }
 
 func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSet, coreControl core.Control, instance *workloadsv1alpha2.RoleInstance) (bool, time.Duration, error) {
-	// Recover a stale PreparingUpdate state and its preUpdateHook NotReady key
-	// before any short-circuit (paused sets, empty update diffs, ordinary
-	// rollouts): only the lifecycle state machine clears them, and an instance
-	// carrying them counts as unavailable forever. No-op for sets that still
-	// own a lifecycle and for clean instances.
-	rescued, err := rc.rescueStalePreparingUpdate(gs, instance)
-	if err != nil {
-		return false, 0, err
-	}
-	if rescued {
-		return true, 0, nil
-	}
 	opts := coreControl.GetUpdateOptions()
 	opts = inplaceupdate.SetOptionsDefaults(opts)
 
@@ -293,13 +281,8 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 	return 0, nil
 }
 
-// rescueStalePreparingUpdate clears a stale PreparingUpdate state and the
-// preUpdateHook NotReady key recorded before a set dropped spec.lifecycle. The
-// instance can otherwise count as unavailable forever: only the lifecycle state
-// machine clears that state, and a crash between the readiness write and the
-// label write can leave only the key behind. A PreparingDelete label stays on
-// its own rescue path: the transition would otherwise remove the preDeleteHook
-// key instead.
+// rescueStalePreparingUpdate releases a preUpdateHook left behind when a
+// selected instance's set dropped lifecycle, including partial readiness writes.
 func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) (bool, error) {
 	if set.Spec.Lifecycle != nil {
 		return false, nil
@@ -315,60 +298,34 @@ func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleIns
 	if state != constants.RoleInstanceLifecycleStatePreparingUpdate && !keyPresent {
 		return false, nil
 	}
-	// Only report a patch when the server state will actually change. The
-	// label transitions for any state other than Normal; the NotReady key is
-	// removed only while the RoleInstanceCustomReady gate is still declared —
-	// removeNotReadyKey is a silent no-op once the gate was dropped. Reporting
-	// a no-op patch would short-circuit every Update reconcile and silently
-	// stall the set's rollout.
-	labelWillChange := state != constants.RoleInstanceLifecycleStateNormal
-	gatePresent := false
-	for _, gate := range instance.Spec.ReadinessGates {
-		if gate.ConditionType == workloadsv1alpha2.RoleInstanceCustomReady {
-			gatePresent = true
-			break
+	// A Normal instance with no readiness gate cannot change. Reporting a
+	// successful transition in that case would stall every subsequent move.
+	if state == constants.RoleInstanceLifecycleStateNormal {
+		gated := false
+		for _, gate := range instance.Spec.ReadinessGates {
+			if gate.ConditionType == workloadsv1alpha2.RoleInstanceCustomReady {
+				gated = true
+				break
+			}
+		}
+		if !gated {
+			return false, nil
 		}
 	}
-	if !labelWillChange && !gatePresent {
-		// The stale key no longer gates readiness (the gate was dropped), and
-		// the label is already Normal: nothing changes on the server.
-		return false, nil
-	}
-	gotInstance, err := rc.clearStalePreparingUpdate(instance)
+	updated, got, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, true)
 	if err != nil {
 		return false, err
 	}
-	if gotInstance != nil {
-		utils.ResourceVersionExpectations.Expect(gotInstance)
+	if updated && got != nil {
+		utils.ResourceVersionExpectations.Expect(got)
 	}
-	// The transition ran even when only the NotReady key was removed with the
-	// label already Normal: the instance state changed on the API server.
+	// Removing only the readiness key does not count as a label update.
 	return true, nil
 }
 
-// clearStalePreparingUpdate drives the normal lifecycle transition for an
-// instance whose set dropped spec.lifecycle while it sat in PreparingUpdate.
-// Passing markNotReady=true makes the transition remove the preUpdateHook
-// NotReady key from RoleInstanceCustomReady; without it the readiness gate
-// stays False forever even after the label is normalized.
-func (rc *realControl) clearStalePreparingUpdate(instance *workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
-	updated, gotInstance, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(
-		instance, constants.RoleInstanceLifecycleStateNormal, true)
-	if err != nil {
-		return nil, err
-	}
-	if !updated {
-		return nil, nil
-	}
-	return gotInstance, nil
-}
-
 // moveInstanceSpecForRecreatePod moves a stateless instance's spec to the
-// update revision without deleting the instance. It reports whether the move
-// happened; a revision that changes the component shape cannot move in place
-// and reports false so the caller falls back to the specified-delete
-// replacement. An in-place update failure returns the error so a transient
-// failure is retried instead of replacing the instance.
+// update revision. Return false only when the caller should replace the
+// instance. Lifecycle recovery and transient errors defer the move.
 func (rc *realControl) moveInstanceSpecForRecreatePod(
 	set *workloadsv1alpha2.RoleInstanceSet,
 	coreControl core.Control,
@@ -385,16 +342,14 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	}
 
 	opts := coreControl.GetUpdateOptions()
-	if lifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStatePreparingUpdate {
-		// refreshInstanceState already recovered the stale state; normalize the
-		// label on the moved object as well in case the informer copy still
-		// reports the pre-recovery value.
-		opts.AdditionalFuncs = append(opts.AdditionalFuncs,
-			lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStateNormal))
-	}
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
 		return false, nil
+	}
+	// Only recover lifecycle state for a selected, reusable RecreatePod target.
+	// Wait for the refreshed object before writing its new spec.
+	if rescued, err := rc.rescueStalePreparingUpdate(set, instance); err != nil || rescued {
+		return rescued, err
 	}
 	res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 	if res.InPlaceUpdate {
