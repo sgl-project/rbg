@@ -64,8 +64,8 @@ func TestV090ProfileRecordsNoRewrites(t *testing.T) {
 	require.Empty(t, profile.rewrites.leaderOnlyServices,
 		"KEP-260 landed before v0.9.0")
 	require.Empty(t, profile.rewrites.discoveryConfigChildren)
-	require.Empty(t, profile.rewrites.scalingAdapterLabelPins,
-		"v0.9.0 already backfills the has-scaling-adapter label")
+	require.Equal(t, map[string]bool{fxScaling: true}, profile.rewrites.scalingAdapterLabelPins,
+		"v0.9.0 does not set the has-scaling-adapter label, so the upgraded controller backfills it")
 
 	require.True(t, profile.normalizesStrategyTypeOnWrite,
 		"v0.9.0 stores the normalized strategy type, so the fixtures are created already normalized")

@@ -269,7 +269,7 @@ func v080Profile() *releaseProfile {
 // so its clusters are the population the frozen-deprecated-role contract covers, and it is
 // the release doc/migration-v1alpha1-to-v1alpha2.md starts from.
 func v090Profile() *releaseProfile {
-	// Nothing is recorded, which is the point of this hop.
+	// Nothing in the spec is recorded, which is the point of this hop.
 	//
 	// v0.9.0 ships a defaulter for all three kinds that carry the update strategy type --
 	// RoleBasedGroup, RoleBasedGroupSet and RoleInstanceSet -- and each maps the v1alpha1
@@ -281,10 +281,19 @@ func v090Profile() *releaseProfile {
 	// already renders the KEP-576 discovery ConfigMap the current way, so none of those are
 	// rewrites either.
 	//
+	// The has-scaling-adapter label is the one thing this hop still writes: v0.9.0 does not
+	// set it at all, and the controller backfills it on the first reconcile of any RBG with
+	// an enabled scaling adapter, so the fixture that has one carries the label afterwards
+	// on every hop. Leaving it unrecorded made phase 3 report "up-sa: false -> true" as an
+	// unrecorded metadata change on the v0.9.0 leg, which is a gap in this profile rather
+	// than a defect in the hop.
+	//
 	// The KEP-260 selector narrowing, the KEP-576 discovery ConfigMap rewrite and the
 	// group-unique-hash -> group-uid rename all landed before v0.9.0, so a v0.9.0 cluster
 	// upgrading to the version under test must see no rendering change at all.
-	rewrites := recordedRewrites{}
+	rewrites := recordedRewrites{
+		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
+	}
 
 	return &releaseProfile{
 		installValues: []string{
