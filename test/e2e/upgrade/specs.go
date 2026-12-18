@@ -449,6 +449,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				// captureAll restart comparison, so the counts are checked here.
 				g.Expect(podContainerRestarts(after.pod)).To(gomega.Equal(podContainerRestarts(exclusiveBefore.pod)),
 					"this hop has no legacy selector to migrate, so no container may restart")
+				// The fixture runs in its own namespace, so captureAll never compares its Pod
+				// metadata either. A dropped label such as role-name would take the Pod out of
+				// its headless Service's selector while the UID, affinity, revision hash and
+				// restart counts above all still matched.
+				g.Expect(podLabelDiff(
+					exclusiveBefore.pod.Labels, after.pod.Labels, podLabelMigrationEnabled())).To(gomega.BeEmpty(),
+					"this hop has no legacy selector to migrate, so the pod labels must not change")
 				return
 			}
 			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision))
