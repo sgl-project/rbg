@@ -136,18 +136,18 @@ HPA can target individual roles via RoleBasedGroupScalingAdapter. See [Autoscali
 ## Updating Roles with `kubectl patch`
 
 A JSON merge patch (`kubectl patch --type=merge`) replaces arrays wholesale. Patching
-`spec.roles` therefore replaces the whole roles array: a role you leave out of the patch is
-removed entirely, together with its workloads, and a field you leave out of a replacement role
-is not carried over from the stored role. Such a field falls back to its CRD schema default if
-it has one, and is unset otherwise. `replicas` defaults to `1`, so a patch that
-updates one field of a role silently scales that role down. Fields without a schema default
+`spec.roles` therefore replaces the whole roles array, so the patch has to carry every role the
+RBG keeps: **a role you leave out is deleted, together with its workloads**, not left as it was.
+A field you leave out of a replacement role is not carried over from the stored role either:
+it falls back to its CRD schema default if it has one, and is unset otherwise. `replicas`
+defaults to `1`, so a patch that updates one field of a role silently scales that role down. Fields without a schema default
 are dropped outright: omitting `dependencies` silently changes the order roles start in, and
 dropping a role annotation such as `rbg.workloads.x-k8s.io/role-workload-type` changes which
 workload type renders the role.
 
 ```bash
-# The role currently has replicas: 5. This patch does not mention replicas,
-# so the replacement role takes the schema default and the role scales to 1.
+# The RBG has only this one role, and it currently has replicas: 5. This patch does not
+# mention replicas, so the replacement role takes the schema default and the role scales to 1.
 kubectl patch rbg my-rbg --type=merge -p '{"spec":{"roles":[{
   "name": "worker",
   "rolloutStrategy": {"type": "RollingUpdate"},
@@ -156,12 +156,15 @@ kubectl patch rbg my-rbg --type=merge -p '{"spec":{"roles":[{
 ```
 
 Admission cannot reject this: the resulting object is valid, and the API server cannot tell
-"the user wants 1 replica" from "the user left the field out". Pod counts change with no
-warning event, so nothing flags the unintended scale-down.
+"the user wants 1 replica" from "the user left the field out". For a role with no bound
+RoleBasedGroupScalingAdapter, the pod count changes with no warning event, so nothing flags the
+unintended scale-down. A role that is bound to a scaling adapter is the exception: the adapter's
+replica count is authoritative, the controller writes it back, and it reports the drift with a
+`ReplicasOverriddenByAdapter` warning event naming the role and the adapter.
 
 Two ways to avoid it:
 
-- Send every field the role uses in each replacement element of `spec.roles`.
+- Send every role in `spec.roles`, and every field each role uses, in the replacement array.
 - Change a single field in place with a JSON patch, which does not replace the array:
 
   ```bash
