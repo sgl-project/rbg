@@ -456,6 +456,11 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				g.Expect(podLabelDiff(
 					exclusiveBefore.pod.Labels, after.pod.Labels, podLabelMigrationEnabled())).To(gomega.BeEmpty(),
 					"this hop has no legacy selector to migrate, so the pod labels must not change")
+				// Both releases inject the exclusive-topology annotation, and this fixture bypasses
+				// checkPodMetadataStable, so an in-place edit that dropped it would leave every
+				// other assertion in this branch intact.
+				g.Expect(stringMapDiff(exclusiveBefore.pod.Annotations, after.pod.Annotations)).To(gomega.BeEmpty(),
+					"this hop has no legacy selector to migrate, so the pod annotations must not change")
 				// The child's UpdateRevision and the pod's hash can stay put while a revision is
 				// added to the group or the child's role revision label moves, because the
 				// exclusive-topology annotation is folded into the role hashes. This fixture is

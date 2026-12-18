@@ -298,7 +298,9 @@ RBG integrates with ecosystem components for production LLM inference:
 
 The supported source for a v0.10.0 upgrade is **v0.9.0, with the
 [v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) completed**. A
-cluster older than v0.9.0 upgrades to v0.9.0 first and then to v0.10.0.
+cluster that installed v0.7.0 or v0.8.0 and has already completed the migration upgrades directly.
+A cluster that has not, including anything from v0.6.0 or earlier, which has no
+`RoleInstanceSet`, upgrades to v0.9.0 first and then to v0.10.0.
 
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
 from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop

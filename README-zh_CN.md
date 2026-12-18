@@ -294,8 +294,9 @@ RBG 集成生态组件用于生产级 LLM 推理：
 ### 支持的升级路径
 
 升级到 v0.10.0 支持的来源版本是 **v0.9.0，并已完成
-[v1alpha1 到 v1alpha2 迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)**。早于 v0.9.0 的集群
-请先升级到 v0.9.0，再升级到 v0.10.0。
+[v1alpha1 到 v1alpha2 迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)**。安装于 v0.7.0 或
+v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，包括 v0.6.0 及更早版本（其中没有
+`RoleInstanceSet`），请先升级到 v0.9.0，再升级到 v0.10.0。
 
 升级测试套件（`make test-e2e-upgrade`）可以选择 v0.7.0、v0.8.0 或 v0.9.0 作为来源版本，
 通过 `RBGS_FROM_GIT_TAG` 指定。v0.7.0 这一跳会触发两项多跳改写：KEP-260 共享 Service
