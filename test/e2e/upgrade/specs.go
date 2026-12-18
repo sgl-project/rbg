@@ -1163,14 +1163,20 @@ func expectSetChildMaintainsDiscoveryConfig(f *framework.Framework, name string)
 	gomega.Expect(child.HasStatefulRole()).To(
 		gomega.BeTrue(), "set child %s has no stateful role, so it has no discovery ConfigMap to observe", name,
 	)
+	// The member count is checked, not just the name: a payload that lists the role with zero
+	// members would satisfy presence, and phase 4 only scales fxSet, so the missing membership
+	// of the other child would go unnoticed.
 	sizes := discoveryRoleSizes(gomega.Default, f, name)
 	for i := range child.Spec.Roles {
 		role := &child.Spec.Roles[i]
-		if workloadsv1alpha2.IsStatefulRole(role) {
-			gomega.Expect(sizes).To(
-				gomega.HaveKey(role.Name), "the discovery ConfigMap of %s does not list role %s", name, role.Name,
-			)
+		if !workloadsv1alpha2.IsStatefulRole(role) {
+			continue
 		}
+		expected := int(ptr.Deref(role.Replicas, 0))
+		gomega.Expect(sizes).To(
+			gomega.HaveKeyWithValue(role.Name, expected),
+			"the discovery ConfigMap of %s does not list role %s with its %d members", name, role.Name, expected,
+		)
 	}
 }
 
