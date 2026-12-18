@@ -302,8 +302,8 @@ RBG 集成生态组件用于生产级 LLM 推理：
 选择器默认值、KEP-576 discovery ConfigMap 改写、group-unique-hash 改为 group-uid。
 v0.8.0 这一跳只触发后两项，因为 v0.8.0 已经把共享 Service 的选择解析为 LeaderOnly，但仍然
 按旧方式写入 discovery ConfigMap，并且仍然用 group-unique-hash 生成独占拓扑的选择器。
-v0.9.0 这一跳不触发其中任何一项：它是生产升级路径，用于验证已完成迁移的集群在升级后不会有
-任何变化。
+v0.9.0 这一跳不触发其中任何一项：它是生产升级路径，用于验证已完成迁移的集群在升级后不会
+移动任何工作负载（仅回填 has-scaling-adapter 标签）。
 
 ---
 

@@ -45,12 +45,14 @@ func TestFromProfileResolvesEverySupportedRelease(t *testing.T) {
 	}
 }
 
-// TestV090ProfileRecordsNoRewrites pins that the v0.9.0 hop expects nothing to change.
+// TestV090ProfileRecordsOnlyScalingAdapterLabelBackfill pins what the v0.9.0 hop records.
 // v0.9.0 ships the mutating webhooks that normalize every legacy update strategy spelling,
 // backfills the engine-runtime label and generates the exclusive-topology selector from
-// group-uid, so there is no stored legacy value and no label for the upgrade to heal. The
-// KEP-260, KEP-576 and group-unique-hash rewrites all landed before it.
-func TestV090ProfileRecordsNoRewrites(t *testing.T) {
+// group-uid, so there is no stored legacy value and no label for the upgrade to heal, and
+// the KEP-260, KEP-576 and group-unique-hash rewrites all landed before it. What is left is
+// the set children phase 3 observes and the has-scaling-adapter label the upgraded
+// controller backfills, because v0.9.0 never sets that label.
+func TestV090ProfileRecordsOnlyScalingAdapterLabelBackfill(t *testing.T) {
 	t.Setenv("RBGS_FROM_GIT_TAG", "v0.9.0")
 	t.Setenv("RBGS_FROM_TAG", "")
 
@@ -63,7 +65,10 @@ func TestV090ProfileRecordsNoRewrites(t *testing.T) {
 		"nothing on this hop may add a revision")
 	require.Empty(t, profile.rewrites.leaderOnlyServices,
 		"KEP-260 landed before v0.9.0")
-	require.Empty(t, profile.rewrites.discoveryConfigChildren)
+	require.Equal(t,
+		map[string]bool{setChildName(fxSet): true, legacySetChildName(): true},
+		profile.rewrites.discoveryConfigChildren,
+		"this field is the observation list phase 3 iterates, and the legacy set fixture exists on this leg too")
 	require.Equal(t, map[string]bool{fxScaling: true}, profile.rewrites.scalingAdapterLabelPins,
 		"v0.9.0 does not set the has-scaling-adapter label, so the upgraded controller backfills it")
 
@@ -75,74 +80,7 @@ func TestV090ProfileRecordsNoRewrites(t *testing.T) {
 	require.Equal(t, constants.GroupUIDLabelKey, profile.exclusiveTopologyFromLabel)
 	require.Contains(t, profile.installValues, "controller.image.tag=v0.9.0-f19ec8a4")
 	require.Contains(t, profile.installValues, "controller.features.portAllocator.enabled=true")
+	require.Contains(t, profile.installValues, "controller.replicaCount=1",
+		"the chart's two replicas leave the webhook Service routing to a pod that is not listening yet")
 	require.Contains(t, profile.newBundleMarker.description, "DEGRADED")
-}
-
-// TestV090FixturesUseOnlyRoleInstanceSet pins the invariant the v0.9.0 leg depends on:
-// that release's webhook refuses a role created with a deprecated workload type, even
-// with controller.deprecatedWorkloadTypes.enabled=true, because the flag only
-// grandfathers roles that already existed. A fixture that selects a deprecated type
-// therefore cannot be created on a v0.9.0 install at all, and phase 1 fails on the
-// first one with "workload type is deprecated; new uses are not accepted".
-//
-// The other two legs keep the deprecated-type fixtures: their releases predate the gate,
-// which is the coverage this suite exists to keep.
-func TestV090FixturesUseOnlyRoleInstanceSet(t *testing.T) {
-	t.Setenv("RBGS_FROM_GIT_TAG", "v0.9.0")
-	t.Setenv("RBGS_FROM_TAG", "")
-
-	const roleInstanceSet = "workloads.x-k8s.io/v1alpha2/RoleInstanceSet"
-
-	profile := v090Profile()
-	require.False(t, profile.acceptsNewDeprecatedWorkloadRoles,
-		"v0.9.0 refuses a role created with a deprecated workload type")
-
-	fixtures := buildFixtures("upgrade-e2e", profile)
-	for _, rbg := range fixtures {
-		for i := range rbg.Spec.Roles {
-			workload := rbg.Spec.Roles[i].Annotations[constants.RoleWorkloadTypeAnnotationKey]
-			require.Contains(t, []string{"", roleInstanceSet}, workload,
-				"%s/%s would be refused on a v0.9.0 install", rbg.Name, rbg.Spec.Roles[i].Name)
-		}
-	}
-	// The deprecated-type fixtures must be gone, not merely relabelled: a RoleInstanceSet
-	// fixture under the Deployment fixture's name would keep passing this test while
-	// silently dropping the coverage its name promises.
-	for _, name := range []string{fxDeploy, fxSts, fxLws} {
-		for _, rbg := range fixtures {
-			require.NotEqual(t, name, rbg.Name, "%s is a deprecated-type fixture and cannot exist on this leg", name)
-		}
-	}
-
-}
-
-// TestEarlierFixturesKeepDeprecatedWorkloads is the other half of the switch: the
-// v0.7.0 and v0.8.0 legs must still create the deprecated-type fixtures, because that is
-// where "a role the old release created keeps working across the upgrade" is observed.
-func TestEarlierFixturesKeepDeprecatedWorkloads(t *testing.T) {
-	for _, tc := range []struct {
-		gitTag  string
-		profile func() *releaseProfile
-	}{
-		{"v0.7.0", v070Profile},
-		{"v0.8.0", v080Profile},
-	} {
-		t.Run(tc.gitTag, func(t *testing.T) {
-			t.Setenv("RBGS_FROM_GIT_TAG", tc.gitTag)
-			t.Setenv("RBGS_FROM_TAG", "")
-
-			profile := tc.profile()
-			require.True(t, profile.acceptsNewDeprecatedWorkloadRoles,
-				"%s predates the admission gate", tc.gitTag)
-
-			names := make(map[string]bool)
-			for _, rbg := range buildFixtures("upgrade-e2e", profile) {
-				names[rbg.Name] = true
-			}
-			for _, name := range []string{fxDeploy, fxSts, fxLws} {
-				require.True(t, names[name], "%s is missing from the %s fixture set", name, tc.gitTag)
-			}
-
-		})
-	}
 }

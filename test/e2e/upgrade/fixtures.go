@@ -119,41 +119,19 @@ const (
 //
 // The never-ready fixture is not in here: phase 1 waits for readiness on everything
 // this returns, and that fixture exists precisely because it never gets there.
-//
-// The three deprecated-workload fixtures are only part of the set on a from-release
-// whose admission webhook still accepts a role created with a deprecated workload type.
-// v0.9.0 refuses one, so a v0.9.0 install cannot hold a freshly created Deployment,
-// StatefulSet or LeaderWorkerSet role and phase 1 has nothing to create there; see
-// releaseProfile.acceptsNewDeprecatedWorkloadRoles.
-func buildFixtures(ns string, p *releaseProfile) []*workloadsv1alpha2.RoleBasedGroup {
-	fixtures := []*workloadsv1alpha2.RoleBasedGroup{buildStandaloneFixture(ns)}
-	if p.acceptsNewDeprecatedWorkloadRoles {
-		fixtures = append(fixtures,
-			buildDeploymentFixture(ns),
-			buildStatefulSetFixture(ns),
-			buildLWSFixture(ns),
-		)
-	}
-	return append(fixtures,
+func buildFixtures(ns string) []*workloadsv1alpha2.RoleBasedGroup {
+	return []*workloadsv1alpha2.RoleBasedGroup{
+		buildStandaloneFixture(ns),
+		buildDeploymentFixture(ns),
+		buildStatefulSetFixture(ns),
+		buildLWSFixture(ns),
 		buildLeaderWorkerPatternFixture(ns),
 		buildDependenciesFixture(ns),
 		buildScalingAdapterFixture(ns),
 		buildCustomComponentsFixture(ns),
 		buildMidRolloutFixture(ns),
 		buildLegacyStrategyFixture(ns),
-	)
-}
-
-// deprecatedWorkloadTarget names the fixture a spec should disturb when it needs a
-// fixture to disturb rather than the deprecated workload type itself. On a leg whose
-// webhook refuses new deprecated-type roles the fixture set has none of them, so the
-// RoleInstanceSet baseline stands in; the spec's subject is the upgraded controller's
-// behaviour, not the workload type.
-func deprecatedWorkloadTarget(deprecatedFixture string) string {
-	if fromProfile().acceptsNewDeprecatedWorkloadRoles {
-		return deprecatedFixture
 	}
-	return fxStandalone
 }
 
 // buildStandaloneFixture is the baseline: default RoleInstanceSet workload, an

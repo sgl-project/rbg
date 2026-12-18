@@ -100,7 +100,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.BeforeAll(
 		func() {
-			rbgs = buildFixtures(f.Namespace, fromProfile())
+			rbgs = buildFixtures(f.Namespace)
 			rbgSet = buildSetFixture(f.Namespace)
 			engineRuntimeSet = buildEngineRuntimeSetFixture(f.Namespace)
 			pending = buildPendingFixture(f.Namespace)
@@ -706,7 +706,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		"[phase 4] still recreates a pod that is deleted after the upgrade", func() {
-			target := findFixture(rbgs, deprecatedWorkloadTarget(fxDeploy))
+			target := findFixture(rbgs, fxDeploy)
 			roleName := target.Spec.Roles[0].Name
 			mutated = append(mutated, target.Name)
 
@@ -1030,7 +1030,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// A shallow check on purpose: the point is that the upgraded controller serves
 			// and reconciles this API. Whether warmup itself works is the main e2e
 			// suite's question.
-			target := findFixture(rbgs, deprecatedWorkloadTarget(fxSts))
+			target := findFixture(rbgs, fxSts)
 			warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
 				ObjectMeta: metav1.ObjectMeta{Namespace: f.Namespace, Name: "up-warmup"},
 				Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
