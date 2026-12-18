@@ -190,14 +190,19 @@ kubectl delete -f config/crd/bases/
 [v1alpha1 migration](../../../doc/migration-v1alpha1-to-v1alpha2.md). The CRD upgrade
 hook applies the CRD changes; migration completeness is the operator's responsibility.
 
-While old controller Pods terminate, the API server may briefly reject admission requests until
-the webhook Service stops routing to them. These rejections do not modify RBG workloads; retry the
-request. The manager Deployment has no preStop drain, so controller Pods terminate in the default
-grace period. This is a behavior change relative to v0.9.0, which shipped the drain (#587): v0.10.0
-removes the 5 s preStop sleep and returns `terminationGracePeriodSeconds` to the Kubernetes default
-of 30 s, so admission rejections during controller Pod termination become possible again. On
-clusters where endpoint propagation is slow, restore the drain with a post-renderer or a kustomize
-patch that re-adds the preStop sleep and sets a grace period of at least the sleep plus 30 s.
+During an upgrade from v0.9.0, existing controller Pods retain their 5 s `preStop` sleep and
+35 s termination grace period (#587). Pods created from the v0.10.0 template have no sleep
+and use the default 30 s grace period.
+
+When these new Pods terminate during a rollout, eviction or node drain, the API server may
+still route requests to a webhook that has stopped serving. Admission rejects those writes
+before persistence. Retry the affected request and make sure automation handles these failures.
+
+To restore the drain on clusters with slow endpoint propagation, use a Helm post-renderer or
+Kustomize patch. For Kubernetes 1.28 compatibility, set the controller container's
+`lifecycle.preStop.exec.command` to `["/bin/sleep", "5"]` and verify the image contains
+`/bin/sleep`. Set the Pod's `terminationGracePeriodSeconds` to at least 35 s to allow
+30 s for shutdown after the sleep.
 
 With `--reuse-values`, Helm keeps the old release's values in place of the new chart's defaults, so
 an upgrade from a chart without `controller.podDisruptionBudget` and
