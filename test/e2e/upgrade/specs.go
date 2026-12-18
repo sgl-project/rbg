@@ -827,6 +827,15 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		"[phase 4] heals legacy update strategy types on the next write through the mutating webhook", func() {
+			// A release whose defaulter already normalized the spelling on write has
+			// nothing left for the upgraded webhook to heal: phase 1 stored the
+			// normalized value, so this spec would assert a write that changed
+			// nothing and prove nothing about the heal.
+			if fromProfile().normalizesStrategyTypeOnWrite {
+				ginkgo.Skip(fmt.Sprintf(
+					"%s stores the normalized strategy type, so the fixtures never held a legacy value to heal",
+					fromGitTag()))
+			}
 			// The stored values phase 3 confirmed cannot be written again: the new
 			// CRD enums reject both. What keeps upgraded clusters working is the
 			// mutating webhook, which normalizes a legacy value before validation.
