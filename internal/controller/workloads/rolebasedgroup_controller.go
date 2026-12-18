@@ -2422,7 +2422,7 @@ func rejectNegativePartition(partition *intstr.IntOrString) error {
 	if partition == nil {
 		return nil
 	}
-	value := int32(partition.IntVal)
+	value := partition.IntVal
 	if partition.Type == intstr.String {
 		parsed, err := strconv.Atoi(strings.TrimSuffix(partition.StrVal, "%"))
 		if err != nil {
