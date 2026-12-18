@@ -71,6 +71,16 @@ type releaseProfile struct {
 	// exclusiveTopologyFromLabel is the generated selector key in the from-release.
 	// Its replacement is allowed to roll only the isolated exclusive-topology fixture.
 	exclusiveTopologyFromLabel string
+
+	// admitsRoundedFullPartition reports whether the release accepts a percentage
+	// partition that rounds up to the whole replica count. v0.7.0 has no admission
+	// check on the partition, so a role pinned at "90%" of four replicas is stored
+	// with all four; v0.8.0's ValidateRollingUpdate rejects a partition at or above
+	// the replica count on CREATE, so that leg cannot hold the fixture at all. The
+	// changed-inputs fixture is built from this: where the release admits the value
+	// the hop is what releases an instance, and where it does not the fixture stores
+	// the count form and the hop has to leave it alone.
+	admitsRoundedFullPartition bool
 }
 
 // bundleMarker identifies one observable difference between the CRD bundle of the
@@ -235,6 +245,7 @@ func v070Profile() *releaseProfile {
 		prunesRestartPolicyConfig:  true,
 		rewrites:                   rewrites,
 		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
+		admitsRoundedFullPartition: true,
 	}
 }
 

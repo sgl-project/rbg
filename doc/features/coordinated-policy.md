@@ -102,13 +102,22 @@ this release does not change what a percentage means.
 ### How the per-role budgets add up
 
 A coordination rule gives every role it covers one budget, that role's `maxUnavailable`,
-resolved against the role's own replicas. Without `parallelAdvance` only one role moves per
-round, so at most one role's budget is in flight at a time. With `parallelAdvance: true` the
-followers move in the same round as the slowest role, so the replicas that can be
-unavailable at once is the sum of the budgets of the roles that move in that round, not the
-budget of one role. Two rules that share a role do not add up: for a shared role the smaller
-`maxUnavailable` and the larger `partition` of the two rules win, so a role never carries two
-budgets at once.
+resolved against the role's own replicas. With `parallelAdvance: true` the followers move in
+the same round as the slowest role, so the replicas that can be unavailable at once is the sum
+of the budgets of the roles that move in that round, not the budget of one role.
+
+Without `parallelAdvance` a round hands one role a new target, which paces how many roles
+advance per reconcile. That is not a bound on concurrent unavailability. A replica counts as
+updated before it becomes ready, so the next round can hand the next role a target while the
+previous role's replica is still unavailable: with two roles at `maxUnavailable: 1`, both can
+have a replica unavailable at the same time. Serial pacing bounds the advance per round, not
+the disruption across a rollout.
+
+Two rules that share a role do not add up: for a shared role the smaller `maxUnavailable` and
+the larger `partition` of the two rules win, so a role never carries two budgets at once. A
+budget is compared the way the child resolves it, so a percentage is rounded against the role's
+`maxSurge`, and a rule that sets no `maxUnavailable` compares as the one replica the role rolls
+with.
 
 ### Example: Coordinated Rolling Update
 

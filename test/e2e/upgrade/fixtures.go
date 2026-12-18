@@ -110,16 +110,21 @@ const (
 	chgPlain  = "plain"
 
 	chgPinnedReplicas = 4
-	chgPlainReplicas  = 2
+	chgPlainReplicas  = 4
 
 	// chgPartitionPercent is the role-level partition written as a percentage, and
 	// chgPinnedFloor is what it resolves to after the upgrade: three of four, leaving one
-	// instance of headroom. The from-releases resolved it to the full four.
+	// instance of headroom. The from-releases round the percentage up to the whole count and
+	// stored all four, which is the reading the upgrade changes. Only v0.7.0 admits that value;
+	// the other leg stores chgPinnedFloor itself, so the pin is the same before and after.
 	chgPartitionPercent = "90%"
 	chgPinnedFloor      = 3
 
 	// chgMaxSkew is the integer maxSkew. Earlier releases dropped the parse error and read it
-	// as zero, which collapsed the band; after the upgrade it is a band of two replicas.
+	// as zero, which collapsed the band; after the upgrade it is a band of two replicas. The
+	// unpinned role has four replicas so that it can run past a band of two: with two replicas
+	// the difference the bound is asserted on could never exceed the band, whatever the
+	// controller did.
 	chgMaxSkew   = 2
 	coordMaxSkew = "50%"
 
@@ -381,10 +386,20 @@ func buildCoordinatedPolicy(ns string) *workloadsv1alpha2.CoordinatedPolicy {
 // together in the default mode: no rule sets parallelAdvance, so one role advances per round.
 func buildChangedInputsFixture(ns string) *workloadsv1alpha2.RoleBasedGroup {
 	template := wrappersv2.BuildBasicPodTemplateSpec()
-	partition := intstr.FromString(chgPartitionPercent)
 
-	// The percentage partition lives on the role, not on the rule: a rule-level partition is
-	// newer than v0.7.0 and would be pruned from the stored object.
+	// The partition lives on the role, not on the rule: a rule-level partition is newer than
+	// v0.7.0 and would be pruned from the stored object.
+	//
+	// Which form it takes depends on what the from-release admits. A percentage that rounds up
+	// to the whole replica count is the case whose reading changed, but only v0.7.0 accepts one:
+	// v0.8.0's ValidateRollingUpdate rejects a partition at or above the replica count on
+	// CREATE, so the suite would stop before the upgrade. That leg stores the count form
+	// instead, which both readings resolve to the same three instances, and the hop then has to
+	// leave the pin alone rather than release it.
+	partition := intstr.FromInt32(chgPinnedFloor)
+	if fromProfile().admitsRoundedFullPartition {
+		partition = intstr.FromString(chgPartitionPercent)
+	}
 	pinned := wrappersv2.BuildStandaloneRole(chgPinned).
 		WithReplicas(chgPinnedReplicas).
 		WithRollingUpdate(wrappersv2.BuildRollingUpdate(1, 0)).

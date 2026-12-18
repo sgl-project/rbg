@@ -17,6 +17,7 @@ limitations under the License.
 package workloads
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -76,17 +77,37 @@ func isNegativeValue(value intstr.IntOrString) bool {
 // against the reconciler's parsers on one corpus. The two implementations are hand-maintained
 // copies, and the comments in api/workloads/v1alpha2 promise they read a value exactly the same
 // way; without this test only a matching edit keeps that true.
+// isZeroPercent reports whether the value is a percentage that resolves to a zero band.
+func isZeroPercent(value intstr.IntOrString) bool {
+	if value.Type != intstr.String {
+		return false
+	}
+	parsed, err := strconv.Atoi(strings.TrimSuffix(value.StrVal, "%"))
+	return err == nil && parsed == 0
+}
+
 func TestRollingUpdateGrammar_AdmissionMatchesTheReconciler(t *testing.T) {
 	for _, value := range rollingUpdateGrammarCorpus() {
 		// maxSkew, maxUnavailable and partition all read the same count grammar in the
 		// validator, so each one gets the whole corpus.
 		t.Run("maxSkew/"+value.String(), func(t *testing.T) {
-			// maxSkew is the one field with a range rule on top of the grammar: a band narrower
-			// than one replica can never advance, so both sides reject it. Comparing against the
-			// maxSkew canonicalizer keeps that rule in the cross-check instead of excluding the
-			// value from the corpus.
+			// maxSkew is the one field with a range rule on top of the grammar: admission rejects
+			// a band narrower than one replica, because a new one can only hold the rule. The
+			// reconciler deliberately reads a stored one instead of refusing it: a policy written
+			// before that rule existed would otherwise freeze a rollout that used to progress, so
+			// the two sides agree on the grammar and differ only on the range.
 			admissionErr := workloadsv1alpha2.ValidateCoordinatedPolicyRollingUpdate(rollingPolicyWith("maxSkew", value))
 			_, canonicalErr := canonicalMaxSkew(value)
+			if value.Type == intstr.Int && value.IntVal >= 0 && value.IntVal < 1 {
+				require.Error(t, admissionErr, "admission must reject a band narrower than one replica")
+				require.NoError(t, canonicalErr, "a stored count below one has to stay readable")
+				return
+			}
+			if value.Type == intstr.String && isZeroPercent(value) {
+				require.Error(t, admissionErr, "admission must reject a zero band")
+				require.NoError(t, canonicalErr, "a stored zero band has to stay readable")
+				return
+			}
 			require.Equal(t, canonicalErr == nil, admissionErr == nil,
 				"admission and canonicalMaxSkew must agree: admission=%v reconciler=%v", admissionErr, canonicalErr)
 		})

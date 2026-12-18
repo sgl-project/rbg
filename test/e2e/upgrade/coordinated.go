@@ -18,10 +18,12 @@ package upgrade
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
@@ -129,11 +131,12 @@ func prepareChangedInputsRollout(
 	ginkgo.By("starting a rollout of " + target.Name + " under its integer maxSkew and percentage partition")
 	startChangedInputsRollout(f, target)
 
-	// The from-releases resolve "90%" of four up to the full four, so chgPinned cannot move, and
-	// they read the integer maxSkew as zero, so the band collapses. Which role the release then
-	// lets through depends on the release, so this waits for every pod to be Running rather than
-	// for a particular split; the split is recorded below and every later bound is written
-	// against what was actually observed.
+	// Where the from-release admits the percentage it rounds "90%" of four up to the whole four,
+	// so chgPinned cannot move, and it reads the integer maxSkew as zero, so the band collapses.
+	// Where it does not, the fixture stores the count form and the pin leaves one instance of
+	// headroom from the start. Either way which role the release lets through depends on the
+	// release, so this waits for every pod to be Running rather than for a particular split; the
+	// split is recorded below and every later bound is written against what was actually observed.
 	gomega.Eventually(
 		func(g gomega.Gomega) {
 			for _, role := range []string{chgPinned, chgPlain} {
@@ -235,12 +238,13 @@ func assertChangedInputsHeld(
 ) {
 	target := findFixture(rbgs, fxChangedInputs)
 
-	// The hop is allowed to move instances the from-release left: the upgraded reading of "90%"
-	// resolves the partition to three of four, so chgPinned has exactly one instance of headroom,
-	// and the integer maxSkew lets chgPlain run up to that movement plus the band. Requiring every
-	// captured instance to survive would contradict the movement the fixture is built to allow, and
-	// would only pass while the upgraded controller had not reconciled yet, so this pins the floor
-	// the partition leaves. The bounds on the rest are asserted against `before` below.
+	// The hop is allowed to move instances the from-release left: on the leg that stored the whole
+	// count the upgraded reading resolves "90%" of four to three and releases one instance, and on
+	// the leg that stored the count the partition is the same three before and after. The integer
+	// maxSkew then lets chgPlain run up to that movement plus the band. Requiring every captured
+	// instance to survive would contradict the movement the fixture is built to allow, and would
+	// only pass while the upgraded controller had not reconciled yet, so this pins the floor the
+	// partition leaves. The bounds on the rest are asserted against `before` below.
 	ginkgo.By("checking the hop left " + target.Name + " inside the movement the from-release left")
 	pinnedPods := listPodFactsForRole(gomega.Default, f, target, chgPinned)
 	gomega.Expect(countSurvivors(at[chgPinned], pinnedPods)).To(
@@ -257,8 +261,46 @@ func assertChangedInputsHeld(
 	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew).ToNot(gomega.BeNil())
 	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew.IntValue()).To(gomega.Equal(int(chgMaxSkew)))
 
-	// The from-releases pinned all four instances of chgPinned, so the headroom the upgraded
-	// reading of "90%" leaves is the only movement this partition can allow.
+	// An instance the from-release had already updated has to come through the hop untouched.
+	// Comparing only against the original snapshot cannot see a second replacement: an instance
+	// replaced before the hop and again during it leaves that count unchanged, because the
+	// replacement is not one of the pods the original snapshot knows. The pods that were already
+	// at the target revision are named by the child's update revision, and each of them has to
+	// still be there with its identity and its restart counts.
+	ginkgo.By("checking the hop left the instances that were already updated untouched")
+	alreadyUpdated := 0
+	for _, role := range []string{chgPinned, chgPlain} {
+		ris := &workloadsv1alpha2.RoleInstanceSet{}
+		gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{
+			Namespace: target.Namespace,
+			Name:      target.GetWorkloadName(&workloadsv1alpha2.RoleSpec{Name: role}),
+		}, ris)).To(gomega.Succeed())
+		revision := ris.Status.UpdateRevision
+		gomega.Expect(revision).ToNot(gomega.BeEmpty(),
+			"the %s child carries no update revision to compare its pods against", role)
+		current := listPodFactsForRole(gomega.Default, f, target, role)
+		for name, was := range at[role] {
+			// The revision label is compared the way the child compares it: a short hash is
+			// equal to the revision name it came from.
+			if !atTargetRevision(was, revision) {
+				continue
+			}
+			alreadyUpdated++
+			now, found := current[name]
+			gomega.Expect(found).To(gomega.BeTrue(),
+				"%s instance %s was already at the target revision and the hop replaced it", role, name)
+			gomega.Expect(now.UID).To(gomega.Equal(was.UID),
+				"%s instance %s was replaced during the hop", role, name)
+			gomega.Expect(now.RestartCounts).To(gomega.Equal(was.RestartCounts),
+				"%s instance %s restarted during the hop", role, name)
+		}
+	}
+	gomega.Expect(alreadyUpdated).To(gomega.BeNumerically(">", 0),
+		"no instance was already updated before the hop, so this check proves nothing")
+
+	// The floor the partition leaves is the only movement this pin can allow: on the leg that
+	// stored the whole count it is what the upgraded reading releases, and on the other it is
+	// what the release stored itself.
 	ginkgo.By(fmt.Sprintf(
 		"checking the percentage partition lets at most %d instance of %s move while the rule holds",
 		chgPinnedReplicas-chgPinnedFloor, chgPinned,
@@ -275,6 +317,8 @@ func assertChangedInputsHeld(
 
 			// The integer maxSkew is a band of two replicas against the slowest role's observed
 			// count, so the unpinned role may not get further than that ahead of the pinned one.
+			// chgPlain has more replicas than the band, so a controller that ignored the bound
+			// could put it four ahead and this would catch it.
 			plainPods := listPodFactsForRole(g, f, target, chgPlain)
 			plainUpdated := len(before[chgPlain]) - countSurvivors(before[chgPlain], plainPods)
 			pinnedUpdated := chgPinnedReplicas - countSurvivors(before[chgPinned], pods)
@@ -425,4 +469,24 @@ func assertCoordinatedMidRolloutHeld(
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.Succeed())
 	f.ExpectRbgV2Equal(target)
+}
+
+// atTargetRevision reports whether a pod recorded in a snapshot was already running the revision
+// the child is now updating to. The comparison follows the child's own: the label holds either
+// the revision name or its short form, which is the last dash-separated segment.
+func atTargetRevision(facts PodFacts, revision string) bool {
+	label := facts.Labels[appsv1.ControllerRevisionHashLabelKey]
+	if label == "" {
+		return false
+	}
+	if label == revision {
+		return true
+	}
+	return label == shortRevision(revision)
+}
+
+// shortRevision is the trailing hash of a revision name, as the child compares it.
+func shortRevision(revision string) string {
+	parts := strings.Split(revision, "-")
+	return parts[len(parts)-1]
 }

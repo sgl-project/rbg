@@ -4147,7 +4147,7 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerHoldsTheRul
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, targetProgress(roleStatuses), nil, nil)
 	require.ErrorContains(t, err, "cannot be satisfied",
 		"decode is pinned by its own partition, so prefill cannot advance inside the bound and the rule has to say so")
 
@@ -4194,7 +4194,7 @@ func Test_CalculateRollingUpdateForPolicyRule_InvalidMaxSkewFailsTheRound(t *tes
 		}
 
 		r := &RoleBasedGroupReconciler{}
-		strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
+		strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, targetProgress(roleStatuses), nil, nil)
 		require.Error(t, err, "maxSkew %q must fail the round", invalidValue)
 		require.Len(t, strategies, 2, "maxSkew %q must still hold the coordinated roles", invalidValue)
 		for role, hold := range map[string]int32{"prefill": 4, "decode": 4} {
@@ -4253,7 +4253,7 @@ func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionHolds
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil, nil)
 	require.ErrorContains(t, err, "cannot be satisfied",
 		"a is pinned by its own rule, so rule a-b cannot advance b inside the bound and has to say so")
 
@@ -4316,7 +4316,7 @@ func Test_CalculateRollingUpdateForPolicyRule_QuotedCountBudgetReachesTheChild(t
 
 	t.Run("success path", func(t *testing.T) {
 		r := &RoleBasedGroupReconciler{}
-		strategies, err := r.calculateRollingUpdateForPolicyRule(newRBG(), ruleWith(maxSkew), roleStatuses, nil, nil)
+		strategies, err := r.calculateRollingUpdateForPolicyRule(newRBG(), ruleWith(maxSkew), roleStatuses, targetProgress(roleStatuses), nil, nil)
 		require.NoError(t, err)
 
 		for _, role := range []string{"prefill", "decode"} {
@@ -4335,7 +4335,7 @@ func Test_CalculateRollingUpdateForPolicyRule_QuotedCountBudgetReachesTheChild(t
 	t.Run("held strategies for a rule another rule holds", func(t *testing.T) {
 		// The second assignment site: heldStrategiesForRules canonicalizes the budget it
 		// renders while the rule is held, so dropping that copy must fail here.
-		held, err := heldStrategiesForRules(newRBG(), []workloadsv1alpha2.CoordinatedPolicyRule{*ruleWith(maxSkew)}, nil, roleStatuses, nil)
+		held, err := heldStrategiesForRules(newRBG(), []workloadsv1alpha2.CoordinatedPolicyRule{*ruleWith(maxSkew)}, nil, targetProgress(roleStatuses), nil)
 		require.NoError(t, err)
 
 		for _, role := range []string{"prefill", "decode"} {
@@ -4352,7 +4352,7 @@ func Test_CalculateRollingUpdateForPolicyRule_QuotedCountBudgetReachesTheChild(t
 		// canonical budget, since it is what the roles roll with while they are held.
 		invalidSkew := intstr.FromString("ten")
 		r := &RoleBasedGroupReconciler{}
-		strategies, err := r.calculateRollingUpdateForPolicyRule(newRBG(), ruleWith(invalidSkew), roleStatuses, nil, nil)
+		strategies, err := r.calculateRollingUpdateForPolicyRule(newRBG(), ruleWith(invalidSkew), roleStatuses, targetProgress(roleStatuses), nil, nil)
 		require.Error(t, err, "an unreadable maxSkew fails the round")
 
 		for _, role := range []string{"prefill", "decode"} {
@@ -4409,7 +4409,7 @@ func Test_heldStrategiesForRules_LeavesSoloRulesAlone(t *testing.T) {
 		{Name: "solo", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
 	}
 
-	held, err := heldStrategiesForRules(rbg, policies, nil, roleStatuses, nil)
+	held, err := heldStrategiesForRules(rbg, policies, nil, targetProgress(roleStatuses), nil)
 	require.NoError(t, err)
 	require.NotContains(t, held, "solo",
 		"a single-role rule renders no strategy, so the hold must not pin its role")
@@ -4433,7 +4433,7 @@ func Test_heldStrategiesForRules_MergesOverlappingBudgetsAtRenderedCount(t *test
 	rules := []workloadsv1alpha2.CoordinatedPolicyRule{rule("percent", "b", percent), rule("count", "c", count)}
 	for range 2 {
 		held, err := heldStrategiesForRules(rbg, rules, nil,
-			[]workloadsv1alpha2.RoleStatus{{Name: "a", UpdatedReplicas: 4}}, map[string]int32{"a": 10, "b": 10, "c": 10})
+			targetProgress([]workloadsv1alpha2.RoleStatus{{Name: "a", UpdatedReplicas: 4}}), map[string]int32{"a": 10, "b": 10, "c": 10})
 		require.NoError(t, err)
 		require.Equal(t, &percent, held["a"].MaxUnavailable, "at 10 rendered replicas, 10% resolves to 1 and must beat 2")
 		require.Equal(t, int32(6), held["a"].Partition.IntVal, "the merged hold must still freeze the observed mix")
@@ -4500,7 +4500,7 @@ func Test_handleCoordinationStrategies_InvalidRuleKeepsReconciling(t *testing.T)
 		recorder: recorder,
 	}
 
-	plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+	plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil, nil)
 	strategies := plan.strategies
 	require.NoError(t, err, "a rule with an unreadable maxSkew must not abort the reconcile")
 	require.NotNil(t, strategies, "the strategies must be applied so the rest of the reconcile continues")
@@ -4573,7 +4573,7 @@ func Test_handleCoordinationStrategies_WarnsOncePerDistinctFailure(t *testing.T)
 	r := &RoleBasedGroupReconciler{client: cl, recorder: recorder}
 
 	for i := 0; i < 2; i++ {
-		plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+		plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil, nil)
 		strategies := plan.strategies
 		require.NoError(t, err, "reconcile %d must still continue with the held strategies", i)
 		require.NotNil(t, strategies, "reconcile %d must return the pinned strategies", i)
@@ -4587,7 +4587,7 @@ func Test_handleCoordinationStrategies_WarnsOncePerDistinctFailure(t *testing.T)
 	stored.Generation = 2
 	require.NoError(t, cl.Update(context.Background(), stored))
 
-	_, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+	_, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, recorder.Events, 2,
 		"a policy generation change must emit a second warning")
@@ -4645,7 +4645,7 @@ func Test_handleCoordinationStrategies_UnreadablePartitionHoldsTheRoles(t *testi
 		recorder: recorder,
 	}
 
-	plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+	plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil, nil)
 	strategies := plan.strategies
 	require.NoError(t, err, "the reconcile must continue so the held strategies can be applied")
 	require.NotNil(t, strategies)
@@ -4703,7 +4703,7 @@ func Test_CalculateRollingUpdateForAllCoordination_HoldFreezesAPartiallyUpdatedR
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil, nil)
 	require.Error(t, err, "the unreadable maxSkew must still be reported")
 
 	require.NotNil(t, strategies["a"].Partition)
@@ -4770,7 +4770,7 @@ func Test_CalculateRollingUpdateForAllCoordination_UnrelatedInvalidPartitionIsIg
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil, nil)
 	require.NoError(t, err, "a partition on a role outside the coordination must not fail it")
 	// Pinned, not bounded: the slowest-role pick is deterministic (getFastestAndSlowestRole
 	// tie-breaks by name), so an assertion that only required a value below the replica count
@@ -4824,7 +4824,7 @@ func Test_CalculateRollingUpdateForAllCoordination_HoldUsesTheRenderedReplicas(t
 	scalingTargets := map[string]int32{"a": 8}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, scalingTargets)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, scalingTargets, nil)
 	require.Error(t, err, "the unreadable maxSkew must still be reported")
 
 	require.NotNil(t, strategies["a"].Partition)
@@ -4888,7 +4888,7 @@ func Test_CalculateRollingUpdateForAllCoordination_ScalingTargetBelowSpecUsesThe
 	scalingTargets := map[string]int32{"a": 2, "b": 2}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, scalingTargets)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, scalingTargets, nil)
 	require.NoError(t, err)
 
 	require.NotNil(t, strategies["a"].Partition)
@@ -4922,7 +4922,7 @@ func Test_CalculateRollingUpdateForAllCoordination_OverlapUsesRenderedBudget(t *
 	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{Policies: policies}}
 	statuses := []workloadsv1alpha2.RoleStatus{{Name: "a", Replicas: 10}, {Name: "b", Replicas: 10}, {Name: "c", Replicas: 10}}
 	r := &RoleBasedGroupReconciler{}
-	merged, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, statuses, map[string]int32{"a": 10})
+	merged, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, statuses, map[string]int32{"a": 10}, nil)
 	require.NoError(t, err)
 	require.Equal(t, &percent, merged["a"].MaxUnavailable,
 		"10%% resolves to 1 at the rendered count of 10, so it is stricter than 2")
@@ -5025,7 +5025,7 @@ func Test_CalculateRollingUpdateForAllCoordination_SkewBandUsesTheRenderedCount(
 	scalingTargets := map[string]int32{"a": 2, "b": 2}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, scalingTargets)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, scalingTargets, nil)
 	require.NoError(t, err)
 	for _, role := range []string{"a", "b"} {
 		require.NotNil(t, strategies[role].Partition)
@@ -5117,7 +5117,7 @@ func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionHoldsItsRu
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil, nil)
 	require.Error(t, err, "an unreadable partition must fail the round")
 	require.NotNil(t, strategies, "an unreadable partition must still hold the coordinated roles")
 	for _, role := range []string{"a", "b"} {
@@ -5174,7 +5174,7 @@ func Test_CalculateRollingUpdateForAllCoordination_InvalidRuleDoesNotStopTheRest
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil, nil)
 	require.Error(t, err, "the broken rule must be reported")
 	require.Contains(t, err.Error(), "broken", "the error must name the rule that could not be applied")
 
@@ -5231,7 +5231,7 @@ func Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp(t *testing.T)
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, targetProgress(roleStatuses), nil, nil)
 	require.NoError(t, err)
 
 	for _, role := range policyRule.Roles {
@@ -5881,7 +5881,7 @@ func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionStaysScope
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil, nil)
 	require.Error(t, err, "an unreadable partition must still be reported")
 	require.NotNil(t, strategies, "an unreadable partition must still hold the roles it applies to")
 
@@ -6067,7 +6067,7 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionPinIsNotAnUnsatisfiableBa
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, targetProgress(roleStatuses), nil, nil)
 	require.NoError(t, err, "a pin that stops the round is not an unsatisfiable band")
 	for _, role := range []string{"prefill", "decode"} {
 		strategy, ok := strategies[role]
@@ -6114,7 +6114,7 @@ func Test_HeldStrategiesForRules_KeepsATighterUserPartition(t *testing.T) {
 		{Name: "decode", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
 	}
 
-	held, err := heldStrategiesForRules(rbg, policy, nil, roleStatuses, nil)
+	held, err := heldStrategiesForRules(rbg, policy, nil, targetProgress(roleStatuses), nil)
 	require.NoError(t, err)
 	require.Equal(t, "100%", held["prefill"].Partition.StrVal,
 		"the hold must keep the user's full pin, not loosen it to the observed mix")
@@ -6213,7 +6213,7 @@ func Test_handleCoordinationStrategies_UnreadableMaxUnavailableHoldsTheRoles(t *
 				recorder: recorder,
 			}
 
-			plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil)
+			plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, nil, nil)
 			strategies := plan.strategies
 			require.NoError(t, err, "the reconcile must continue so the held strategies can be applied")
 			require.NotNil(t, strategies)
@@ -6238,41 +6238,76 @@ func Test_handleCoordinationStrategies_UnreadableMaxUnavailableHoldsTheRoles(t *
 // against the value the child actually rolls with. GetScaledValueFromIntOrPercent reads nil as
 // zero, so comparing the raw fields let an unset side win and the merge kept the default while a
 // rule asked for less.
-func Test_mergeStrategyRollingUpdate_NilMaxUnavailableUsesTheChildDefault(t *testing.T) {
+func Test_mergeStrategyRollingUpdate_UnsetBudgetComparesAsOneReplica(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 	rbg := &workloadsv1alpha2.RoleBasedGroup{
 		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
 			Roles: []workloadsv1alpha2.RoleSpec{{Name: "a", Replicas: replicas(100)}},
 		},
 	}
-	one := intstr.FromInt32(1)
+	five := intstr.FromInt32(5)
 
+	// An omitted maxUnavailable is the one replica validateRolloutStrategy supplies before the
+	// coordination override, not the CRD's 10% fallback: a rule asking for five must lose the
+	// merge to a rule that sets nothing, in either order.
 	for _, tt := range []struct {
 		name string
 		a, b *intstr.IntOrString
-		want *intstr.IntOrString
 	}{
-		{
-			name: "an unset side compares as the default and loses",
-			a:    &one,
-			b:    nil,
-			want: &one,
-		},
-		{
-			name: "an unset side compares as the default and wins",
-			a:    nil,
-			b:    &one,
-			want: &one,
-		},
+		{name: "a budget of five against an unset one", a: &five, b: nil},
+		{name: "an unset budget against a budget of five", a: nil, b: &five},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			merged := mergeStrategyRollingUpdate(rbg,
 				map[string]workloadsv1alpha2.RollingUpdate{"a": {MaxUnavailable: tt.a}},
 				map[string]workloadsv1alpha2.RollingUpdate{"a": {MaxUnavailable: tt.b}},
 				nil)
-			require.NotNil(t, merged["a"].MaxUnavailable)
-			require.Equal(t, *tt.want, *merged["a"].MaxUnavailable,
-				"the merge must keep the smaller budget, with an unset side resolved to the 10%% default")
+			require.Equal(t, int32(1), effectiveMaxUnavailable(merged["a"].MaxUnavailable, nil, 100, 0),
+				"the role has to keep rolling with the one replica it rolled with before the rule")
+		})
+	}
+}
+
+// Test_mergeStrategyRollingUpdate_MixedPercentAndCountUsesTheChildRounding covers the comparison
+// between a percentage budget and a count budget on a role that can surge. Both RoleInstanceSet
+// implementations round maxUnavailable down when maxSurge is positive, so on four replicas with
+// a surge of one a 10% budget is zero unavailable and a count of one is one. Rounding the
+// percentage up instead made them a tie, and the winning rule depended on the order the rules
+// were merged in.
+func Test_mergeStrategyRollingUpdate_MixedPercentAndCountUsesTheChildRounding(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	surge := intstr.FromInt32(1)
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{{
+				Name:     "a",
+				Replicas: replicas(4),
+				RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+					Type:          workloadsv1alpha2.RollingUpdateStrategyType,
+					RollingUpdate: &workloadsv1alpha2.RollingUpdate{MaxSurge: &surge},
+				},
+			}},
+		},
+	}
+	percent, count := intstr.FromString("10%"), intstr.FromString("1")
+
+	// The child resolves both rules the same way whichever order they arrive in: 10% of four
+	// rounds down to zero, which is the smaller budget and the one the role rolls with.
+	for _, tt := range []struct {
+		name string
+		a, b *intstr.IntOrString
+	}{
+		{name: "the percentage merges first", a: &percent, b: &count},
+		{name: "the count merges first", a: &count, b: &percent},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			merged := mergeStrategyRollingUpdate(rbg,
+				map[string]workloadsv1alpha2.RollingUpdate{"a": {MaxUnavailable: tt.a}},
+				map[string]workloadsv1alpha2.RollingUpdate{"a": {MaxUnavailable: tt.b}},
+				nil)
+			require.NotNil(t, merged["a"].MaxUnavailable, "the merged role has no budget")
+			require.Equal(t, int32(0), effectiveMaxUnavailable(merged["a"].MaxUnavailable, nil, 4, 1),
+				"with a surge of one the child rounds the percentage to zero, so it must win either order")
 		})
 	}
 }
@@ -6355,7 +6390,7 @@ func Test_handleCoordinationStrategies_RaisesTheGangMinimumBeforeTheHold(t *test
 		recorder: record.NewFakeRecorder(10),
 	}
 
-	plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, gang)
+	plan, err := r.handleCoordinationStrategies(context.Background(), rbg, roleStatuses, gang, nil)
 	strategies := plan.strategies
 	require.NoError(t, err, "the reconcile must continue so the held strategies can be applied")
 	require.NotNil(t, strategies)
@@ -6414,7 +6449,7 @@ func Test_CalculateRollingUpdateForAllCoordination_ScaleDownCannotHold(t *testin
 	}
 
 	got, err := (&RoleBasedGroupReconciler{}).CalculateRollingUpdateForAllCoordination(
-		context.Background(), rbg, policy, roleStatuses, nil)
+		context.Background(), rbg, policy, roleStatuses, nil, nil)
 	require.Error(t, err, "a role that cannot be frozen has to be reported")
 	require.Contains(t, err.Error(), "cannot be held")
 	_, held := got["a"]
@@ -6449,7 +6484,7 @@ func Test_calculateRollingUpdateForPolicyRule_HoldErrorsAreOrdered(t *testing.T)
 	r := &RoleBasedGroupReconciler{}
 	first := ""
 	for i := 0; i < 20; i++ {
-		_, err := r.calculateRollingUpdateForPolicyRule(rbg, rule, statuses, nil, nil)
+		_, err := r.calculateRollingUpdateForPolicyRule(rbg, rule, statuses, targetProgress(statuses), nil, nil)
 		require.Error(t, err)
 		if i == 0 {
 			first = err.Error()
@@ -6459,6 +6494,206 @@ func Test_calculateRollingUpdateForPolicyRule_HoldErrorsAreOrdered(t *testing.T)
 	}
 	require.Less(t, strings.Index(first, `role "decode"`), strings.Index(first, `role "prefill"`),
 		"the held roles are named in sorted order")
+}
+
+// targetProgress is the map of progress at the target revision the coordination paths take, built
+// from role statuses for tests that do not stand up child RoleInstanceSets.
+func targetProgress(statuses []workloadsv1alpha2.RoleStatus) map[string]int32 {
+	progress := make(map[string]int32, len(statuses))
+	for _, status := range statuses {
+		progress[status.Name] = status.UpdatedReplicas
+	}
+	return progress
+}
+
+// heldRoleInstanceSet builds the child RoleInstanceSet a hold reads progress from: labelled with
+// the revision hash the RBG would render, owned by it, and reporting the given updated count at
+// an observed generation that matches the child's own.
+func heldRoleInstanceSet(
+	rbg *workloadsv1alpha2.RoleBasedGroup, roleName, revisionHash string, updated int32,
+) *workloadsv1alpha2.RoleInstanceSet {
+	role := &workloadsv1alpha2.RoleSpec{Name: roleName}
+	return &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbg.GetWorkloadName(role),
+			Namespace: rbg.Namespace,
+			Labels:    map[string]string{fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, roleName): revisionHash},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.GroupVersion.String(),
+				Kind:       "RoleBasedGroup",
+				Name:       rbg.Name,
+				UID:        rbg.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			ObservedGeneration: 1,
+			UpdatedReplicas:    updated,
+			Replicas:           updated,
+		},
+	}
+}
+
+// Test_CalculateRollingUpdateForAllCoordination_HoldReadsTheTargetRevision covers the hold a rule
+// with an unreadable partition takes after the template changed. The status counts updated
+// replicas for the revision the child last rolled, so a completed 4/4 rollout from the previous
+// revision used to read as full progress toward the new one: the hold came out at zero and the
+// new template was applied with no partition at all. Progress is now read against the revision
+// the RBG is about to render, so a child still on the previous revision counts as zero progress
+// and the role is held at its whole replica count.
+func Test_CalculateRollingUpdateForAllCoordination_HoldReadsTheTargetRevision(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	negative := intstr.FromString("-1")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "a",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						Type: workloadsv1alpha2.RollingUpdateStrategyType,
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+							Partition: &negative,
+						},
+					},
+				},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+				Name:  "rule",
+				Roles: []string{"a", "b"},
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+						MaxSkew: ptr.To(intstr.FromInt32(2)),
+					},
+				},
+			}},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 4, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 4, ReadyReplicas: 4},
+	}
+
+	// The previous revision is fully rolled out and the template just changed, so both children
+	// still carry the old hash while the RBG renders the new one.
+	oldHash, newHash := "old", "new"
+	expectedHashes := map[string]string{"a": newHash, "b": newHash}
+
+	for _, tt := range []struct {
+		name       string
+		childHash  string
+		wantHoldAt int32
+	}{
+		{name: "a child on the previous revision holds the role in full", childHash: oldHash, wantHoldAt: 4},
+		{name: "a child on the target revision holds the observed mix", childHash: newHash, wantHoldAt: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			cli := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(
+					heldRoleInstanceSet(rbg, "a", tt.childHash, 4),
+					heldRoleInstanceSet(rbg, "b", tt.childHash, 4),
+				).Build()
+			r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+
+			strategies, err := r.CalculateRollingUpdateForAllCoordination(
+				context.Background(), rbg, policy, roleStatuses, nil, expectedHashes,
+			)
+			require.Error(t, err, "the unreadable partition still has to be reported")
+			require.NotNil(t, strategies["a"].Partition, "the held role has no partition")
+			require.Equal(t, tt.wantHoldAt, strategies["a"].Partition.IntVal,
+				"the hold has to freeze the role at the progress it has made toward the target revision")
+		})
+	}
+}
+
+// Test_calculateNextRollingTarget_StoredZeroPercentMaxSkewStillAdvances covers a policy stored
+// before admission rejected a band narrower than one replica. Refusing to read the value froze a
+// rollout that used to progress: with two four-replica roles at one updated replica each, the
+// percentage form's whole replica of rounding gives bounds [1,1] and lets the slowest role reach
+// two. The reconciler reads the stored value instead of rejecting it, and admission still keeps
+// new ones out.
+func Test_calculateNextRollingTarget_StoredZeroPercentMaxSkewStillAdvances(t *testing.T) {
+	zero := intstr.FromString("0%")
+	targets, err := calculateNextRollingTarget(
+		&zero,
+		sets.New("a", "b"),
+		map[string]int32{"a": 4, "b": 4},
+		map[string]int32{"a": 1, "b": 1},
+		map[string]int32{"a": 1, "b": 1},
+		nil,
+		false,
+	)
+	require.NoError(t, err, "a stored zero band has to stay readable")
+	require.Equal(t, int32(2), targets["a"],
+		"the slowest role has to keep the one-replica step a stored zero band always gave it")
+}
+
+// Test_CalculateRollingUpdateForPolicyRule_SkewErrorKeepsTheMergedPin covers the hold a rule
+// takes when its band cannot be reached. The hold is derived from the strategy as it stands at
+// that point, and the merged pin used to be applied only further down the success path: a role
+// the user had pinned tighter than the hold rendered the looser value and rolled past its pin,
+// even though the role was held for an unrelated reason.
+func Test_CalculateRollingUpdateForPolicyRule_SkewErrorKeepsTheMergedPin(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	pin := intstr.FromInt32(2)
+	maxSkew := intstr.FromInt32(2)
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "big", Replicas: replicas(10)},
+				{
+					Name:     "small",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						Type: workloadsv1alpha2.RollingUpdateStrategyType,
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+							Partition: &pin,
+						},
+					},
+				},
+			},
+		},
+	}
+	// The rule sets a partition of zero, which overwrites the role's own pin in the rendered
+	// strategy: the merged pin for the role is still the larger of the two, and it is what the
+	// hold has to respect.
+	rulePartition := intstr.FromInt32(0)
+	policyRule := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "unreachable",
+		Roles: []string{"big", "small"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+				MaxSkew:   &maxSkew,
+				Partition: &rulePartition,
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "big", Replicas: 10, UpdatedReplicas: 5, ReadyReplicas: 5},
+		{Name: "small", Replicas: 4, UpdatedReplicas: 3, ReadyReplicas: 3},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.calculateRollingUpdateForPolicyRule(
+		rbg, policyRule, roleStatuses, targetProgress(roleStatuses), nil, nil)
+	require.Error(t, err, "the unreachable band still has to be reported")
+	require.NotNil(t, strategies["small"].Partition, "the held role has no partition")
+	require.Equal(t, int32(2), strategies["small"].Partition.IntVal,
+		"the hold must keep the pin the role and the rules impose, not the looser freeze")
 }
 
 // Test_CalculateRollingUpdateForPolicyRule_PartitionWithoutMaxSkewKeepsTheRolePin covers the
@@ -6504,7 +6739,7 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionWithoutMaxSkewKeepsTheRol
 	}
 
 	r := &RoleBasedGroupReconciler{}
-	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, targetProgress(roleStatuses), nil, nil)
 	require.NoError(t, err)
 
 	require.NotNil(t, strategies["pinned"].Partition, "role pinned has no partition")
@@ -6569,7 +6804,7 @@ func Test_CalculateRollingUpdateForAllCoordination_NegativeStoredPartitionHolds(
 		recorder: record.NewFakeRecorder(10),
 	}
 
-	_, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
+	_, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil, nil)
 	require.Error(t, err, "a stored negative partition must hold the rule, not clamp to a full roll")
 	require.Contains(t, err.Error(), "must not be negative")
 }
