@@ -309,6 +309,10 @@ writes the discovery ConfigMap the old way and still derives the exclusive-topol
 from group-unique-hash. The v0.9.0 leg exercises none of them: it is the production hop and
 asserts that the upgrade moves nothing.
 
+Run it against a disposable cluster with no existing RBG install: the suite installs and
+uninstalls the chart itself, and its teardown deletes the RBG CRDs, so anything else in the
+cluster that depends on them is not preserved.
+
 The suite is not a substitute for the migration guide's prerequisite. Phase 2 keeps the
 v1alpha1-only CRDs in place on purpose, verifies that the cutoff gate refuses the upgrade while
 they are there, and then disables that gate so the compatibility run can proceed; the guide

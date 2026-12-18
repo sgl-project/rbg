@@ -1461,62 +1461,75 @@ func expectSetChildDiscoveryConfigFollowsScale(f *framework.Framework, setName, 
 // discoveryRoleSizes reads the discovery ConfigMap of one RoleBasedGroup, which is named
 // after the group, and returns the member count of every role it lists.
 //
-// The ConfigMap's own apiVersion decides the shape, exactly as the controller reads it:
-// KEP-576's compact v1 form carries a role list with a member count, and the pre-KEP-576
-// form carries the roles keyed by name with the instances enumerated. A reader that
-// assumed one shape fails on the other, which is what the v0.9.0 leg hit when its set
-// child's ConfigMap was compact.
+// The format the child is supposed to be written in comes from the child's own annotation, not
+// from the payload. Reading the payload's own apiVersion would let an unexpected format
+// migration pass: an upgraded controller that wrote the compact form for an unannotated child
+// would be decoded with the compact decoder, and the membership and scaling counts would still
+// match. An absent annotation is the pre-KEP-576 form.
 func discoveryRoleSizes(g gomega.Gomega, f *framework.Framework, rbgName string) map[string]int {
 	cm := &corev1.ConfigMap{}
 	g.Expect(
 		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, cm),
 	).To(gomega.Succeed(), "RoleBasedGroup %s has no discovery ConfigMap", rbgName)
 
-	data := []byte(cm.Data["config.yaml"])
-	var header struct {
-		APIVersion string `json:"apiVersion"`
-	}
-	g.Expect(yaml.Unmarshal(data, &header)).To(
-		gomega.Succeed(), "the discovery ConfigMap of %s does not parse", rbgName,
-	)
-
-	// The format the child is supposed to be written in comes from the child's own annotation,
-	// not from the payload. Reading the payload's own apiVersion would let an unexpected format
-	// migration pass: an upgraded controller that wrote the compact form for an unannotated
-	// child would be decoded with the compact decoder, and the membership and scaling counts
-	// below would still match. An absent annotation is the pre-KEP-576 form.
 	rbg := &workloadsv1alpha2.RoleBasedGroup{}
 	g.Expect(
 		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, rbg),
 	).To(gomega.Succeed())
-	expected := constants.DiscoveryConfigVersionV1Alpha1
-	if declared := rbg.Annotations[constants.DiscoveryConfigVersionAnnotationKey]; declared != "" {
-		expected = constants.DiscoveryConfigVersion(declared)
-	}
-	g.Expect(constants.DiscoveryConfigVersion(header.APIVersion)).To(gomega.Equal(expected),
-		"the discovery ConfigMap of %s is not written in the format its object declares", rbgName)
 
-	if expected == constants.DiscoveryConfigVersionV1 {
+	declared := constants.DiscoveryConfigVersionV1Alpha1
+	if annotation := rbg.Annotations[constants.DiscoveryConfigVersionAnnotationKey]; annotation != "" {
+		declared = constants.DiscoveryConfigVersion(annotation)
+	}
+	sizes, err := discoverySizesFromPayload([]byte(cm.Data["config.yaml"]), declared)
+	g.Expect(err).ToNot(gomega.HaveOccurred(), "the discovery ConfigMap of %s is not usable", rbgName)
+	return sizes
+}
+
+// discoverySizesFromPayload decodes a discovery payload that is expected to be in the declared
+// format and returns the member count of every role.
+//
+// The pre-KEP-576 form carries no apiVersion at all, so an absent header is that form rather
+// than a mismatch; the compact KEP-576 form is the only one that names itself. A payload in the
+// other format is an error, which is the regression this guards: the counts parse either way,
+// so only the format itself can tell an unexpected migration from a correct hop.
+func discoverySizesFromPayload(data []byte, declared constants.DiscoveryConfigVersion) (map[string]int, error) {
+	var header struct {
+		APIVersion string `json:"apiVersion"`
+	}
+	if err := yaml.Unmarshal(data, &header); err != nil {
+		return nil, fmt.Errorf("discovery payload does not parse: %w", err)
+	}
+	payload := constants.DiscoveryConfigVersion(header.APIVersion)
+	if payload == "" {
+		payload = constants.DiscoveryConfigVersionV1Alpha1
+	}
+	if payload != declared {
+		return nil, fmt.Errorf(
+			"discovery payload is %q but the object declares %q", payload, declared)
+	}
+
+	if declared == constants.DiscoveryConfigVersionV1 {
 		var compact discovery.CompactConfig
-		g.Expect(yaml.UnmarshalStrict(data, &compact)).To(
-			gomega.Succeed(), "the compact discovery ConfigMap of %s does not parse", rbgName,
-		)
+		if err := yaml.UnmarshalStrict(data, &compact); err != nil {
+			return nil, fmt.Errorf("compact discovery payload does not parse: %w", err)
+		}
 		sizes := make(map[string]int, len(compact.Roles))
 		for i := range compact.Roles {
 			sizes[compact.Roles[i].Name] = compact.Roles[i].Members
 		}
-		return sizes
+		return sizes, nil
 	}
 
 	var config discovery.ClusterConfig
-	g.Expect(yaml.UnmarshalStrict(data, &config)).To(
-		gomega.Succeed(), "the pre-KEP-576 discovery ConfigMap of %s does not parse", rbgName,
-	)
+	if err := yaml.UnmarshalStrict(data, &config); err != nil {
+		return nil, fmt.Errorf("pre-KEP-576 discovery payload does not parse: %w", err)
+	}
 	sizes := make(map[string]int, len(config.Roles))
 	for name, role := range config.Roles {
 		sizes[name] = role.Size
 	}
-	return sizes
+	return sizes, nil
 }
 
 // podContainerRestarts returns the per-container restart counts of a pod, so a container that
