@@ -27,7 +27,7 @@ import (
 // no apiVersion at all. The absent header is the point of the first case below.
 const legacyDiscoveryPayload = `group:
   name: grp
-  size: 3
+  size: 2
   roles:
     - prefill
     - decode
@@ -50,15 +50,15 @@ roles:
   - name: prefill
     members: 2
     components:
-      - name: leader
+      - name: prefill
         size: 1
-        base: prefill-0
+        base: grp-prefill-{roleIndex}.grp-prefill
   - name: decode
     members: 1
     components:
-      - name: leader
+      - name: decode
         size: 1
-        base: decode-0
+        base: grp-decode-{roleIndex}.grp-decode
 `
 
 // TestDiscoverySizesFromPayload_ReadsTheDeclaredFormat covers the reader the phase 3 membership

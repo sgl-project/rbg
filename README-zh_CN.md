@@ -302,8 +302,9 @@ RBG 集成生态组件用于生产级 LLM 推理：
 选择器默认值、group-unique-hash 改为 group-uid。v0.8.0 这一跳只触发后一项，因为 v0.8.0 已经
 把共享 Service 的选择解析为 LeaderOnly，但仍然用 group-unique-hash 生成独占拓扑的选择器。
 这两跳都不期望 discovery ConfigMap 被改写：在 KEP-576 注解出现之前创建的 RoleBasedGroupSet
-子对象会保留其 v1alpha1 内容，这正是该 KEP 对既有未标注对象的要求；测试验证的是相应保证——
-每个子对象的 ConfigMap 始终可以按该子对象声明的格式解析，并且在后续扩容时继续跟随模板。
+子对象会保留其 v1alpha1 内容，这正是该 KEP 对既有未标注对象的要求。覆盖该保证的是两项检查，
+它们针对的子对象并不相同：阶段 3 检查两个 set 子对象的 discovery 成员关系，阶段 4 只对其中的
+`fxSet` 执行扩容，并检查其 ConfigMap 继续跟随模板且格式未发生变化。
 v0.9.0 这一跳不触发其中任何一项：它是生产升级路径，用于验证升级后不会移动任何工作负载
 （仅回填 has-scaling-adapter 标签）。
 

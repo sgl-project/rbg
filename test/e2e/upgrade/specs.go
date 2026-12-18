@@ -1498,9 +1498,15 @@ func discoveryRoleSizes(g gomega.Gomega, f *framework.Framework, rbgName string)
 	return sizes
 }
 
-// discoveryConfigFormat returns the format a RoleBasedGroup declares for its discovery content
-// and the format its ConfigMap is actually written in, with an absent annotation or header read
-// as the pre-KEP-576 form.
+// discoveryConfigFormat returns the annotation a RoleBasedGroup carries for its discovery content
+// and the format its ConfigMap is actually written in, with an absent header read as the
+// pre-KEP-576 form.
+//
+// The annotation is returned exactly as stored, not defaulted: an unannotated child that acquires
+// an explicit "v1alpha1" has changed, even though both values select the same content, and a
+// replica-only update that restamped it would otherwise pass the comparison below. The set
+// controller preserves implicit legacy children on purpose, so that restamp is a regression to
+// catch rather than a normalisation to absorb.
 func discoveryConfigFormat(
 	g gomega.Gomega, f *framework.Framework, rbgName string,
 ) (declared, payload constants.DiscoveryConfigVersion) {
@@ -1513,10 +1519,7 @@ func discoveryConfigFormat(
 		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, rbg),
 	).To(gomega.Succeed())
 
-	declared = constants.DiscoveryConfigVersionV1Alpha1
-	if annotation := rbg.Annotations[constants.DiscoveryConfigVersionAnnotationKey]; annotation != "" {
-		declared = constants.DiscoveryConfigVersion(annotation)
-	}
+	declared = constants.DiscoveryConfigVersion(rbg.Annotations[constants.DiscoveryConfigVersionAnnotationKey])
 	var header struct {
 		APIVersion string `json:"apiVersion"`
 	}

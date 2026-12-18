@@ -307,9 +307,10 @@ v0.8.0 leg exercises the second only, because v0.8.0 already resolves the shared
 selection to LeaderOnly but still derives the exclusive-topology selector from group-unique-hash.
 Neither of those legs expects the discovery ConfigMap to be rewritten: a RoleBasedGroupSet child
 created before the KEP-576 annotation existed keeps its v1alpha1 content, which is what the KEP
-requires of an existing unannotated object, and the legs check the guarantee instead -- that each
-child's ConfigMap stays readable in the format the child declares, and that it keeps following the
-template when the role is scaled later. The v0.9.0 leg exercises none of the rewrites: it is the
+requires of an existing unannotated object. Two checks cover that guarantee, and they do not cover
+the same children: phase 3 checks discovery membership for both set children, and phase 4 scales
+one of them -- `fxSet` -- and checks that its ConfigMap keeps following the template without the
+format changing. The v0.9.0 leg exercises none of the rewrites: it is the
 production hop and asserts that the upgrade moves nothing.
 
 Run it against a disposable cluster with no existing RBG install: the suite installs and
