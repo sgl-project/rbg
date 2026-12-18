@@ -123,9 +123,8 @@ Envtest defaults to Kubernetes 1.31 (`ENVTEST_K8S_VERSION`).
     are informational, not required checks. Re-run it after new pushes.
   - It runs `main`'s workflow on the PR head. The helm and manifest jobs install the chart's
     published images, so they test the PR's chart, manifests and e2e specs against the released
-    controller. Every upgrade leg builds the PR's controller and CRD upgrader from source: until
-    the v0.10.0 release bump lands, the chart's default tags are the stale v0.9.0 ones, and a
-    v0.9.0 crd-upgrade image cannot pass the current chart's CRD-upgrade RBAC.
+    controller. The source and pod-cache upgrade legs build the controller and CRD
+    upgrader from the PR. The published upgrade leg uses the chart defaults.
   - It matters for release manifests, chart changes and image bumps. A new upgrade e2e spec that
     needs published images (no `RBGS_TO_TAG` override) fails there until a release ships them
     (#588). Controller changes are covered by E2E Test, which builds the images from source, and

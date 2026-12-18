@@ -31,10 +31,11 @@ import (
 func TestUpgradeToCurrent(t *testing.T) {
 	gomega.RegisterFailHandler(ginkgo.Fail)
 
-	f := framework.NewFramework(true)
+	f := framework.NewLazyFramework(true)
 
 	ginkgo.BeforeSuite(
 		func() {
+			f.Initialize()
 			requireCleanCluster(f)
 			installFromRelease(f)
 			verifyOnFromRelease(f)

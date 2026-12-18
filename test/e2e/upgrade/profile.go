@@ -100,7 +100,53 @@ func fromProfile() *releaseProfile {
 	return nil
 }
 
-// v070Profile is the v0.7.0 -> current hop.
+// Both releases store legacy strategy values. Only the named objects below
+// may change when the upgraded controller reconciles them.
+func strategyHealRewrites() recordedRewrites {
+	return recordedRewrites{
+		discoveryConfigChildren: map[string]bool{setChildName(fxSet): true, legacySetChildName(): true},
+		// Both supported from-releases store engineRuntimes without the reserved
+		// has-engine-runtimes label. The upgraded controller backfills that label on
+		// exactly these referencing objects and must not move anything else.
+		engineRuntimeLabelPins: map[string]bool{
+			fxScaling:          true,
+			fxEngineRuntimeSet: true,
+		},
+		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
+		specRewrites: map[string]func(map[string]any) error{
+			// The legacy-strategy fixture stores the v1alpha1 spelling "Recreate"
+			// of the update strategy type, which the old release copied verbatim
+			// into the RoleInstanceSet. The new RoleInstanceSet CRD enum rejects
+			// that value, so the mutating webhook heals it to "RecreatePod" on
+			// the first write the upgraded controller sends. The heal is a
+			// one-off -- the next apply is a no-op.
+			"RoleInstanceSet/" + legacyStrategyRISName(): healStoredStrategyType,
+			// The legacy-set fixture's child owns its own RoleInstanceSet, which
+			// the old release also wrote with the legacy spelling copied verbatim
+			// from the template, so it is healed on the upgraded controller's
+			// first reconcile too.
+			"RoleInstanceSet/" + legacySetChildRISName(): healStoredStrategyType,
+			// The same heal reaches the child RoleBasedGroup itself: the RBGS
+			// controller re-applies the child from its groupTemplate with the
+			// strategy type normalized, so the stored child spec changes on its
+			// first reconcile. A top-level RoleBasedGroup has no writer above it,
+			// so up-legacy keeps the legacy spelling -- only the child is
+			// re-applied.
+			"RoleBasedGroup/" + legacySetChildName(): healRoleStrategyTypes,
+		},
+
+		// Healing the child's stored spec moved the RBG-layer revision hash, so
+		// the controller stamps one new revision for it. The hash moves but no
+		// pod does: the RoleInstanceSet layer is repaired in place and its
+		// revision is stable, which the RoleInstanceSet entries above assert
+		// through content. No revision may be removed, and any count other than
+		// one is still reported with its content diff.
+		revisionAdds: map[string]int{
+			legacySetChildName(): 1,
+		},
+	}
+}
+
 func v070Profile() *releaseProfile {
 	// KEP 260 flips the default of sharedServiceSelection: v0.7.0 treated an
 	// unset field as All, and the current release resolves it to LeaderOnly for
@@ -115,17 +161,10 @@ func v070Profile() *releaseProfile {
 	// are narrowed. The entries are the fixtures' own Services, so a role whose
 	// selector is narrowed anywhere else still fails. v0.8.0 already resolves the
 	// unset field to LeaderOnly, so its profile records nothing here.
-	rewrites := recordedRewrites{
-		engineRuntimeLabelPins: map[string]bool{
-			fxScaling:          true,
-			fxEngineRuntimeSet: true,
-		},
-		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
-		leaderOnlyServices: map[string]bool{
-			sharedServiceName(fxLws, lwsRole): true,
-			sharedServiceName(fxLwp, lwpRole): true,
-		},
-		discoveryConfigChildren: map[string]bool{setChildName(fxSet): true},
+	rewrites := strategyHealRewrites()
+	rewrites.leaderOnlyServices = map[string]bool{
+		sharedServiceName(fxLws, lwsRole): true,
+		sharedServiceName(fxLwp, lwpRole): true,
 	}
 
 	return &releaseProfile{
@@ -157,14 +196,7 @@ func v070Profile() *releaseProfile {
 
 // v080Profile is the v0.8.0 -> current hop.
 func v080Profile() *releaseProfile {
-	rewrites := recordedRewrites{
-		engineRuntimeLabelPins: map[string]bool{
-			fxScaling:          true,
-			fxEngineRuntimeSet: true,
-		},
-		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
-		discoveryConfigChildren: map[string]bool{setChildName(fxSet): true},
-	}
+	rewrites := strategyHealRewrites()
 
 	return &releaseProfile{
 		installValues: []string{

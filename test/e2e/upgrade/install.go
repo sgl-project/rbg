@@ -85,20 +85,6 @@ func requireCleanCluster(f *framework.Framework) {
 		}
 	}
 
-	// A pre-v0.10 default image cannot be this chart's upgrade target. The v0.9.x
-	// crd-upgrade image still ships the removed instances/instancesets CRD files,
-	// which this chart's CRD-upgrade RBAC no longer names, and the v0.9.x controller
-	// does not perform the v0.10 cutoff this suite asserts. Skip with the precise
-	// reason instead of failing ten minutes later inside the pre-upgrade hook; the
-	// release bump that repoints the chart defaults clears this check on its own.
-	if os.Getenv("RBGS_TO_TAG") == "" && strings.HasPrefix(toTag(), "v0.9.") {
-		ginkgo.Skip(fmt.Sprintf(
-			"the chart's default controller image %s:%s predates the v0.10.0 cutoff; "+
-				"set RBGS_TO_TAG to a built image or wait for the release bump",
-			toRepo(), toTag()))
-		return
-	}
-
 	if err := requireUpgradeTarget(); err != nil {
 		ginkgo.Fail(cleanupInstructions(err.Error()))
 		return

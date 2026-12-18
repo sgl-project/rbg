@@ -577,8 +577,8 @@ func checkSnapshotDiff(fs *findings, f *framework.Framework, before, after map[s
 	checkNoRestarts(fs, before, after)
 	checkPodMetadataStable(fs, before, after)
 	checkServicesStable(fs, before, after, rec.leaderOnlyServices)
-	checkOwnersStable(fs, before, after)
-	checkNoRevisionExplosion(fs, f, before, after)
+	checkOwnersStable(fs, before, after, rec.specRewrites)
+	checkNoRevisionExplosion(fs, f, before, after, rec.revisionAdds)
 	checkDiscoveryConfigVersionStable(fs, before, after)
 	checkEngineRuntimeLabelStable(fs, before, after, rec.engineRuntimeLabelPins)
 	checkScalingAdapterLabelStable(fs, before, after, rec.scalingAdapterLabelPins)
@@ -833,6 +833,31 @@ func storedSpecDiff(before, after any) string {
 // An entry is only allowed here with the change it stands for named. A difference nobody
 // can attribute is a finding to report, not an entry to add.
 type recordedRewrites struct {
+	// specRewrites is the rewrite one named object ("Kind/name" as checkOwnersStable
+	// keys it, the root object under its own kind and name) is recorded to undergo,
+	// expressed on the before snapshot's spec. Applying it yields the spec the object
+	// is expected to hold afterwards, so an entry asserts in both directions: the
+	// recorded rewrite happens -- its precondition is checked against the before
+	// snapshot -- and nothing beyond it does.
+	//
+	// Content is asserted rather than generation. Generation also advances on writes
+	// whose stored bytes change without moving a field the typed spec round-trips:
+	// the LeaderWorkerSet reconciler, for one, patches on every controller start
+	// because its DeepEqual reads the CRD-defaulted rollingUpdateConfiguration
+	// against a nil one, yet the patch changes no field of the stored spec. Counting
+	// those writes made every comparison depend on how many times the controller
+	// happened to start within the interval. What a content-equal bump could still
+	// hide -- a moved revision hash -- is checkNoRevisionExplosion's job, and it
+	// stays strict.
+	specRewrites map[string]func(map[string]any) error
+
+	// revisionAdds is how many new ControllerRevisions each named RoleBasedGroup
+	// is allowed to gain within the interval. A new revision is the fingerprint of
+	// a changed hash, so an entry is only allowed together with the specRewrites
+	// entry that moved the hash. Removed revisions are never tolerated, and a
+	// count that does not match exactly is still reported with the content diff.
+	revisionAdds map[string]int
+
 	// leaderOnlyServices are the shared Services whose selector the upgrade narrows to
 	// the leader component. Only the exact narrowing is folded: it must be visible in
 	// this Service's selector diff, the added selector key must be
@@ -859,10 +884,55 @@ type recordedRewrites struct {
 	scalingAdapterLabelPins map[string]bool
 }
 
-// checkOwnersStable checks the workload objects behind each role, and the root
-// object itself. Rather than counting writes, each object's after spec is compared
-// directly with its before spec; the comparison is exact in both directions.
-func checkOwnersStable(fs *findings, before, after map[string]RBGSnapshot) {
+// healStoredStrategyType is the rewrite the mutating webhook performs on a stored
+// RoleInstanceSet whose spec.updateStrategy.type carries the v1alpha1 "Recreate"
+// spelling: the first write through the new apiserver heals it to "RecreatePod".
+// Applied to the before snapshot it yields the expected after spec. The legacy
+// spelling must be there to replace -- without it the recording is stale, and that
+// is reported rather than silently passing.
+func healStoredStrategyType(spec map[string]any) error {
+	strategy, _ := spec["updateStrategy"].(map[string]any)
+	if got := strategy["type"]; got != string(workloadsv1alpha2.LegacyRecreateUpdateStrategyType) {
+		return fmt.Errorf("updateStrategy.type is %v, not the legacy spelling the upgrade is recorded to heal", got)
+	}
+	strategy["type"] = string(workloadsv1alpha2.RecreatePodUpdateStrategyType)
+	return nil
+}
+
+// healRoleStrategyTypes is the same heal one level up, on a stored RoleBasedGroup:
+// every role carrying the v1alpha1 "Recreate" spelling in
+// roles[].rolloutStrategy.rollingUpdate.type comes out of the write as
+// "RecreatePod". At least one role must carry it, for the same reason as
+// healStoredStrategyType.
+func healRoleStrategyTypes(spec map[string]any) error {
+	roles, _ := spec["roles"].([]any)
+	healed := false
+	for _, item := range roles {
+		role, _ := item.(map[string]any)
+		strategy, _ := role["rolloutStrategy"].(map[string]any)
+		rolling, _ := strategy["rollingUpdate"].(map[string]any)
+		if rolling["type"] == string(workloadsv1alpha2.LegacyRecreateUpdateStrategyType) {
+			rolling["type"] = string(workloadsv1alpha2.RecreatePodUpdateStrategyType)
+			healed = true
+		}
+	}
+	if !healed {
+		return fmt.Errorf("no role carries the legacy strategy spelling the upgrade is recorded to heal")
+	}
+	return nil
+}
+
+// checkOwnersStable checks the workload objects behind each role, and the root object
+// itself. Rather than counting writes, each object's after spec is compared against
+// what the action is recorded to produce: the before spec with the recorded rewrite
+// applied, or the before spec itself when nothing is recorded. The comparison is
+// exact in both directions -- a change nobody recorded fails, and a recorded change
+// that never happened fails the rewrite's precondition.
+func checkOwnersStable(
+	fs *findings,
+	before, after map[string]RBGSnapshot,
+	specRewrites map[string]func(map[string]any) error,
+) {
 	var problems []string
 	for rbgName, beforeSnap := range before {
 		afterSnap, ok := after[rbgName]
@@ -875,10 +945,8 @@ func checkOwnersStable(fs *findings, before, after map[string]RBGSnapshot) {
 				"%s: %s was recreated (UID %s -> %s)",
 				rbgName, beforeSnap.Kind, beforeSnap.RBGUID, afterSnap.RBGUID))
 		}
-		if diff := cmp.Diff(beforeSnap.Spec, afterSnap.Spec); diff != "" {
-			problems = append(problems, fmt.Sprintf(
-				"%s: %s spec differs (- before + after):\n%s",
-				rbgName, beforeSnap.Kind, indentLines(diff, "      ")))
+		if problem := compareWithExpected(rbgName, beforeSnap.Kind+"/"+rbgName, beforeSnap.Spec, afterSnap.Spec, specRewrites); problem != "" {
+			problems = append(problems, problem)
 		}
 
 		for key, beforeOwner := range beforeSnap.Owners {
@@ -892,10 +960,8 @@ func checkOwnersStable(fs *findings, before, after map[string]RBGSnapshot) {
 					"%s: owner %s was recreated (UID %s -> %s)",
 					rbgName, key, beforeOwner.UID, afterOwner.UID))
 			}
-			if diff := cmp.Diff(beforeOwner.Spec, afterOwner.Spec); diff != "" {
-				problems = append(problems, fmt.Sprintf(
-					"%s: %s spec differs (- before + after):\n%s",
-					rbgName, key, indentLines(diff, "      ")))
+			if problem := compareWithExpected(rbgName, key, beforeOwner.Spec, afterOwner.Spec, specRewrites); problem != "" {
+				problems = append(problems, problem)
 			}
 		}
 		for key := range afterSnap.Owners {
@@ -904,7 +970,32 @@ func checkOwnersStable(fs *findings, before, after map[string]RBGSnapshot) {
 			}
 		}
 	}
-	fs.add("workload objects were replaced or their specs rewritten", problems)
+	fs.add("workload objects were replaced or their specs rewritten past what is recorded", problems)
+}
+
+// compareWithExpected applies the rewrite recorded for key to a deep copy of
+// beforeSpec -- which yields the spec the object is expected to hold after the
+// action -- and compares it against afterSpec. An empty return means the after
+// spec is exactly what is recorded.
+func compareWithExpected(
+	rbgName, key string,
+	beforeSpec, afterSpec map[string]any,
+	specRewrites map[string]func(map[string]any) error,
+) string {
+	expected := runtime.DeepCopyJSON(beforeSpec)
+	if rewrite, recorded := specRewrites[key]; recorded {
+		if err := rewrite(expected); err != nil {
+			return fmt.Sprintf(
+				"%s: %s is recorded to be rewritten, but the before spec does not carry what "+
+					"the rewrite replaces: %v", rbgName, key, err)
+		}
+	}
+	if diff := cmp.Diff(expected, afterSpec); diff != "" {
+		return fmt.Sprintf(
+			"%s: %s spec differs from what the action is recorded to produce (- expected + after):\n%s",
+			rbgName, key, indentLines(diff, "      "))
+	}
+	return ""
 }
 
 // checkServicesStable checks the Services in front of each role, and the endpoints
@@ -1025,12 +1116,15 @@ func podFactsByName(snap RBGSnapshot, podName string) (PodFacts, bool) {
 // corroborating evidence, not the verdict: the authority is the pod identity
 // assertions above, so the message is worded as a suspicion.
 //
-// When a change is found, the added revisions are fetched back and diffed against
-// the surviving pre-upgrade revision of the same owner, so the report says which
-// field moved the hash rather than only that it moved. ControllerRevision data is
-// written once and never mutated, so reading the older revision now still shows
-// what it held before the upgrade.
-func checkNoRevisionExplosion(fs *findings, f *framework.Framework, before, after map[string]RBGSnapshot) {
+// revisionAdds records the new revisions a known rewrite is expected to stamp:
+// an entry passes only when exactly that many revisions were added and none were
+// removed, so a recording whose addition never happens fails as stale. When a
+// change is found, the added revisions are fetched back and
+// diffed against the surviving pre-upgrade revision of the same owner, so the
+// report says which field moved the hash rather than only that it moved.
+// ControllerRevision data is written once and never mutated, so reading the
+// older revision now still shows what it held before the upgrade.
+func checkNoRevisionExplosion(fs *findings, f *framework.Framework, before, after map[string]RBGSnapshot, revisionAdds map[string]int) {
 	var problems []string
 	for rbgName, beforeSnap := range before {
 		afterSnap, ok := after[rbgName]
@@ -1039,7 +1133,13 @@ func checkNoRevisionExplosion(fs *findings, f *framework.Framework, before, afte
 		}
 		added := missingFrom(afterSnap.RevisionNames, beforeSnap.RevisionNames)
 		removed := missingFrom(beforeSnap.RevisionNames, afterSnap.RevisionNames)
+		if len(removed) == 0 && len(added) == revisionAdds[rbgName] {
+			continue
+		}
 		if len(added) == 0 && len(removed) == 0 {
+			problems = append(problems, fmt.Sprintf(
+				"%s: %d recorded new ControllerRevision(s) never appeared, so the recording is stale",
+				rbgName, revisionAdds[rbgName]))
 			continue
 		}
 		problems = append(problems, describeRevisionChange(f, rbgName, beforeSnap, afterSnap))

@@ -387,14 +387,8 @@ jobs:
   # no already-running pod was recreated or restarted. The other two jobs install
   # one version from scratch, so neither can see an upgrade-only regression.
   #
-  # Every leg upgrades onto source-built images of the code under test. Until the
-  # v0.10.0 release bump lands, the chart's default image tags are the stale v0.9.0
-  # ones: a v0.9.0 crd-upgrade image still ships the removed instances/instancesets
-  # CRD files, which this chart's CRD-upgrade RBAC no longer names, so that
-  # combination fails the pre-upgrade hook before the controller can move. Once the
-  # release bump publishes matching images, a leg can go back to exercising the chart
-  # defaults with no overrides. The pod-cache leg additionally enables the opt-in Pod
-  # cache and label migration.
+  # Both releases upgrade to source-built images. A separate v0.8.0 leg
+  # exercises the chart defaults, and another enables Pod cache migration.
   #
   # One value is not a chart default: the suite enables portAllocator, on the
   # from-release install and on the upgrade alike, which is how the other e2e
@@ -416,10 +410,13 @@ jobs:
         from:
           - git_tag: v0.7.0
             image_tag: v0.7.0-888ade7
-            target: default
+            target: source
           - git_tag: v0.8.0
             image_tag: v0.8.0-16705159
-            target: default
+            target: source
+          - git_tag: v0.8.0
+            image_tag: v0.8.0-16705159
+            target: published
           - git_tag: v0.8.0
             image_tag: v0.8.0-16705159
             target: pod-cache
@@ -515,7 +512,37 @@ jobs:
             kind load image-archive "${image_archive}" --name rbgs-upgrade-e2e
           done
 
+      - name: Load the images the chart ships
+        if: matrix.from.target == 'published'
+        run: |
+          set -euo pipefail
+          # The suite upgrades to whatever the chart's default values point at, with no
+          # overrides. Pulling those images here turns "this release was never published"
+          # into an immediate, named failure instead of an ImagePullBackOff discovered
+          # only when the suite's helm --wait times out ten minutes later.
+          helm template rbgs deploy/helm/rbgs \
+            | awk '$1 == "image:" { gsub(/"/, "", $2); print $2 }' | sort -u > /tmp/chart-images.txt
+          if [ ! -s /tmp/chart-images.txt ]; then
+            echo "::error::no images found in the rendered chart; the extraction below is stale"
+            exit 1
+          fi
+          cat /tmp/chart-images.txt
+          image_archive=$(mktemp "${RUNNER_TEMP}/kind-image.XXXXXX")
+          trap 'rm -f "${image_archive}"' EXIT
+          while read -r image; do
+            echo "Pulling ${image}"
+            if ! docker pull "${image}"; then
+              echo "::error::${image} is what deploy/helm/rbgs installs by default, but it could"
+              echo "::error::not be pulled. The images have to be published before this job can"
+              echo "::error::test the upgrade onto them."
+              exit 1
+            fi
+            docker image save --platform "${KIND_IMAGE_PLATFORM}" --output "${image_archive}" "${image}"
+            kind load image-archive "${image_archive}" --name rbgs-upgrade-e2e
+          done < /tmp/chart-images.txt
+
       - name: Build and load the images under test
+        if: matrix.from.target != 'published'
         run: |
           set -euo pipefail
           make docker-build-controller docker-build-crd-upgrader TAG=upgrade-e2e
@@ -530,12 +557,17 @@ jobs:
           CI: "true"
           RBGS_FROM_GIT_TAG: ${{ matrix.from.git_tag }}
           RBGS_FROM_TAG: ${{ matrix.from.image_tag }}
-          RBGS_TO_TAG: upgrade-e2e
+          RBGS_TO_TAG: ${{ matrix.from.target != 'published' && 'upgrade-e2e' || '' }}
           RBGS_POD_CACHE_SCOPE: ${{ matrix.from.target == 'pod-cache' && 'filtered' || '' }}
           RBGS_WATCH_LIST_CLIENT: ${{ matrix.from.target == 'pod-cache' && 'true' || '' }}
           RBGS_POD_LABEL_MIGRATION: ${{ matrix.from.target == 'pod-cache' && 'true' || '' }}
         run: |
           make test-e2e-upgrade
+          # Ginkgo exits successfully when BeforeSuite skips every spec.
+          if ! jq -e 'any(.[].SpecReports[]; .LeafNodeType == "It" and .State == "passed")' test/e2e/upgrade/artifacts/report.json; then
+            echo "::error::No upgrade spec passed. Check the suite prerequisites."
+            exit 1
+          fi
 
       - name: Collect logs on failure
         if: failure()

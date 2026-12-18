@@ -227,10 +227,11 @@ v1alpha2/RoleInstanceSet upgrade population. This page adds three more general r
    - `PodFacts` in `snapshot.go` lists what must survive the upgrade.
    - An intentional rewrite is recorded per hop in `profile.go`. Never loosen a detector to make a
      finding go away.
-5. **`/release-test`.** A maintainer comment runs `main`'s workflow on the PR head. Every upgrade
-   leg builds the PR's images and upgrades onto them, because the chart's default tags are stale
-   until the v0.10.0 release bump lands. The `pod-cache` leg additionally upgrades from v0.8.0
-   with the Pod cache settings above.
+5. **`/release-test`.** A maintainer comment runs `main`'s workflow on the PR head.
+   Both releases upgrade to source-built images. Two more v0.8.0 runs exercise the
+   chart's published defaults and the source build with Pod cache migration.
+   Both hops cover stored v1alpha2 update strategy values (`Recreate` and an explicit
+   empty string) that pass cutoff and normalize on the next write.
 6. **Know what the suite does not prove** (see the package doc in `preflight.go`):
    - downgrade, or the old controller reading objects after the new CRDs land
    - releases older than v0.7.0, and multi-hop upgrades
