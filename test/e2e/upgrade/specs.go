@@ -154,7 +154,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(found).To(
 				gomega.BeTrue(), "the explicit empty strategy type was dropped instead of stored",
 			)
-			gomega.Expect(val).To(gomega.BeEmpty())
+			gomega.Expect(val).To(gomega.Equal(storedEmptyStrategyType()),
+				"the stored empty strategy type is not the value this release stores for an empty field")
 
 			// The fixture is part of the experiment, so it must converge like every
 			// other one before the snapshot is taken.
@@ -192,7 +193,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				value, found, err := firstRoleStrategyType(stored)
 				gomega.Expect(err).ToNot(gomega.HaveOccurred())
 				gomega.Expect(found).To(gomega.BeTrue(), name)
-				gomega.Expect(value).To(gomega.Equal(string(workloadsv1alpha2.LegacyRecreateUpdateStrategyType)), name)
+				gomega.Expect(value).To(gomega.Equal(string(storedLegacyStrategyType())), name)
 			}
 
 			// The set helpers only wait for the child RBGs to exist,
@@ -488,8 +489,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(legacyRBG.Spec.Roles[0].RolloutStrategy).ToNot(gomega.BeNil())
 			gomega.Expect(legacyRBG.Spec.Roles[0].RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 			gomega.Expect(legacyRBG.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				gomega.Equal(workloadsv1alpha2.LegacyRecreateUpdateStrategyType),
-				"the stored legacy strategy type was rewritten",
+				gomega.Equal(storedLegacyStrategyType()),
+				"the stored strategy type is not the one this release stores for the legacy spelling",
 			)
 
 			empty := &unstructured.Unstructured{}
@@ -503,7 +504,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				gomega.BeTrue(), "the explicit empty strategy type was removed from the stored object",
 			)
 			gomega.Expect(val).To(
-				gomega.BeEmpty(), "the stored empty strategy type was rewritten",
+				gomega.Equal(storedEmptyStrategyType()),
+				"the stored empty strategy type is not the value this release stores for an empty field",
 			)
 		},
 	)
@@ -528,8 +530,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy).ToNot(gomega.BeNil())
 			gomega.Expect(set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 			gomega.Expect(set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				gomega.Equal(workloadsv1alpha2.LegacyRecreateUpdateStrategyType),
-				"the stored legacy template strategy type was rewritten",
+				gomega.Equal(storedLegacyStrategyType()),
+				"the stored template strategy type is not the one this release stores for the legacy spelling",
 			)
 
 			child := &workloadsv1alpha2.RoleBasedGroup{}
@@ -1589,6 +1591,28 @@ func firstRoleStrategyType(rbg *unstructured.Unstructured) (string, bool, error)
 		return "", false, err
 	}
 	return unstructured.NestedString(role, "rolloutStrategy", "rollingUpdate", "type")
+}
+
+// storedEmptyStrategyType is the value the from-release stores for a role whose update
+// strategy type is written as the empty string. v0.7.0 and v0.8.0 had neither an enum nor
+// a defaulter on the field, so the empty string is stored exactly as written; v0.9.0 ships
+// a defaulter that maps it to InPlaceIfPossible on write.
+func storedEmptyStrategyType() string {
+	if fromProfile().normalizesStrategyTypeOnWrite {
+		return string(workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType)
+	}
+	return ""
+}
+
+// storedLegacyStrategyType is the value the from-release stores for a role written with
+// the v1alpha1 "Recreate" spelling. v0.7.0 and v0.8.0 store it verbatim; v0.9.0's
+// defaulter normalizes it to RecreatePod on write, so the legacy spelling never reaches
+// that release's etcd.
+func storedLegacyStrategyType() workloadsv1alpha2.UpdateStrategyType {
+	if fromProfile().normalizesStrategyTypeOnWrite {
+		return workloadsv1alpha2.RecreatePodUpdateStrategyType
+	}
+	return workloadsv1alpha2.LegacyRecreateUpdateStrategyType
 }
 
 // setFirstRoleStrategyType writes value to spec.roles[0].rolloutStrategy.rollingUpdate.type
