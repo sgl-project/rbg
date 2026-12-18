@@ -138,7 +138,6 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 	newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
 	gates map[string][]string, gatePods map[string][]*v1.Pod, pod *v1.Pod) (time.Duration, error) {
-	logger := log.FromContext(ctx)
 	var oldRevision *apps.ControllerRevision
 	for _, r := range revisions {
 		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
@@ -147,12 +146,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		}
 	}
 	if oldRevision == nil {
-		logger.Info("No matching ControllerRevision found for pod, falling back to ReCreate",
-			"pod", klog.KObj(pod),
-			"revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
-		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
-			"no matching revision found for pod %s, falling back to recreate", pod.Name)
-		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
+		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods, true)
 	}
 	coreControl := instancecore.New(instance)
 	opts := coreControl.GetUpdateOptions()
@@ -174,14 +168,13 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodInPlace", "failed to update pod %s in-place: %v", pod.Name, res.UpdateErr)
 		return res.DelayDuration, res.UpdateErr
 	}
-	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))
-	return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods)
+	return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods, false)
 }
 
 // deletePodForUpdateWhenGatesReleased defers fallback deletion until dependents disappear.
 func (c *realControl) deletePodForUpdateWhenGatesReleased(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod,
-	gates map[string][]string, gatePods map[string][]*v1.Pod) (time.Duration, error) {
+	gates map[string][]string, gatePods map[string][]*v1.Pod, missingRevision bool) (time.Duration, error) {
 	componentName := instanceutil.GetPodComponentName(pod)
 	if !updateDeletionGatesReleased(gates[componentName], gatePods) {
 		log.FromContext(ctx).V(2).Info("Deferring Pod recreation until its component deletion gates are released",
@@ -190,9 +183,15 @@ func (c *realControl) deletePodForUpdateWhenGatesReleased(ctx context.Context, i
 		// but a Pod stuck terminating would never fire one; requeue instead.
 		return DeletionGateRequeueAfter, nil
 	}
-	// Emit the transition event only when the deletion is actually attempted:
-	// emitting before the gate check would repeat it on every backstop
-	// reconcile while a gate Pod is stuck terminating.
+	// Emit fallback events only on a deletion attempt, never on gate retries.
+	if missingRevision {
+		log.FromContext(ctx).Info("No matching ControllerRevision found for pod, falling back to ReCreate",
+			"pod", klog.KObj(pod), "revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
+		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
+			"no matching revision found for pod %s, falling back to recreate", pod.Name)
+	} else {
+		log.FromContext(ctx).Info("Cannot update Pod in place, falling back to ReCreate", "pod", klog.KObj(pod))
+	}
 	c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance",
 		"deleting pod %s to recreate it for the update revision", pod.Name)
 	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
