@@ -2356,6 +2356,24 @@ func (r *RoleBasedGroupReconciler) updatedReplicasAtTargetRevision(
 	return progress
 }
 
+// withMergedPin raises a strategy's partition to the merged pin the role and the rules impose.
+// A rule partition can be looser than the merged one -- a rule that sets none leaves the role's
+// own pin out of it entirely -- so a path that freezes the role has to apply the pin before it
+// computes the hold, which keeps the larger of the two. A pin of zero changes nothing.
+func withMergedPin(strategy workloadsv1alpha2.RollingUpdate, pin int32) workloadsv1alpha2.RollingUpdate {
+	if pin <= 0 {
+		return strategy
+	}
+	current := int32(0)
+	if strategy.Partition != nil {
+		current = int32(strategy.Partition.IntValue())
+	}
+	if pin > current {
+		strategy.Partition = ptr.To(intstr.FromInt32(pin))
+	}
+	return strategy
+}
+
 // holdPartition returns the partition that freezes a role where it is. Pinning a role at
 // its full replica count does not pause a partially updated rollout, it reverses it: the
 // stateless RoleInstanceSet sync compares the old and new revision counts against
@@ -2699,25 +2717,10 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		roleNames := coordinationRoles.UnsortedList()
 		sort.Strings(roleNames)
 		for _, roleName := range roleNames {
-			// The merged pin is applied before the hold, not left to the loop below, which a
-			// failing rule never reaches. holdStrategy keeps the larger partition, so a role
-			// pinned tighter than the hold keeps its pin; without this the hold is derived from
-			// the rule's own partition, and a rule that sets none leaves the role's own pin out
-			// of the comparison entirely.
-			held := strategyRollingUpdate[roleName]
 			rendered := renderedReplicas(rbg, roleName, scalingTargets)
-			if pin := min(finalPartitions[roleName], rendered); pin > 0 {
-				current := int32(0)
-				if held.Partition != nil {
-					current = int32(held.Partition.IntValue())
-				}
-				if pin > current {
-					held.Partition = ptr.To(intstr.FromInt32(pin))
-				}
-			}
 			heldStrategy, holdErr := holdStrategy(
 				roleName,
-				held,
+				withMergedPin(strategyRollingUpdate[roleName], min(finalPartitions[roleName], rendered)),
 				rendered,
 				targetUpdated[roleName],
 			)
