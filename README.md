@@ -294,6 +294,53 @@ RBG integrates with ecosystem components for production LLM inference:
 | v0.5.0 | >=v1.28.x | >=v0.6.0 |
 | v0.4.0 | >=v1.28.x | >=v0.7.0 |
 
+### Supported Upgrade Paths
+
+The supported source for a v0.10.0 upgrade is **v0.9.0, with the
+[v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) completed**. A
+cluster that installed v0.7.0 or v0.8.0 and has already completed the migration upgrades directly.
+A cluster that has not, including anything from v0.6.0 or earlier, which has no
+`RoleInstanceSet`, upgrades to v0.9.0 first and then to v0.10.0.
+
+The target release also requires Kubernetes 1.28 or later, as `doc/install.md` states, so a direct
+hop from a cluster running an older Kubernetes still needs the control plane upgraded first: the
+compatibility table above lists the minimum for the release it names, not for this one.
+
+A direct v0.7.0 hop carries the KEP-260 service-selector change. A `leaderWorkerPattern` role that
+leaves `sharedServiceSelection` unset resolves to `LeaderOnly`, so its worker Pod IPs leave the
+shared Service's DNS record and EndpointSlice while the Pods keep running. Workloads that resolve
+those addresses need `sharedServiceSelection: All`, which replaces the worker Pods and should be
+planned for a window that tolerates a worker rollout. See the
+[KEP-260 upgrade considerations](keps/260-leaderonly-service/README.md#upgrade-considerations).
+
+The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
+from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
+rewrites: the KEP-260 shared Service selector default and group-unique-hash to group-uid. The
+v0.8.0 leg exercises the second only, because v0.8.0 already resolves the shared Service
+selection to LeaderOnly but still derives the exclusive-topology selector from group-unique-hash.
+Neither of those legs expects the discovery ConfigMap of a set child to change format: a
+RoleBasedGroupSet child created before the KEP-576 annotation existed keeps its v1alpha1 content
+format, which is what the KEP requires of an existing unannotated object. The guarantee is the
+format and the membership phase 3 checks, not the bytes: another fixture can change content while
+keeping the legacy format, as `fxLwp` does, because the older builders emit one address for its
+single replica where the current one emits a component address per component. It is not about the
+ConfigMap object either: the current controller adds the `group-name` label the older releases did
+not write, so the metadata may change during the upgrade. Phase 3 checks the member count of every
+stateful role of both set children, and phase 4 scales one of them -- `fxSet` -- and checks that
+its ConfigMap keeps following the template without the format changing. The v0.9.0 leg exercises none of the rewrites: it is the
+production hop and asserts that the upgrade moves nothing.
+
+Run it against a disposable cluster with no existing RBG install: the suite installs and
+uninstalls the chart itself, and its teardown deletes the RBG CRDs, so anything else in the
+cluster that depends on them is not preserved.
+
+The suite is not a substitute for the migration guide's prerequisite. Phase 2 keeps the
+v1alpha1-only CRDs in place on purpose, verifies that the cutoff gate refuses the upgrade while
+they are there, and then disables that gate so the compatibility run can proceed; the guide
+requires those CRDs to be removed, and a cluster that has not done it is not an upgrade target.
+What the legs cover is the stability of the v1alpha2 RoleInstanceSet workloads and their
+objects across the hop, which is what a migrated cluster also runs.
+
 ---
 
 ## 🌐 Ecosystem Projects

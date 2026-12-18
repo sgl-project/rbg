@@ -291,6 +291,44 @@ RBG 集成生态组件用于生产级 LLM 推理：
 | v0.5.0 | >=v1.28.x | >=v0.6.0 |
 | v0.4.0 | >=v1.28.x | >=v0.7.0 |
 
+### 支持的升级路径
+
+升级到 v0.10.0 支持的来源版本是 **v0.9.0，并已完成
+[v1alpha1 到 v1alpha2 迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)**。安装于 v0.7.0 或
+v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，包括 v0.6.0 及更早版本（其中没有
+`RoleInstanceSet`），请先升级到 v0.9.0，再升级到 v0.10.0。
+
+目标版本还要求 Kubernetes 1.28 或更高版本（见 `doc/install.md`），因此从更低版本的
+Kubernetes 直接升级前仍需先升级控制面：上表中的版本是各发行版本自身的最低要求，不是本版本的要求。
+
+从 v0.7.0 直接升级会带来 KEP-260 的 Service 选择器变更。`leaderWorkerPattern` 角色若未设置
+`sharedServiceSelection`，会解析为 `LeaderOnly`，其 worker Pod 的 IP 将从共享 Service 的 DNS
+记录和 EndpointSlice 中移除，而 Pod 仍在运行。依赖这些地址的工作负载需要设置
+`sharedServiceSelection: All`，这会重建 worker Pod，应安排在允许 worker 滚动的窗口内。参见
+[KEP-260 升级注意事项](keps/260-leaderonly-service/README.md#upgrade-considerations)。
+
+升级测试套件（`make test-e2e-upgrade`）可以选择 v0.7.0、v0.8.0 或 v0.9.0 作为来源版本，
+通过 `RBGS_FROM_GIT_TAG` 指定。v0.7.0 这一跳会触发两项多跳改写：KEP-260 共享 Service
+选择器默认值、group-unique-hash 改为 group-uid。v0.8.0 这一跳只触发后一项，因为 v0.8.0 已经
+把共享 Service 的选择解析为 LeaderOnly，但仍然用 group-unique-hash 生成独占拓扑的选择器。
+这两跳都不期望 set 子对象的 discovery ConfigMap 改变格式：在 KEP-576 注解出现之前创建的
+RoleBasedGroupSet 子对象会保留其 v1alpha1 内容格式，这正是该 KEP 对既有未标注对象的要求。
+这里保证的是格式，以及阶段 3 检查的成员关系，而不是内容本身：其他 fixture 可以在保持旧格式的
+同时改变内容，例如 `fxLwp` 只有一个副本、两个组件，旧版本 builder 只生成一个地址，而当前版本
+为每个组件生成一个地址。这也不是针对 ConfigMap 对象本身：当前控制器会补上旧版本没有写入的
+`group-name` 标签，因此升级过程中其元数据可能变化。阶段 3 检查两个 set 子对象中每个有状态角色
+的成员数量，阶段 4 只对 `fxSet` 执行扩容，并检查其 ConfigMap 继续跟随模板且格式未发生变化。
+v0.9.0 这一跳不触发其中任何一项：它是生产升级路径，用于验证升级后不会移动任何工作负载
+（仅回填 has-scaling-adapter 标签）。
+
+请在一个可丢弃、且没有既有 RBG 安装的集群上运行：测试套件会自行安装和卸载 chart，并在清理阶段
+删除 RBG 的 CRD，因此集群中依赖这些 CRD 的其他内容不会被保留。
+
+测试套件不能替代迁移指南中的前置条件。阶段 2 会刻意保留只提供 v1alpha1 的 CRD，先验证
+cutoff 校验会拒绝升级，然后关闭该校验，让兼容性测试得以继续；而迁移指南要求删除这些 CRD，
+未完成该步骤的集群不是升级对象。各跳验证的是 v1alpha2 RoleInstanceSet 工作负载及其对象在
+升级过程中的稳定性，这也是已完成迁移的集群实际运行的内容。
+
 ---
 
 ## 🌐 生态项目
