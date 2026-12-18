@@ -33,12 +33,15 @@ import (
 )
 
 type Interface interface {
-	Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error)
-	Update(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod) (time.Duration, error)
+	Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod, newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, time.Duration, error)
+	Update(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (time.Duration, error)
 	// ClearRestarting removes the instance from the in-memory restarting caches.
 	// Called when the instance transitions to Ready with no wave in progress,
 	// or when it is deleted.
 	ClearRestarting(instance *workloadsv1alpha2.RoleInstance)
+	// ClearGangBatchEvents removes the instance's in-memory gang batch-event
+	// state. Called when the instance is deleted or no longer exists.
+	ClearGangBatchEvents(instance *workloadsv1alpha2.RoleInstance)
 	// CleanupRestartBudget releases retained Pod objects during RI teardown.
 	CleanupRestartBudget(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) error
 }
@@ -53,6 +56,22 @@ type budgetObservation struct {
 	fresh            *workloadsv1alpha2.RoleInstance
 	blocked          bool
 	err              error
+}
+
+// statusUnderConstructionKey scopes the status under construction to one
+// Scale -> Update reconcile so the restart-budget wave path can clear
+// in-place baselines without unscoped mutable state on the shared control.
+type statusUnderConstructionKey struct{}
+
+// WithStatusUnderConstruction attaches the status being built for this
+// reconcile. The restart-budget wave-resume path reads it to clear baselines.
+func WithStatusUnderConstruction(ctx context.Context, status *workloadsv1alpha2.RoleInstanceStatus) context.Context {
+	return context.WithValue(ctx, statusUnderConstructionKey{}, status)
+}
+
+func statusUnderConstructionFrom(ctx context.Context) *workloadsv1alpha2.RoleInstanceStatus {
+	status, _ := ctx.Value(statusUnderConstructionKey{}).(*workloadsv1alpha2.RoleInstanceStatus)
+	return status
 }
 
 // WithBudgetObservation scopes live budget reads to one Scale -> Update
@@ -73,6 +92,13 @@ var restartingCache sync.Map
 // waveDeletesIssued tracks deletes accepted for UIDs in an active wave, avoiding
 // duplicate DELETEs while the Pod informer catches up. Cleared with the wave.
 var waveDeletesIssued sync.Map
+
+// gangBatchEventIssued tracks whether the batch-rebuild event was already
+// emitted for a gang-scheduled instance and its current target revision. The
+// gang diff is recomputed on every retry while an outdated member remains
+// (slow termination, informer lag, a failed DELETE), so without this guard the
+// same transition would emit a repeated Normal event.
+var gangBatchEventIssued sync.Map
 
 type realControl struct {
 	client.Client
