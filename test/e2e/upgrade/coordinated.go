@@ -148,34 +148,38 @@ func prepareChangedInputsRollout(
 	).Should(gomega.Succeed())
 
 	// The hop's own check is about instances the from-release had already replaced, so the
-	// snapshot has to contain at least one: the from-release moves chgPlain first, because the
-	// pinned role is held by its partition. Waiting here rather than in the assertion keeps the
-	// claim honest instead of passing on an empty set.
+	// snapshot has to be a state that contains one. Both are taken inside the condition, not
+	// before it: a wait that only observed a replacement once could return and then be followed
+	// by a snapshot taken later, which is a different state -- a pod briefly missing while it is
+	// replaced satisfies a survivor count on its own, and the replacement can still be pending
+	// when the next list runs. Taking the snapshot only when the condition holds removes that
+	// gap, and the condition stays true only while a replaced instance is actually there.
 	ginkgo.By("waiting for the from-release to replace an instance of " + chgPlain)
 	gomega.Eventually(
 		func(g gomega.Gomega) {
-			pods := listPodFactsForRole(g, f, target, chgPlain)
-			// A full roster is part of the condition: a replacement in flight leaves a pod
-			// briefly missing, and counting survivors alone would read that gap as a
-			// replacement and snapshot the group before it actually rolled one.
-			g.Expect(pods).To(gomega.HaveLen(chgPlainReplicas))
-			g.Expect(countSurvivors(before[chgPlain], pods)).To(
+			snapshot := make(map[string]map[string]PodFacts, 2)
+			for _, role := range []string{chgPinned, chgPlain} {
+				pods := listPodFactsForRole(g, f, target, role)
+				g.Expect(pods).ToNot(gomega.BeEmpty())
+				snapshot[role] = pods
+			}
+			g.Expect(snapshot[chgPlain]).To(gomega.HaveLen(chgPlainReplicas))
+			g.Expect(countSurvivors(before[chgPlain], snapshot[chgPlain])).To(
 				gomega.BeNumerically("<", chgPlainReplicas),
 				"the from-release has not replaced an instance of %s yet", chgPlain,
 			)
+			at = snapshot
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.Succeed())
 
 	// Sampled like the coordinated fixture, so a replacement in flight is not recorded as churn
-	// the upgrade caused.
-	at = map[string]map[string]PodFacts{}
+	// the upgrade caused. The snapshot itself is the one the condition above accepted.
 	for _, role := range []string{chgPinned, chgPlain} {
 		gomega.Consistently(
 			func(g gomega.Gomega) {
-				g.Expect(listPodFactsForRole(g, f, target, role)).ToNot(gomega.BeEmpty())
+				g.Expect(listPodFactsForRole(g, f, target, role)).To(gomega.HaveLen(len(at[role])))
 			}, 5*time.Second, time.Second,
 		).Should(gomega.Succeed())
-		at[role] = listPodFactsForRole(gomega.Default, f, target, role)
 	}
 
 	return before, at
