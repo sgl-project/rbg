@@ -3374,6 +3374,22 @@ func TestPreCheckBlockerUnchangedAcrossAChildReadFlap(t *testing.T) {
 	)
 	require.Empty(t, oversizedRecorder.Events, "the oversized flap must not replay the buffered warning")
 
+	// The own message can carry the separator itself: a validation error echoes an annotation
+	// value verbatim, so "apps/v1/StatefulSet; detail" puts one inside the failure. The join is
+	// still the first separator in the stored text, and reading the last one would take that
+	// echoed value for the boundary and replay the warning on every flap.
+	withSeparator := `annotations "rbg.workloads.x-k8s.io/workload-type" is unsupported: ` +
+		`apps/v1/StatefulSet; detail ` + long
+	withSeparatorJoined := boundConditionMessage(
+		workloadconstants.ProgressingReasonInvalidSpec + " affects 1 role prefill; " + withSeparator)
+	require.True(t, strings.HasSuffix(withSeparatorJoined, rbgConditionMessageEllipsis))
+	require.Greater(t, strings.Count(withSeparatorJoined, rbgBlockerOwnMessageSeparator), 1,
+		"the fixture has to carry a separator inside the own text, or it does not exercise the boundary")
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(boundConditionMessage(withSeparator), 4)),
+		storedBlocker(withSeparatorJoined, 4), withSeparator),
+		"a separator inside the own text must not be read as the boundary with the child summary")
+
 	// Control: a different oversized failure that diverges before the cut is a new failure.
 	diverged := "d" + long[1:] + " and the tail the budget cuts"
 	require.False(t, preCheckBlockerUnchanged(

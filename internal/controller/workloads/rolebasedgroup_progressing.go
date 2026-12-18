@@ -1231,7 +1231,12 @@ func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
 		return false
 	}
 	body := strings.TrimSuffix(stored, rbgConditionMessageEllipsis)
-	separator := strings.LastIndex(body, rbgBlockerOwnMessageSeparator)
+	// The boundary is the one after the child summary, which is the first separator in the
+	// text: the summary is a family and a list of role names, and neither can contain one. The
+	// own message can, because a validation error echoes an annotation value verbatim, so
+	// searching from the end would take a separator inside the failure for the join and read
+	// the rest of the failure as its start.
+	separator := strings.Index(body, rbgBlockerOwnMessageSeparator)
 	if separator < 0 {
 		return false
 	}
