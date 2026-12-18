@@ -140,7 +140,14 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	}
 	if diffRes.toScaleNum > 0 {
 		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name, newStatus)
-		return scaled, 0, scaleErr
+		if scaled || scaleErr != nil {
+			return scaled, 0, scaleErr
+		}
+	}
+	// A planned create may be skipped because an inactive Pod still owns
+	// the name. No create event will wake the blocked deletion in that case.
+	if diffRes.waitForDeletionGate {
+		return false, DeletionGateRequeueAfter, nil
 	}
 	return false, 0, nil
 }
@@ -152,6 +159,8 @@ type expectationDiff struct {
 
 	toScaleNum     int
 	toScaleRoleIDS map[string]sets.Set[int32]
+
+	waitForDeletionGate bool
 
 	// requeueAfter is set when the reconcile should be requeued after a delay
 	// without performing any scaling actions (used by restart backoff).
@@ -282,25 +291,12 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		return &expectationDiff{toDeletePod: actionable}, nil
 	}
 
-	if scaleDiff.gatedDeletionBlocked && len(toDeletePods) == 0 && toScaleNum == 0 && scaleDiff.updateWaveActiveOutdated.Len() == 0 {
-		// The blocked deletion is the only pending work, and no active
-		// outdated Pod of a spec-declared component remains for the update
-		// path to advance — the gate evidence is terminating/Failed Pods
-		// only. A gate Pod stuck terminating (finalizer, unreachable node)
-		// fires no further watch event, so — like the update path — a
-		// periodic requeue is the only backstop against parking the rollout
-		// indefinitely. When an active outdated Pod still holds the gate,
-		// fall through instead: Update rolls it, and its events release
-		// this layer.
-		klog.V(2).InfoS("Deferring gated scale deletion until the gate Pods disappear; requeueing as a backstop",
-			"instance", klog.KObj(updateInstance))
-		return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
-	}
-
 	return &expectationDiff{
-		toScaleNum:     toScaleNum,
-		toScaleRoleIDS: toScaleRoleIDS,
-		toDeletePod:    toDeletePods,
+		// Let Update advance active outdated members that can release the gate.
+		waitForDeletionGate: scaleDiff.gatedDeletionBlocked && scaleDiff.updateWaveActiveOutdated.Len() == 0,
+		toScaleNum:          toScaleNum,
+		toScaleRoleIDS:      toScaleRoleIDS,
+		toDeletePod:         toDeletePods,
 	}, nil
 }
 
@@ -651,23 +647,15 @@ func (c *realControl) gangBatchRecreateDiff(
 			return gangDeletionBatch(pods, i), nil
 		}
 	}
-	// A batch rebuild is still draining when an outdated member is
-	// terminating but has not disappeared yet. The normal scale path must not
-	// create replacements for members that are already gone while these Pods
-	// still exist: that would leave a mixed old/new podgroup and break the
-	// all-at-once gang invariant. Requeue until the old generation is fully
-	// collected; the replacements are then created in one pass. Terminating
-	// Pods already at the target revision are new-generation members, and
-	// non-terminating inactive Pods keep their existing normal-diff handling.
+	// A mixed batch deletes even target-revision siblings. Their revision
+	// cannot distinguish a draining member from a replacement. Wait until
+	// every terminating member releases its name before creating the group.
 	for i := range inactivePods {
 		pod := inactivePods[i]
 		if pod.DeletionTimestamp == nil {
 			continue
 		}
-		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
-			continue
-		}
-		klog.V(2).InfoS("Deferring gang batch replacement until the outdated terminating member disappears; requeueing as a backstop",
+		klog.V(2).InfoS("Deferring gang batch replacement until the terminating member disappears; requeueing as a backstop",
 			"instance", klog.KObj(updateInstance), "pod", klog.KObj(pod))
 		return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
 	}
