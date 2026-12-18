@@ -456,6 +456,16 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				g.Expect(podLabelDiff(
 					exclusiveBefore.pod.Labels, after.pod.Labels, podLabelMigrationEnabled())).To(gomega.BeEmpty(),
 					"this hop has no legacy selector to migrate, so the pod labels must not change")
+				// The child's UpdateRevision and the pod's hash can stay put while a revision is
+				// added to the group or the child's role revision label moves, because the
+				// exclusive-topology annotation is folded into the role hashes. This fixture is
+				// outside captureAll, so those two are compared here.
+				g.Expect(after.revisions).To(gomega.Equal(exclusiveBefore.revisions),
+					"this hop has no legacy selector to migrate, so no ControllerRevision may be added")
+				g.Expect(after.roleRevision).To(gomega.Equal(exclusiveBefore.roleRevision),
+					"this hop has no legacy selector to migrate, so the role revision label must not move")
+				g.Expect(after.roleRevision).ToNot(gomega.BeEmpty(),
+					"the fixture has no role revision label to compare")
 				return
 			}
 			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision))

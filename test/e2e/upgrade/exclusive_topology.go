@@ -17,6 +17,8 @@ limitations under the License.
 package upgrade
 
 import (
+	"fmt"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -34,6 +36,12 @@ import (
 type exclusiveTopologySnapshot struct {
 	ris *workloadsv1alpha2.RoleInstanceSet
 	pod *corev1.Pod
+	// revisions are the group's ControllerRevisions and roleRevision is the child's role revision
+	// label. The fixture sits outside captureAll, so these are the only place the revision
+	// stability of this group is checked: a revision can appear, or the label can move through
+	// AddGroupAnnotationsToRoleHashes, while the child's UpdateRevision and the pod hash stay put.
+	revisions    []string
+	roleRevision string
 }
 
 func createExclusiveTopologyFixture(f *framework.Framework, selectorKey string) *workloadsv1alpha2.RoleBasedGroup {
@@ -73,7 +81,12 @@ func captureExclusiveTopology(g gomega.Gomega, f *framework.Framework, rbg *work
 	g.Expect(pod.Spec.Affinity).To(gomega.Equal(wantAffinity))
 	g.Expect(pod.Labels).To(gomega.HaveKeyWithValue(selectorKey, rbg.GenGroupUniqueKey()))
 	g.Expect(pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(gomega.BeEmpty())
-	return exclusiveTopologySnapshot{ris: ris, pod: pod}
+	return exclusiveTopologySnapshot{
+		ris:          ris,
+		pod:          pod,
+		revisions:    listRevisionsForRBG(g, f, rbg),
+		roleRevision: ris.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)],
+	}
 }
 
 func exclusiveTopologyAffinity(rbg *workloadsv1alpha2.RoleBasedGroup, selectorKey string) *corev1.Affinity {
