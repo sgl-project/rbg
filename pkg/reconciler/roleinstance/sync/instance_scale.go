@@ -642,13 +642,13 @@ func (c *realControl) gangBatchRecreateDiff(
 			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is on an unknown revision, "+
 				"gang-scheduled instance recreates all pods at once: %v",
 				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
-			return &expectationDiff{toDeletePod: pods}, nil
+			return gangDeletionBatch(pods, i), nil
 		}
 		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s can't be updated "+
 				"in place, gang-scheduled instance recreates all pods at once: %v",
 				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
-			return &expectationDiff{toDeletePod: pods}, nil
+			return gangDeletionBatch(pods, i), nil
 		}
 	}
 	// A batch rebuild is still draining when an outdated member is
@@ -675,6 +675,15 @@ func (c *realControl) gangBatchRecreateDiff(
 	// so a later rollout of the same instance emits its own transition event.
 	gangBatchEventIssued.Delete(instanceKey(updateInstance))
 	return nil, nil
+}
+
+// Delete the trigger last. deletePods stops on the first error, so a failed
+// sibling deletion leaves the reason for rebuilding visible on the next pass.
+func gangDeletionBatch(pods []*v1.Pod, trigger int) *expectationDiff {
+	ordered := make([]*v1.Pod, 0, len(pods))
+	ordered = append(ordered, pods[:trigger]...)
+	ordered = append(ordered, pods[trigger+1:]...)
+	return &expectationDiff{toDeletePod: append(ordered, pods[trigger])}
 }
 
 // gangBatchEventRecord deduplicates a gang batch-rebuild event per instance
