@@ -625,6 +625,21 @@ func TestUpdateFallbackWaitsForOrphanGateComponents(t *testing.T) {
 		t.Fatalf("leader pod must survive while the removed router component still has a terminating Pod: %v", getErr)
 	}
 
+	// The old revision can disappear while the router is still draining.
+	// Periodic retries must not emit fallback events before deletion starts.
+	recorder := record.NewFakeRecorder(10)
+	ctrl.recorder = recorder
+	revisions = []*apps.ControllerRevision{updateRevision}
+	for i := 0; i < 2; i++ {
+		delay, err := ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{leaderPod}, []*v1.Pod{terminatingRouter})
+		if err != nil || delay != DeletionGateRequeueAfter {
+			t.Fatalf("expected gate backoff, got delay %v and error %v", delay, err)
+		}
+	}
+	if n := len(recorder.Events); n != 0 {
+		t.Fatalf("blocked retries emitted %d events", n)
+	}
+
 	// Once the terminating router Pod is fully gone, the leader is released.
 	_, err = ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{leaderPod}, nil)
 	if err != nil {
@@ -632,6 +647,10 @@ func TestUpdateFallbackWaitsForOrphanGateComponents(t *testing.T) {
 	}
 	if !apierrors.IsNotFound(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(leaderPod), &v1.Pod{})) {
 		t.Fatal("leader pod should be deleted after its orphan gate is released")
+	}
+	if len(recorder.Events) != 2 || !strings.HasPrefix(<-recorder.Events, "Warning RevisionNotFound ") ||
+		!strings.HasPrefix(<-recorder.Events, "Normal ReCreateInstance ") {
+		t.Fatal("expected one missing revision warning and one recreation event on release")
 	}
 }
 
