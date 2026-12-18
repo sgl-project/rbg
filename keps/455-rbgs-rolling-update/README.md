@@ -450,7 +450,10 @@ first reconcile after the upgrade for such a stored set, replacing the stored `R
 condition whatever its reason was, `False/RolloutComplete` and `False/PartitionComplete`
 included. While it is set no child is created, adopted, label-repaired or patched. An
 out-of-range child is still deleted where the frozen path can do it safely, but this is a
-fail-safe rather than the primary way to shrink a frozen set. With the webhooks enabled, an
+fail-safe rather than the primary way to shrink a frozen set. Only a child whose name or index
+label places it out of range is removed: one neither can place is preserved until the set is
+unfrozen, because the permanent delete cannot be undone while admission rejects the Create that
+would rebuild it. With the webhooks enabled, an
 update to a set's main resource whose template still names a removed workload type is rejected by
 admission, a replicas-only spec write included. The scale subresource is not covered by that
 webhook, which matches `rolebasedgroupsets` and not `rolebasedgroupsets/scale`, so `kubectl

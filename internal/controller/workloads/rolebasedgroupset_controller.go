@@ -527,12 +527,26 @@ func (r *RoleBasedGroupSetReconciler) indexChildren(
 	// the non-rolling bound: that helper allows replicas+maxSurge, which this path has no rollout
 	// budget for.
 	frozenIndex := func(rbg *workloadsv1alpha2.RoleBasedGroup) (int, bool) {
-		index, ok := childOrdinalInBudget(rbgset, rbg, int(*rbgset.Spec.Replicas))
-		if !ok {
-			logger.Info("Frozen set drops a child neither its name nor its label places in range", "rbgName", rbg.Name)
-			rbgsToDelete = append(rbgsToDelete, rbg)
+		limit := int(*rbgset.Spec.Replicas)
+		if index, ok := childOrdinalInBudget(rbgset, rbg, limit); ok {
+			return index, true
 		}
-		return index, ok
+		// Nothing places this child inside the replica range, and a frozen delete is permanent
+		// because admission rejects the Create that would rebuild it. Only a child the name or the
+		// label provably places OUT of range is removed for the shrink; one neither can place is
+		// preserved until the set is unfrozen, where the converging path can decide again.
+		if _, named := groupSetNameOrdinal(rbgset, rbg); named {
+			logger.Info("Frozen set drops a child its name places out of range", "rbgName", rbg.Name)
+			rbgsToDelete = append(rbgsToDelete, rbg)
+			return 0, false
+		}
+		if _, err := strconv.Atoi(rbg.Labels[constants.GroupSetIndexLabelKey]); err == nil {
+			logger.Info("Frozen set drops a child its label places out of range", "rbgName", rbg.Name)
+			rbgsToDelete = append(rbgsToDelete, rbg)
+			return 0, false
+		}
+		logger.Info("Frozen set keeps a child neither its name nor its label can place", "rbgName", rbg.Name)
+		return 0, false
 	}
 	for i := range items {
 		rbg := &items[i]

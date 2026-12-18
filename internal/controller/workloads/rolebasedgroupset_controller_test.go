@@ -3139,6 +3139,34 @@ func TestRoleBasedGroupSetReconciler_FrozenNonRollingMarkerPrecedesTheDeletes(t 
 	assert.Equal(t, constants.RollingFrozenInvalidSpec, rolling.Reason)
 }
 
+func TestRoleBasedGroupSetReconciler_FrozenSetKeepsAChildNothingCanPlace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(1))
+
+	// An owned child from an older naming scheme with no usable index label. Nothing proves it out
+	// of range, and the frozen path cannot rebuild a child it deletes, so it has to survive.
+	unplaceable := frozenTestChild(set, "legacy-worker")
+	delete(unplaceable.Labels, constants.GroupSetIndexLabelKey)
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, unplaceable).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	got := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "legacy-worker", Namespace: "default"}, got),
+		"a child neither its name nor its label can place must not be deleted while frozen")
+	require.Nil(t, got.DeletionTimestamp)
+
+	setGot := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, setGot))
+	assert.Equal(t, int32(1), setGot.Status.Replicas, "the preserved child is still counted")
+}
+
 func TestRoleBasedGroupSetReconciler_UnsupportedWorkloadTypeFreezesTheSet(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
