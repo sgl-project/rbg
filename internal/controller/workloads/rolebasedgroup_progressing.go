@@ -122,7 +122,7 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 	// The omission clause can cost more than the names it replaces, and every byte it adds comes
 	// out of the diagnostic that follows. When the complete list is no longer than the form that
 	// omits it, the list is the better summary: it keeps the names and costs fewer bytes.
-	if full != "" && len(full) < len(message) {
+	if full != "" && len(full) <= len(message) {
 		return boundConditionMessage(full)
 	}
 	return boundConditionMessage(message)

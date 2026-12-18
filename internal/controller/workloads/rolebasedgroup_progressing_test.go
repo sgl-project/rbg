@@ -3299,8 +3299,22 @@ func TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary(t *testing.T) 
 func TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment(t *testing.T) {
 	const gang = `annotations "rbg.workloads.x-k8s.io/group-gang-scheduling" and ` +
 		`"rbg.workloads.x-k8s.io/role-instance-gang-scheduling" cannot be set simultaneously`
-	previous := workloadconstants.ProgressingReasonInvalidSpec + " affects 1 role prefill; " +
-		"spec.groupTemplate.spec.roles[0]: unsupported workload annotation; " + gang
+	// Both blockers come from the writer, so the gate sees the conditions production would store:
+	// the previous aggregate is what rbgCurrentBlocker returns for the earlier failure, and the
+	// stored one is the bare message for the new failure.
+	observations := map[string]risObservation{"prefill": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+	earlier := "spec.groupTemplate.spec.roles[0]: unsupported workload annotation; " + gang
+	family, previous := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: earlier})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.True(t, strings.HasSuffix(previous, gang),
+		"the previous own segment ends with the new failure, which is the case under test")
 
 	require.False(t, preCheckBlockerUnchanged(
 		rbgCarryingCondition(storedBlocker(gang, 4)), storedBlocker(previous, 4), gang),
@@ -3332,6 +3346,26 @@ func TestRBGBlockerOmissionClauseIsNotUsedWhenItCostsMore(t *testing.T) {
 	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
 	require.NotContains(t, message, "; and ", "the clause costs more than the name it replaces")
 	require.Contains(t, message, "affects 1 role a", "the short role name is kept")
+}
+
+// TestRBGBlockerOmissionClauseTieKeepsTheName covers a role name and the omission clause of the
+// same length. Dropping the name saves nothing and costs the reader it, so the name is kept.
+func TestRBGBlockerOmissionClauseTieKeepsTheName(t *testing.T) {
+	own := strings.Repeat("d", rbgMessageByteLimit-37)
+	observations := map[string]risObservation{"worker-east": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.NotContains(t, message, "; and ", "a tie saves no bytes, so the name stays")
+	require.Contains(t, message, "worker-east")
 }
 
 // TestPreCheckBlockerNewFailureIsNotSuppressedByASeparatorInTheStoredError covers a bare
