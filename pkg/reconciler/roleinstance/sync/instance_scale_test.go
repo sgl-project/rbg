@@ -4849,9 +4849,18 @@ func TestScaleGangUnknownRevisionRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	}
 	unknownRevisionPod := newOwnedPod("gang-unknown-rev-0-main-0", "rev-missing")
 	currentPod := newOwnedPod("gang-unknown-rev-0-main-1", "rev-new")
+	failCurrent := true
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(unknownRevisionPod, currentPod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if failCurrent && obj.GetName() == currentPod.Name {
+					return errors.New("transient delete failure")
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
 		Build()
 	ctrl := &realControl{
 		Client:         fakeClient,
@@ -4862,6 +4871,12 @@ func TestScaleGangUnknownRevisionRebuildsInstancePodsAsOneBatch(t *testing.T) {
 	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
+
+	// A failed sibling delete must leave the batch trigger observable on retry.
+	_, _, firstErr := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, []*corev1.Pod{unknownRevisionPod, currentPod}, nil, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.Error(t, firstErr)
+	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(unknownRevisionPod), &corev1.Pod{}))
+	failCurrent = false
 
 	// The update path recreates a Pod on an unknown revision through
 	// RevisionNotFound; under gang scheduling that recreation must happen as
