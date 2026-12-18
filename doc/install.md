@@ -37,6 +37,11 @@ kubectl wait deploy/rbgs-controller-manager -n rbgs-system --for=condition=avail
 
 The manifests include a PodDisruptionBudget for the controller (`maxUnavailable: 1`). On a single-node cluster, a drain therefore evicts one of the two controller pods and then waits, because its replacement cannot schedule on the cordoned node. To take that node down, delete the budget first with `kubectl -n rbgs-system delete pdb rbgs-controller-manager` (applying the manifests again recreates it), or delete the controller pod left on that node and run the drain again: `kubectl -n rbgs-system delete pod -l control-plane=rbgs-controller --field-selector spec.nodeName=<node>`.
 
+Starting with v0.10.0, newly created controller Pods no longer sleep before shutdown. When
+these Pods terminate, the API server may briefly reject writes while webhook routing updates
+propagate. Retry affected requests. To restore the 5-second `preStop` sleep and 35-second
+grace period with a Kustomize patch, see the [upgrade guide](../deploy/helm/rbgs/README.md#upgrading).
+
 ### Install by Helm
 
 The Helm chart includes a CRD Upgrader Job that automatically installs/upgrades CRDs during installation and upgrade. This is enabled by default.
