@@ -19,6 +19,7 @@ package upgrade
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -154,6 +155,11 @@ type RBGSnapshot struct {
 	HasScalingAdapterLabel bool
 	// RBGReady is the RBG's Ready condition being True.
 	RBGReady bool
+	// Labels and Annotations are the root object's metadata as stored. The spec
+	// comparison and the generation bump cannot see a metadata-only patch, so a
+	// frozen set that repaired a label on its child would otherwise pass.
+	Labels      map[string]string
+	Annotations map[string]string
 }
 
 // ownerSource pairs a list type with its kind name. The kind is spelled out because
@@ -218,6 +224,8 @@ func captureAll(g gomega.Gomega, f *framework.Framework) map[string]RBGSnapshot 
 			RBGUID:                 set.UID,
 			Generation:             set.Generation,
 			Spec:                   specJSONMap(set.Spec),
+			Labels:                 maps.Clone(set.Labels),
+			Annotations:            maps.Clone(set.Annotations),
 			HasEngineRuntimeLabel:  set.Labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue,
 			HasScalingAdapterLabel: set.Labels[constants.HasScalingAdapterLabelKey] == constants.HasScalingAdapterLabelValue,
 		}
@@ -232,6 +240,8 @@ func captureRBG(g gomega.Gomega, f *framework.Framework, rbg *workloadsv1alpha2.
 		RBGUID:        rbg.UID,
 		Generation:    rbg.Generation,
 		Spec:          specJSONMap(rbg.Spec),
+		Labels:        maps.Clone(rbg.Labels),
+		Annotations:   maps.Clone(rbg.Annotations),
 		Roles:         make(map[string]map[string]PodFacts, len(rbg.Spec.Roles)),
 		Owners:        listOwnersForRBG(g, f, rbg),
 		Services:      listServicesForRBG(g, f, rbg),
@@ -466,6 +476,28 @@ func listRevisionsForRBG(
 		client.InNamespace(rbg.Namespace),
 		client.MatchingLabels{constants.GroupNameLabelKey: rbg.Name},
 	)).To(gomega.Succeed(), "listing revisions of %s failed", rbg.Name)
+
+	names := make([]string, 0, len(revList.Items))
+	for i := range revList.Items {
+		names = append(names, revList.Items[i].Name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// listRevisionsForName lists the ControllerRevisions labelled for one object by name. It is
+// what a RoleBasedGroupSet's own revisions are keyed by: the set, not its child, owns them, so
+// listRevisionsForRBG does not see them.
+func listRevisionsForName(
+	g gomega.Gomega,
+	f *framework.Framework,
+	namespace, name string,
+) []string {
+	revList := &appsv1.ControllerRevisionList{}
+	g.Expect(f.Client.List(f.Ctx, revList,
+		client.InNamespace(namespace),
+		client.MatchingLabels{constants.GroupNameLabelKey: name},
+	)).To(gomega.Succeed(), "listing revisions of %s failed", name)
 
 	names := make([]string, 0, len(revList.Items))
 	for i := range revList.Items {

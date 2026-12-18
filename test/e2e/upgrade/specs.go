@@ -109,6 +109,11 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 		exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
 		exclusiveBefore exclusiveTopologySnapshot
+		// frozenSetRevisionsBefore is the set-owned ControllerRevision set as the
+		// from-release left it. The generic revision detector lists revisions by the
+		// child's name, so a revision the frozen set created or removed for itself
+		// would pass it unseen.
+		frozenSetRevisionsBefore []string
 		// frozenSTSBefore is fxFrozen's StatefulSet as the from-release left
 		// it. The frozen fixture's own phase 3 spec compares against it.
 		frozenSTSBefore *appsv1.StatefulSet
@@ -273,6 +278,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			preUpgradeMark = metav1.Now()
 			ginkgo.By(fmt.Sprintf("waiting for the old controller to settle for %s", settleDuration))
 			before = waitQuiesced(f)
+			frozenSetRevisionsBefore = listRevisionsForName(gomega.Default, f, f.Namespace, fxFrozenSet)
 
 			gomega.Expect(before).ToNot(gomega.BeEmpty(), "no RoleBasedGroups were captured")
 
@@ -564,6 +570,19 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			"the frozen set rewrote its child")
 		gomega.Expect(specJSONMap(frozenChild.Spec)).To(gomega.Equal(frozenChildBefore.Spec),
 			"the frozen set patched its child's spec")
+		// Metadata is the one thing the generation and the spec comparison cannot see: a
+		// label repair or an added annotation leaves both unchanged, and a frozen set
+		// cannot rebuild the child, so a metadata patch here would be permanent.
+		gomega.Expect(frozenChild.Labels).To(gomega.Equal(frozenChildBefore.Labels),
+			"the frozen set rewrote its child's labels")
+		gomega.Expect(frozenChild.Annotations).To(gomega.Equal(frozenChildBefore.Annotations),
+			"the frozen set rewrote its child's annotations")
+		// The set owns its own ControllerRevisions, and the generic detector only lists
+		// the ones labelled for the child, so a revision the freeze created would pass
+		// it unseen.
+		gomega.Expect(listRevisionsForName(gomega.Default, f, f.Namespace, fxFrozenSet)).To(
+			gomega.Equal(frozenSetRevisionsBefore),
+			"the frozen set created or removed a set-owned ControllerRevision")
 
 		// The workload behind the child and its pod are the ones the from-release left.
 		role := frozenChild.Spec.Roles[0]

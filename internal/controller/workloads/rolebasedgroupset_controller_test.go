@@ -1972,10 +1972,132 @@ func TestRoleBasedGroupSetReconciler_FreezesTemplateWithDeprecatedWorkloadType(t
 	}
 	assert.Equal(t, 1, count, "the blocker warning must be emitted once per generation")
 
+	// The suppression is per generation, not per object: a new generation on a still-invalid
+	// template is a new blocker to report, and dropping the ObservedGeneration comparison would
+	// mute it while the two reconciles above still passed.
+	bumped := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, bumped))
+	bumped.Generation = rbgset.Generation + 1
+	require.NoError(t, fakeClient.Update(ctx, bumped))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	count = 0
+	for draining := true; draining; {
+		select {
+		case event := <-recorder.Events:
+			if strings.Contains(event, constants.ProgressingReasonInvalidSpec) {
+				count++
+			}
+		default:
+			draining = false
+		}
+	}
+	assert.Equal(t, 1, count, "a generation advance on a still-invalid template must warn again")
+
 	var children workloadsv1alpha2.RoleBasedGroupList
 	require.NoError(t, fakeClient.List(ctx, &children, client.InNamespace("default")))
 	assert.Empty(t, children.Items, "a frozen set must not create child RoleBasedGroups")
 }
+
+// TestRoleBasedGroupSetReconciler_DeletedSetStopsQuietly covers the four places this PR
+// returns client.IgnoreNotFound for a set that no longer exists: the two orphan rechecks and
+// the two writes in writeFrozenStatus. Each is a read or a write a deleted set gains nothing
+// from repeating, so the reconcile stops instead of requeueing an object that is gone with
+// backoff. The guards that decide whether a delete may run return a real error and are pinned
+// by FrozenDeleteAbortsWhenTheParentIsGone.
+func TestRoleBasedGroupSetReconciler_DeletedSetStopsQuietly(t *testing.T) {
+	newScheme := func() *runtime.Scheme {
+		scheme := runtime.NewScheme()
+		require.NoError(t, clientgoscheme.AddToScheme(scheme))
+		require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+		return scheme
+	}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	key := types.NamespacedName{Name: "frozen", Namespace: "default"}
+	// orphanFor is the listing entry that makes the recheck read the live set: a child of this
+	// set with no controller, which is what a cascade=orphan deletion leaves behind.
+	orphanFor := func(set *workloadsv1alpha2.RoleBasedGroupSet) *workloadsv1alpha2.RoleBasedGroup {
+		orphan := frozenTestChild(set, "frozen-0")
+		orphan.UID = "orphan-uid"
+		orphan.OwnerReferences = nil
+		orphan.Labels = map[string]string{constants.GroupSetNameLabelKey: set.Name}
+		return orphan
+	}
+
+	reconcileWithTheSetDeletedDuringTheListing := func(t *testing.T, rolling bool) {
+		t.Helper()
+		scheme := newScheme()
+		set := frozenTestSet("frozen", 7)
+		if rolling {
+			// A stored strategy takes the rolling path; the frozen template keeps it on the
+			// frozen branch of that path.
+			set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+				Type: workloadsv1alpha2.RecreateStrategyType, Partition: ptr.To(intstr.FromInt(1)),
+			}
+		} else {
+			// A valid template takes the non-rolling path.
+			set.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
+				constants.RoleInstanceSetWorkloadType
+		}
+
+		var fc client.WithWatch
+		deleted := false
+		fc = fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, orphanFor(set)).WithStatusSubresource(set).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*workloadsv1alpha2.RoleBasedGroupList); ok && !deleted {
+						deleted = true
+						require.NoError(t, fc.Delete(ctx, set))
+					}
+					return c.List(ctx, list, opts...)
+				},
+			}).Build()
+
+		r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err, "a set deleted between the listing and the recheck must stop quietly")
+		require.True(t, deleted, "the set has to be gone before the recheck runs")
+	}
+
+	t.Run("the non-rolling orphan recheck", func(t *testing.T) {
+		reconcileWithTheSetDeletedDuringTheListing(t, false)
+	})
+
+	t.Run("the frozen rolling orphan recheck", func(t *testing.T) {
+		reconcileWithTheSetDeletedDuringTheListing(t, true)
+	})
+
+	t.Run("the frozen status read", func(t *testing.T) {
+		scheme := newScheme()
+		set := frozenTestSet("frozen", 7)
+		fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(set).Build()
+		r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+		require.NoError(t, r.writeFrozenStatus(ctx, set, func(*workloadsv1alpha2.RoleBasedGroupSet) bool {
+			return true
+		}), "a set that is already gone has no status to write")
+	})
+
+	t.Run("the frozen status write", func(t *testing.T) {
+		scheme := newScheme()
+		set := frozenTestSet("frozen", 7)
+		var fc client.WithWatch
+		fc = fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithStatusSubresource(set).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if err := fc.Delete(ctx, obj); err != nil {
+						return err
+					}
+					return c.SubResource(subresource).Update(ctx, obj, opts...)
+				},
+			}).Build()
+		r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+		require.NoError(t, r.writeFrozenStatus(ctx, set, func(*workloadsv1alpha2.RoleBasedGroupSet) bool {
+			return true
+		}), "a set deleted between the read and the status write must stop quietly")
+	})
+}
+
 
 func TestRoleBasedGroupSetReconciler_FrozenSetDoesNotPatchExistingChild(t *testing.T) {
 	testScheme := runtime.NewScheme()
