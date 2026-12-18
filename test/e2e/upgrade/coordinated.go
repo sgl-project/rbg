@@ -18,12 +18,10 @@ package upgrade
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
@@ -149,6 +147,21 @@ func prepareChangedInputsRollout(
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.Succeed())
 
+	// The hop's own check is about instances the from-release had already replaced, so the
+	// snapshot has to contain at least one: the from-release moves chgPlain first, because the
+	// pinned role is held by its partition. Waiting here rather than in the assertion keeps the
+	// claim honest instead of passing on an empty set.
+	ginkgo.By("waiting for the from-release to replace an instance of " + chgPlain)
+	gomega.Eventually(
+		func(g gomega.Gomega) {
+			pods := listPodFactsForRole(g, f, target, chgPlain)
+			g.Expect(countSurvivors(before[chgPlain], pods)).To(
+				gomega.BeNumerically("<", chgPlainReplicas),
+				"the from-release has not replaced an instance of %s yet", chgPlain,
+			)
+		}, utils.Timeout, utils.Interval,
+	).Should(gomega.Succeed())
+
 	// Sampled like the coordinated fixture, so a replacement in flight is not recorded as churn
 	// the upgrade caused.
 	at = map[string]map[string]PodFacts{}
@@ -261,42 +274,34 @@ func assertChangedInputsHeld(
 	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew).ToNot(gomega.BeNil())
 	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew.IntValue()).To(gomega.Equal(int(chgMaxSkew)))
 
-	// An instance the from-release had already updated has to come through the hop untouched.
+	// An instance the from-release had already replaced has to come through the hop untouched.
 	// Comparing only against the original snapshot cannot see a second replacement: an instance
 	// replaced before the hop and again during it leaves that count unchanged, because the
-	// replacement is not one of the pods the original snapshot knows. The pods that were already
-	// at the target revision are named by the child's update revision, and each of them has to
-	// still be there with its identity and its restart counts.
-	ginkgo.By("checking the hop left the instances that were already updated untouched")
-	alreadyUpdated := 0
+	// replacement is not one of the pods the original snapshot knows. The instances the pre-hop
+	// rollout replaced are the ones in the pre-hop snapshot that the original snapshot does not
+	// know by that identity, and each of them has to still be there, on the same pod, with the
+	// same restart counts. A pod's revision label is not a usable key here: it names the
+	// instance's own revision, which differs per instance, not the child's update revision.
+	ginkgo.By("checking the hop left the instances the from-release had replaced untouched")
+	replacedBeforeHop := 0
 	for _, role := range []string{chgPinned, chgPlain} {
-		ris := &workloadsv1alpha2.RoleInstanceSet{}
-		gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{
-			Namespace: target.Namespace,
-			Name:      target.GetWorkloadName(&workloadsv1alpha2.RoleSpec{Name: role}),
-		}, ris)).To(gomega.Succeed())
-		revision := ris.Status.UpdateRevision
-		gomega.Expect(revision).ToNot(gomega.BeEmpty(),
-			"the %s child carries no update revision to compare its pods against", role)
 		current := listPodFactsForRole(gomega.Default, f, target, role)
 		for name, was := range at[role] {
-			// The revision label is compared the way the child compares it: a short hash is
-			// equal to the revision name it came from.
-			if !atTargetRevision(was, revision) {
+			if original, known := before[role][name]; known && original.UID == was.UID {
 				continue
 			}
-			alreadyUpdated++
+			replacedBeforeHop++
 			now, found := current[name]
 			gomega.Expect(found).To(gomega.BeTrue(),
-				"%s instance %s was already at the target revision and the hop replaced it", role, name)
+				"%s instance %s was replaced before the hop and the hop replaced it again", role, name)
 			gomega.Expect(now.UID).To(gomega.Equal(was.UID),
 				"%s instance %s was replaced during the hop", role, name)
 			gomega.Expect(now.RestartCounts).To(gomega.Equal(was.RestartCounts),
 				"%s instance %s restarted during the hop", role, name)
 		}
 	}
-	gomega.Expect(alreadyUpdated).To(gomega.BeNumerically(">", 0),
-		"no instance was already updated before the hop, so this check proves nothing")
+	gomega.Expect(replacedBeforeHop).To(gomega.BeNumerically(">", 0),
+		"the pre-hop rollout replaced no instance, so this check proves nothing")
 
 	// The floor the partition leaves is the only movement this pin can allow: on the leg that
 	// stored the whole count it is what the upgraded reading releases, and on the other it is
@@ -469,24 +474,4 @@ func assertCoordinatedMidRolloutHeld(
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.Succeed())
 	f.ExpectRbgV2Equal(target)
-}
-
-// atTargetRevision reports whether a pod recorded in a snapshot was already running the revision
-// the child is now updating to. The comparison follows the child's own: the label holds either
-// the revision name or its short form, which is the last dash-separated segment.
-func atTargetRevision(facts PodFacts, revision string) bool {
-	label := facts.Labels[appsv1.ControllerRevisionHashLabelKey]
-	if label == "" {
-		return false
-	}
-	if label == revision {
-		return true
-	}
-	return label == shortRevision(revision)
-}
-
-// shortRevision is the trailing hash of a revision name, as the child compares it.
-func shortRevision(revision string) string {
-	parts := strings.Split(revision, "-")
-	return parts[len(parts)-1]
 }
