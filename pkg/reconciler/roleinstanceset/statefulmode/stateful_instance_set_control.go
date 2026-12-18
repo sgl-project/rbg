@@ -968,7 +968,7 @@ func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(
 	}
 	var inplacing bool
 	var err error
-	if set.Spec.Lifecycle == nil || set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType {
+	if set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType || instancepolicy.CanReuseForRecreatePod(set, target) {
 		inplacing, err = ssc.inPlaceUpdateInstance(set, target, updateRevision, revisions)
 		if err != nil {
 			return false, err
@@ -1376,6 +1376,7 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// propagated spec replacement — including the legacy-lifecycle in-place
 	// path, whose template replacement would otherwise silently drop the
 	// snapshot. Port configuration changes require replacement.
+	opts.SetAnnotations = set.Annotations
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 
 	if currentRevision == nil {

@@ -123,3 +123,11 @@ func SyncSetOwnedAnnotations(instance *workloadsv1alpha2.RoleInstance, set *work
 		}
 	}
 }
+
+// CanReuseForRecreatePod excludes deletion hooks and changes to Pod naming.
+// The revision comparison separately checks component shape and port config.
+func CanReuseForRecreatePod(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) bool {
+	desired := &workloadsv1alpha2.RoleInstance{}
+	desired.Labels = set.Labels
+	return set.Spec.Lifecycle == nil && instance.GetRoleTemplateType() == desired.GetRoleTemplateType()
+}

@@ -101,7 +101,7 @@ func TestAbortWritesToReplacedOrDeletingInstance(t *testing.T) {
 					return nil, nil
 				},
 			}}
-			if err := control.updateCondition(original, workloadsv1alpha2.RoleInstanceCondition{Status: corev1.ConditionFalse}, nil); err == nil {
+			if err := control.updateCondition(original, workloadsv1alpha2.RoleInstanceCondition{Status: corev1.ConditionFalse}, nil, nil); err == nil {
 				t.Fatal("expected status update to abort")
 			}
 			if _, err := control.updateRoleInstanceInPlace(original, &UpdateSpec{}, SetOptionsDefaults(&UpdateOptions{})); err == nil {
@@ -481,7 +481,7 @@ func TestRealControlUpdateCondition(t *testing.T) {
 				revisionAdapter: &fakeRevisionAdapter{},
 			}
 
-			err := control.updateCondition(tt.instance, tt.condition, nil)
+			err := control.updateCondition(tt.instance, tt.condition, nil, nil)
 
 			if tt.expected {
 				if err != nil {
@@ -687,7 +687,9 @@ func TestPortReuseBeforeRevisionWrite(t *testing.T) {
 		},
 	}, revisionAdapter: &fakeRevisionAdapter{}}
 	opts := &UpdateOptions{CalculateSpec: func(_, _ *apps.ControllerRevision, _ *UpdateOptions) *UpdateSpec { return spec }}
+	opts.SetAnnotations = map[string]string{"worker.rpc": "31000"}
 	for _, annotations := range []map[string]string{
+		{"worker.rpc": "31099", "ri-worker-0.http": "31001", "ri-worker-1.http": "31002"},
 		nil,
 		{"worker.rpc": "31000", "ri-worker-0.http": "31001"},
 		{"worker.rpc": "0", "ri-worker-0.http": "31001", "ri-worker-1.http": "31002"},
@@ -699,7 +701,7 @@ func TestPortReuseBeforeRevisionWrite(t *testing.T) {
 		}
 	}
 	instance.Annotations = map[string]string{"worker.rpc": "31000", "ri-worker-0.http": "31001", "ri-worker-1.http": "31002"}
-	if err := validateReusablePorts(instance, spec); err != nil {
+	if err := validateReusablePorts(instance, spec, opts.SetAnnotations); err != nil {
 		t.Fatal(err)
 	}
 	if len(target.Components[0].Template.Spec.Containers[0].Ports) != 0 {
@@ -712,7 +714,7 @@ func TestPortReuseBeforeRevisionWrite(t *testing.T) {
 		t.Fatal("the write must recheck current assignments")
 	}
 	spec.NewTemplate = old.DeepCopy()
-	if err := validateReusablePorts(fresh, spec); err != nil {
+	if err := validateReusablePorts(fresh, spec, opts.SetAnnotations); err != nil {
 		t.Fatalf("policy-only update should not require Pod creation: %v", err)
 	}
 }

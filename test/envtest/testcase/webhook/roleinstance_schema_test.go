@@ -43,7 +43,7 @@ var _ = Describe("RoleInstance CRD schema", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
-	It("rejects a negative in-place update grace period", func() {
+	It("rejects negative grace periods and unknown update policies", func() {
 		size := int32(1)
 		instance := &workloadsv1alpha2.RoleInstance{
 			ObjectMeta: metav1.ObjectMeta{
@@ -78,9 +78,14 @@ var _ = Describe("RoleInstance CRD schema", func() {
 		err = testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(instance), stored)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the rejected object must not be stored: %v", err)
 
-		// Positive control: the same object with zero passes the schema.
 		valid := instance.DeepCopy()
 		valid.Spec.UpdatePolicy.InPlaceUpdatePolicy.GracePeriodSeconds = 0
+		unknown := valid.DeepCopy()
+		unknown.Spec.UpdatePolicy.Type = "Unknown"
+		err = testutil.K8sClient.Create(testutil.Ctx, unknown)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("updatePolicy.type"))
+
 		Expect(testutil.K8sClient.Create(testutil.Ctx, valid)).To(Succeed())
 	})
 })

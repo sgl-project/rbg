@@ -216,6 +216,17 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 		recorder:         record.NewFakeRecorder(10),
 	}
 
+	active := instance.DeepCopy()
+	active.Labels[constants.RoleInstanceSetLifecycleStateKey] = string(constants.RoleInstanceLifecycleStateUpdating)
+	waiting, err := rc.moveInstanceSpecForRecreatePod(set, core.New(set), &apps.ControllerRevision{}, nil, active)
+	if err != nil || !waiting || rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls != 0 {
+		t.Fatalf("must wait for the active update to complete, got waiting=%v err=%v", waiting, err)
+	}
+	unchanged := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), unchanged); err != nil || !lifecycle.HasPreparingUpdateNotReadyKey(unchanged) {
+		t.Fatalf("prematurely released the readiness gate: %v", err)
+	}
+
 	// The set dropped spec.lifecycle while the instance sat in PreparingUpdate.
 	patched, err := rc.moveInstanceSpecForRecreatePod(set, core.New(set), &apps.ControllerRevision{}, nil, instance)
 	if err != nil {

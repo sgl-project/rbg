@@ -149,3 +149,21 @@ func TestSyncOwnerUIDLabel(t *testing.T) {
 		t.Fatal("the owner-UID label removed from the set must be removed from the instance")
 	}
 }
+
+func TestCanReuseForRecreatePod(t *testing.T) {
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	instance := &workloadsv1alpha2.RoleInstance{}
+	instance.Labels = map[string]string{constants.RoleTypeLabelKey: string(constants.ComponentsTemplateType)}
+	if !CanReuseForRecreatePod(set, instance) {
+		t.Fatal("an absent role type defaults to Components")
+	}
+	set.Labels = map[string]string{constants.RoleTypeLabelKey: string(constants.PodTemplateTemplateType)}
+	if CanReuseForRecreatePod(set, instance) {
+		t.Fatal("a different Pod naming scheme requires replacement even for one worker")
+	}
+	instance.Labels = set.Labels
+	set.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceSetLifecycle{}
+	if CanReuseForRecreatePod(set, instance) {
+		t.Fatal("lifecycle hooks require replacement")
+	}
+}

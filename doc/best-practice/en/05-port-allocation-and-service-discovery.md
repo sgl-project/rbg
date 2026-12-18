@@ -411,6 +411,7 @@ Port allocation supports two scopes, controlled by the `scope` parameter:
 | `PodScoped` | Each Pod receives an independent port value | Multiple Pods of the same component need different ports (hostNetwork scenarios) |
 | `RoleScoped` | All Pods within a role share the same port value | Role exposes a unified port externally (inter-component communication) |
 
+Ports are injected when Pods are created. Changing the port allocator annotation replaces the RoleInstance and its Pods. A new `RoleScoped` value reaches existing workloads only when Pods are rebuilt. If the configuration is unchanged, a missing assignment or a `RoleScoped` value that differs from the RoleInstanceSet blocks a Pod-affecting spec update until corrected.
 
 ### Configuring Port Allocation
 

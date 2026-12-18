@@ -62,14 +62,14 @@ Three paths still replace the RoleInstance object itself:
   semantics: the pre-delete hook is the only lifecycle hook stateful mode
   historically honored, and stateless RecreatePod users otherwise have no
   hook that fires during an update.
-- Topology revisions — a changed component set or component replica count —
-  keep the replacement path so a new size revision receives fresh per-group
-  restart budgets and no member Pod runs with template state derived from the
-  old group size.
+- Topology revisions replace the instance when component names or sizes
+  change, giving the new group fresh restart budgets. A change in role template
+  type also requires replacement because it can change Pod names even if
+  the component names and sizes stay the same.
 - Changes to a component’s port allocator annotation use the creation path
   to allocate ports. For unchanged configurations, the controller checks existing assignments
-  before committing a Pod-affecting update. Missing or invalid assignments
-  block the update until corrected. Policy-only changes skip this check.
+  before committing a Pod-affecting update. Missing or invalid assignments and `RoleScoped` values
+  that differ from the RoleInstanceSet allocation block the update until corrected. Policy-only changes skip this check.
 
 When an instance moves to a new revision, state follows these rules.
 

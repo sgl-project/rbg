@@ -180,7 +180,7 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 	instance *workloadsv1alpha2.RoleInstance,
 ) (time.Duration, error) {
 
-	if set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType && set.Spec.Lifecycle == nil {
+	if set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType && instancepolicy.CanReuseForRecreatePod(set, instance) {
 		// RecreatePod without the legacy lifecycle protocol keeps the instance
 		// identity: move the spec to the new revision and stamp the
 		// controller-owned update policy so the RoleInstance controller
@@ -250,6 +250,7 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 			// the set-level strategy, so a template value cannot silently
 			// change the rollout behavior. A default strategy still renders nil
 			// (upgrading does not rewrite existing objects).
+			opts.SetAnnotations = set.Annotations
 			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 			res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 			if res.InPlaceUpdate {
@@ -342,9 +343,14 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	}
 
 	opts := coreControl.GetUpdateOptions()
+	opts.SetAnnotations = set.Annotations
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
 		return false, nil
+	}
+	// refreshInstanceState owns the transition out of an active update.
+	if lifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStateUpdating && lifecycle.HasPreparingUpdateNotReadyKey(instance) {
+		return true, nil
 	}
 	// Only recover lifecycle state for a selected, reusable RecreatePod target.
 	// Wait for the refreshed object before writing its new spec.

@@ -673,8 +673,25 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			if pod.UID != initialPod.UID {
 				return fmt.Errorf("the member Pod was restarted for a readiness-gates-only change")
 			}
-			return nil
+			if currentSet.Status.ReadyReplicas != 0 {
+				return fmt.Errorf("waiting for the new gate to block readiness")
+			}
+			// Simulate the external controller that owns the new gate.
+			instance.Status.Conditions = append(instance.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{
+				Type:               "policy-only-test-gate",
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.Now(),
+			})
+			return testutil.K8sClient.Status().Update(testutil.Ctx, instance)
 		}, timeout, interval).Should(Succeed())
+		awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
+			return current.Status.ReadyReplicas == 1 && current.Status.UpdateRevision != "" &&
+				current.Status.UpdateRevision != policyOnlyRevision && current.Status.CurrentRevision == current.Status.UpdateRevision
+		})
+		finalPod := &corev1.Pod{}
+		Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(initialPod), finalPod)).To(Succeed())
+		Expect(finalPod.UID).To(Equal(initialPod.UID))
+		Expect(finalPod.DeletionTimestamp).To(BeNil())
 	})
 
 	It("moves the stateful spec without restarting member Pods for a policy-only revision", func() {

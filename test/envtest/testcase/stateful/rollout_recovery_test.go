@@ -355,13 +355,14 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 				current.Status.CurrentRevision == current.Status.UpdateRevision &&
 				current.Status.UpdateRevision != ""
 		})
-		Eventually(func() int {
+		Eventually(func(g Gomega) {
 			list := &workloadsv1alpha2.RoleInstanceList{}
-			if err := testutil.K8sClient.List(testutil.Ctx, list, client.InNamespace(testNs), client.MatchingLabels{"app": set.Name}); err != nil {
-				return -1
+			g.Expect(testutil.K8sClient.List(testutil.Ctx, list, client.InNamespace(testNs), client.MatchingLabels{"app": set.Name})).To(Succeed())
+			g.Expect(list.Items).To(ConsistOf(HaveField("UID", base0.UID), HaveField("UID", base1.UID)))
+			for i := range list.Items {
+				g.Expect(list.Items[i].DeletionTimestamp).To(BeNil())
 			}
-			return len(list.Items)
-		}, timeout, interval).Should(Equal(2), "surge is released after the rollout completes")
+		}, timeout, interval).Should(Succeed())
 	})
 
 	It("restores the same ordinal when an in-progress scale-down is canceled", func() {
