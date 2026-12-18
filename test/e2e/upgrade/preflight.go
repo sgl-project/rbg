@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package upgrade is a standalone e2e suite that proves an install of v0.7.0 or
-// v0.8.0 can be upgraded to the version under test without disturbing
-// already-running RoleInstanceSet workloads.
+// Package upgrade checks that v0.7.0 and v0.8.0 upgrades preserve running
+// RoleInstanceSet pods. The separate exclusive topology fixture requires a
+// replacement pod when the affinity selector moves from group hash to group UID.
 //
 // Every other e2e suite installs the version under test from scratch, so none of
 // them can catch an upgrade-only regression. The regression this suite exists to
@@ -40,7 +40,7 @@ limitations under the License.
 // those. The from-release's values, new-bundle marker, and recorded rewrites live
 // in profile.go.
 //
-// The assertions are deliberately strict, down to owner generations and
+// The assertions are deliberately strict, down to stored owner specs and
 // ControllerRevision names. They are detectors: when one fires, the finding belongs
 // in the controller, and the check must not be loosened to accommodate the behavior
 // it just caught.
@@ -239,12 +239,8 @@ func chartDefault(pick func(*chartValues) string) string {
 // toRepo and toTag identify the controller image to upgrade to, and default to what
 // the chart in the working tree ships.
 //
-// CI sets RBGS_TO_TAG to images built from the tree under test: until the v0.10.0
-// release bump lands, the chart's default tags are the stale v0.9.0 ones, and a
-// v0.9.0 crd-upgrade image cannot pass this chart's CRD-upgrade RBAC (it still
-// ships the removed instances/instancesets CRD files, which the whitelist no
-// longer names). At release time the chart carries the published images again,
-// and a leg with no overrides is exactly the `helm upgrade` a user will run.
+// The source and pod-cache jobs set RBGS_TO_TAG to the locally built tag.
+// The published job leaves it empty to exercise the chart's default images.
 func toRepo() string {
 	return envOr("RBGS_TO_REPO", chartDefault(func(v *chartValues) string {
 		return v.Controller.Image.Repository

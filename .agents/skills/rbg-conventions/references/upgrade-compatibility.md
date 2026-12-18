@@ -213,10 +213,9 @@ v1alpha2/RoleInstanceSet upgrade population. This page adds three more general r
    - Every fixture is written as v1alpha2 and resolves to a RoleInstanceSet. The suite does not
      cover deprecated workload types or their compatibility annotations; use the scripts above on
      a disposable cluster for those objects.
-   - With no override it upgrades to the chart's default images. CI sets `RBGS_TO_TAG` to images
-     built from the tree under test, because until the v0.10.0 release bump lands those defaults
-     are the stale v0.9.0 tags, and a v0.9.0 crd-upgrade image cannot pass the current chart's
-     CRD-upgrade RBAC. To test your own build:
+   - The exclusive topology fixture expects a new Pod and revision when the affinity selector
+     changes from group hash to group UID. The RoleInstanceSet must retain its UID.
+   - With no image overrides the suite uses the chart's published defaults. To test your own build:
      - Set `RBGS_TO_REPO` and `RBGS_TO_TAG` for the controller.
      - If the CRDs or the CRD upgrader changed, also set `RBGS_CRD_UPGRADE_REPO`. It does not fall
        back to `RBGS_TO_REPO`. Set `RBGS_CRD_UPGRADE_TAG` too if its tag differs; otherwise it falls

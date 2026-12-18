@@ -383,8 +383,8 @@ jobs:
 
   # Upgrade-compatibility test. Runs once per from-release in the matrix: installs
   # that published release, creates v1alpha2 RoleInstanceSet RBGs on it, then lets
-  # the suite upgrade the release in place to the chart in this PR and assert that
-  # no already-running pod was recreated or restarted. The other two jobs install
+  # the suite upgrade the release in place to the chart in this PR. Only the
+  # exclusive topology migration expects pod replacement. The other two jobs install
   # one version from scratch, so neither can see an upgrade-only regression.
   #
   # Both releases upgrade to source-built images. A separate v0.8.0 leg
