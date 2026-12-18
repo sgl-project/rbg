@@ -414,16 +414,17 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	})
 
 	ginkgo.It("[phase 3] migrates the generated exclusive topology selector", func() {
-		// A from-release that seeds the generated selector with the group's unique hash is
-		// the one with a migration to perform: the current controller generates the
-		// selector from the group UID, so on those hops this fixture is the single object
-		// allowed to change its revision and replace its pod.
+		// A from-release that seeds the generated selector from the group's unique hash is
+		// the one with a migration to perform: the current controller writes the same value
+		// under a different label key, so on those hops this fixture is the single object
+		// allowed to change its revision and replace its pod. The migration is a key change,
+		// not a value change: both releases derive the value from GenGroupUniqueKey(), which
+		// hashes the namespace and name, so the selector does not use the Kubernetes object UID.
 		//
-		// v0.9.0 already generates the selector from the group UID, so that leg has nothing
-		// to migrate and the same object must come through untouched. The three assertions
-		// that only move on a migrated object are therefore gated on the profile: on a leg
-		// with no legacy selector they assert the opposite, which is what the leg can
-		// actually prove.
+		// v0.9.0 already writes the current key, so that leg has nothing to migrate and the
+		// same object must come through untouched. The three assertions that only move on a
+		// migrated object are therefore gated on the profile: on a leg with no legacy selector
+		// they assert the opposite, which is what the leg can actually prove.
 		migrates := fromProfile().exclusiveTopologyFromLabel != constants.GroupUIDLabelKey
 
 		want := exclusiveBefore.ris.Spec.DeepCopy()
@@ -1580,6 +1581,14 @@ func discoverySizesFromPayload(data []byte, declared constants.DiscoveryConfigVe
 	}
 	sizes := make(map[string]int, len(config.Roles))
 	for name, role := range config.Roles {
+		// KEP-576 defines size as the number of serialized address entries, so a size that
+		// disagrees with the instances describes nothing a consumer could discover. Trusting it
+		// alone would pass a payload of size 1 with no addresses at all.
+		if role.Size != len(role.Instances) {
+			return nil, fmt.Errorf(
+				"pre-KEP-576 discovery payload lists size %d for role %s but %d instances",
+				role.Size, name, len(role.Instances))
+		}
 		sizes[name] = role.Size
 	}
 	return sizes, nil

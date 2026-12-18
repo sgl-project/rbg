@@ -268,9 +268,11 @@ func v090Profile() *releaseProfile {
 	// creates through those webhooks are therefore stored normalized, so there is no spec
 	// rewrite for this hop to record: normalizesStrategyTypeOnWrite tells the phase-1 and phase-3
 	// assertions to expect that. That is a fact about the fixtures, not about every object a
-	// v0.9.0 cluster can hold: an object written while those webhooks were off, or carried over
-	// from an earlier release without ever being rewritten, can still store a legacy value, and
-	// the controller still heals one it meets: TestRoleBasedGroupSetReconciler_needsUpdate_HealsStoredLegacyStrategy
+	// v0.9.0 cluster can hold: an object carried over from an earlier release without ever being
+	// rewritten can still store a legacy value. Disabling the webhooks alone is not enough to
+	// store one on a fresh v0.9.0 write, because its RoleBasedGroup, RoleBasedGroupSet and
+	// RoleInstanceSet CRDs already enforce the strategy enum, so that path needs a schema that
+	// still accepts the old spellings. The controller heals a legacy value either way: TestRoleBasedGroupSetReconciler_needsUpdate_HealsStoredLegacyStrategy
 	// covers the child RoleBasedGroup path and TestRoleInstanceSetReconciler_NormalizesLegacyUpdateStrategyType
 	// the child RoleInstanceSet path. v0.9.0 also backfills the
 	// engine-runtime label, generates the exclusive-topology selector from group-uid and

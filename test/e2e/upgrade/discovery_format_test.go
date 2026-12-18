@@ -17,6 +17,7 @@ limitations under the License.
 package upgrade
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -97,6 +98,16 @@ func TestDiscoverySizesFromPayload_ReadsTheDeclaredFormat(t *testing.T) {
 			payload:  legacyDiscoveryPayload,
 			declared: constants.DiscoveryConfigVersionV1,
 			wantErr:  "declares",
+		},
+		{
+			// size is the number of serialized address entries, so a role that claims one and
+			// carries none describes nothing a consumer could discover.
+			name: "legacy payload whose size disagrees with its instances",
+			payload: strings.Replace(legacyDiscoveryPayload,
+				"    size: 1\n    instances:\n      - address: 10.0.0.3",
+				"    size: 1\n    instances: []", 1),
+			declared: constants.DiscoveryConfigVersionV1Alpha1,
+			wantErr:  "instances",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
