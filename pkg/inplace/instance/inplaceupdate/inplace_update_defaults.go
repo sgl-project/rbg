@@ -176,54 +176,28 @@ func validateReusablePorts(instance *workloadsv1alpha2.RoleInstance, spec *Updat
 	return nil
 }
 
+// Only instance creation allocates ports. Match each component exactly once
+// by name so reordering is safe, but duplicates and zero-size renames are not.
 func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanceTemplate) bool {
-	if componentShapeChanges(newTemplate.Components, oldTemplate.Components) {
+	if len(newTemplate.Components) != len(oldTemplate.Components) {
 		return true
 	}
-	// Only the creation path allocates ports. Reuse assignments for unchanged
-	// configurations, matching components by name even when reordered.
-	ports := make(map[string]string, len(oldTemplate.Components))
-	for _, c := range oldTemplate.Components {
-		ports[c.Name] = c.Template.Annotations[portallocator.PortAllocatorAnnotationKey]
-	}
-	for _, c := range newTemplate.Components {
-		if ports[c.Name] != c.Template.Annotations[portallocator.PortAllocatorAnnotationKey] {
+	remaining := make(map[string]*workloadsv1alpha2.RoleInstanceComponent, len(oldTemplate.Components))
+	for i := range oldTemplate.Components {
+		old := &oldTemplate.Components[i]
+		if remaining[old.Name] != nil {
 			return true
 		}
+		remaining[old.Name] = old
 	}
-	return false
-}
-
-// componentShapeChanges reports whether the component topology changes between
-// two component lists: the set of component names, their sizes, or the
-// validity of the topology itself (a duplicated name on either side is not a
-// valid topology). A zero size is a real size, so a rename between two
-// zero-size components must be detected through key membership rather than
-// comparing against the map's zero value.
-func componentShapeChanges(newComponents, oldComponents []workloadsv1alpha2.RoleInstanceComponent) bool {
-	oldSizes := componentSizeMap(oldComponents)
-	newSizes := componentSizeMap(newComponents)
-	if len(oldSizes) != len(oldComponents) || len(newSizes) != len(newComponents) {
-		// A duplicated name on either side is not a valid topology.
-		return true
-	}
-	if len(oldSizes) != len(newSizes) {
-		// A component was added or removed.
-		return true
-	}
-	for name, size := range oldSizes {
-		newSize, ok := newSizes[name]
-		if !ok || newSize != size {
+	for i := range newTemplate.Components {
+		next := &newTemplate.Components[i]
+		old := remaining[next.Name]
+		if old == nil || inplaceutil.GetComponentSize(old) != inplaceutil.GetComponentSize(next) ||
+			old.Template.Annotations[portallocator.PortAllocatorAnnotationKey] != next.Template.Annotations[portallocator.PortAllocatorAnnotationKey] {
 			return true
 		}
+		delete(remaining, next.Name)
 	}
 	return false
-}
-
-func componentSizeMap(components []workloadsv1alpha2.RoleInstanceComponent) map[string]int32 {
-	sizes := make(map[string]int32, len(components))
-	for i := range components {
-		sizes[components[i].Name] = inplaceutil.GetComponentSize(&components[i])
-	}
-	return sizes
 }

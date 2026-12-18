@@ -406,7 +406,7 @@ func TestDefaultCheckInPlaceUpdateCompletedWithGeneration(t *testing.T) {
 	}
 }
 
-func TestComponentSizeChanges(t *testing.T) {
+func TestComponentTopologyRequiresReplacement(t *testing.T) {
 	s0 := int32(0)
 	s1 := int32(1)
 	s2 := int32(2)
@@ -467,7 +467,7 @@ func TestComponentSizeChanges(t *testing.T) {
 		{
 			name:          "duplicated new names",
 			oldComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "b", Size: &s1}},
-			newComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "a", Size: &s2}},
+			newComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "a", Size: &s1}},
 			expected:      true,
 		},
 		{
@@ -480,9 +480,11 @@ func TestComponentSizeChanges(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := componentShapeChanges(tt.newComponents, tt.oldComponents)
+			old, target := &workloadsv1alpha2.RoleInstanceTemplate{}, &workloadsv1alpha2.RoleInstanceTemplate{}
+			old.Components, target.Components = tt.oldComponents, tt.newComponents
+			result := canNotInPlaceUpdate(target, old)
 			if result != tt.expected {
-				t.Errorf("componentShapeChanges() = %v, want %v", result, tt.expected)
+				t.Errorf("canNotInPlaceUpdate() = %v, want %v", result, tt.expected)
 			}
 		})
 	}
@@ -794,5 +796,9 @@ func TestPortConfigurationRequiresReplacement(t *testing.T) {
 	reordered.Components[0], reordered.Components[1] = reordered.Components[1], reordered.Components[0]
 	if canNotInPlaceUpdate(reordered, target) {
 		t.Fatal("reordering must preserve unchanged allocations")
+	}
+	reordered.Components[1].Template.Annotations["rolebasedgroup.workloads.x-k8s.io/port-allocator"] = "changed"
+	if !canNotInPlaceUpdate(reordered, target) {
+		t.Fatal("reordering must not hide a changed port configuration")
 	}
 }
