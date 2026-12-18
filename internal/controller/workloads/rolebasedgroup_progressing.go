@@ -92,10 +92,12 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 	// headroom the sampling path leaves: the caller may append "; observation incomplete" to it
 	// when a child read fails, and a summary that fills the budget exactly would lose that
 	// diagnostic entirely.
-	if reserve > 0 && len(sorted) > 0 {
-		if full := message + " " + strings.Join(sorted, ", "); len(full)+reserve <= rbgMessageByteLimit {
-			return full
-		}
+	full := ""
+	if len(sorted) > 0 {
+		full = message + " " + strings.Join(sorted, ", ")
+	}
+	if reserve > 0 && full != "" && len(full)+reserve <= rbgMessageByteLimit {
+		return full
 	}
 	budget := max(0, rbgMessageByteLimit-reserve-len(message)-64)
 	sampled := 0
@@ -116,6 +118,12 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 	}
 	if sampled < len(sorted) {
 		message += fmt.Sprintf("; and %d more", len(sorted)-sampled)
+	}
+	// The omission clause can cost more than the names it replaces, and every byte it adds comes
+	// out of the diagnostic that follows. When the complete list is no longer than the form that
+	// omits it, the list is the better summary: it keeps the names and costs fewer bytes.
+	if full != "" && len(full) < len(message) {
+		return boundConditionMessage(full)
 	}
 	return boundConditionMessage(message)
 }
@@ -1244,7 +1252,10 @@ func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
 	if !rbgBlockerChildSummary(stored) {
 		return false
 	}
-	if strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own) {
+	// The controller-owned segment has to be the whole own message, not a suffix of it: an own
+	// error can end with text that a later failure produces exactly, and a suffix match would
+	// take that for the join and suppress the new warning.
+	if boundary := rbgBlockerOwnBoundary(stored); boundary >= 0 && stored[boundary:] == own {
 		return true
 	}
 	// Only a text that was cut at the budget proves the summary prefix was the only thing in

@@ -3293,6 +3293,47 @@ func TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary(t *testing.T) 
 		"the incomplete-observation diagnostic has to survive a near-limit summary")
 }
 
+// TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment covers a previous aggregate whose
+// own segment ends with text that a later failure produces exactly. A suffix match would read
+// that as the join and suppress the new warning.
+func TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment(t *testing.T) {
+	const gang = `annotations "rbg.workloads.x-k8s.io/group-gang-scheduling" and ` +
+		`"rbg.workloads.x-k8s.io/role-instance-gang-scheduling" cannot be set simultaneously`
+	previous := workloadconstants.ProgressingReasonInvalidSpec + " affects 1 role prefill; " +
+		"spec.groupTemplate.spec.roles[0]: unsupported workload annotation; " + gang
+
+	require.False(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(gang, 4)), storedBlocker(previous, 4), gang),
+		"the previous own segment only ends with the new failure, it is not the failure")
+
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(rbgCarryingCondition(storedBlocker(gang, 4)), storedBlocker(previous, 4), gang,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: gang}})
+	require.Len(t, recorder.Events, 1, "the new warning has to be emitted")
+}
+
+// TestRBGBlockerOmissionClauseIsNotUsedWhenItCostsMore covers a joined message that misses the
+// budget by a byte. The omission clause is longer than the short role name it replaces, so
+// omitting the name costs the diagnostic more bytes than it saves.
+func TestRBGBlockerOmissionClauseIsNotUsedWhenItCostsMore(t *testing.T) {
+	own := strings.Repeat("d", rbgMessageByteLimit-29)
+	observations := map[string]risObservation{"a": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.NotContains(t, message, "; and ", "the clause costs more than the name it replaces")
+	require.Contains(t, message, "affects 1 role a", "the short role name is kept")
+}
+
 // TestPreCheckBlockerNewFailureIsNotSuppressedByASeparatorInTheStoredError covers a bare
 // validation error that was cut right after a separator of its own. The fragment behind that
 // separator is a single "a", which is also how the next failure starts, so reading it as the
