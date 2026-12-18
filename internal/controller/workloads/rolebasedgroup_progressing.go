@@ -141,7 +141,14 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 func rbgRoleNamesForSummary(names []string) []string {
 	rendered := make([]string, len(names))
 	for i, name := range names {
-		rendered[i] = strings.ReplaceAll(name, rbgBlockerOwnMessageSeparator, ";")
+		// Repeated, because one pass can leave a separator behind: a name holding ";  " keeps a
+		// space after the rewrite and the separator is back. Each pass replaces every occurrence
+		// and shortens the name by at least one byte, so the loop terminates: a name that ends in
+		// a semicolon, or holds several in a row, stops being rewritten once no separator is left.
+		for strings.Contains(name, rbgBlockerOwnMessageSeparator) {
+			name = strings.ReplaceAll(name, rbgBlockerOwnMessageSeparator, ";")
+		}
+		rendered[i] = name
 	}
 	return rendered
 }

@@ -3302,42 +3302,47 @@ func TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary(t *testing.T) 
 func TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin(t *testing.T) {
 	// A 59-character group name leaves three characters for the role in the generated child name,
 	// so the truncation lands inside the role name, before the separator, and the child name stays
-	// a valid label.
+	// a valid label. The names cover a single space and longer runs after the semicolon: one
+	// rewrite pass would leave ";  " as "; ", which is the separator again.
 	const groupName = "rbg-multirole-serving-preflight-canary-rollout-tenant-00001"
-	roleName := "preflight; canary"
-	role := &workloadsv1alpha2.RoleSpec{Name: roleName}
-	rbg := &workloadsv1alpha2.RoleBasedGroup{
-		ObjectMeta: metav1.ObjectMeta{Name: groupName},
-		Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{*role}},
+	for _, roleName := range []string{"preflight; canary", "preflight;  canary", "preflight;   canary"} {
+		t.Run(roleName, func(t *testing.T) {
+			role := &workloadsv1alpha2.RoleSpec{Name: roleName}
+			rbg := &workloadsv1alpha2.RoleBasedGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: groupName},
+				Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{*role}},
+			}
+			childName := rbg.GetWorkloadName(role)
+			require.NotContains(t, childName, ";", "the generated child name has to be a valid label")
+			truncatedRole := strings.TrimPrefix(childName, groupName+"-")
+			require.True(t,
+				len(truncatedRole) < len(roleName) && strings.HasPrefix(roleName, truncatedRole),
+				"the fixture has to truncate inside the role name, before the separator: %s", childName)
+
+			const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
+			observations := map[string]risObservation{roleName: {
+				generation: 3,
+				progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+					Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+					Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+				},
+			}}
+
+			family, joined := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+				&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+			require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+
+			// The child blocker clears, so the stored message is the bare own message. That is the
+			// behaviour under test; the shape below only explains why the previous code broke it.
+			require.True(t, preCheckBlockerUnchanged(
+				rbgCarryingCondition(storedBlocker(boundConditionMessage(own), 4)),
+				storedBlocker(joined, 4), own),
+				"clearing the child blocker must not replay the unchanged warning")
+
+			require.NotContains(t, strings.TrimSuffix(joined, rbgBlockerOwnMessageSeparator+own),
+				rbgBlockerOwnMessageSeparator, "the summary must not carry the separator itself")
+		})
 	}
-	childName := rbg.GetWorkloadName(role)
-	require.NotContains(t, childName, ";", "the generated child name has to be a valid label")
-	truncatedRole := strings.TrimPrefix(childName, groupName+"-")
-	require.True(t,
-		len(truncatedRole) < len(roleName) && strings.HasPrefix(roleName, truncatedRole),
-		"the fixture has to truncate inside the role name, before the separator: %s", childName)
-
-	const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
-	observations := map[string]risObservation{roleName: {
-		generation: 3,
-		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
-			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
-			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
-		},
-	}}
-
-	family, joined := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
-		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
-	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
-
-	// The child blocker clears, so the stored message is the bare own message. That is the
-	// behaviour under test; the shape below only explains why the previous code broke it.
-	require.True(t, preCheckBlockerUnchanged(
-		rbgCarryingCondition(storedBlocker(boundConditionMessage(own), 4)), storedBlocker(joined, 4), own),
-		"clearing the child blocker must not replay the unchanged warning")
-
-	require.NotContains(t, strings.TrimSuffix(joined, rbgBlockerOwnMessageSeparator+own),
-		rbgBlockerOwnMessageSeparator, "the summary must not carry the separator itself")
 }
 
 // TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment covers a previous aggregate whose
