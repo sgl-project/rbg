@@ -3345,6 +3345,42 @@ func TestPreCheckBlockerUnchangedAcrossAChildReadFlap(t *testing.T) {
 	})
 	require.Empty(t, recorder.Events, "the flap must not replay the buffered warning")
 
+	// An own message long enough that the joined form is cut inside it. The child part still
+	// moves underneath, so the same failure may not replay the warning: the stored text carries
+	// the start of the own message, as many bytes as the summary prefix left.
+	long := strings.Repeat("e", rbgMessageByteLimit+1000)
+	oversized := long + " and the tail the budget cuts"
+	oversizedJoined := boundConditionMessage(
+		workloadconstants.ProgressingReasonInvalidSpec + " affects 1 role prefill; " + oversized)
+	require.True(t, strings.HasSuffix(oversizedJoined, rbgConditionMessageEllipsis),
+		"the fixture has to be cut short, or it does not exercise the truncated form")
+	require.True(t, len(oversizedJoined) > rbgMessageByteLimit-utf8.UTFMax,
+		"the cut has to land at the budget")
+	oversizedBare := boundConditionMessage(oversized)
+	require.True(t, strings.HasSuffix(oversizedBare, rbgConditionMessageEllipsis))
+
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(oversizedBare, 4)), storedBlocker(oversizedJoined, 4), oversized),
+		"an oversized joined message cut inside the own text must still match the bare form")
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(oversizedJoined, 4)), storedBlocker(oversizedBare, 4), oversized),
+		"the same flap in the other direction must match too")
+
+	oversizedRecorder := record.NewFakeRecorder(4)
+	oversizedReconciler := &RoleBasedGroupReconciler{recorder: oversizedRecorder}
+	oversizedReconciler.emitPreCheckEvents(
+		rbgCarryingCondition(storedBlocker(oversizedBare, 4)), storedBlocker(oversizedJoined, 4), oversized,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: oversized}},
+	)
+	require.Empty(t, oversizedRecorder.Events, "the oversized flap must not replay the buffered warning")
+
+	// Control: a different oversized failure that diverges before the cut is a new failure.
+	diverged := "d" + long[1:] + " and the tail the budget cuts"
+	require.False(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(boundConditionMessage(diverged), 4)),
+		storedBlocker(oversizedJoined, 4), diverged),
+		"a different oversized failure is a new warning")
+
 	// Control: a different preCheck failure in the same generation is still reported.
 	other := own + "; a second, different failure"
 	require.False(t, preCheckBlockerUnchanged(

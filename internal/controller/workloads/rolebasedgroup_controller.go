@@ -344,9 +344,10 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 		if previous != nil {
 			previous = previous.DeepCopy()
 		}
-		statusErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlockers, constants.ProgressingReasonInvalidSpec, err.Error())
+		own := err.Error()
+		statusErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlockers, constants.ProgressingReasonInvalidSpec, own)
 		if statusErr == nil {
-			r.emitPreCheckEvents(rbg, previous, err.Error(), events)
+			r.emitPreCheckEvents(rbg, previous, own, events)
 		} else {
 			// A write that was committed but reported as an ambiguous error (timeout, reset)
 			// lands here: the blocker is durable and the next retry's gate sees it unchanged,

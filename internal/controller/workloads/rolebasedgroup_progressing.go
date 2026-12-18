@@ -1211,12 +1211,32 @@ const rbgConditionMessageEllipsis = "..."
 // The preCheck warning gate uses it to tell "the same failure" from "a new failure" while
 // the child part of the message moves underneath: a RoleInstanceSet read that fails turns
 // the aggregated message into the bare own message, and a child role list that shrinks
-// changes the aggregate, but neither changes the preCheck error. A message cut inside the
-// own text carries neither form; the gate falls back to comparing the whole stored text
-// for that case, which is unchanged whenever the same oversized blocker is written twice.
+// changes the aggregate, but neither changes the preCheck error.
+//
+// The joined form is bounded as one message, so an own text long enough to fill the budget is
+// cut inside itself and carries neither whole form. What survives is the start of the own
+// message, as many bytes as the summary prefix left: the comparison for that case is against
+// that budget, not against the whole failure. Without it a single oversized blocker whose
+// child part flips between the aggregate and the bare error would replay its warning on every
+// flip, which is the case the gate exists for.
 func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
-	return stored == own || stored == boundConditionMessage(own) ||
-		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own)
+	if stored == own || stored == boundConditionMessage(own) ||
+		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own) {
+		return true
+	}
+	// Only a text that was cut at the budget proves the summary prefix was the only thing in
+	// front of the own segment; a shorter text could have been cut anywhere.
+	if !strings.HasSuffix(stored, rbgConditionMessageEllipsis) ||
+		len(stored) <= rbgMessageByteLimit-utf8.UTFMax {
+		return false
+	}
+	body := strings.TrimSuffix(stored, rbgConditionMessageEllipsis)
+	separator := strings.LastIndex(body, rbgBlockerOwnMessageSeparator)
+	if separator < 0 {
+		return false
+	}
+	tail := body[separator+len(rbgBlockerOwnMessageSeparator):]
+	return tail != "" && strings.HasPrefix(own, tail)
 }
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
