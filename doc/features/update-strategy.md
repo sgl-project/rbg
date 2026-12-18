@@ -82,8 +82,10 @@ When an instance moves to a new revision, state follows these rules.
 The instance-level behavior is carried by `spec.updatePolicy` on each
 RoleInstance. It is a controller-owned snapshot rendered from the set-level
 update strategy, not part of the revision template, so changing the strategy
-does not create a new RoleInstanceSet ControllerRevision. It is stamped when
-the strategy is `RecreatePod` or a grace period is configured. For a default
+does not create a new RoleInstanceSet ControllerRevision. Both backends refresh the snapshot
+when moving an existing instance to a new spec. Stateful sets also write it
+at creation, while stateless sets leave it unset until the first spec move.
+The snapshot is populated for `RecreatePod` or a configured grace period. For a default
 strategy the field remains unset — unset means the default `InPlaceIfPossible`
 behavior — and any stale directly written value is cleared by the next
 propagated spec move.

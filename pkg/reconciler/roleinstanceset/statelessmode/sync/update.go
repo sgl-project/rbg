@@ -348,8 +348,11 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
 		return false, nil
 	}
-	// refreshInstanceState owns the transition out of an active update.
-	if lifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStateUpdating && lifecycle.HasPreparingUpdateNotReadyKey(instance) {
+	// Normally refreshInstanceState completes an active update. An exhausted
+	// budget keeps the instance unavailable and suppresses Pod creation until
+	// a corrective revision arrives, so waiting for updated replicas deadlocks.
+	if !instance.Status.RestartBudgetExhausted && lifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStateUpdating &&
+		lifecycle.HasPreparingUpdateNotReadyKey(instance) {
 		return true, nil
 	}
 	// Only recover lifecycle state for a selected, reusable RecreatePod target.

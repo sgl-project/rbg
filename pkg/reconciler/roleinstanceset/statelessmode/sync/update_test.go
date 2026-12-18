@@ -166,12 +166,19 @@ func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 }
 
 func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
+	t.Run("preparing", func(t *testing.T) {
+		checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStatePreparingUpdate, false)
+	})
+	t.Run("updating", func(t *testing.T) { checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStateUpdating, false) })
+	t.Run("exhausted while updating", func(t *testing.T) { checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStateUpdating, true) })
+}
+
+func checkStaleUpdateRecovery(t *testing.T, state constants.RoleInstanceLifecycleStateType, exhausted bool) {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)
 
-	// MarkNotReady recorded the preUpdateHook key on the custom-ready gate while
-	// the set still had a lifecycle. After the set dropped spec.lifecycle the
-	// instance sat in PreparingUpdate with the gate stuck False.
+	// MarkNotReady recorded the preUpdateHook key before lifecycle was removed.
 	instance := &workloadsv1alpha2.RoleInstance{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "inst-0",
@@ -180,7 +187,7 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 			ResourceVersion: "1",
 			Labels: map[string]string{
 				apps.ControllerRevisionHashLabelKey:        "old-rev",
-				constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStatePreparingUpdate),
+				constants.RoleInstanceSetLifecycleStateKey: string(state),
 			},
 		},
 		Spec: workloadsv1alpha2.RoleInstanceSpec{
@@ -196,6 +203,7 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 			}},
 		},
 	}
+	instance.Status.RestartBudgetExhausted = exhausted
 	set := &workloadsv1alpha2.RoleInstanceSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
 		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
@@ -216,18 +224,6 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 		recorder:         record.NewFakeRecorder(10),
 	}
 
-	active := instance.DeepCopy()
-	active.Labels[constants.RoleInstanceSetLifecycleStateKey] = string(constants.RoleInstanceLifecycleStateUpdating)
-	waiting, err := rc.moveInstanceSpecForRecreatePod(set, core.New(set), &apps.ControllerRevision{}, nil, active)
-	if err != nil || !waiting || rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls != 0 {
-		t.Fatalf("must wait for the active update to complete, got waiting=%v err=%v", waiting, err)
-	}
-	unchanged := &workloadsv1alpha2.RoleInstance{}
-	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), unchanged); err != nil || !lifecycle.HasPreparingUpdateNotReadyKey(unchanged) {
-		t.Fatalf("prematurely released the readiness gate: %v", err)
-	}
-
-	// The set dropped spec.lifecycle while the instance sat in PreparingUpdate.
 	patched, err := rc.moveInstanceSpecForRecreatePod(set, core.New(set), &apps.ControllerRevision{}, nil, instance)
 	if err != nil {
 		t.Fatalf("lifecycle recovery error = %v", err)
@@ -240,8 +236,14 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
 		t.Fatalf("failed to read the live instance: %v", err)
 	}
+	if state == constants.RoleInstanceLifecycleStateUpdating && !exhausted {
+		if lifecycle.GetRoleInstanceLifecycleState(live) != state || !lifecycle.HasPreparingUpdateNotReadyKey(live) {
+			t.Fatal("must keep the active update and its readiness gate until completion")
+		}
+		return
+	}
 	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStateNormal {
-		t.Fatalf("stale PreparingUpdate state must be normalized, got %q", state)
+		t.Fatalf("stale update state must be normalized, got %q", state)
 	}
 	cond := requireCustomReadyCondition(t, live)
 	if cond.Status != "True" {
