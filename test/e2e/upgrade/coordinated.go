@@ -155,6 +155,10 @@ func prepareChangedInputsRollout(
 	gomega.Eventually(
 		func(g gomega.Gomega) {
 			pods := listPodFactsForRole(g, f, target, chgPlain)
+			// A full roster is part of the condition: a replacement in flight leaves a pod
+			// briefly missing, and counting survivors alone would read that gap as a
+			// replacement and snapshot the group before it actually rolled one.
+			g.Expect(pods).To(gomega.HaveLen(chgPlainReplicas))
 			g.Expect(countSurvivors(before[chgPlain], pods)).To(
 				gomega.BeNumerically("<", chgPlainReplicas),
 				"the from-release has not replaced an instance of %s yet", chgPlain,
