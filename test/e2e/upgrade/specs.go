@@ -943,9 +943,12 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// A leg whose defaulter normalized the spelling on write
 			// (normalizesStrategyTypeOnWrite) never reaches the diverged state: the
 			// template and the child are both stored normalized, so the heal step below is a
-			// no-op there. What the spec still proves on that leg is the property it exists
-			// for -- the controller does not re-update a child whose normalized value already
-			// matches its template -- so it runs rather than skips, with that narrower claim.
+			// no-op there. What the spec still proves on that leg is narrower, and it is what
+			// the assertions below observe: the child's generation is unchanged across the two
+			// observation windows, so the controller issued no spec write to it while it was
+			// left alone. That does not rule out a write before the first sample, or repeated
+			// writes that leave the persisted spec identical, so the claim stops at the windows
+			// rather than covering the controller's behaviour in general.
 			children := childRBGNames(f, fxLegacySet)
 			gomega.Expect(children).To(
 				gomega.HaveLen(1), "the legacy set has no child RoleBasedGroup, so there is nothing to observe",
