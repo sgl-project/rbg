@@ -162,6 +162,9 @@ func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSe
 		var markNotReady bool
 		if gs.Spec.Lifecycle != nil && gs.Spec.Lifecycle.InPlaceUpdate != nil {
 			markNotReady = gs.Spec.Lifecycle.InPlaceUpdate.MarkNotReady
+		} else if gs.Spec.Lifecycle == nil && gs.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType {
+			// Release a removed hook only when the active revision has completed.
+			markNotReady = lifecycle.HasPreparingUpdateNotReadyKey(instance)
 		}
 		if updated, gotInstance, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, state, markNotReady); err != nil {
 			return false, 0, err
@@ -295,6 +298,12 @@ func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleIns
 	if state == constants.RoleInstanceLifecycleStatePreparingDelete {
 		return false, nil
 	}
+	// A corrective revision can supersede an update stuck on Pod admission
+	// or restart budget exhaustion. Keep Updating and its readiness gate until
+	// refreshInstanceState observes completion of the new revision.
+	if state == constants.RoleInstanceLifecycleStateUpdating {
+		return false, nil
+	}
 	keyPresent := lifecycle.HasPreparingUpdateNotReadyKey(instance)
 	if state != constants.RoleInstanceLifecycleStatePreparingUpdate && !keyPresent {
 		return false, nil
@@ -347,13 +356,6 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
 		return false, nil
-	}
-	// Normally refreshInstanceState completes an active update. An exhausted
-	// budget keeps the instance unavailable and suppresses Pod creation until
-	// a corrective revision arrives, so waiting for updated replicas deadlocks.
-	if !instance.Status.RestartBudgetExhausted && lifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStateUpdating &&
-		lifecycle.HasPreparingUpdateNotReadyKey(instance) {
-		return true, nil
 	}
 	// Only recover lifecycle state for a selected, reusable RecreatePod target.
 	// Wait for the refreshed object before writing its new spec.

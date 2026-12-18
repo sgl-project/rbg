@@ -169,7 +169,7 @@ func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
 	t.Run("preparing", func(t *testing.T) {
 		checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStatePreparingUpdate, false)
 	})
-	t.Run("updating", func(t *testing.T) { checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStateUpdating, false) })
+	t.Run("pod creation blocked while updating", func(t *testing.T) { checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStateUpdating, false) })
 	t.Run("exhausted while updating", func(t *testing.T) { checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStateUpdating, true) })
 }
 
@@ -204,6 +204,9 @@ func checkStaleUpdateRecovery(t *testing.T, state constants.RoleInstanceLifecycl
 		},
 	}
 	instance.Status.RestartBudgetExhausted = exhausted
+	size := int32(1)
+	instance.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: &size}}
+	instance.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "worker"}}
 	set := &workloadsv1alpha2.RoleInstanceSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
 		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
@@ -229,18 +232,35 @@ func checkStaleUpdateRecovery(t *testing.T, state constants.RoleInstanceLifecycl
 		t.Fatalf("lifecycle recovery error = %v", err)
 	}
 	control := rc.inplaceControl.(*fakeStatelessInplaceControl)
-	if !patched || control.updateCalls != 0 {
-		t.Fatal("lifecycle recovery must finish before writing the revision")
+	if !patched {
+		t.Fatal("the selected instance must not be replaced")
 	}
 	live := &workloadsv1alpha2.RoleInstance{}
-	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
-		t.Fatalf("failed to read the live instance: %v", err)
-	}
-	if state == constants.RoleInstanceLifecycleStateUpdating && !exhausted {
+	if state == constants.RoleInstanceLifecycleStateUpdating {
+		if control.updateCalls != 1 {
+			t.Fatal("missing Pods must not block the corrective revision")
+		}
+		changed, _, err := rc.refreshInstanceState(set, core.New(set), instance)
+		if err != nil || changed {
+			t.Fatalf("incomplete revision must remain unavailable: changed=%v err=%v", changed, err)
+		}
+		if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+			t.Fatal(err)
+		}
 		if lifecycle.GetRoleInstanceLifecycleState(live) != state || !lifecycle.HasPreparingUpdateNotReadyKey(live) {
 			t.Fatal("must keep the active update and its readiness gate until completion")
 		}
-		return
+		instance.Status.RestartBudgetExhausted = false
+		instance.Status.ComponentStatuses[0].UpdatedReplicas = 1
+		changed, _, err = rc.refreshInstanceState(set, core.New(set), instance)
+		if err != nil || !changed {
+			t.Fatalf("completed correction must release the gate: changed=%v err=%v", changed, err)
+		}
+	} else if control.updateCalls != 0 {
+		t.Fatal("preparing hook recovery must finish before writing the revision")
+	}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatalf("failed to read the live instance: %v", err)
 	}
 	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStateNormal {
 		t.Fatalf("stale update state must be normalized, got %q", state)
@@ -251,6 +271,9 @@ func checkStaleUpdateRecovery(t *testing.T, state constants.RoleInstanceLifecycl
 	}
 	if strings.Contains(cond.Message, "preUpdateHook") {
 		t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
+	}
+	if state == constants.RoleInstanceLifecycleStateUpdating {
+		return
 	}
 	moved, err := rc.moveInstanceSpecForRecreatePod(set, core.New(set), &apps.ControllerRevision{}, nil, live)
 	if err != nil || !moved || control.updateCalls != 1 {
