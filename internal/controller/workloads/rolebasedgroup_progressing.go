@@ -78,7 +78,12 @@ func rbgBlockerOwnReserve(own string) int {
 // rbgBlockerMessage summarises a blocker family over roles, leaving reserve bytes for a message
 // appended after it.
 func rbgBlockerMessage(family string, roles []string, reserve int) string {
-	sorted := rbgRoleNamesForSummary(sortedCopy(roles))
+	sorted := sortedCopy(roles)
+	if family == constants.ProgressingReasonInvalidSpec {
+		// Only this family's summary is joined to a controller message, so only this one can have
+		// its role names mistaken for the join. The other families keep their names exactly.
+		sorted = rbgRoleNamesForSummary(sorted)
+	}
 	noun := "roles"
 	if len(sorted) == 1 {
 		noun = "role"
@@ -141,17 +146,16 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 func rbgRoleNamesForSummary(names []string) []string {
 	rendered := make([]string, len(names))
 	for i, name := range names {
-		// Repeated, because one pass can leave a separator behind: a name holding ";  " keeps a
-		// space after the rewrite and the separator is back. Each pass replaces every occurrence
-		// and shortens the name by at least one byte, so the loop terminates: a name that ends in
-		// a semicolon, or holds several in a row, stops being rewritten once no separator is left.
-		for strings.Contains(name, rbgBlockerOwnMessageSeparator) {
-			name = strings.ReplaceAll(name, rbgBlockerOwnMessageSeparator, ";")
-		}
-		rendered[i] = name
+		rendered[i] = rbgSummarySeparatorRun.ReplaceAllString(name, ";")
 	}
 	return rendered
 }
+
+// rbgSummarySeparatorRun matches the join separator together with the whole run of spaces behind
+// its semicolon. One pass consumes a run of any length, which a byte-at-a-time rewrite would not:
+// a name holding a hundred thousand spaces would cost that many passes over the name. A name with
+// no space behind the semicolon holds no separator and is left as it is.
+var rbgSummarySeparatorRun = regexp.MustCompile(`; +`)
 
 func boundConditionMessage(message string) string {
 	return boundConditionMessageTo(message, rbgMessageByteLimit)

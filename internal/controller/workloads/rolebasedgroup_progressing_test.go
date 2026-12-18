@@ -3302,11 +3302,17 @@ func TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary(t *testing.T) 
 func TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin(t *testing.T) {
 	// A 59-character group name leaves three characters for the role in the generated child name,
 	// so the truncation lands inside the role name, before the separator, and the child name stays
-	// a valid label. The names cover a single space and longer runs after the semicolon: one
-	// rewrite pass would leave ";  " as "; ", which is the separator again.
+	// a valid label. The names cover a single space and longer runs after the semicolon, including
+	// one long enough that a byte-at-a-time rewrite would cost a pass per space.
 	const groupName = "rbg-multirole-serving-preflight-canary-rollout-tenant-00001"
-	for _, roleName := range []string{"preflight; canary", "preflight;  canary", "preflight;   canary"} {
-		t.Run(roleName, func(t *testing.T) {
+	for _, tc := range []struct{ name, roleName string }{
+		{"single space", "preflight; canary"},
+		{"two spaces", "preflight;  canary"},
+		{"three spaces", "preflight;   canary"},
+		{"long run", "preflight;" + strings.Repeat(" ", 100000) + "canary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roleName := tc.roleName
 			role := &workloadsv1alpha2.RoleSpec{Name: roleName}
 			rbg := &workloadsv1alpha2.RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{Name: groupName},
@@ -3343,6 +3349,15 @@ func TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin(t *testing.T) {
 				rbgBlockerOwnMessageSeparator, "the summary must not carry the separator itself")
 		})
 	}
+}
+
+// TestRBGBlockerOtherFamiliesKeepTheRoleNameExactly covers a family whose summary is never joined
+// to a controller message. Only InvalidSpec is, so only its names are rewritten and the others
+// report the role name as stored.
+func TestRBGBlockerOtherFamiliesKeepTheRoleNameExactly(t *testing.T) {
+	message := rbgBlockerMessage(workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		[]string{"preflight; canary"}, 0)
+	require.Contains(t, message, "preflight; canary")
 }
 
 // TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment covers a previous aggregate whose
