@@ -3009,12 +3009,21 @@ func TestRoleBasedGroupSetReconciler_FrozenCheckpointClampSurvivesAnEarlyReturn(
 		objects = append(objects, child)
 	}
 
-	// The first regrow attempt fails while creating a child, so the reconcile returns before it can
-	// fill the base. The clamp must already be stored by then, or the next reconcile sees no
-	// evidence of the freeze and rebuilds the ordinals at the old current revision.
+	// The template is repaired first, with the replica count left where the freeze left it, so this
+	// reconcile is the one that records the clamp. The status write after the clamp fails once, which
+	// returns before the base can be filled: the clamp has to be stored by then, or the next
+	// reconcile sees no evidence of the freeze and rebuilds the ordinals at the old current revision.
+	failStatus := false
 	failCreate := true
 	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).
 		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if subresource == "status" && failStatus {
+					failStatus = false
+					return apierrors.NewInternalError(fmt.Errorf("transient status failure"))
+				}
+				return c.SubResource(subresource).Update(ctx, obj, opts...)
+			},
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if rbg, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok && rbg.Name == "frozen-1" && failCreate {
 					failCreate = false
@@ -3034,21 +3043,34 @@ func TestRoleBasedGroupSetReconciler_FrozenCheckpointClampSurvivesAnEarlyReturn(
 	require.NoError(t, fc.Get(ctx, key, repaired))
 	repaired.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
 		constants.RoleInstanceSetWorkloadType
-	repaired.Spec.Replicas = ptr.To(int32(3))
 	repaired.Generation = set.Generation + 1
 	require.NoError(t, fc.Update(ctx, repaired))
 
+	failStatus = true
 	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-	require.Error(t, err, "the create failure ends this reconcile before the base is filled")
+	require.Error(t, err, "the status failure ends this reconcile before the base is filled")
 
 	clamped := &workloadsv1alpha2.RoleBasedGroupSet{}
 	require.NoError(t, fc.Get(ctx, key, clamped))
 	assert.Equal(t, "1", clamped.Annotations[groupSetReplicasAnnotation],
 		"the clamp has to be stored before the reconcile can return early")
 
+	// Scale-out comes next, as its own update, and the create of the first new ordinal fails.
+	clamped.Spec.Replicas = ptr.To(int32(3))
+	clamped.Generation++
+	require.NoError(t, fc.Update(ctx, clamped))
+
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.Error(t, err, "the create failure ends this reconcile before the base is filled")
+
+	regrown := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, regrown))
+	assert.Equal(t, "1", regrown.Annotations[groupSetReplicasAnnotation],
+		"the clamp has to survive the early return")
+
 	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 	require.NoError(t, err)
-	regrown := &workloadsv1alpha2.RoleBasedGroupSet{}
+	regrown = &workloadsv1alpha2.RoleBasedGroupSet{}
 	require.NoError(t, fc.Get(ctx, key, regrown))
 	for index := 1; index <= 2; index++ {
 		child := &workloadsv1alpha2.RoleBasedGroup{}
@@ -3196,7 +3218,7 @@ func TestRoleBasedGroupSetReconciler_UnsupportedWorkloadTypeFreezesTheSet(t *tes
 	assert.Equal(t, int32(1), got.Status.Replicas, "the counts still follow the child")
 }
 
-func TestRoleBasedGroupSetReconciler_FrozenDeleteToleratesADeletedParent(t *testing.T) {
+func TestRoleBasedGroupSetReconciler_FrozenDeleteAbortsWhenTheParentIsGone(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
@@ -3216,8 +3238,14 @@ func TestRoleBasedGroupSetReconciler_FrozenDeleteToleratesADeletedParent(t *test
 	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, gone))
 	require.NoError(t, fc.Delete(ctx, gone))
 
-	require.NoError(t, r.recheckGroupSetBeforeFrozenDelete(ctx, set),
-		"a set that no longer exists must not be requeued with backoff")
+	// In a cascade=orphan race the old set is gone before GC strips the child's ownerRef, so the
+	// listing above still shows an owned child. Treating the missing parent as success would let the
+	// irreversible delete remove an orphan that is about to be kept, so the guard has to fail.
+	err := r.recheckGroupSetBeforeFrozenDelete(ctx, set)
+	require.True(t, apierrors.IsNotFound(err), "a missing parent must abort the frozen delete, got %v", err)
+	survivor := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-2", Namespace: "default"}, survivor),
+		"the owned child must survive a parent that vanished mid-reconcile")
 }
 
 func TestRoleBasedGroupSetReconciler_FrozenScaleDownSkipsATerminatingChild(t *testing.T) {
@@ -3300,18 +3328,23 @@ func TestRoleBasedGroupSetReconciler_FrozenCheckpointClampCountsAPreservedBroken
 	require.NoError(t, fc.Get(ctx, key, repaired))
 	repaired.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
 		constants.RoleInstanceSetWorkloadType
-	repaired.Spec.Replicas = ptr.To(int32(3))
 	repaired.Generation = set.Generation + 1
 	require.NoError(t, fc.Update(ctx, repaired))
 
-	// The first regrow reconcile repairs the preserved label and returns before the fill, so the
-	// clamp has to be recorded by then.
+	// This reconcile repairs the preserved label and records the clamp. The checkpoint was above the
+	// replica count the freeze shrank from, so the shrink is proven and the ordinals it removed stop
+	// counting as base ordinals.
 	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 	require.NoError(t, err)
 	clamped := &workloadsv1alpha2.RoleBasedGroupSet{}
 	require.NoError(t, fc.Get(ctx, key, clamped))
 	assert.Equal(t, "1", clamped.Annotations[groupSetReplicasAnnotation],
 		"a preserved broken-label child is a base ordinal the clamp has to count")
+
+	// Scale-out comes as its own update, so the clamp is stored before the fill runs.
+	clamped.Spec.Replicas = ptr.To(int32(3))
+	clamped.Generation++
+	require.NoError(t, fc.Update(ctx, clamped))
 
 	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 	require.NoError(t, err)
@@ -3516,6 +3549,139 @@ func TestRoleBasedGroupSetReconciler_RepairedSetReplacesTheTemplateBlockerWhenTh
 		"the clamp has to be recorded before the frozen marker is replaced, or every later reconcile reads the stale count as a real one")
 }
 
+func TestRoleBasedGroupSetReconciler_FrozenDeletePreservesAChildNothingCanPlace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	// A stored strategy puts the set on the rolling path, whose frozen delete is the one that has to
+	// prove a child out of range before removing it.
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+		Type: workloadsv1alpha2.RecreateStrategyType, Partition: ptr.To(intstr.FromInt(1)),
+	}
+	set.Spec.Replicas = ptr.To(int32(1))
+
+	// Proven out of range by its name and its label: the frozen scale-down has to remove it.
+	proven := frozenTestChild(set, "frozen-2")
+	proven.Labels[constants.GroupSetIndexLabelKey] = "2"
+	// Neither the name nor the label places this one, and a frozen delete cannot be undone, so it
+	// has to be kept until the set is unfrozen.
+	nameless := frozenTestChild(set, "frozen-unplaced")
+	delete(nameless.Labels, constants.GroupSetIndexLabelKey)
+	// The same, with a label that does not parse.
+	labelless := frozenTestChild(set, "frozen-other")
+	labelless.Labels[constants.GroupSetIndexLabelKey] = "not-a-number"
+	// The survivor the set keeps on any reading.
+	kept := frozenTestChild(set, "frozen-0")
+	kept.Labels[constants.GroupSetIndexLabelKey] = "0"
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(set, proven, nameless, labelless, kept).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "frozen", Namespace: "default"}})
+	require.NoError(t, err)
+
+	gone := &workloadsv1alpha2.RoleBasedGroup{}
+	assert.True(t, apierrors.IsNotFound(fc.Get(ctx, types.NamespacedName{Name: "frozen-2", Namespace: "default"}, gone)),
+		"a child the name and the label both place out of range must still be deleted")
+	for _, name := range []string{"frozen-unplaced", "frozen-other", "frozen-0"} {
+		survivor := &workloadsv1alpha2.RoleBasedGroup{}
+		assert.NoError(t, fc.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, survivor),
+			"a frozen set must not permanently delete a child nothing can place out of range: %s", name)
+	}
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenCheckpointDoesNotFollowAChildThatLeftWithoutAShrink(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := frozenTestSet("frozen", 7)
+	set.Spec.Replicas = ptr.To(int32(3))
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+		Type: workloadsv1alpha2.RecreateStrategyType, Partition: ptr.To(intstr.FromInt(3)),
+	}
+	// Nothing was shrunk: the checkpoint matches the replica count, and the partition is the whole
+	// set, so ordinal 2 is a base ordinal that has to be rebuilt at the current revision.
+	set.Annotations = map[string]string{groupSetReplicasAnnotation: "3"}
+	set.Status.CurrentRevision = "rbgs-current"
+
+	data, err := json.Marshal(normalizedGroupSetTemplate(set.Spec.GroupTemplate.DeepCopy()))
+	require.NoError(t, err)
+	currentRevision := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "rbgs-current", Namespace: "default"},
+		Data:       runtime.RawExtension{Raw: data},
+	}
+	require.NoError(t, controllerutil.SetControllerReference(set, currentRevision, scheme))
+	objects := []client.Object{set, currentRevision}
+	for _, index := range []int{0, 1} {
+		child := frozenTestChild(set, fmt.Sprintf("frozen-%d", index))
+		child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
+		child.Labels[constants.GroupSetRevisionLabelKey] = "rbgs-current"
+		objects = append(objects, child)
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(set).Build()
+	r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+	ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+	key := types.NamespacedName{Name: "frozen", Namespace: "default"}
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	// Ordinal 2 left while the template was invalid and nothing shrank: the set keeps its replica
+	// count, so the child went without this controller removing it.
+	got := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, got))
+	require.Equal(t, "3", got.Annotations[groupSetReplicasAnnotation])
+
+	got.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
+		constants.RoleInstanceSetWorkloadType
+	got.Generation = set.Generation + 1
+	require.NoError(t, fc.Update(ctx, got))
+
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	after := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, after))
+	assert.Equal(t, "3", after.Annotations[groupSetReplicasAnnotation],
+		"a child that left while the set was frozen is not evidence that the set shrank")
+	rebuilt := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen-2", Namespace: "default"}, rebuilt))
+	assert.Equal(t, "rbgs-current", rebuilt.Labels[constants.GroupSetRevisionLabelKey],
+		"a missing base ordinal below the partition is rebuilt at the current revision")
+}
+
+func TestRoleBasedGroupSetReconciler_FrozenRollingConditionReplacesTerminalReasons(t *testing.T) {
+	for _, reason := range []string{"RolloutComplete", "PartitionComplete"} {
+		t.Run(reason, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			set := frozenTestSet("frozen", 7)
+			// A set frozen right after a rollout finished: the stored condition reports success, which
+			// must not survive next to Ready=False/InvalidSpec.
+			meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+				Type: string(workloadsv1alpha2.RoleBasedGroupSetRolling), Status: metav1.ConditionTrue,
+				Reason: reason, Message: "rollout finished",
+			})
+
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).WithStatusSubresource(set).Build()
+			r := &RoleBasedGroupSetReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: record.NewFakeRecorder(20)}
+			ctx := ctrl.LoggerInto(context.TODO(), zap.New().WithValues("env", "unit-test"))
+			require.NoError(t, r.markFrozenRollingCondition(ctx, set))
+
+			got := &workloadsv1alpha2.RoleBasedGroupSet{}
+			require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: "frozen", Namespace: "default"}, got))
+			rolling := meta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
+			require.NotNil(t, rolling)
+			assert.Equal(t, metav1.ConditionFalse, rolling.Status)
+			assert.Equal(t, constants.RollingFrozenInvalidSpec, rolling.Reason,
+				"a terminal reason must not survive the freeze")
+		})
+	}
+}
+
 func TestChildOrdinalInBudget(t *testing.T) {
 	set := frozenTestSet("frozen", 7)
 	for _, tc := range []struct {
@@ -3623,9 +3789,20 @@ func TestRoleBasedGroupSetReconciler_FrozenShrinkThenRegrowUsesTheUpdateRevision
 	require.NoError(t, fc.Get(ctx, key, repaired))
 	repaired.Spec.GroupTemplate.Spec.Roles[0].Annotations[constants.RoleWorkloadTypeAnnotationKey] =
 		constants.RoleInstanceSetWorkloadType
-	repaired.Spec.Replicas = ptr.To(int32(3))
 	repaired.Generation = set.Generation + 1
 	require.NoError(t, fc.Update(ctx, repaired))
+
+	// The first reconcile after the repair records the clamp: the checkpoint was above the replica
+	// count the freeze shrank from, which is the evidence that this controller removed the ordinals.
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	clamped := &workloadsv1alpha2.RoleBasedGroupSet{}
+	require.NoError(t, fc.Get(ctx, key, clamped))
+	require.Equal(t, "1", clamped.Annotations[groupSetReplicasAnnotation])
+
+	clamped.Spec.Replicas = ptr.To(int32(3))
+	clamped.Generation++
+	require.NoError(t, fc.Update(ctx, clamped))
 
 	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 	require.NoError(t, err)

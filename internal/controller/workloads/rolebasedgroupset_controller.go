@@ -638,10 +638,11 @@ func (r *RoleBasedGroupSetReconciler) recheckGroupSetBeforeFrozenDelete(
 ) error {
 	fresh := &workloadsv1alpha2.RoleBasedGroupSet{}
 	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(rbgset), fresh); err != nil {
-		// A set deleted between the cached read and this guard has nothing left to protect: the
-		// children go with it, so there is nothing to fail and requeue for. The guard errors below
-		// stay real errors.
-		return client.IgnoreNotFound(err)
+		// A missing parent is NOT success here. In a cascade=orphan race the old set can be gone
+		// before GC strips the child's ownerRef, and the listing still shows an owned child: a nil
+		// return would let the irreversible frozen delete remove an orphan that is about to be kept.
+		// One requeue is far cheaper than that, so the error stands.
+		return err
 	}
 	if fresh.UID != rbgset.UID || fresh.Generation != rbgset.Generation || !fresh.DeletionTimestamp.IsZero() {
 		return fmt.Errorf(

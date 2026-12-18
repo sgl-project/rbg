@@ -110,6 +110,20 @@ func groupSetNameOrdinal(set *workloadsv1alpha2.RoleBasedGroupSet, child *worklo
 	return index, err == nil && index >= 0 && strconv.Itoa(index) == suffix
 }
 
+// provablyOutOfRange reports whether the child's name or index label places it outside the limit.
+// A child neither can place is not proven out of range, which matters where the delete is permanent.
+func provablyOutOfRange(
+	set *workloadsv1alpha2.RoleBasedGroupSet, child *workloadsv1alpha2.RoleBasedGroup, limit int,
+) bool {
+	if index, named := groupSetNameOrdinal(set, child); named {
+		return index >= limit
+	}
+	if index, err := strconv.Atoi(child.Labels[constants.GroupSetIndexLabelKey]); err == nil {
+		return index >= limit || index < 0
+	}
+	return false
+}
+
 func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
 	if !child.DeletionTimestamp.IsZero() || child.Status.ObservedGeneration < child.Generation ||
 		!meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) {
@@ -311,7 +325,9 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		// with cascade=orphan while this reconcile held a cached copy. The deletes below are
 		// permanent while frozen, so the live re-read happens before them, on the unfiltered list.
 		if err := r.recheckGroupSetForListedOrphans(ctx, set, children.Items); err != nil {
-			return ctrl.Result{}, err
+			// Same treatment as the non-rolling recheck: a set deleted since the entry read is not
+			// requeued. A replaced or deleting parent still fails.
+			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		// Preserve normal rolling scale-down limits, but do not adopt orphans,
 		// repair labels, build revisions or overwrite the InvalidSpec status.
@@ -535,6 +551,13 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 			}
 		}
 		if !valid || index >= replicas+limits.maxSurge {
+			// A frozen delete cannot be undone, because admission rejects the Create that would
+			// rebuild the child, so only a child the name or the label provably places out of range
+			// is removed. One nothing can place is preserved until the set is unfrozen, the same
+			// rule childOrdinalInBudget applies to the children this path keeps.
+			if !repairIdentity && !provablyOutOfRange(set, child, replicas+limits.maxSurge) {
+				continue
+			}
 			isReady := groupSetChildReady(child)
 			if child.DeletionTimestamp.IsZero() && (!isReady || ready > minimumReady) {
 				// Only a delete that is really about to run pays for the caller's guard.
@@ -861,6 +884,13 @@ func (r *RoleBasedGroupSetReconciler) recordFrozenGroupSetCheckpoint(
 		if index, ok := childOrdinalInBudget(set, child, limit); ok {
 			present = max(present, index+1)
 		}
+	}
+	// The marker proves the set was frozen, not that it shrank: it is written before the deletes, so
+	// a child deleted or garbage-collected while the template was invalid would otherwise lower the
+	// checkpoint and let the partition rebuild that ordinal at the update revision. A stored count
+	// above the replica count is the evidence that this controller shrank the set.
+	if stored <= limit {
+		return nil
 	}
 	if present == 0 || present >= stored {
 		return nil
