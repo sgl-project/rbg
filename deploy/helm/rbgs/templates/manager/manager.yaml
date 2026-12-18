@@ -1,3 +1,8 @@
+{{- with .Values.controller.securityContext }}
+{{- if and .runAsNonRoot (hasKey . "runAsUser") (eq (toString .runAsUser) "0") }}
+{{- fail "controller.securityContext.runAsUser=0 conflicts with runAsNonRoot=true. Use a non-zero UID or explicitly set controller.securityContext.runAsNonRoot=false if running as root is intentional." }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

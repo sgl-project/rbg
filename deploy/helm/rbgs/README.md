@@ -107,6 +107,13 @@ kubectl -n rbgs-system get pods -l control-plane=rbgs-controller
 
 ### Controller
 
+Before upgrading, check for an existing `controller.securityContext.runAsUser: 0`
+override. The chart now defaults to `runAsNonRoot: true` and rejects this
+combination during rendering. Remove the UID override to use UID 65532 or
+choose another non-zero UID. If root is required and cluster policy permits
+it, explicitly set `controller.securityContext.runAsNonRoot: false`.
+Both the cutoff check and pod label migration Jobs inherit these settings.
+
 | Key | Description | Default |
 | --- | ----------- | ------- |
 | `controller.replicaCount` | Number of controller replicas (leader election is enabled) | `2` |
