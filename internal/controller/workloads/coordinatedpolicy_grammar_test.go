@@ -81,10 +81,14 @@ func TestRollingUpdateGrammar_AdmissionMatchesTheReconciler(t *testing.T) {
 		// maxSkew, maxUnavailable and partition all read the same count grammar in the
 		// validator, so each one gets the whole corpus.
 		t.Run("maxSkew/"+value.String(), func(t *testing.T) {
+			// maxSkew is the one field with a range rule on top of the grammar: a band narrower
+			// than one replica can never advance, so both sides reject it. Comparing against the
+			// maxSkew canonicalizer keeps that rule in the cross-check instead of excluding the
+			// value from the corpus.
 			admissionErr := workloadsv1alpha2.ValidateCoordinatedPolicyRollingUpdate(rollingPolicyWith("maxSkew", value))
-			_, canonicalErr := canonicalCountOrPercent(value, "maxSkew")
+			_, canonicalErr := canonicalMaxSkew(value)
 			require.Equal(t, canonicalErr == nil, admissionErr == nil,
-				"admission and canonicalCountOrPercent must agree: admission=%v reconciler=%v", admissionErr, canonicalErr)
+				"admission and canonicalMaxSkew must agree: admission=%v reconciler=%v", admissionErr, canonicalErr)
 		})
 
 		t.Run("maxUnavailable/"+value.String(), func(t *testing.T) {

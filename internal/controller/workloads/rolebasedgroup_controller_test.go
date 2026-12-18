@@ -6019,6 +6019,95 @@ func Test_CalculateNextRollingTarget_AsyncRolloutComparesFlagOnAndOff(t *testing
 		"with the flag off a round still moves one replica, which is the behaviour it keeps")
 }
 
+// Test_CalculateRollingUpdateForPolicyRule_PartitionPinIsNotAnUnsatisfiableBand pins the review's
+// trace: two 4-replica roles at 2 updated with integer maxSkew 10 and a rule partition of 3. The
+// skew target is 7, which the pin caps to 1, so the round cannot advance, but that is the pin
+// working and not a band that cannot be reached. The rule must not report maxSkew as
+// unsatisfiable, and the roles must render the user's partition rather than a looser hold.
+func Test_CalculateRollingUpdateForPolicyRule_PartitionPinIsNotAnUnsatisfiableBand(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	maxSkew := intstr.FromInt32(10)
+	partition := intstr.FromInt32(3)
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "prefill", Replicas: replicas(4)},
+				{Name: "decode", Replicas: replicas(4)},
+			},
+		},
+	}
+	policyRule := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "pd",
+		Roles: []string{"prefill", "decode"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+				MaxSkew: &maxSkew, Partition: &partition,
+			},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 4, UpdatedReplicas: 2, ReadyReplicas: 2},
+		{Name: "decode", Replicas: 4, UpdatedReplicas: 2, ReadyReplicas: 2},
+	}
+
+	r := &RoleBasedGroupReconciler{}
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
+	require.NoError(t, err, "a pin that stops the round is not an unsatisfiable band")
+	for _, role := range []string{"prefill", "decode"} {
+		strategy, ok := strategies[role]
+		require.True(t, ok, "%s has no rolling update strategy", role)
+		require.NotNil(t, strategy.Partition, "%s has no partition", role)
+		require.Equal(t, int32(3), strategy.Partition.IntVal,
+			"%s must keep the user's partition of 3 rather than a looser hold", role)
+	}
+}
+
+// Test_HeldStrategiesForRules_KeepsATighterUserPartition pins the other half of the same defect:
+// the hold path used to force holdPartition, which is looser than a pin that allows fewer updates,
+// so a role the user pinned at its full replica count would have been let roll by the hold.
+func Test_HeldStrategiesForRules_KeepsATighterUserPartition(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	pinned := intstr.FromString("100%")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{
+					Name:     "prefill",
+					Replicas: replicas(4),
+					RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: &pinned},
+					},
+				},
+				{Name: "decode", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := []workloadsv1alpha2.CoordinatedPolicyRule{{
+		Name:  "pd",
+		Roles: []string{"prefill", "decode"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+				MaxSkew:        func() *intstr.IntOrString { v := intstr.FromString("abc"); return &v }(),
+				MaxUnavailable: nil,
+			},
+		},
+	}}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "prefill", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "decode", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+
+	held, err := heldStrategiesForRules(rbg, policy, nil, roleStatuses, nil)
+	require.NoError(t, err)
+	require.Equal(t, "100%", held["prefill"].Partition.StrVal,
+		"the hold must keep the user's full pin, not loosen it to the observed mix")
+	require.Equal(t, int32(3), held["decode"].Partition.IntVal,
+		"a role with no pin of its own is held at its observed mix")
+}
+
+
 // Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole pins the documented
 // consequence of excluding zero-rendered roles: a two-role rule left with one rendered role has
 // no second progress to measure a band against, so it gets no skew target and the surviving role

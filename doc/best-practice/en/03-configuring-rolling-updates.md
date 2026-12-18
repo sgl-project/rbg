@@ -234,7 +234,7 @@ spec:
 | --- | --- | --- | --- | --- |
 | `spec.policies[].name` | string | Yes | - | Policy name, unique within the CoordinatedPolicy |
 | `spec.policies[].roles` | []string | Yes | - | List of role names that need coordination |
-| `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | No | `"100%"` | Allowance for a follower role's next step over the slowest role's observed progress. A percentage is relative to the role's rendered replica count; an integer such as `2` or `"2"` is that many replicas. Lower values mean tighter coordination |
+| `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | No | unset | Allowance for a follower role's next step over the slowest role's observed progress. Omitting it skips the skew band entirely: no skew-derived target is computed and the rollout is not coordinated by `maxSkew`. A percentage is relative to the role's rendered replica count; an integer such as `2` or `"2"` is that many replicas. Lower values mean tighter coordination |
 | `spec.policies[].strategy.rollingUpdate.maxUnavailable` | intOrString | No | - | Maximum unavailable instances allowed during a coordinated update. Accepts an absolute count (for example `2`), a quoted count (for example `"2"`), or a percentage (for example `"25%"`); the value is canonicalized before it is rendered |
 
 ### How Coordinated Upgrades Work
@@ -259,7 +259,7 @@ Assume Prefill has 7 instances, Decode has 3 instances, `maxSkew: "10%"`:
 | `"1%"` | Near-synchronous update, minimal progress difference | Scenarios requiring strict version consistency |
 | `"10%"` | Allows small progress difference | Most production environments |
 | `"50%"` | Allows larger progress difference | Higher update speed requirements, lower consistency requirements |
-| `"100%"` | No progress difference limit (default) | No coordination needed, each role updates independently |
+| `"100%"` | No progress difference limit | No coordination needed, each role updates independently |
 
 > **Note**: The lower the `maxSkew`, the slower the update speed, but the higher the version consistency across roles. It is recommended to choose an appropriate value based on business requirements and cluster scale.
 >

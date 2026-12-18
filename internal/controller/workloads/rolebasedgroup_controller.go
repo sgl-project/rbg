@@ -423,9 +423,6 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlockers, gangErr)
 	}
 
-	if raised := raiseScalingTargetsToGangMinimum(scalingTargets, rbg, gangStrategy); len(raised) > 0 {
-		log.FromContext(ctx).V(1).Info("Raised coordinated scaling targets to the gang minimum", "roles", raised)
-	}
 
 	// Step 7: Reconcile roles. Even a failed role must not prevent cleanup of
 	// workloads removed from the spec.
@@ -434,9 +431,8 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// passes emit their events at the failure site, so the error simply
 	// fails the reconcile.
 	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies)
-	// KEP-502: report operation failures as blockers without counting conflicts.
-	// A coordination status write that failed is reported here rather than from Step 4, so an
-	// informational field cannot stop role rendering, gang scheduling or cleanup. finishReconcile
+	// KEP-502: report operation failures as blockers without counting conflicts. A failed role
+	// reconcile is reported here so it cannot stop gang scheduling or orphan cleanup; finishReconcile
 	// joins it the way it joins Step 3's status error.
 	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
@@ -2016,8 +2012,11 @@ func (r *RoleBasedGroupReconciler) recordCoordinationWarning(
 
 	// A late reconcile of a deleted object can still store a signature; its
 	// UID prevents that signature from suppressing a same-name replacement.
+	// The policy UID is part of the signature, not just its name and generation: a policy that is
+	// deleted and recreated between two reconciles starts again at generation 1, and a signature
+	// keyed on the name alone would suppress the recreated policy's first warning.
 	signature := coordinationWarningSignature{
-		uid: rbg.UID, detail: fmt.Sprintf("%s/%d/%v", policy.Name, policy.Generation, coordinationErr),
+		uid: rbg.UID, detail: fmt.Sprintf("%s/%s/%d/%v", policy.Name, policy.UID, policy.Generation, coordinationErr),
 	}
 	if last, seen := r.coordinationWarnings.Load(key); seen && last == signature {
 		ctrl.LoggerFrom(ctx).V(1).Info("Coordinated rolling update still failing with the same error",
@@ -2340,7 +2339,17 @@ func holdStrategy(
 			roleName, updatedReplicas, replicas,
 		)
 	}
-	strategy.Partition = ptr.To(intstr.FromInt32(holdPartition(replicas, updatedReplicas)))
+	// A larger partition allows fewer updates, so the tighter of the user's pin and the hold wins.
+	// Replacing a pin that is what stopped the round with a looser hold would let the role roll
+	// instances the user pinned, which is the opposite of holding it.
+	hold := holdPartition(replicas, updatedReplicas)
+	if strategy.Partition != nil {
+		if pinned, err := intstr.GetScaledValueFromIntOrPercent(strategy.Partition, int(replicas), true); err == nil &&
+			int32(pinned) > hold {
+			return strategy, nil
+		}
+	}
+	strategy.Partition = ptr.To(intstr.FromInt32(hold))
 	return strategy, nil
 }
 
@@ -2519,14 +2528,13 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		return nil, nil
 	}
 
-	// A rule's maxUnavailable is the budget every role in it rolls with, and it also feeds the
-	// aggregate recorded in status. An unreadable or negative value has to fail the rule and hold
-	// its roles: the stateless child resolves an unreadable value to 0 and rolls with no budget at
-	// all, and the stateful child fails its reconcile, so without the hold the rollout would
-	// freeze or stall with no warning while the aggregate counted a number the child never uses.
+	// A rule's maxUnavailable is the budget every role in it rolls with. An unreadable or negative
+	// value has to fail the rule and hold its roles: the stateless child resolves an unreadable
+	// value to 0 and rolls with no budget at all, and the stateful child fails its reconcile, so
+	// without the hold the rollout would freeze or stall with no warning.
 	// The canonical form is what gets rendered: a quoted count such as "1" is a count, but the
-	// child's parser rejects a non-percentage string, so copying the raw value would roll it with
-	// a budget of 0 while the aggregate in status counted 1.
+	// child's parser rejects a non-percentage string, so copying the raw value would roll the role
+	// with a budget of 0.
 	var ruleMaxUnavailable *intstr.IntOrString
 	if maxUnavailable := policyRule.Strategy.RollingUpdate.MaxUnavailable; maxUnavailable != nil {
 		canonical, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable")
@@ -2710,10 +2718,9 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 	//
 	// A rule left with one rendered role gets no skew-derived target, which is what a one-role
 	// rule gets: there is no second progress to measure a band against, so nothing bounds the
-	// surviving role's step. It still renders with the rule's canonical maxUnavailable, and that
-	// budget is what feeds the reported aggregate, so dropping the band does not change the
-	// rule's blast radius. Coordination is therefore suspended for a two-role rule while the
-	// other role is held at zero.
+	// surviving role's step. It still renders with the rule's canonical maxUnavailable, so
+	// dropping the band does not change the role's own disruption budget. Coordination is
+	// therefore suspended for a two-role rule while the other role is held at zero.
 	bandRoles := sets.New[string]()
 	for roleName := range desiredReplicas {
 		bandRoles.Insert(roleName)
@@ -2793,8 +2800,12 @@ func calculateNextRollingTarget(
 	// backwards; a partition the user raises mid-rollout still can, because capByPartition
 	// applies the new pin below the observed count and the role then rolls updated instances
 	// back to honor it.
-	rollingTarget[slowestRole] = max(min(updatedReplicas[slowestRole]+nextRollingStep, upperLimit), updatedReplicas[slowestRole])
-	rollingTarget[slowestRole] = capByPartition(rollingTarget[slowestRole], maxUpdated, slowestRole)
+	// The skew target is computed before the role's own partition caps it, and the unreachable-band
+	// check below reads this value rather than the capped one: a user partition that pins the role
+	// at or below its observed count is a pin, not an unsatisfiable band, and reporting it as one
+	// would blame maxSkew for a hold the operator asked for.
+	uncappedSlowestTarget := max(min(updatedReplicas[slowestRole]+nextRollingStep, upperLimit), updatedReplicas[slowestRole])
+	rollingTarget[slowestRole] = capByPartition(uncappedSlowestTarget, maxUpdated, slowestRole)
 
 	// Advance every other role to the highest replica count the skew still allows
 	// against the slowest role's observed progress. Advancing only the slowest
@@ -2815,8 +2826,8 @@ func calculateNextRollingTarget(
 	// without taking the others past the skew.
 	//
 	// It runs only when the rule opts into parallelAdvance. Without the opt-in a round moves the
-	// slowest role and nothing else, so the aggregate disruption stays one role's maxUnavailable
-	// at a time, which is the pacing every earlier release had. How far that one role moves is
+	// slowest role and nothing else, so at most one role's maxUnavailable is in flight at a time,
+	// which is the pacing every earlier release had. How far that one role moves is
 	// resolved differently for a numeric maxSkew and for the rendered replica basis, and the
 	// upgrade notes in doc/features/coordinated-policy.md list those changes.
 	if parallelAdvance {
@@ -2855,7 +2866,7 @@ func calculateNextRollingTarget(
 		}
 	}
 	if !anyOtherRoleAdvanced &&
-		rollingTarget[slowestRole] <= updatedReplicas[slowestRole] &&
+		uncappedSlowestTarget <= updatedReplicas[slowestRole] &&
 		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
 		return nil, fmt.Errorf(
 			"maxSkew %s cannot be satisfied: %s has %d of %d replicas updated and %s has %d of %d, "+
@@ -2985,7 +2996,24 @@ func resolvedMaxUnavailable(maxUnavailable *intstr.IntOrString) intstr.IntOrStri
 // canonicalMaxSkew turns the quoted numeric form of maxSkew into the count form the
 // helpers below understand.
 func canonicalMaxSkew(maxSkew intstr.IntOrString) (intstr.IntOrString, error) {
-	return canonicalCountOrPercent(maxSkew, "maxSkew")
+	canonical, err := canonicalCountOrPercent(maxSkew, "maxSkew")
+	if err != nil {
+		return canonical, err
+	}
+	// A band narrower than one replica can never advance: every round finds the slowest role
+	// unable to move inside it. Admission rejects such a value, and the reconciler has to read it
+	// the same way, because an object stored before that check can still carry one.
+	if canonical.Type == intstr.Int && canonical.IntVal < 1 {
+		return canonical, fmt.Errorf(
+			"maxSkew %q must be at least 1: a narrower band cannot let any role advance", maxSkew.String())
+	}
+	if canonical.Type == intstr.String {
+		if percent, convErr := strconv.Atoi(strings.TrimSuffix(canonical.StrVal, "%")); convErr == nil && percent < 1 {
+			return canonical, fmt.Errorf(
+				"maxSkew %q must be at least 1%%: a zero band cannot let any role advance", maxSkew.String())
+		}
+	}
+	return canonical, nil
 }
 
 // canonicalCountOrPercent turns the quoted numeric form of a coordination value into the form
@@ -3073,7 +3101,11 @@ func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUp
 	// handle the case where `A % B != 0`, we use rounding to the nearest integer to get the result.
 	lower := math.Round(float64(max(100*a*d-s*b*d, 0)) / float64(100*b))
 	upper := math.Round(float64(max(s*b*d+100*a*d, 0)) / float64(100*b))
-	return int32(lower), int32(upper), nil
+	// Admission accepts an arbitrarily large percentage, and with a large role the upper bound can
+	// pass MaxInt32, where the conversion to int32 is implementation-defined and can come back
+	// negative: a negative bound would look like a band that cannot be reached. Clamp both bounds
+	// the way the integer branch does before converting.
+	return int32(min(lower, math.MaxInt32)), int32(min(upper, math.MaxInt32)), nil
 }
 
 // DiscoveryConfigMapPredicate enqueues only ConfigMap deletion. Creation and

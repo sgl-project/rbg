@@ -263,7 +263,7 @@ spec:
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `strategy.rollingUpdate.maxSkew` | intOrString | No | `"100%"` | Bound on each role's next step, measured against the slowest role's observed progress. It is a per-role bound, not a cap on the difference between roles |
+| `strategy.rollingUpdate.maxSkew` | intOrString | No | unset | Bound on each role's next step, measured against the slowest role's observed progress. It is a per-role bound, not a cap on the difference between roles. Omitting it skips the skew band entirely, and a value below 1 is rejected at admission because a zero-width band can never advance |
 | `strategy.rollingUpdate.maxUnavailable` | intOrString | No | - | Maximum unavailable instances allowed per role during coordinated update. Percentages are scaled against each role's own replica count. This value overrides the role's own `rolloutStrategy.rollingUpdate.maxUnavailable` |
 | `strategy.rollingUpdate.parallelAdvance` | bool | No | `false` | Let the followers advance in the same round as the slowest role instead of one role per round. Only meaningful for a rule that lists two or more roles |
 | `strategy.rollingUpdate.partition` | intOrString | No | - | Partition value for coordinated updates. Percentages are scaled against each role's own replica count (e.g., `"50%"` becomes 4 on a 7-replica role and 2 on a 3-replica one). It acts as a floor only: if `maxSkew` derives a larger partition, the latter wins |
@@ -273,7 +273,7 @@ spec:
 Assume Prefill has 7 instances and Decode has 3 instances, with `maxSkew: "10%"`:
 
 1. **Calculate update progress**: Each role's update progress = updated instances / total instances
-2. **Bound each role's step**: every follower role's target is bounded against the slowest role's observed progress, and the slowest role's own step against the fastest. The bound applies per role, not to the spread between roles. By default only the slowest role advances in a round, which is the pacing every release before `parallelAdvance` had; with `parallelAdvance: true` the followers advance in the same round, so the spread can exceed `maxSkew`, and it can exceed it further in a round where no other role advances, when the release lets the slowest role finish. See [Coordinated Policy](../../features/coordinated-policy.md) for the exact guarantee
+2. **Bound each role's step**: every follower role's target is bounded against the slowest role's observed progress, and the slowest role's own step against the fastest. The bound applies per role, not to the spread between roles. By default only the slowest role advances in a round, which is the pacing every release before `parallelAdvance` had; with `parallelAdvance: true` the followers advance in the same round, so the spread can exceed `maxSkew`. The bound is a guarantee: a band that cannot be reached from the current state holds the rule and reports that `maxSkew` cannot be satisfied, rather than being released past the bound. See [Coordinated Policy](../../features/coordinated-policy.md) for the exact guarantee
 3. **Coordinate update order**: If Prefill updates too fast, the Controller temporarily holds Prefill's update and waits for Decode to catch up
 
 #### Coordinated Upgrade Process (maxSkew: 10%)
@@ -292,7 +292,7 @@ Progress difference: `57% - 33% = 24%`, exceeds `10%`. The Controller temporaril
 | `"1%"` | Nearly synchronous update, minimal progress difference | Scenarios requiring extremely high version consistency |
 | `"10%"` | Allows small progress differences | Most production environments |
 | `"50%"` | Allows larger progress differences | Prioritizes update speed over consistency |
-| `"100%"` | No progress difference restriction (default) | No coordination needed, roles update independently |
+| `"100%"` | No progress difference restriction | No coordination needed, roles update independently |
 
 > **Note**: The smaller the `maxSkew`, the slower the update, but the higher the version consistency across roles. Choose an appropriate value based on business requirements and cluster size.
 >

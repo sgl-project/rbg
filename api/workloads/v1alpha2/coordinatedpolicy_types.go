@@ -140,10 +140,14 @@ type RollingUpdateCoordinationStrategy struct {
 	//
 	// By default only the slowest role advances in a round, which is the pacing every earlier
 	// release had. With ParallelAdvance set, followers advance in the same round as the slowest
-	// role, so the spread between two roles can exceed maxSkew. A replica is a RoleInstance, so an absolute value equals a pod count
-	// only when each replica owns one Pod. A rollout whose remaining skew cannot be reached
-	// from the current state is released once no other coordinated role advances in the same
-	// round, and that release can take a target past the bound.
+	// role, so the spread between two roles can exceed maxSkew. A replica is a RoleInstance, so
+	// an absolute value equals a pod count only when each replica owns one Pod.
+	//
+	// The bound is a guarantee: a rollout whose remaining skew cannot be reached from the current
+	// state holds instead of being released past it. The rule reports that maxSkew cannot be
+	// satisfied together with the counts it compared, and the coordinated roles stay at their
+	// observed mix until maxSkew or the replica counts change. A value below 1 is rejected at
+	// admission, because a zero-width band can never advance.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
 	MaxSkew *intstr.IntOrString `json:"maxSkew,omitempty"`

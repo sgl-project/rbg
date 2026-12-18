@@ -172,6 +172,15 @@ func ValidateCoordinatedPolicyRollingUpdate(policy *CoordinatedPolicy) error {
 				allErrs = append(allErrs, fmt.Errorf("%s: %s", path, err))
 			}
 		}
+		if rolling.MaxSkew != nil {
+			// A band narrower than one replica can never advance: every round would find the
+			// slowest role unable to move inside the bound, and the rule would be held for as long
+			// as the value stands. Reject it here rather than surface it as a held rule later.
+			if err := validatePositiveMaxSkew(*rolling.MaxSkew); err != nil {
+				path := fmt.Sprintf("spec.policies[name=%s].strategy.rollingUpdate.maxSkew", rule.Name)
+				allErrs = append(allErrs, fmt.Errorf("%s: %w", path, err))
+			}
+		}
 		if rolling.Partition != nil {
 			path := fmt.Sprintf("spec.policies[name=%s].strategy.rollingUpdate.partition", rule.Name)
 			if err := validateRollingUpdatePartition(rolling.Partition); err != nil {
@@ -181,6 +190,26 @@ func ValidateCoordinatedPolicyRollingUpdate(policy *CoordinatedPolicy) error {
 	}
 
 	return utilerrors.NewAggregate(allErrs)
+}
+
+// validatePositiveMaxSkew rejects a maxSkew that cannot bound a band of at least one replica. A
+// count below 1 and a percentage that resolves to zero both produce a zero-width band, which the
+// controller can only hold: the slowest role never has room to advance, so every round fails with
+// "maxSkew cannot be satisfied" and the rule stays held for as long as the value stands.
+func validatePositiveMaxSkew(maxSkew intstr.IntOrString) error {
+	value := maxSkew.IntVal
+	if maxSkew.Type == intstr.String {
+		parsed, err := strconv.Atoi(strings.TrimSuffix(maxSkew.StrVal, "%"))
+		if err != nil {
+			// The grammar check already reported this value; a second message would only repeat it.
+			return nil
+		}
+		value = int32(parsed)
+	}
+	if value < 1 {
+		return fmt.Errorf("%q must be at least 1: a narrower band cannot let any role advance", maxSkew.String())
+	}
+	return nil
 }
 
 // validateRollingUpdatePartition follows CalculatePartitionReplicas' input grammar
