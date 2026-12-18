@@ -51,7 +51,7 @@ const (
 
 	// DeletionGateRequeueAfter backs up deferrals whose own state has no watch
 	// event: update-path Pod deletions waiting on component-depends-on gates,
-	// scale-path gated deletions, and a gang batch still draining outdated
+	// scale-path gated deletions, and a gang batch still draining
 	// terminating members. A stuck terminating Pod (finalizer, unreachable
 	// node) can otherwise park a rollout silently, so a periodic re-check is
 	// the only backstop.

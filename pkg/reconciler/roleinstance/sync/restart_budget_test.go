@@ -1816,8 +1816,11 @@ func TestScaleResumeBudgetWaveDropsInPlaceBaselines(t *testing.T) {
 	}
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: selected}}
 
-	// The wave is accepted, but the first DELETE fails: the old Pod incarnation
-	// still runs, so its baseline must survive for correct crash classification.
+	// Budget acceptance clears persisted baselines for the entire wave before
+	// DELETE. The caller's independent status snapshot may still be stale.
+	instance.Status.SetRestartContainerBaselines(baselinesFor().GetRestartContainerBaselines())
+	require.NoError(t, plainClient.Status().Update(ctx, instance))
+	require.NotEmpty(t, liveBudgetInstance(t, c, instance).Status.GetRestartContainerBaselines())
 	c.Client = interceptor.NewClient(plainClient.(client.WithWatch), interceptor.Funcs{
 		Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
 			return fmt.Errorf("injected delete failure")
@@ -1827,7 +1830,10 @@ func TestScaleResumeBudgetWaveDropsInPlaceBaselines(t *testing.T) {
 	handled, _, err := c.Scale(ctx, instance, nil, updateRevision, nil, pods, nil, newStatus)
 	require.Error(t, err)
 	require.True(t, handled, "a started wave counts as handled even when its first DELETE fails")
-	require.Contains(t, newStatus.InPlaceUpdateContainerBaselines, pods[0].Name, "a failed delete must keep the old incarnation's baseline")
+	require.Contains(t, newStatus.InPlaceUpdateContainerBaselines, pods[0].Name, "failed DELETE must not mutate the caller's snapshot")
+	committed := liveBudgetInstance(t, c, instance)
+	require.True(t, isInstanceRestarting(committed))
+	require.Empty(t, committed.Status.GetRestartContainerBaselines())
 
 	// The resumed wave deletion runs through deletePods with the status under
 	// construction taken from this reconcile's context. A successful delete

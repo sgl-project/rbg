@@ -4682,6 +4682,7 @@ func TestScaleGangEventReArmsAfterGangAnnotationRemoval(t *testing.T) {
 		inplaceControl: &fakeInplaceControl{},
 		recorder:       recorder,
 	}
+	t.Cleanup(func() { ctrl.ClearGangBatchEvents(instance) })
 	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
@@ -4789,13 +4790,18 @@ func TestScaleGangWaitsForTerminatingOldMembersBeforeCreatingReplacements(t *tes
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
 
-	handled, requeue, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, nil, []*corev1.Pod{terminating}, &workloadsv1alpha2.RoleInstanceStatus{})
-	assert.NoError(t, err)
-	assert.False(t, handled, "the draining gang batch must not fall through to the normal scale path")
-	assert.Equal(t, DeletionGateRequeueAfter, requeue, "the draining gang batch must requeue until every old member is gone")
-	podList := &corev1.PodList{}
-	assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
-	assert.Len(t, podList.Items, 1, "no replacement may be created while a terminating old member still exists")
+	// A member already at the target revision can still belong to the
+	// original batch when an unknown-revision sibling triggered deletion.
+	for _, revision := range []string{"rev-old", "rev-new"} {
+		terminating.Labels[apps.ControllerRevisionHashLabelKey] = revision
+		handled, requeue, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions, nil, []*corev1.Pod{terminating}, &workloadsv1alpha2.RoleInstanceStatus{})
+		assert.NoError(t, err)
+		assert.False(t, handled, "the draining gang batch must not fall through to the normal scale path")
+		assert.Equal(t, DeletionGateRequeueAfter, requeue, "the draining gang batch must requeue until every old member is gone")
+		podList := &corev1.PodList{}
+		assert.NoError(t, fakeClient.List(ctx, podList, client.InNamespace(instance.Namespace)))
+		assert.Len(t, podList.Items, 1, "no replacement may be created while a terminating old member still exists")
+	}
 }
 
 func TestScaleGangUnknownRevisionRebuildsInstancePodsAsOneBatch(t *testing.T) {
@@ -4868,6 +4874,7 @@ func TestScaleGangUnknownRevisionRebuildsInstancePodsAsOneBatch(t *testing.T) {
 		inplaceControl: &fakeInplaceControl{canUpdateInPlace: true},
 		recorder:       record.NewFakeRecorder(10),
 	}
+	t.Cleanup(func() { ctrl.ClearGangBatchEvents(instance) })
 	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
@@ -4951,6 +4958,7 @@ func TestScaleGangInPlaceImpossibleRebuildsInstancePodsAsOneBatch(t *testing.T) 
 		inplaceControl: &fakeInplaceControl{canUpdateInPlace: false},
 		recorder:       record.NewFakeRecorder(10),
 	}
+	t.Cleanup(func() { ctrl.ClearGangBatchEvents(instance) })
 	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
@@ -5020,6 +5028,7 @@ func TestScaleGangBatchEventEmittedOnlyOnTransition(t *testing.T) {
 		inplaceControl: &fakeInplaceControl{},
 		recorder:       recorder,
 	}
+	t.Cleanup(func() { ctrl.ClearGangBatchEvents(instance) })
 	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
@@ -5149,6 +5158,7 @@ func TestScaleGangBatchDeleteFailureSkipsPerPodPath(t *testing.T) {
 		},
 	}
 
+	t.Cleanup(func() { ctrl.ClearGangBatchEvents(instance) })
 	currentRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
 	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
 	revisions := []*apps.ControllerRevision{currentRevision, updateRevision}
@@ -5752,6 +5762,17 @@ func TestScaleGatesFailedPodCleanupOnDependents(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(failedLeader), &corev1.Pod{}),
 		"the Failed outdated gate-holder Pod must survive while its dependent's old Pod runs")
+
+	// The missing active leader looks creatable, but its Failed Pod still
+	// occupies the name. No create event can wake up the blocked deletion.
+	terminatingWorker := runningWorker.DeepCopy()
+	now := metav1.Now()
+	terminatingWorker.DeletionTimestamp = &now
+	scaled, delay, err := ctrl.Scale(ctx, instance, currentRevision, updateRevision, revisions,
+		nil, []*corev1.Pod{failedLeader, terminatingWorker}, &workloadsv1alpha2.RoleInstanceStatus{})
+	assert.NoError(t, err)
+	assert.False(t, scaled)
+	assert.Equal(t, DeletionGateRequeueAfter, delay)
 
 	// Once the dependent reaches the target revision, nothing holds the gate:
 	// the Failed member is cleaned up so its replacement can be created.
