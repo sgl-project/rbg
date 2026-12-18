@@ -3613,7 +3613,8 @@ func TestRoleBasedGroupSetReconciler_FrozenCheckpointDoesNotFollowAChildThatLeft
 		Data:       runtime.RawExtension{Raw: data},
 	}
 	require.NoError(t, controllerutil.SetControllerReference(set, currentRevision, scheme))
-	objects := []client.Object{set, currentRevision}
+	objects := make([]client.Object, 0, 4)
+	objects = append(objects, set, currentRevision)
 	for _, index := range []int{0, 1} {
 		child := frozenTestChild(set, fmt.Sprintf("frozen-%d", index))
 		child.Labels[constants.GroupSetIndexLabelKey] = fmt.Sprint(index)
