@@ -414,10 +414,18 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	})
 
 	ginkgo.It("[phase 3] migrates the generated exclusive topology selector", func() {
-		// Both supported from-releases seed the generated selector with the group's
-		// unique hash. The current controller uses the group UID instead, so this
-		// fixture is the one object allowed to change its revision and replace its
-		// pod during the hop.
+		// A from-release that seeds the generated selector with the group's unique hash is
+		// the one with a migration to perform: the current controller generates the
+		// selector from the group UID, so on those hops this fixture is the single object
+		// allowed to change its revision and replace its pod.
+		//
+		// v0.9.0 already generates the selector from the group UID, so that leg has nothing
+		// to migrate and the same object must come through untouched. The three assertions
+		// that only move on a migrated object are therefore gated on the profile: on a leg
+		// with no legacy selector they assert the opposite, which is what the leg can
+		// actually prove.
+		migrates := fromProfile().exclusiveTopologyFromLabel != constants.GroupUIDLabelKey
+
 		want := exclusiveBefore.ris.Spec.DeepCopy()
 		want.RoleInstanceTemplate.Components[0].Template.Spec.Affinity = exclusiveTopologyAffinity(
 			exclusiveGroup, constants.GroupUIDLabelKey,
@@ -426,6 +434,17 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			after := captureExclusiveTopology(g, f, exclusiveGroup, constants.GroupUIDLabelKey)
 			g.Expect(after.ris.UID).To(gomega.Equal(exclusiveBefore.ris.UID))
 			g.Expect(storedSpecDiff(want, after.ris.Spec)).To(gomega.BeEmpty())
+			if !migrates {
+				g.Expect(after.ris.Status.UpdateRevision).To(
+					gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision),
+					"this hop has no legacy selector to migrate, so the child revision must not move",
+				)
+				g.Expect(after.pod.UID).To(gomega.Equal(exclusiveBefore.pod.UID),
+					"this hop has no legacy selector to migrate, so the pod must not be replaced")
+				g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(
+					gomega.Equal(exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
+				return
+			}
 			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision))
 			g.Expect(after.pod.UID).NotTo(gomega.Equal(exclusiveBefore.pod.UID))
 			g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(
