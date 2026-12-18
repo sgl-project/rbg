@@ -129,11 +129,15 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 }
 
 // rbgRoleNamesForSummary renders role names for the summary without the separator that joins the
-// summary to the controller's own message. A role name is only required to be non-empty, so it can
-// contain "; " and a summary built from it would carry a separator the boundary search reads as
-// the join: a role named "prefill; canary" would make "canary; <error>" look like the controller's
-// own segment. The summary is a diagnostic, so the separator inside a name is rewritten rather
-// than escaped, which keeps every other name intact.
+// summary to the controller's own message.
+//
+// The summary is composed from the observed RoleInstanceSets, which report the role name as
+// stored, so a name carrying "; " arrives whole. Admission allows such a name, but a short one
+// cannot produce a valid child name: the reachable case is a long name whose generated child name
+// is truncated before the separator. Rendering the name verbatim then puts a separator inside the
+// summary, and once the child blocker clears the boundary search reads the text after it as the
+// controller's own segment. The summary is a diagnostic, so the separator inside a name is
+// rewritten; the rewrite is lossy, and two role names can render the same.
 func rbgRoleNamesForSummary(names []string) []string {
 	rendered := make([]string, len(names))
 	for i, name := range names {

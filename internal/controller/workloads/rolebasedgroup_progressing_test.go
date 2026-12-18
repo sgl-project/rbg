@@ -3293,14 +3293,32 @@ func TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary(t *testing.T) 
 		"the incomplete-observation diagnostic has to survive a near-limit summary")
 }
 
-// TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin covers a role whose name carries the
-// separator that joins the summary to the controller's own message. A role name only has to be
-// non-empty, so "prefill; canary" is a legal name; rendered verbatim it would put a separator in
-// the summary, and when the child blocker cleared the boundary search would read
-// "canary; <error>" as the controller's own segment and replay the unchanged warning.
+// TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin covers the reachable way a separator gets
+// into a role summary. A role name only has to be non-empty, so admission accepts one carrying
+// "; ", but a short name like that cannot produce a valid child name; what reaches this is a long
+// role name whose generated child name is truncated before the separator, while the summary still
+// renders the full role name. The summary is composed from the observed RoleInstanceSets, so the
+// name arrives whole and the separator would be read as the join once the child blocker cleared.
 func TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin(t *testing.T) {
+	// A 59-character group name leaves three characters for the role in the generated child name,
+	// so the truncation lands inside the role name, before the separator, and the child name stays
+	// a valid label.
+	const groupName = "rbg-multirole-serving-preflight-canary-rollout-tenant-00001"
+	roleName := "preflight; canary"
+	role := &workloadsv1alpha2.RoleSpec{Name: roleName}
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: groupName},
+		Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{*role}},
+	}
+	childName := rbg.GetWorkloadName(role)
+	require.NotContains(t, childName, ";", "the generated child name has to be a valid label")
+	truncatedRole := strings.TrimPrefix(childName, groupName+"-")
+	require.True(t,
+		len(truncatedRole) < len(roleName) && strings.HasPrefix(roleName, truncatedRole),
+		"the fixture has to truncate inside the role name, before the separator: %s", childName)
+
 	const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
-	observations := map[string]risObservation{"prefill; canary": {
+	observations := map[string]risObservation{roleName: {
 		generation: 3,
 		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
 			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
@@ -3311,13 +3329,15 @@ func TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin(t *testing.T) {
 	family, joined := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
 		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
 	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
-	require.NotContains(t, strings.TrimSuffix(joined, rbgBlockerOwnMessageSeparator+own),
-		rbgBlockerOwnMessageSeparator, "the summary must not carry the separator itself")
 
-	// The child blocker clears, so the stored message is the bare own message.
+	// The child blocker clears, so the stored message is the bare own message. That is the
+	// behaviour under test; the shape below only explains why the previous code broke it.
 	require.True(t, preCheckBlockerUnchanged(
 		rbgCarryingCondition(storedBlocker(boundConditionMessage(own), 4)), storedBlocker(joined, 4), own),
 		"clearing the child blocker must not replay the unchanged warning")
+
+	require.NotContains(t, strings.TrimSuffix(joined, rbgBlockerOwnMessageSeparator+own),
+		rbgBlockerOwnMessageSeparator, "the summary must not carry the separator itself")
 }
 
 // TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment covers a previous aggregate whose
@@ -3462,8 +3482,8 @@ func TestRBGBlockerJoinedMessageDoesNotRepeatTheWarningWhenTruncated(t *testing.
 		"an unchanged truncated blocker must not re-fire the buffered warning")
 
 	// Control: a different failure in the same generation is a new blocker and still warns. Both
-	// sides come from the writer and from the error that produced them, so the control cannot pass
-	// just because its inputs disagree.
+	// sides are built by the real builder from the error that produced them; they are different
+	// texts in the same blocker family, not the same text reused.
 	const other = "spec.groupTemplate.spec.roles[1]: workload type is not supported"
 	_, changedMessage := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
 		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: other})
