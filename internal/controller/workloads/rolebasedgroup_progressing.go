@@ -84,6 +84,15 @@ func rbgBlockerMessage(family string, roles []string, reserve int) string {
 		noun = "role"
 	}
 	message := fmt.Sprintf("%s affects %d %s", family, len(sorted), noun)
+	// The whole role list fits alongside the message that follows it, so no role is omitted and
+	// none of the room belongs to an omission clause. Reserving that room first would drop a role
+	// the joined text has space for and spend its bytes on "; and N more" instead, which costs
+	// the end of the diagnostic the budget was meant to keep.
+	if len(sorted) > 0 {
+		if full := message + " " + strings.Join(sorted, ", "); len(full)+reserve <= rbgMessageByteLimit {
+			return full
+		}
+	}
 	budget := max(0, rbgMessageByteLimit-reserve-len(message)-64)
 	sampled := 0
 	used := 0
@@ -1221,8 +1230,17 @@ const rbgConditionMessageEllipsis = "..."
 // child part flips between the aggregate and the bare error would replay its warning on every
 // flip, which is the case the gate exists for.
 func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
-	if stored == own || stored == boundConditionMessage(own) ||
-		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own) {
+	if stored == own || stored == boundConditionMessage(own) {
+		return true
+	}
+	// Both joined forms are only meaningful for text that starts with the child summary the
+	// writer produces. A bare validation error can carry separators of its own, and reading one
+	// of those as the join extracts a fragment of the error that a different failure can happen
+	// to start with, which would suppress a genuinely new warning.
+	if !rbgBlockerChildSummary(stored) {
+		return false
+	}
+	if strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own) {
 		return true
 	}
 	// Only a text that was cut at the budget proves the summary prefix was the only thing in
@@ -1238,6 +1256,17 @@ func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
 	}
 	tail := body[boundary:]
 	return tail != "" && strings.HasPrefix(own, tail)
+}
+
+// rbgBlockerChildSummary reports whether text starts with the child-aggregated summary the writer
+// produces: a known blocker family, then " affects ".
+func rbgBlockerChildSummary(text string) bool {
+	for _, family := range rbgBlockerFamilyPriority {
+		if strings.HasPrefix(text, family+" affects ") {
+			return true
+		}
+	}
+	return false
 }
 
 // rbgBlockerOwnBoundary returns the index just past the separator that joins the child summary to

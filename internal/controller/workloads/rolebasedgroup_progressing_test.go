@@ -3245,6 +3245,54 @@ func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhenItFits(t *testing.T) {
 		"an unchanged blocker does not re-fire its warning")
 }
 
+// TestRBGBlockerJoinedMessageKeepsTheOwnMessageNearTheLimit covers the case where the whole role
+// list still fits beside the diagnostic, but only just. Reserving room for an omission clause
+// before checking would drop the one role name and spend the bytes on "; and 1 more", cutting a
+// diagnostic the budget has room for.
+func TestRBGBlockerJoinedMessageKeepsTheOwnMessageNearTheLimit(t *testing.T) {
+	own := strings.Repeat("d", rbgMessageByteLimit-32)
+	observations := map[string]risObservation{"a": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.NotContains(t, message, "; and ", "the role name fits, so no role is omitted")
+	require.True(t, strings.HasSuffix(message, rbgBlockerOwnMessageSeparator+own),
+		"a diagnostic the budget has room for must not be truncated to make space for a clause")
+}
+
+// TestPreCheckBlockerNewFailureIsNotSuppressedByASeparatorInTheStoredError covers a bare
+// validation error that was cut right after a separator of its own. The fragment behind that
+// separator is a single "a", which is also how the next failure starts, so reading it as the
+// child-summary join suppresses the warning for a genuinely new blocker.
+func TestPreCheckBlockerNewFailureIsNotSuppressedByASeparatorInTheStoredError(t *testing.T) {
+	// The stored blocker is a bare error, cut so that only "a" follows its last separator.
+	previous := strings.Repeat("x", rbgMessageByteLimit-6) + rbgBlockerOwnMessageSeparator + "a" +
+		rbgConditionMessageEllipsis
+	require.Len(t, previous, rbgMessageByteLimit)
+
+	// The new failure starts with that fragment.
+	own := `annotations "rbg.workloads.x-k8s.io/group-gang-scheduling" and ` +
+		`"rbg.workloads.x-k8s.io/role-instance-gang-scheduling" cannot be set simultaneously`
+
+	require.False(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(own, 4)), storedBlocker(previous, 4), own),
+		"a different failure is a new warning even when its text starts like the extracted fragment")
+
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(rbgCarryingCondition(storedBlocker(own, 4)), storedBlocker(previous, 4), own,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: own}})
+	require.Len(t, recorder.Events, 1, "the new warning has to be emitted")
+}
+
 func TestRBGBlockerJoinedMessageDoesNotRepeatTheWarningWhenTruncated(t *testing.T) {
 	// An own message larger than the whole budget cannot be carried at the tail of a bounded
 	// message: the composed text is cut, so the stored blocker no longer ends with the own
