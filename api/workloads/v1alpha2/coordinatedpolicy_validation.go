@@ -17,11 +17,14 @@ limitations under the License.
 package v1alpha2
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -257,19 +260,51 @@ func validateScalingPercentage(maxSkew *intstr.IntOrString) error {
 func ParseScalingPercentage(percentStr string) (float64, error) {
 	value := strings.TrimSpace(percentStr)
 	if !strings.HasSuffix(value, "%") {
-		return 0, fmt.Errorf("must be a percentage such as \"10%%\", got %q", percentStr)
+		return 0, fmt.Errorf("must be a percentage such as \"10%%\", got %s", quoteBounded(percentStr))
 	}
 
 	number, err := strconv.ParseFloat(strings.TrimSuffix(value, "%"), 64)
 	if err != nil {
-		return 0, fmt.Errorf("must be a percentage such as \"10%%\", got %q: %v", percentStr, err)
+		// A *strconv.NumError quotes the whole input; wrap only its
+		// ErrSyntax/ErrRange cause so the message stays bounded.
+		var numErr *strconv.NumError
+		if errors.As(err, &numErr) {
+			err = numErr.Err
+		}
+		return 0, fmt.Errorf("must be a percentage such as \"10%%\", got %s: %w", quoteBounded(percentStr), err)
 	}
 	if math.IsNaN(number) || math.IsInf(number, 0) {
-		return 0, fmt.Errorf("must be a finite number, got %q", percentStr)
+		return 0, fmt.Errorf("must be a finite number, got %s", quoteBounded(percentStr))
 	}
 	if number < 0 || number > 100 {
-		return 0, fmt.Errorf("must be between \"0%%\" and \"100%%\", got %q", percentStr)
+		return 0, fmt.Errorf("must be between \"0%%\" and \"100%%\", got %s", quoteBounded(percentStr))
 	}
 
 	return number / 100.0, nil
+}
+
+// maxQuotedPercentageBytes caps how much of a rejected maxSkew is echoed back.
+// The scaler calls ParseScalingPercentage on every reconcile and its error ends
+// up in a Warning event, so the message must not grow with the input.
+const maxQuotedPercentageBytes = 32
+
+// quoteBounded quotes s, truncated to at most maxQuotedPercentageBytes when it is
+// longer. The cut backs off to a rune boundary so a multi-byte character is not
+// rendered as dangling \xNN escapes.
+//
+// A truncated value also carries a short digest of the whole value. The
+// CoordinatedPolicy update ratchet keys stored violations by message text, so two
+// different invalid values that share the same prefix must still produce
+// different messages; otherwise one could replace the other as if it were the
+// already stored violation.
+func quoteBounded(s string) string {
+	if len(s) <= maxQuotedPercentageBytes {
+		return strconv.Quote(s)
+	}
+	cut := maxQuotedPercentageBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	sum := sha256.Sum256([]byte(s))
+	return fmt.Sprintf("%s... (sha256:%x)", strconv.Quote(s[:cut]), sum[:8])
 }

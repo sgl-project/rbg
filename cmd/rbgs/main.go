@@ -37,7 +37,6 @@ import (
 	_ "k8s.io/kubernetes/pkg/features" // Register the client-go feature gates with utilfeature.
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/podcache"
@@ -103,7 +102,6 @@ func webhooksEnabled(mode string) bool {
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(apiextv1.AddToScheme(scheme))
-	utilruntime.Must(lwsv1.AddToScheme(scheme))
 	utilruntime.Must(schev1alpha1.AddToScheme(scheme))
 	utilruntime.Must(volcanoschedulingv1beta1.AddToScheme(scheme))
 

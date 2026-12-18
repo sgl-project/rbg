@@ -87,6 +87,9 @@ rollingUpdate:
   maxUnavailable: "10%"    # Percentage of replicas
 ```
 
+With `maxSurge: 0` the percentage is rounded up, so `"10%"` of 3 replicas allows one
+unavailable instance.
+
 ### maxSurge
 
 Extra pods created during update for faster rollout:

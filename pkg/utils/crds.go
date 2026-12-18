@@ -22,7 +22,6 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -72,14 +71,6 @@ func GetRbgGVK() schema.GroupVersionKind {
 
 func GetRbgScalingAdapterGVK() schema.GroupVersionKind {
 	return schema.FromAPIVersionAndKind(workloadsv1alpha2.GroupVersion.String(), "RoleBasedGroupScalingAdapter")
-}
-
-func GetLwsGVK() schema.GroupVersionKind {
-	return schema.FromAPIVersionAndKind(lwsv1.GroupVersion.String(), "LeaderWorkerSet")
-}
-
-func GetInstanceSetGVK() schema.GroupVersionKind {
-	return schema.FromAPIVersionAndKind(workloadsv1alpha2.GroupVersion.String(), "InstanceSet")
 }
 
 // GetRoleInstanceSetGVK returns the GVK for RoleInstanceSet (v1alpha2)

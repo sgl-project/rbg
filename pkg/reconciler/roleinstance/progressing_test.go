@@ -188,6 +188,27 @@ func TestComputeInstanceProgressingCondition(t *testing.T) {
 		}
 	})
 
+	t.Run("restart budget exhaustion outranks activity and blockers", func(t *testing.T) {
+		exhausted := instance.DeepCopy()
+		exhausted.Status.RestartBudgetExhausted = true
+		conditions := []workloadsv1alpha2.RoleInstanceCondition{{
+			Type:    workloadsv1alpha2.RoleInstanceProgressing,
+			Status:  corev1.ConditionTrue,
+			Reason:  workloadsv1alpha2.ReasonPodCreateQuotaExceeded,
+			Message: "exceeded quota",
+		}}
+		got := computeInstanceProgressingCondition(exhausted, workloadsv1alpha2.RoleInstancePhaseRecovering, false, conditions, "")
+		if got.Status != corev1.ConditionTrue || got.Reason != workloadsv1alpha2.ReasonGroupRestartBudgetExceeded {
+			t.Fatalf("got %+v", got)
+		}
+		if got.Message != synccontrol.GroupRestartBudgetMessage {
+			t.Fatalf("message = %q, want %q", got.Message, synccontrol.GroupRestartBudgetMessage)
+		}
+		if got.ObservedGeneration != 3 {
+			t.Fatalf("observedGeneration = %d", got.ObservedGeneration)
+		}
+	})
+
 	t.Run("activity from phase", func(t *testing.T) {
 		got := computeInstanceProgressingCondition(instance, workloadsv1alpha2.RoleInstancePhaseRecovering, false, nil, "")
 		if got.Reason != workloadsv1alpha2.ReasonInstanceRecovering {

@@ -180,7 +180,7 @@ func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []e
 		))
 	}
 
-	maxUnavailable, unavailErr := scaledIntOrPercent(ru.MaxUnavailable, replicas, false, 1)
+	maxUnavailable, unavailErr := scaledIntOrPercent(ru.MaxUnavailable, replicas, true, 1)
 	if unavailErr != nil {
 		errs = append(errs, fmt.Errorf(
 			"spec.roles[%d].rolloutStrategy.rollingUpdate.maxUnavailable: invalid value %q",
@@ -286,6 +286,10 @@ func roleReplicasEqual(left, right *int32) bool {
 func scaledIntOrPercent(v *intstr.IntOrString, replicas int32, roundUp bool, defaultVal int) (int, error) {
 	if v == nil {
 		return defaultVal, nil
+	}
+	// Rounding up turns a negative percentage into 0, so the sign is read before scaling.
+	if declared, err := intstr.GetScaledValueFromIntOrPercent(v, 100, false); err == nil && declared < 0 {
+		return 0, fmt.Errorf("%s is negative", v.String())
 	}
 	return intstr.GetScaledValueFromIntOrPercent(v, int(replicas), roundUp)
 }
