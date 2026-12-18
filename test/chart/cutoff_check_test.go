@@ -259,11 +259,17 @@ func TestCutoffCheckDeadlineCoversRetryBudget(t *testing.T) {
 	}
 }
 
+func TestCutoffCheckDefaultSecurityContext(t *testing.T) {
+	objs := splitObjects(t, renderChart(t))
+	job := decodeJob(t, findObject(t, objs, "Job", cutoffCheckJobName))
+	assertHardenedContainerSecurityContext(t, job.Spec.Template.Spec.Containers[0])
+}
+
 func TestCutoffCheckInheritsControllerSecurityContexts(t *testing.T) {
 	objs := splitObjects(t, renderChart(t,
 		"--set", "controller.podSecurityContext.runAsNonRoot=true",
 		"--set", "controller.podSecurityContext.seccompProfile.type=RuntimeDefault",
-		"--set", "controller.securityContext.runAsUser=65532",
+		"--set", "controller.securityContext.runAsUser=1000",
 		"--set", "controller.securityContext.allowPrivilegeEscalation=false",
 	))
 
@@ -276,8 +282,8 @@ func TestCutoffCheckInheritsControllerSecurityContexts(t *testing.T) {
 		t.Fatalf("cutoff-check pod seccompProfile = %+v, want RuntimeDefault", podSec.SeccompProfile)
 	}
 	sec := job.Spec.Template.Spec.Containers[0].SecurityContext
-	if sec == nil || sec.RunAsUser == nil || *sec.RunAsUser != 65532 {
-		t.Fatalf("cutoff-check container securityContext = %+v, want runAsUser=65532", sec)
+	if sec == nil || sec.RunAsUser == nil || *sec.RunAsUser != 1000 {
+		t.Fatalf("cutoff-check container securityContext = %+v, want runAsUser=1000", sec)
 	}
 	if sec.AllowPrivilegeEscalation == nil || *sec.AllowPrivilegeEscalation {
 		t.Fatalf("cutoff-check allowPrivilegeEscalation = %+v, want false", sec.AllowPrivilegeEscalation)
