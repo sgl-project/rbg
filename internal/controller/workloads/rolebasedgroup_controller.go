@@ -2816,9 +2816,9 @@ func calculateNextRollingTarget(
 	//
 	// It runs only when the rule opts into parallelAdvance. Without the opt-in a round moves the
 	// slowest role and nothing else, so the aggregate disruption stays one role's maxUnavailable
-	// at a time. That is the pacing every earlier release had, but this release does change how
-	// partitions, ceilings and the release are resolved for a policy that never sets the field:
-	// the upgrade notes in doc/features/coordinated-policy.md list those changes.
+	// at a time, which is the pacing every earlier release had. How far that one role moves is
+	// resolved differently for a numeric maxSkew and for the rendered replica basis, and the
+	// upgrade notes in doc/features/coordinated-policy.md list those changes.
 	if parallelAdvance {
 		for role := range coordinationRoles {
 			if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
