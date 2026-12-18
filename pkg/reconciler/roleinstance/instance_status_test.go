@@ -2137,7 +2137,7 @@ func TestPreReadyRestartBaselineWithRestartBudget(t *testing.T) {
 	require.EqualValues(t, 1, live.Status.LastReadyGeneration)
 	require.Zero(t, live.Status.GroupRestartCount)
 	require.Equal(t, map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
-		pods[0].Name: {"main": {RestartCount: 1, ImageID: "sha256:v1"}},
+		pods[0].Name: {"main": {RestartCount: 1, ImageID: "sha256:v1", PodUID: pods[0].UID}},
 	}, live.Status.RestartContainerBaselines)
 	require.Equal(t, live.Status.RestartContainerBaselines, live.Status.InPlaceUpdateContainerBaselines)
 
