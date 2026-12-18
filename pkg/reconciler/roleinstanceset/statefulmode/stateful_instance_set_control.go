@@ -232,7 +232,7 @@ func (ssc *defaultStatefulInstanceSetControl) UpdateStatefulInstanceSet(ctx cont
 	// list all revisions and sort them
 	revisions, err := ssc.ListRevisions(set)
 	if err != nil {
-		return err
+		return ssc.statusUpdater.ReportRevisionError(ctx, set, instances, err)
 	}
 	history.SortControllerRevisions(revisions)
 
@@ -257,7 +257,7 @@ func (ssc *defaultStatefulInstanceSetControl) performUpdate(
 	// get the current, and update revisions
 	currentRevision, updateRevision, collisionCount, err := ssc.getInstanceSetRevisions(set, revisions)
 	if err != nil {
-		return currentRevision, updateRevision, err
+		return currentRevision, updateRevision, ssc.statusUpdater.ReportRevisionError(ctx, set, instances, err)
 	}
 
 	// Refresh update expectations

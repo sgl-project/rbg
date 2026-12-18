@@ -19,6 +19,7 @@ package upgrade
 import (
 	"fmt"
 	"maps"
+	"os/exec"
 	"slices"
 	"sort"
 	"strings"
@@ -27,10 +28,9 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,7 +42,6 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
-	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/discovery"
 	"sigs.k8s.io/rbgs/test/e2e/framework"
@@ -69,22 +68,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		rbgs             []*workloadsv1alpha2.RoleBasedGroup
 		rbgSet           *workloadsv1alpha2.RoleBasedGroupSet
 		engineRuntimeSet *workloadsv1alpha2.RoleBasedGroupSet
-		legacy           *workloadsv1alpha1.RoleBasedGroup
-		// pending never becomes ready and legacySet is written through v1alpha1. Both
-		// are kept out of the rbgs list because phase 1 treats that list uniformly and
-		// neither of these is a plain ready-by-the-end RoleBasedGroup.
-		pending   *workloadsv1alpha2.RoleBasedGroup
-		legacySet *workloadsv1alpha1.RoleBasedGroupSet
-		// legacyDiscovery is also deliberately not a ready-by-the-end fixture: the
-		// from-release honors its legacy mode by leaving the ConfigMap absent, so its
-		// stateful role cannot start until the upgraded controller creates it.
-		legacyDiscovery *workloadsv1alpha2.RoleBasedGroup
-		// legacySetV2 is the v1alpha2 RoleBasedGroupSet whose GroupTemplate carries the
-		// legacy "Recreate" spelling. It is kept separate from legacySet (a v1alpha1
-		// set) because the two prove different things: the v1alpha1 fixture covers the
-		// conversion path, this one covers the RBGS -> child RBG propagation of a
-		// legacy value and the controller's duty not to fight its healing.
-		legacySetV2 *workloadsv1alpha2.RoleBasedGroupSet
+		// pending never becomes ready, so it is kept out of the rbgs list: phase 1
+		// treats that list uniformly and this is not a plain ready-by-the-end
+		// RoleBasedGroup.
+		pending *workloadsv1alpha2.RoleBasedGroup
 
 		// before is the pre-upgrade snapshot every phase 3 assertion compares against.
 		before map[string]RBGSnapshot
@@ -109,9 +96,6 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 		exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
 		exclusiveBefore exclusiveTopologySnapshot
-		// frozenSTSBefore is fxFrozen's StatefulSet as the from-release left
-		// it. The frozen fixture's own phase 3 spec compares against it.
-		frozenSTSBefore *appsv1.StatefulSet
 	)
 
 	ginkgo.BeforeAll(
@@ -119,11 +103,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			rbgs = buildFixtures(f.Namespace)
 			rbgSet = buildSetFixture(f.Namespace)
 			engineRuntimeSet = buildEngineRuntimeSetFixture(f.Namespace)
-			legacy = buildV1alpha1Fixture(f.Namespace)
 			pending = buildPendingFixture(f.Namespace)
-			legacyDiscovery = buildLegacyDiscoveryFixture(f.Namespace)
-			legacySet = buildV1alpha1SetFixture(f.Namespace)
-			legacySetV2 = buildLegacySetFixture(f.Namespace)
 			exclusiveGroup = createExclusiveTopologyFixture(f, fromProfile().exclusiveTopologyFromLabel)
 		},
 	)
@@ -188,60 +168,52 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				ginkgo.By("creating " + rbg.Name)
 				gomega.Expect(f.Client.Create(f.Ctx, rbg)).To(gomega.Succeed())
 			}
+			legacySet := buildLegacySetFixture(f.Namespace)
+			gomega.Expect(f.Client.Create(f.Ctx, legacySet)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, rbgSet)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, engineRuntimeSet)).To(gomega.Succeed())
-			gomega.Expect(f.Client.Create(f.Ctx, legacy)).To(gomega.Succeed())
-			gomega.Expect(f.Client.Create(f.Ctx, legacySet)).To(gomega.Succeed())
-			gomega.Expect(f.Client.Create(f.Ctx, legacySetV2)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, pending)).To(gomega.Succeed())
-			gomega.Expect(f.Client.Create(f.Ctx, legacyDiscovery)).To(gomega.Succeed())
 
 			for _, rbg := range rbgs {
 				ginkgo.By("waiting for " + rbg.Name + " to be ready")
 				f.ExpectRbgV2Equal(rbg)
 			}
 			f.ExpectRbgV2ScalingAdapterEqual(findFixture(rbgs, fxScaling))
+			f.ExpectRbgSetV2Equal(legacySet)
 			f.ExpectRbgSetV2Equal(rbgSet)
 			f.ExpectRbgSetV2Equal(engineRuntimeSet)
-			f.ExpectRbgSetV2Equal(legacySetV2)
-			f.ExpectRbgEqual(legacy)
-			f.ExpectRbgSetEqual(legacySet)
 
-			// The two ExpectRbgSet*Equal helpers only wait for the child RBGs to exist,
+			// Read back both sources of the legacy spelling before the upgrade.
+			for _, name := range []string{fxLegacyStrategy, legacySetChildName()} {
+				stored := &unstructured.Unstructured{}
+				stored.SetGroupVersionKind(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))
+				key := client.ObjectKey{Namespace: f.Namespace, Name: name}
+				gomega.Expect(f.Client.Get(f.Ctx, key, stored)).To(gomega.Succeed())
+				value, found, err := firstRoleStrategyType(stored)
+				gomega.Expect(err).ToNot(gomega.HaveOccurred())
+				gomega.Expect(found).To(gomega.BeTrue(), name)
+				gomega.Expect(value).To(gomega.Equal(string(workloadsv1alpha2.LegacyRecreateUpdateStrategyType)), name)
+			}
+
+			// The set helpers only wait for the child RBGs to exist,
 			// so without this the snapshot could be taken while a child's pods are still
 			// starting -- and a baseline of a half-started world proves nothing.
 			ginkgo.By("waiting for every RoleBasedGroup in the namespace to be ready")
-			waitAllRBGsReady(f, fxPending, fxLegacyDiscovery)
+			waitAllRBGsReady(f, fxPending)
 
 			// And the gate above is not enough on its own, because an RBG's Ready
 			// condition is only as good as the workload status it is derived from. This
 			// waits on the pods themselves: all of them present, all of them Running.
 			ginkgo.By("waiting for every pod the snapshot will record to be Running")
-			waitAllPodsRunning(f, fxPending, fxLegacyDiscovery)
+			waitAllPodsRunning(f, fxPending)
 
 			// The never-ready fixture is still required to have got as far as a Pending
 			// pod. Without that it would contribute nothing to compare, and "the upgrade
 			// left the Pending pod alone" would be a claim about an empty set.
 			ginkgo.By("waiting for " + fxPending + " to have a Pending pod")
 			waitForPendingPod(f, pending)
-			ginkgo.By("waiting for " + fxLegacyDiscovery + " to have a Pending pod")
-			waitForPendingPod(f, legacyDiscovery)
 		},
 	)
-
-	ginkgo.It("[phase 1] leaves a direct legacy RBG without a discovery ConfigMap", func() {
-		for _, name := range slices.Sorted(maps.Keys(fromProfile().rewrites.discoveryConfigRBGs)) {
-			cm := &corev1.ConfigMap{}
-			err := f.Client.Get(
-				f.Ctx,
-				client.ObjectKey{Namespace: f.Namespace, Name: name},
-				cm,
-			)
-			gomega.Expect(apierrors.IsNotFound(err)).To(
-				gomega.BeTrue(), "the from-release should not write a ConfigMap for a legacy-mode RBG",
-			)
-		}
-	})
 
 	ginkgo.It(
 		"[phase 1] records the running pods", func() {
@@ -258,26 +230,61 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			ginkgo.By(fmt.Sprintf("captured %d RoleBasedGroups before the upgrade", len(before)))
 			printSnapshots(before)
 
-			// RBGSnapshot captures the RBG-owned workloads' specs but not their
-			// status fields, so the frozen StatefulSet is captured separately.
-			frozenSTS, err := f.Clientset.AppsV1().StatefulSets(f.Namespace).Get(
-				f.Ctx, frozenWorkload, metav1.GetOptions{},
-			)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			frozenSTSBefore = frozenSTS
 		},
 	)
 
-	ginkgo.It("[phase 1] records a running group using the legacy exclusive topology selector", func() {
-		legacyLabel := fromProfile().exclusiveTopologyFromLabel
-		gomega.Eventually(func(g gomega.Gomega) {
-			exclusiveBefore = captureExclusiveTopology(g, f, exclusiveGroup, legacyLabel)
-		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
-	})
+	ginkgo.It(
+		fmt.Sprintf("[phase 1] records a running group using the %s exclusive topology selector", fromGitTag()),
+		func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				exclusiveBefore = captureExclusiveTopology(g, f, exclusiveGroup, fromProfile().exclusiveTopologyFromLabel)
+			}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
+		})
 
 	// ---------------------------------------------------------------------------
 	// Phase 2: perform the upgrade.
 	// ---------------------------------------------------------------------------
+
+	ginkgo.It(
+		"[phase 2] rejects the upgrade with the cutoff gate while pre-cutoff state remains", func() {
+			// The default hop keeps exactly the state the gate exists to reject:
+			// the v1alpha1-only Instance/InstanceSet CRDs the from-release
+			// installs and this suite deliberately leaves in place. Run one
+			// gated upgrade attempt here, before the compatibility hop, and
+			// prove the release is blocked before the controller or CRDs can
+			// move.
+			controllerBefore, err := managerPodNames(f)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			ginkgo.By("attempting the upgrade with the cutoff gate enabled")
+			args := []string{
+				"upgrade", helmRelease(), chartPath(),
+				"--namespace", controllerNamespace(),
+				"--set", "controller.image.repository=" + toRepo(),
+				"--set", "controller.image.tag=" + toTag(),
+				"--set", "controller.image.pullPolicy=IfNotPresent",
+				"--set", "cutoffCheck.enabled=true",
+				"--timeout", "5m",
+			}
+			out, err := exec.Command("helm", args...).CombinedOutput()
+			ginkgo.GinkgoWriter.Printf("gated upgrade output:\n%s\n", out)
+			gomega.Expect(err).To(gomega.HaveOccurred(), "the cutoff gate must fail the upgrade on pre-cutoff state")
+			gomega.Expect(string(out)).To(gomega.ContainSubstring("cutoff-check"), "the upgrade failed before reaching the cutoff hook")
+
+			ginkgo.By("verifying the cutoff hook reported the pre-cutoff state")
+			jobLogs := cutoffCheckJobLogs(f)
+			gomega.Expect(jobLogs).To(gomega.ContainSubstring("instances.workloads.x-k8s.io"),
+				"the gate did not report the removed v1alpha1-only Instance CRD")
+
+			ginkgo.By("verifying the controller and CRD bundle were not changed")
+			controllerAfter, err := managerPodNames(f)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(controllerAfter).To(gomega.Equal(controllerBefore),
+				"the blocked upgrade must not roll the controller")
+			gomega.Expect(fromProfile().newBundleMarker.present(f)).To(gomega.BeFalse(),
+				"the blocked upgrade must not run the CRD upgrader before the gate")
+		},
+	)
 
 	ginkgo.It(
 		"[phase 2] upgrades the release to the version under test", func() {
@@ -326,18 +333,6 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				gomega.Expect(listPodLabelMigrationJobs(f)).To(gomega.BeEmpty(), "the default upgrade must not run Pod label migration")
 			}
 
-			// Creating the missing discovery ConfigMap intentionally moves this
-			// fixture's pod from Pending to Running. Keep it out of the
-			// nothing-else-changed comparison; its own phase 3 spec asserts the
-			// ConfigMap migration directly.
-			mutated = append(mutated, fxLegacyDiscovery)
-
-			// The cutoff is also an intended status change for the deprecated-role
-			// fixture: its Ready condition is replaced by the InvalidSpec blocker.
-			// Its own phase 3 spec asserts that change and everything it must not
-			// touch.
-			mutated = append(mutated, fxFrozen)
-
 			// Asserted rather than reported: the partition holds the fixture here for as
 			// long as it takes, so the upgrade cannot have missed the half-rolled state.
 			//
@@ -355,9 +350,9 @@ func RunUpgradeSpecs(f *framework.Framework) {
 					"the upgrade or because the partition never held", midRollPartition,
 			)
 
-			// The readiness gate needs an object that already exists and is readable through
-			// the only served version (v1alpha2); the pre-upgrade v1alpha1 fixture is it.
-			waitForUpgradeReady(f, fxV1alpha1)
+			// The readiness gate needs an object that already exists and is readable
+			// through the only served version (v1alpha2).
+			waitForUpgradeReady(f, fxStandalone)
 		},
 	)
 
@@ -417,90 +412,15 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		}
 	})
 
-	ginkgo.It("[phase 3] freezes a deprecated-workload role without touching its workload or pods", func() {
-		// fxFrozen is the highest-risk population for this release: an RBG whose
-		// role still names a StatefulSet. The upgraded controller must refuse to
-		// reconcile it, loudly (the blocker and observedGeneration below), and
-		// without disturbing the legacy workload or its pod while doing so.
-		target := findFixture(rbgs, fxFrozen)
-
-		frozen := &workloadsv1alpha2.RoleBasedGroup{}
-		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxFrozen}, frozen)).To(gomega.Succeed())
-			condition := apimeta.FindStatusCondition(frozen.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
-			g.Expect(condition).NotTo(gomega.BeNil(), "frozen RBG carries no Progressing condition")
-			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
-			g.Expect(condition.Reason).To(gomega.Equal(constants.ProgressingReasonInvalidSpec))
-			g.Expect(condition.Message).To(gomega.ContainSubstring("unsupported workload type"))
-			ready := apimeta.FindStatusCondition(frozen.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
-			g.Expect(ready).NotTo(gomega.BeNil(), "frozen RBG carries no Ready condition")
-			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
-			g.Expect(ready.Reason).To(gomega.Equal(constants.ProgressingReasonInvalidSpec))
-			g.Expect(ready.Message).To(gomega.ContainSubstring("reconciliation is blocked"))
-			degraded := apimeta.FindStatusCondition(frozen.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
-			g.Expect(degraded).NotTo(gomega.BeNil(), "frozen RBG carries no Degraded condition")
-			g.Expect(degraded.Status).To(gomega.Equal(metav1.ConditionUnknown),
-				"frozen RBG has no RoleInstanceSet observation to confirm recovery state")
-			g.Expect(degraded.Reason).To(gomega.Equal(constants.DegradedReasonObservationIncomplete))
-			g.Expect(frozen.Status.ObservedGeneration).To(gomega.Equal(frozen.Generation),
-				"the freeze must advance observedGeneration, not skip the status write")
-		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
-
-		// The stored spec is exactly what the from-release reconciled: the role
-		// still names the StatefulSet, so nothing but status moved.
-		gomega.Expect(frozen.Spec.Roles).To(gomega.HaveLen(1))
-		gomega.Expect(frozen.Spec.Roles[0].GetWorkloadType()).To(gomega.Equal(constants.StatefulSetWorkloadType))
-
-		// The dedicated checks above cover the intended status transition; this
-		// runs the suite's full snapshot comparison so the "nothing but status
-		// moved" claim is checked the same way as every other fixture: UID,
-		// generation, the whole spec, revisions, owned objects and Services.
-		// checkStillReady is dropped rather than taught about the freeze: the
-		// conditions are already asserted above, and every other detector must
-		// hold exactly.
-		// Both sides of the comparison are scoped to the frozen fixture: the
-		// other fixtures have their own expected upgrade changes and their own
-		// phase 3 spec. checkSameRBGSet compares the maps in both directions,
-		// so an unscoped after map would report every other fixture in the
-		// namespace as having appeared.
-		frozenBefore := map[string]RBGSnapshot{fxFrozen: before[fxFrozen]}
-		frozenAfter := map[string]RBGSnapshot{fxFrozen: captureAll(gomega.Default, f)[fxFrozen]}
-		frozenDiff := &findings{}
-		checkSameRBGSet(frozenDiff, frozenBefore, frozenAfter)
-		checkNoPodChurn(frozenDiff, frozenBefore, frozenAfter)
-		checkNoRestarts(frozenDiff, frozenBefore, frozenAfter)
-		checkPodMetadataStable(frozenDiff, frozenBefore, frozenAfter)
-		checkServicesStable(frozenDiff, frozenBefore, frozenAfter, nil)
-		checkOwnersStable(frozenDiff, frozenBefore, frozenAfter, nil)
-		checkNoRevisionExplosion(frozenDiff, f, frozenBefore, frozenAfter, nil)
-		checkDiscoveryConfigVersionStable(frozenDiff, frozenBefore, frozenAfter)
-		checkEngineRuntimeLabelStable(frozenDiff, frozenBefore, frozenAfter, nil)
-		frozenDiff.report()
-
-		sts, err := f.Clientset.AppsV1().StatefulSets(f.Namespace).Get(f.Ctx, frozenWorkload, metav1.GetOptions{})
-		gomega.Expect(err).ToNot(gomega.HaveOccurred())
-		gomega.Expect(sts.UID).To(gomega.Equal(frozenSTSBefore.UID), "the StatefulSet was replaced")
-		gomega.Expect(sts.Generation).To(gomega.Equal(frozenSTSBefore.Generation), "the StatefulSet spec was rewritten")
-		gomega.Expect(sts.Status.ObservedGeneration).To(gomega.Equal(frozenSTSBefore.Status.ObservedGeneration))
-		gomega.Expect(sts.Status.ReadyReplicas).To(gomega.Equal(frozenSTSBefore.Status.ReadyReplicas))
-
-		// Identity, restart counts and metadata of the surviving pod, compared
-		// through the same detectors as every other fixture. The managed marker
-		// may appear when the opt-in pod-label migration hook ran.
-		afterPods := listPodFactsForRole(gomega.Default, f, target, frozenRole)
-		fs := &findings{}
-		checkNoPodChurn(fs, roleSnapshot(fxFrozen, frozenRole, before[fxFrozen].Roles[frozenRole]),
-			roleSnapshot(fxFrozen, frozenRole, afterPods))
-		frozenPodsBefore := map[string]RBGSnapshot{fxFrozen: {Roles: before[fxFrozen].Roles}}
-		frozenPodsAfter := map[string]RBGSnapshot{fxFrozen: {Roles: map[string]map[string]PodFacts{frozenRole: afterPods}}}
-		checkNoRestarts(fs, frozenPodsBefore, frozenPodsAfter)
-		checkPodMetadataStable(fs, frozenPodsBefore, frozenPodsAfter)
-		fs.report()
-	})
-
 	ginkgo.It("[phase 3] migrates the generated exclusive topology selector", func() {
+		// Both supported from-releases seed the generated selector with the group's
+		// unique hash. The current controller uses the group UID instead, so this
+		// fixture is the one object allowed to change its revision and replace its
+		// pod during the hop.
 		want := exclusiveBefore.ris.Spec.DeepCopy()
-		want.RoleInstanceTemplate.Components[0].Template.Spec.Affinity = exclusiveTopologyAffinity(exclusiveGroup, constants.GroupUIDLabelKey)
+		want.RoleInstanceTemplate.Components[0].Template.Spec.Affinity = exclusiveTopologyAffinity(
+			exclusiveGroup, constants.GroupUIDLabelKey,
+		)
 		gomega.Eventually(func(g gomega.Gomega) {
 			after := captureExclusiveTopology(g, f, exclusiveGroup, constants.GroupUIDLabelKey)
 			g.Expect(after.ris.UID).To(gomega.Equal(exclusiveBefore.ris.UID))
@@ -512,20 +432,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 	})
 
-	ginkgo.It("[phase 3] creates the direct legacy RBG's discovery ConfigMap", func() {
-		for _, name := range slices.Sorted(maps.Keys(fromProfile().rewrites.discoveryConfigRBGs)) {
-			expectDirectRBGDiscoveryConfig(f, name)
-		}
-	})
-
 	ginkgo.It(
 		fmt.Sprintf("[phase 3] leaves the stored spec of %s objects as it was written", fromGitTag()), func() {
-			// The new CRDs added restartPolicyConfig alongside the deprecated
-			// restartPolicy string. Because restartPolicyConfig itself carries no
-			// default, an object that never set it gets nothing defaulted onto it --
-			// so the stored spec must still be exactly the v0.7.0 shape. A rewrite
-			// here would be the mechanism behind a revision-hash change, and it
-			// would show up in this assertion before the pods finished moving.
+			// restartPolicyConfig carries no parent-level default, so an object that
+			// never set it gets nothing defaulted onto it. The stored from-release shape
+			// must survive the hop unchanged. A rewrite here would be the mechanism behind a
+			// revision-hash change, and it would show up in this assertion before the
+			// pods finished moving.
 			lwp := &workloadsv1alpha2.RoleBasedGroup{}
 			gomega.Expect(
 				f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxLwp}, lwp),
@@ -533,7 +446,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(lwp.Spec.Roles).To(gomega.HaveLen(1))
 			pattern := lwp.Spec.Roles[0].LeaderWorkerPattern
 			gomega.Expect(pattern).ToNot(gomega.BeNil())
-			gomega.Expect(pattern.RestartPolicy).To( //nolint:staticcheck // asserting the v0.7.0 wire shape
+			gomega.Expect(pattern.RestartPolicy).To( //nolint:staticcheck // asserting the deprecated wire shape
 				gomega.Equal(workloadsv1alpha2.RecreateRoleInstanceOnPodRestart),
 				"the deprecated restartPolicy string was rewritten",
 			)
@@ -548,7 +461,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(cc.Spec.Roles).To(gomega.HaveLen(1))
 			ccPattern := cc.Spec.Roles[0].CustomComponentsPattern
 			gomega.Expect(ccPattern).ToNot(gomega.BeNil())
-			gomega.Expect(ccPattern.RestartPolicy).To( //nolint:staticcheck // asserting the v0.7.0 wire shape
+			gomega.Expect(ccPattern.RestartPolicy).To( //nolint:staticcheck // asserting the deprecated wire shape
 				gomega.Equal(workloadsv1alpha2.RestartPolicyNone),
 				"the deprecated restartPolicy string was rewritten",
 			)
@@ -637,8 +550,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		"[phase 3] maintains every RoleBasedGroupSet child's discovery ConfigMap", func() {
 			// KEP-576 removes the mode selector, so the upgrade's observable #603
 			// contract is that each child's ConfigMap exists and continues to follow
-			// its spec. These children get no allowance from the pod, stored-spec and
-			// revision detectors.
+			// its spec. The legacy child's strategy and revision changes are
+			// checked separately by the snapshot detectors.
 			expectSetChildrenMaintainDiscoveryConfig(f, before, fromProfile().rewrites.discoveryConfigChildren)
 		},
 	)
@@ -708,14 +621,12 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// on a cold cache is invisible until then.
 			//
 			// The baseline is taken now rather than reusing `before`, and nothing is
-			// tolerated: a controller start rewrites no spec content. The upgrade's own
-			// changes do not apply either: the shared Service selector was already narrowed
-			// by the hop, so narrowing it again here would be a finding.
+			// tolerated: a controller start rewrites no spec content.
 			mark := metav1.Now()
 			baseline := captureAll(gomega.Default, f)
 			exclusiveBaseline := captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey)
 
-			restartController(f, fxV1alpha1)
+			restartController(f, fxStandalone)
 
 			ginkgo.By(fmt.Sprintf("letting the restarted controller settle for %s", settleDuration))
 			time.Sleep(settleDuration)
@@ -746,7 +657,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			baseline := captureAll(gomega.Default, f)
 
 			runHelmUpgrade(f)
-			waitForUpgradeReady(f, fxV1alpha1)
+			waitForUpgradeReady(f, fxStandalone)
 
 			ginkgo.By(fmt.Sprintf("letting the controller settle for %s", settleDuration))
 			time.Sleep(settleDuration)
@@ -1072,28 +983,23 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		"[phase 4] keeps the discovery ConfigMap of a RoleBasedGroupSet child current", func() {
-			// What the pin to refine mode is for. Outside refine mode the controller
-			// skips the child's discovery ConfigMap, so a membership change made
-			// through the set template reached the child's spec and its pods but
-			// never /etc/rbg/config.yaml (#603). Scaling the template role must now
-			// show up in the ConfigMap, and the template sync that carries the new
-			// replica count is the write that used to remove the mode annotation.
+			// The upgraded controller must keep reconciling the whole set chain:
+			// scaling the template role has to update both the child RoleBasedGroup
+			// and the discovery ConfigMap its pods mount.
 			children := childRBGNames(f, fxSet)
 			gomega.Expect(children).To(
 				gomega.HaveLen(1), "the set fixture has no child RoleBasedGroup, so there is nothing to observe",
 			)
 			childName := children[0]
-			mutated = append(mutated, fxSet, childName)
-
 			expectSetChildDiscoveryConfigFollowsScale(f, fxSet, childName)
 		},
 	)
 
 	ginkgo.It(
-		"[phase 4] accepts the RoleBasedGroupWarmup API the upgrade introduced", func() {
-			// A shallow check on purpose: the point is that the new API surface is
-			// reachable on an upgraded cluster, not that warmup works -- the main e2e
-			// suite owns that.
+		"[phase 4] still reconciles the RoleBasedGroupWarmup API after the upgrade", func() {
+			// A shallow check on purpose: the point is that the upgraded controller serves
+			// and reconciles this API. Whether warmup itself works is the main e2e
+			// suite's question.
 			target := findFixture(rbgs, fxSts)
 			warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
 				ObjectMeta: metav1.ObjectMeta{Namespace: f.Namespace, Name: "up-warmup"},
@@ -1140,9 +1046,7 @@ func runPruneProbe(f *framework.Framework) {
 		// The probe watches a field the old CRDs prune. v0.8.0 already knows
 		// restartPolicyConfig, and no schema change between v0.8.0 and the version
 		// under test adds another RoleBasedGroup field to watch, so this hop has
-		// nothing to probe with. The legacy-strategy fixtures carry the proof
-		// instead: their spellings only store because the old CRDs have no enum to
-		// reject them.
+		// nothing to probe with.
 		ginkgo.Skip(fmt.Sprintf(
 			"the %s CRDs do not prune restartPolicyConfig, so there is no field this probe can watch",
 			fromGitTag()))
@@ -1181,6 +1085,39 @@ func runPruneProbe(f *framework.Framework) {
 		"restartPolicyConfig survived, so this cluster is not running the %s CRDs and "+
 			"the fixtures would not be %s-shaped", fromGitTag(), fromGitTag(),
 	)
+}
+
+// expectSetChildrenMaintainDiscoveryConfig runs
+// expectSetChildMaintainsDiscoveryConfig for every recorded RoleBasedGroupSet child,
+// each of which must predate the upgrade.
+func expectSetChildrenMaintainDiscoveryConfig(
+	f *framework.Framework, before map[string]RBGSnapshot, children map[string]bool,
+) {
+	gomega.Expect(children).ToNot(gomega.BeEmpty(), "the profile records no set child to observe")
+	for _, name := range slices.Sorted(maps.Keys(children)) {
+		gomega.Expect(before).To(gomega.HaveKey(name), "set child %s was not there before the upgrade", name)
+		expectSetChildMaintainsDiscoveryConfig(f, name)
+	}
+}
+
+// expectSetChildMaintainsDiscoveryConfig asserts the end state for one
+// RoleBasedGroupSet child: its stateful roles have the ConfigMap named after the
+// group, which the pods mount.
+func expectSetChildMaintainsDiscoveryConfig(f *framework.Framework, name string) {
+	child := &workloadsv1alpha2.RoleBasedGroup{}
+	gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: name}, child)).To(gomega.Succeed())
+	gomega.Expect(child.HasStatefulRole()).To(
+		gomega.BeTrue(), "set child %s has no stateful role, so it has no discovery ConfigMap to observe", name,
+	)
+	config := discoveryConfig(gomega.Default, f, name)
+	for i := range child.Spec.Roles {
+		role := &child.Spec.Roles[i]
+		if workloadsv1alpha2.IsStatefulRole(role) {
+			gomega.Expect(config.Roles).To(
+				gomega.HaveKey(role.Name), "the discovery ConfigMap of %s does not list role %s", name, role.Name,
+			)
+		}
+	}
 }
 
 // findFixture returns the fixture with the given name, failing rather than returning
@@ -1266,8 +1203,7 @@ func waitAllRBGsReady(f *framework.Framework, except ...string) {
 					continue
 				}
 				// A terminating object never reaches Ready, so waiting on one would
-				// burn the whole timeout. The prune probe of the first phase 1 spec is
-				// deleted in a DeferCleanup and can still be here.
+				// burn the whole timeout.
 				if rbg.DeletionTimestamp != nil {
 					continue
 				}
@@ -1286,7 +1222,7 @@ func waitAllRBGsReady(f *framework.Framework, except ...string) {
 func baselineProblems(snapshots map[string]RBGSnapshot) []string {
 	var problems []string
 	for name, snap := range snapshots {
-		if name == fxPending || name == fxLegacyDiscovery {
+		if name == fxPending {
 			continue
 		}
 		if snap.Kind == kindRBG && !snap.RBGReady {
@@ -1311,14 +1247,11 @@ func baselineProblems(snapshots map[string]RBGSnapshot) []string {
 // its full expected pod count and every one of those pods is Running, except for the
 // named RBGs.
 //
-// The Ready gate above cannot establish this, because an RBG's Ready condition inherits
-// whatever the workload underneath it calls ready. For a LeaderWorkerSet role that is
-// LWS's group accounting, and LWS v0.7.0 counts a group ready when the leader pod is
-// Running and Ready and the worker StatefulSet merely has its pods *created*: its
-// StatefulsetReady compares Spec.Replicas against Status.Replicas, not against
-// Status.ReadyReplicas. A Pending worker beside a Running leader therefore makes the
-// whole RBG report Ready, which is how up-v1a1-lw-0-1 reached the baseline still Pending
-// and started a minute later.
+// The Ready gate above cannot establish this, because an RBG's Ready condition
+// inherits whatever the workload underneath it calls ready, and that definition
+// need not require every pod to be Running. A workload whose readiness accounting
+// counts a created-but-not-yet-running pod as ready would let a Pending pod into
+// the baseline here and start a minute later.
 //
 // That matters because `before` is what every later phase compares against: a Pending pod
 // captured into it becomes a Pending -> Running difference in phase 3, attributed to an
@@ -1331,9 +1264,8 @@ func baselineProblems(snapshots map[string]RBGSnapshot) []string {
 // workload's definition of ready, so it still holds whatever a later version decides that
 // word means.
 //
-// Terminating objects are skipped for the same reason waitAllRBGsReady skips them: the
-// prune probe of the first phase 1 spec can still be here, and it will never have pods
-// again.
+// Terminating objects are skipped for the same reason waitAllRBGsReady skips them:
+// a terminating object never has its pods again.
 func waitAllPodsRunning(f *framework.Framework, except ...string) {
 	skip := make(map[string]bool, len(except))
 	for _, name := range except {
@@ -1430,70 +1362,6 @@ func waitForPendingPod(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedG
 			}
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.Succeed())
-}
-
-// expectDirectRBGDiscoveryConfig asserts the one-hop rewrite for a direct
-// legacy RBG: after the upgrade, its ConfigMap exists, carries only the
-// discovery key, is selected by the group-name label, and is controlled by the
-// RBG incarnation that owns it.
-func expectDirectRBGDiscoveryConfig(f *framework.Framework, name string) {
-	rbg := &workloadsv1alpha2.RoleBasedGroup{}
-	gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: name}, rbg)).To(gomega.Succeed())
-	gomega.Expect(rbg.Spec.Roles).To(gomega.HaveLen(1))
-
-	cm := &corev1.ConfigMap{}
-	gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: name}, cm)).To(gomega.Succeed())
-	gomega.Expect(cm.Data).To(gomega.HaveLen(1), "the discovery ConfigMap should contain only config.yaml")
-	gomega.Expect(cm.Labels[constants.GroupNameLabelKey]).To(gomega.Equal(name))
-	owner := metav1.GetControllerOf(cm)
-	gomega.Expect(owner).NotTo(gomega.BeNil())
-	gomega.Expect(owner.UID).To(gomega.Equal(rbg.UID))
-
-	config := discoveryConfig(gomega.Default, f, name)
-	roleName := rbg.Spec.Roles[0].Name
-	gomega.Expect(config.Roles).To(gomega.HaveKey(roleName))
-	gomega.Expect(config.Roles[roleName].Size).To(gomega.Equal(int(*rbg.Spec.Roles[0].Replicas)))
-
-	gomega.Eventually(func(g gomega.Gomega) {
-		pods := listPodFactsForRole(g, f, rbg, roleName)
-		g.Expect(pods).To(gomega.HaveLen(int(*rbg.Spec.Roles[0].Replicas)))
-		for pod, facts := range pods {
-			g.Expect(facts.Phase).To(
-				gomega.Equal(corev1.PodRunning), "pod %s is %s", pod, facts.Phase,
-			)
-		}
-	}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
-}
-
-// expectSetChildrenMaintainDiscoveryConfig runs
-// expectSetChildMaintainsDiscoveryConfig for every recorded RoleBasedGroupSet child,
-// each of which must predate the upgrade.
-func expectSetChildrenMaintainDiscoveryConfig(f *framework.Framework, before map[string]RBGSnapshot, children map[string]bool) {
-	gomega.Expect(children).ToNot(gomega.BeEmpty(), "the profile records no set child to observe")
-	for _, name := range slices.Sorted(maps.Keys(children)) {
-		gomega.Expect(before).To(gomega.HaveKey(name), "set child %s was not there before the upgrade", name)
-		expectSetChildMaintainsDiscoveryConfig(f, name)
-	}
-}
-
-// expectSetChildMaintainsDiscoveryConfig asserts the end state for one
-// RoleBasedGroupSet child: its stateful roles have the ConfigMap named after the
-// group, which the pods mount.
-func expectSetChildMaintainsDiscoveryConfig(f *framework.Framework, name string) {
-	child := &workloadsv1alpha2.RoleBasedGroup{}
-	gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: name}, child)).To(gomega.Succeed())
-	gomega.Expect(child.HasStatefulRole()).To(
-		gomega.BeTrue(), "set child %s has no stateful role, so it has no discovery ConfigMap to observe", name,
-	)
-	config := discoveryConfig(gomega.Default, f, name)
-	for i := range child.Spec.Roles {
-		role := &child.Spec.Roles[i]
-		if workloadsv1alpha2.IsStatefulRole(role) {
-			gomega.Expect(config.Roles).To(
-				gomega.HaveKey(role.Name), "the discovery ConfigMap of %s does not list role %s", name, role.Name,
-			)
-		}
-	}
 }
 
 // expectSetChildDiscoveryConfigFollowsScale scales the only template role of a set
@@ -1644,6 +1512,55 @@ func midRollRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup) *workloadsv1alp
 	return strategy.RollingUpdate
 }
 
+// countSurvivors returns how many of the pods in before are still the same pod in after.
+//
+// Identity is the name plus the UID, not the name alone: a RoleInstanceSet gives its pods
+// stable names, so a replaced pod comes back under the name it had and counting names
+// would report a finished rollout as one that never started.
+// cutoffCheckJobLogs returns the concatenated pod logs of the most recent
+// cutoff-check hook Job. The Job's delete policy keeps it on failure, which is
+// the only state this helper is read from.
+func cutoffCheckJobLogs(f *framework.Framework) string {
+	ns := controllerNamespace()
+	jobs := &batchv1.JobList{}
+	gomega.Expect(f.Client.List(f.Ctx, jobs, client.InNamespace(ns))).To(gomega.Succeed())
+
+	var cutoffJobs []batchv1.Job
+	for i := range jobs.Items {
+		if strings.HasPrefix(jobs.Items[i].Name, cutoffCheckJobPrefix) {
+			cutoffJobs = append(cutoffJobs, jobs.Items[i])
+		}
+	}
+	gomega.Expect(cutoffJobs).NotTo(gomega.BeEmpty(), "no cutoff-check Job was created")
+	sort.Slice(cutoffJobs, func(i, j int) bool {
+		return cutoffJobs[i].CreationTimestamp.Time.Before(cutoffJobs[j].CreationTimestamp.Time)
+	})
+	job := &cutoffJobs[len(cutoffJobs)-1]
+
+	pods := &corev1.PodList{}
+	gomega.Expect(f.Client.List(f.Ctx, pods, client.InNamespace(ns),
+		client.MatchingLabels{"job-name": job.Name})).To(gomega.Succeed())
+	gomega.Expect(pods.Items).NotTo(gomega.BeEmpty(), "cutoff-check Job %s has no pods", job.Name)
+
+	var logs strings.Builder
+	for i := range pods.Items {
+		podLogs, err := f.GetPodLogs(ns, pods.Items[i].Name)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "could not read cutoff-check pod %s", pods.Items[i].Name)
+		logs.WriteString(podLogs)
+	}
+	return logs.String()
+}
+
+func countSurvivors(before, after map[string]PodFacts) int {
+	survivors := 0
+	for name, old := range before {
+		if current, found := after[name]; found && current.UID == old.UID {
+			survivors++
+		}
+	}
+	return survivors
+}
+
 // firstRole returns the first entry of spec.roles of an unstructured RoleBasedGroup
 // as a map. The unstructured nested-field helpers traverse maps only and do not
 // interpret an index as a path element, so the roles slice is taken out first and its
@@ -1691,19 +1608,4 @@ func setFirstRoleStrategyType(rbg *unstructured.Unstructured, value string) erro
 	}
 	roles[0] = role
 	return unstructured.SetNestedSlice(rbg.Object, roles, "spec", "roles")
-}
-
-// countSurvivors returns how many of the pods in before are still the same pod in after.
-//
-// Identity is the name plus the UID, not the name alone: a RoleInstanceSet gives its pods
-// stable names, so a replaced pod comes back under the name it had and counting names
-// would report a finished rollout as one that never started.
-func countSurvivors(before, after map[string]PodFacts) int {
-	survivors := 0
-	for name, old := range before {
-		if current, found := after[name]; found && current.UID == old.UID {
-			survivors++
-		}
-	}
-	return survivors
 }

@@ -14,6 +14,9 @@ CRD upgrade Job into your Kubernetes cluster.
   (certificates are bootstrapped by the controller itself, no cert-manager required).
 - **CRD Upgrader Job** (optional, enabled by default): a `pre-install,pre-upgrade` Helm hook Job
   (with its own ServiceAccount and RBAC) that applies/upgrades the RBG CRDs before the controller starts.
+- **Cutoff Check Job** (optional, enabled by default): a read-only `pre-install,pre-upgrade` Helm
+  hook Job (with its own ServiceAccount and RBAC, running before the CRD Upgrader) that fails the
+  release when the cluster still holds pre-v0.10 state.
 - **Chart version marker**: a ConfigMap deployed with the release that records the chart version and
   application version.
 
@@ -34,6 +37,19 @@ The CRD upgrade hook (a Helm `pre-install`/`pre-upgrade` Job, not a Kubernetes
 admission webhook) only installs and replaces CRDs. Completing the
 [migration guide](../../../doc/migration-v1alpha1-to-v1alpha2.md) before upgrading is
 the operator's responsibility; the controller reconciles only the v0.10 API surface.
+
+The cutoff-check hook makes that responsibility enforceable: it runs before the CRD
+upgrader and fails the release when a RoleBasedGroup or RoleBasedGroupSet template
+role still declares a workload type other than `RoleInstanceSet`, when the removed v1alpha1-only
+Instance/InstanceSet CRDs still exist, or when a dual-version CRD still records
+`v1alpha1` in `status.storedVersions`. A fresh install has no such state, so the
+gate passes. Inspect a failed gate with the Job logs; disable it only if you
+accept the no-hook paths described below.
+
+The hook reuses the controller image and requires a `v0.10.0+` build (the
+`check cutoff` subcommand). The release process bumps the chart, controller and
+CRD-upgrader image tags together; if you pin an older controller tag while
+enabling the hook, the Job fails with an unknown-command error.
 
 The controller no longer reads, reconciles, or cleans up Deployment, StatefulSet,
 or LeaderWorkerSet backings. The opt-in pod-label-migration hook shares the
@@ -267,4 +283,45 @@ kubectl rbg migrate pod-labels check -A
 
 See [KEP-284](../../../keps/284-pod-cache-filter/README.md) for architecture and
 read-path details.
+
+## Cutoff Check
+
+The cutoff-check hook is enabled by default and runs read-only before the CRD
+upgrader on both installs and upgrades. It fails the release while:
+
+- any `RoleBasedGroup` or `RoleBasedGroupSet` template role still declares a
+  workload type other than RoleInstanceSet (its
+  `rbg.workloads.x-k8s.io/role-workload-type` annotation is set to anything
+  other than `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`),
+- the removed v1alpha1-only `instances`/`instancesets` CRDs still exist, or
+- any dual-version CRD still records `v1alpha1` in `status.storedVersions`.
+
+| Key | Description | Default |
+| --- | ----------- | ------- |
+| `cutoffCheck.enabled` | Render and run the cutoff-check hook | `true` |
+| `cutoffCheck.timeout` | Timeout for the `/kubectl-rbg check cutoff` command | `2m` |
+| `cutoffCheck.activeDeadlineSeconds` | Deadline for the whole Job | `600` |
+| `cutoffCheck.ttlSecondsAfterFinished` | TTL for finished Jobs | `259200` |
+| `cutoffCheck.backoffLimit` | Job retries before failure | `3` |
+| `cutoffCheck.imagePullSecrets` | Overrides `controller.imagePullSecrets` and `global.imagePullSecrets` when the key is set; an empty list renders no pull secrets | `[]` |
+| `cutoffCheck.tolerations` / `cutoffCheck.nodeSelector` | Pod scheduling for the Job | `[{operator: Exists}]` / `{}` |
+
+The Job uses its own ServiceAccount and a read-only ClusterRole (get on the six
+CRDs it inspects, list on RoleBasedGroups and RoleBasedGroupSets) and is
+rendered independently of `crdUpgrade.enabled`. On a fresh install the CRDs do
+not exist yet, so the gate passes and CRD installation proceeds.
+
+Like every Helm hook it does not run with `--no-hooks`. And when piping
+`helm template` to `kubectl apply`, pass `--no-hooks`: the rendered cutoff Job
+would otherwise be applied as an ordinary resource, so it runs without Helm's
+hook semantics and cannot gate the release. In either case run the same check
+manually before upgrading:
+
+```bash
+kubectl rbg check cutoff
+```
+
+The check's finding messages name each object, role and selector, and point to
+[doc/migration-v1alpha1-to-v1alpha2.md](../../../doc/migration-v1alpha1-to-v1alpha2.md)
+for the remediation steps.
 

@@ -25,10 +25,13 @@ import (
 	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -36,6 +39,10 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/revision"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
+	"sigs.k8s.io/rbgs/pkg/utils/expectations"
+	historyutil "sigs.k8s.io/rbgs/pkg/utils/history"
 )
 
 func TestReconcileListFailureReportsDegraded(t *testing.T) {
@@ -67,6 +74,156 @@ func TestReconcileListFailureReportsDegraded(t *testing.T) {
 	require.Equal(t, v1.ConditionUnknown, got.Status.Conditions[0].Status)
 	require.Equal(t, constants.DegradedReasonObservationIncomplete, got.Status.Conditions[0].Reason)
 	require.Equal(t, got.Generation, got.Status.Conditions[0].ObservedGeneration)
+}
+
+func newObservationReconciler(t *testing.T, revisionHooks interceptor.Funcs) (*ReconcileInstanceSet, *workloadsv1alpha2.RoleInstanceSet, *workloadsv1alpha2.RoleInstance) {
+	t.Helper()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(clientgoscheme.Scheme))
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "ris", Namespace: "default", UID: "ris-uid", Generation: 3, ResourceVersion: "1"},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{
+			ObservedGeneration: 2, CurrentRevision: "current", UpdateRevision: "target", Replicas: 2, ReadyReplicas: 1,
+			Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{
+				{Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: v1.ConditionTrue, Reason: constants.ProgressingReasonScalingUp, ObservedGeneration: 2},
+				{Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: v1.ConditionFalse, Reason: constants.DegradedReasonAsExpected, ObservedGeneration: 3},
+			},
+		},
+	}
+	ri := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ri", Namespace: set.Namespace, UID: "ri-uid", ResourceVersion: "10",
+			Labels:          utils.GenSelectorLabel(set),
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, utils.ControllerKind)},
+		},
+	}
+	ri.Status.RestartBudgetExhausted = true
+	c := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(set, ri).
+		WithStatusSubresource(set, ri).Build()
+	return &ReconcileInstanceSet{
+		Client: c, scheme: c.Scheme(), recorder: record.NewFakeRecorder(10),
+		controllerHistory: historyutil.NewHistory(interceptor.NewClient(c, revisionHooks)),
+		revisionControl:   revision.NewRevisionControl(),
+	}, set, ri
+}
+
+func TestRevisionFailureRefreshesOnlyDegraded(t *testing.T) {
+	for _, stage := range []string{"list", "create"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := context.Background()
+			revisionErr := errors.New("revision failed")
+			r, set, ri := newObservationReconciler(t, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if stage == "list" {
+						return revisionErr
+					}
+					return c.List(ctx, list, opts...)
+				},
+				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+					return revisionErr
+				},
+			})
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+			check := func(want v1.ConditionStatus, reason string) string {
+				t.Helper()
+				_, err := r.Reconcile(ctx, req)
+				require.ErrorIs(t, err, revisionErr)
+				got := &workloadsv1alpha2.RoleInstanceSet{}
+				require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+				require.Len(t, got.Status.Conditions, 2)
+				cond := got.Status.Conditions[1]
+				require.Equal(t, workloadsv1alpha2.RoleInstanceSetDegraded, cond.Type)
+				require.Equal(t, want, cond.Status)
+				require.Equal(t, reason, cond.Reason)
+				require.Equal(t, set.Generation, cond.ObservedGeneration)
+				got.Status.Conditions[1] = set.Status.Conditions[1]
+				require.Equal(t, set.Status, got.Status)
+				return got.ResourceVersion
+			}
+			rv := check(v1.ConditionTrue, constants.ProgressingReasonGroupRestartBudgetExceeded)
+			require.Equal(t, rv, check(v1.ConditionTrue, constants.ProgressingReasonGroupRestartBudgetExceeded))
+			ri.Status.RestartBudgetExhausted = false
+			require.NoError(t, r.Status().Update(ctx, ri))
+			check(v1.ConditionFalse, constants.DegradedReasonAsExpected)
+			require.Len(t, r.recorder.(*record.FakeRecorder).Events, 1)
+		})
+	}
+}
+
+func TestRevisionFailureRejectsStaleObservation(t *testing.T) {
+	ctx := context.Background()
+	revisionErr := errors.New("revision list failed")
+	var set *workloadsv1alpha2.RoleInstanceSet
+	r, set, _ := newObservationReconciler(t, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+			newer := set.DeepCopy()
+			newer.Status.ReadyReplicas = 2
+			require.NoError(t, c.Status().Update(ctx, newer))
+			return revisionErr
+		},
+	})
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+	_, err := r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, revisionErr)
+	require.True(t, apierrors.IsConflict(err))
+	got := &workloadsv1alpha2.RoleInstanceSet{}
+	require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+	require.Equal(t, int32(2), got.Status.ReadyReplicas)
+	require.Equal(t, v1.ConditionFalse, got.Status.Conditions[1].Status)
+	require.Empty(t, r.recorder.(*record.FakeRecorder).Events)
+}
+
+func TestInstanceVersionWaitAndTimeout(t *testing.T) {
+	ctx := context.Background()
+	revisionErr := errors.New("revision list failed")
+	r, set, ri := newObservationReconciler(t, interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return revisionErr
+		},
+	})
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+	written := ri.DeepCopy()
+	written.ResourceVersion = "11"
+	utils.ResourceVersionExpectations.Expect(written)
+	timeout := expectations.ExpectationTimeout
+	t.Cleanup(func() {
+		utils.ResourceVersionExpectations.Delete(ri)
+		expectations.ExpectationTimeout = timeout
+	})
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	got := &workloadsv1alpha2.RoleInstanceSet{}
+	require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+	require.Equal(t, set.ResourceVersion, got.ResourceVersion)
+
+	expectations.ExpectationTimeout = 0
+	_, err = r.Reconcile(ctx, req)
+	require.Error(t, err, "timeout must trigger a rate-limited retry")
+	require.NotErrorIs(t, err, revisionErr)
+	require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+	require.Len(t, got.Status.Conditions, 2)
+	require.Equal(t, v1.ConditionUnknown, got.Status.Conditions[1].Status)
+	require.Equal(t, constants.DegradedReasonObservationIncomplete, got.Status.Conditions[1].Reason)
+	require.Equal(t, set.Status.ObservedGeneration, got.Status.ObservedGeneration)
+	got.Status.Conditions[1].Status = v1.ConditionTrue
+	got.Status.Conditions[1].Reason = constants.ProgressingReasonGroupRestartBudgetExceeded
+	require.NoError(t, r.Status().Update(ctx, got))
+	rv := got.ResourceVersion
+	_, err = r.Reconcile(ctx, req)
+	require.Error(t, err)
+	require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+	require.Equal(t, rv, got.ResourceVersion, "timeout must preserve confirmed exhaustion")
+	satisfied, _ := utils.ResourceVersionExpectations.IsSatisfied(ri)
+	require.False(t, satisfied)
+
+	ri.Status.RestartBudgetExhausted = false
+	require.NoError(t, r.Status().Update(ctx, ri))
+	require.Equal(t, written.ResourceVersion, ri.ResourceVersion)
+	_, err = r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, revisionErr)
+	require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+	require.Equal(t, v1.ConditionFalse, got.Status.Conditions[1].Status)
+	require.Empty(t, r.recorder.(*record.FakeRecorder).Events)
 }
 
 func TestTruncateHistoryKeepsLiveShortHashRevision(t *testing.T) {

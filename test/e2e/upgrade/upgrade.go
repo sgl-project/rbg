@@ -47,7 +47,8 @@ const (
 	gateTimeout  = 5 * time.Minute
 	gateInterval = 2 * time.Second
 
-	crdUpgradeJobPrefix = "rbgs-crds-upgrade-"
+	crdUpgradeJobPrefix  = "rbgs-crds-upgrade-"
+	cutoffCheckJobPrefix = "rbgs-cutoff-check-"
 )
 
 func newCRDObject() *unstructured.Unstructured {
@@ -65,10 +66,9 @@ func clientObjectKey(name string) client.ObjectKey { return client.ObjectKey{Nam
 // runHelmUpgrade upgrades the release in place to the version under test.
 //
 // Every value is passed explicitly on its current path and --reuse-values is
-// deliberately not used. The chart moved every top-level value under controller.*
-// between v0.7.0 and v0.8.0, and the chart has no values schema, so --reuse-values
-// would carry the old paths forward as inert keys and silently install chart
-// defaults instead of the images under test.
+// deliberately not used: the chart has no values schema, so a stale or inert
+// value path would be accepted silently and install chart defaults instead of
+// the images under test.
 func runHelmUpgrade(f *framework.Framework, extraSets ...string) *batchv1.Job {
 	before, err := managerPodNames(f)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "could not list the controller pods before upgrading")
@@ -92,6 +92,13 @@ func runHelmUpgrade(f *framework.Framework, extraSets ...string) *batchv1.Job {
 		// feature off, and every assertion in this suite reads what the interval
 		// changed as something the upgrade did.
 		"--set", "controller.features.portAllocator.enabled=true",
+		// The upgrade-compatibility hops deliberately keep pre-cutoff state:
+		// the v1alpha1-only Instance/InstanceSet CRDs the from-release
+		// installs and this suite leaves in place. The cutoff gate itself is
+		// covered by the negative gate spec in specs.go; these hops assert
+		// upgrade compatibility rather than readiness, so they must not be
+		// blocked by the gate.
+		"--set", "cutoffCheck.enabled=false",
 	}
 	args = append(args, imagePullSecretSets()...)
 	if scope := os.Getenv("RBGS_POD_CACHE_SCOPE"); scope != "" {

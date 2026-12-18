@@ -122,10 +122,14 @@ func RunPodCacheSpecs(f *framework.Framework) {
 		gomega.Expect(nodes.Items).To(gomega.BeEmpty(), "the hook's test node selector must be unschedulable")
 
 		// A Job deadline bounds the test while Helm waits for the unschedulable hook.
+		// The cutoff gate stays off like every other partial upgrade in this suite:
+		// the hop deliberately keeps the v1alpha1-only Instance/InstanceSet CRDs
+		// the gate rejects, and this spec needs the release to reach the migration
+		// hook, not to be stopped by the gate first.
 		selector := strings.ReplaceAll(unschedulableNodeLabel, ".", `\.`)
 		args := []string{
 			"upgrade", helmRelease(), chartPath(), "--namespace", controllerNamespace(),
-			"--set", "crdUpgrade.enabled=false,podLabelMigration.enabled=true,podLabelMigration.activeDeadlineSeconds=15",
+			"--set", "crdUpgrade.enabled=false,cutoffCheck.enabled=false,podLabelMigration.enabled=true,podLabelMigration.activeDeadlineSeconds=15",
 			"--set-string", "controller.nodeSelector." + selector + "=true",
 			"--wait", "--timeout", "90s",
 		}
@@ -186,7 +190,7 @@ func runPodCacheRollbackSpec(f *framework.Framework) {
 func runHelmUpgradeWithScope(f *framework.Framework, scope string, extraSets ...string) *batchv1.Job {
 	args := append([]string{"--set", "controller.podCacheScope=" + scope}, extraSets...)
 	job := runHelmUpgrade(f, args...)
-	waitForUpgradeReady(f, fxV1alpha1)
+	waitForUpgradeReady(f, fxStandalone)
 	return job
 }
 

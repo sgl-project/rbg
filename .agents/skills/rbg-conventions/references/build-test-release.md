@@ -121,10 +121,11 @@ Envtest defaults to Kubernetes 1.31 (`ENVTEST_K8S_VERSION`).
 - **`/release-test` covers release plumbing, not unreleased controller code.**
   - Only repository owners, organization members and collaborators can start it, and its results
     are informational, not required checks. Re-run it after new pushes.
-  - It runs `main`'s workflow on the PR head. The helm and manifest jobs and the published-target
-    upgrade legs install the chart's published images, so they test the PR's chart, manifests and
-    e2e specs against the released controller. Only the `pod-cache` upgrade leg builds the PR's
-    controller and CRD upgrader.
-  - It matters for release manifests, chart changes and image bumps. A new e2e spec that needs the
-    PR's controller fails there until a release ships it (#588). Controller changes are covered by
-    E2E Test, which builds the images from source, and by a run on a real cluster.
+  - It runs `main`'s workflow on the PR head. The helm and manifest jobs install the chart's
+    published images, so they test the PR's chart, manifests and e2e specs against the released
+    controller. The source and pod-cache upgrade legs build the controller and CRD
+    upgrader from the PR. The published upgrade leg uses the chart defaults.
+  - It matters for release manifests, chart changes and image bumps. A new upgrade e2e spec that
+    needs published images (no `RBGS_TO_TAG` override) fails there until a release ships them
+    (#588). Controller changes are covered by E2E Test, which builds the images from source, and
+    by a run on a real cluster.
