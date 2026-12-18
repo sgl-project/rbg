@@ -39,7 +39,6 @@ import (
 	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	podinplace "sigs.k8s.io/rbgs/pkg/inplace/pod"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
-	instancepolicy "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
@@ -198,19 +197,6 @@ func (c *realControl) restartTrackingObservation(ctx context.Context, instance *
 func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance,
 	currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (*expectationDiff, error) {
-
-	// Validate cross-component port references before every deletion or
-	// creation path that this diff can produce: restart-policy recreation,
-	// failed-Pod cleanup, the gang batch, scale-up pod creation, and (via the
-	// Scale error short-circuit) the update wave. Pod-scoped instance
-	// annotations are never pruned, so a reference whose target allocation was
-	// removed would otherwise resolve against the stale key and inject an
-	// obsolete port value into the replacement Pods. The spec at the target
-	// revision is authoritative, and an invalid reference fails closed as a
-	// persistent blocker until the configuration is fixed or rolled back.
-	if err := portallocator.ValidateReferencesResolvable(updateInstance); err != nil {
-		return nil, err
-	}
 
 	// Read fresh restart tracking from API server once, before any restart-policy
 	// logic. The informer cache may be stale for RestartCount, LastRestartTime,
@@ -644,7 +630,7 @@ func (c *realControl) gangBatchRecreateDiff(
 		gangBatchEventIssued.Delete(instanceKey(updateInstance))
 		return nil, nil
 	}
-	recreatesPods := instancepolicy.EffectiveUpdatePolicy(updateInstance).RecreatesPods()
+	recreatesPods := updateInstance.Spec.GetUpdatePolicy().RecreatesPods()
 	for i := range pods {
 		if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
 			continue
@@ -657,23 +643,6 @@ func (c *realControl) gangBatchRecreateDiff(
 				revisionMatched = true
 				break
 			}
-		}
-		// An outdated member missing a newly assigned port, or still carrying
-		// an injection the new configuration removed, must be recreated to
-		// converge. That recreation must also keep the podgroup batch: a
-		// per-Pod deletion would break the gang scheduling invariant. An
-		// invalid or unassignable port configuration fails the whole Scale
-		// before any deletion: the batch would delete every member Pod and the
-		// replacements could not be created either.
-		missingPorts, err := podMissingAllocatedPorts(updateInstance, pods[i], oldRevision)
-		if err != nil {
-			return nil, err
-		}
-		if missingPorts {
-			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is missing allocated ports, "+
-				"gang-scheduled instance recreates all pods at once: %v",
-				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
-			return &expectationDiff{toDeletePod: pods}, nil
 		}
 		if recreatesPods {
 			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is rebuilt by "+

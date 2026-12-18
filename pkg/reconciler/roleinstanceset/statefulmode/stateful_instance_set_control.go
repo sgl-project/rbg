@@ -1354,10 +1354,6 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision,
 ) (bool, error) {
-	// The spec replacement below always re-stamps the controller-owned policy
-	// snapshot and set-owned annotations, and fills missing port annotations
-	// through the same PostPatchSpecFuncs. The component-shape check inside
-	// CanUpdateInPlace keeps topology revisions on the replacement path.
 	opts := &instanceinplace.UpdateOptions{}
 	opts = instanceinplace.SetOptionsDefaults(opts)
 
@@ -1379,12 +1375,7 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// so the controller-owned snapshot must be re-stamped after every
 	// propagated spec replacement — including the legacy-lifecycle in-place
 	// path, whose template replacement would otherwise silently drop the
-	// snapshot. Every propagated spec replacement fills ports whose
-	// annotations are missing or stale relative to the set (for example after
-	// a same-shape revision changed the port-allocator configuration), without
-	// disturbing pod-scoped ports already assigned to running Pods; an
-	// unfillable allocation aborts the move before the half-moved spec is
-	// persisted.
+	// snapshot. Port configuration changes require replacement.
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 
 	if currentRevision == nil {
@@ -1392,13 +1383,6 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 		return false, nil
 	}
 
-	// Check if can update in place. This also rejects topology revisions
-	// (a changed component set or replica count) through the component-shape
-	// comparison in CalculateSpec: a fresh RoleInstance carries fresh
-	// per-group restart budgets and rebuilt member Pods, and per-pod template
-	// state derived from group size — such as the LeaderWorkerPattern
-	// group-size env — must not survive a topology revision inside old
-	// containers.
 	if !ssc.inplaceControl.CanUpdateInPlace(currentRevision, updateRevision, opts) {
 		return false, nil
 	}

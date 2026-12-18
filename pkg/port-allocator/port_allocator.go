@@ -80,40 +80,6 @@ func AllocateBatch(num int32) ([]int32, error) {
 	return portAllocator.pa.AllocateBatch(num)
 }
 
-// allocateMissing reserves the active assignments of this component or Pod.
-func allocateMissing(count int, assigned map[string]string) ([]int32, error) {
-	excluded := make(map[int32]bool, len(assigned))
-	for key, value := range assigned {
-		port, err := parsePortValue(value)
-		if err != nil {
-			return nil, fmt.Errorf("invalid assigned port %s: %w", key, err)
-		}
-		if excluded[int32(port)] {
-			return nil, fmt.Errorf("port %d already assigned while reserving %s", port, key)
-		}
-		excluded[int32(port)] = true
-	}
-	if count == 0 {
-		return nil, nil
-	}
-	if IsEnabled() {
-		if allocator, ok := portAllocator.pa.(*RandomAllocator); ok {
-			return allocator.allocateExcluding(int32(count), excluded)
-		}
-	}
-	ports, err := AllocateBatch(int32(count))
-	if err != nil {
-		return nil, err
-	}
-	for _, port := range ports {
-		if excluded[port] {
-			return nil, fmt.Errorf("allocator returned occupied port %d", port)
-		}
-		excluded[port] = true
-	}
-	return ports, nil
-}
-
 func HasPolicy(policy AllocateStrategy) bool {
 	_, ok := paFactory[policy]
 	return ok

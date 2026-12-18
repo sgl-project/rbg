@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	util "sigs.k8s.io/rbgs/pkg/utils"
 )
 
@@ -74,12 +75,8 @@ func defaultPatchUpdateSpecToRoleInstance(instance *workloadsv1alpha2.RoleInstan
 	return instance, nil
 }
 
-// defaultCalculateInPlaceUpdateSpec calculates the diff between the old and
-// update revisions. As long as the component topology (component names and
-// sizes) is unchanged it returns an UpdateSpec carrying both templates, so
-// the RoleInstance spec can move while each member Pod converges through the
-// Pod-level updater or a rebuild. A topology change returns nil, which means
-// the RoleInstance must be replaced instead.
+// defaultCalculateInPlaceUpdateSpec allows a spec update only when component
+// topology and port allocator configuration are unchanged.
 func defaultCalculateInPlaceUpdateSpec(oldRevision, newRevision *apps.ControllerRevision, opts *UpdateOptions) *UpdateSpec {
 	if oldRevision == nil || newRevision == nil {
 		return nil
@@ -141,7 +138,21 @@ func defaultCheckInPlaceUpdateCompleted(instance *workloadsv1alpha2.RoleInstance
 }
 
 func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanceTemplate) bool {
-	return componentShapeChanges(newTemplate.Components, oldTemplate.Components)
+	if componentShapeChanges(newTemplate.Components, oldTemplate.Components) {
+		return true
+	}
+	// Only the creation path allocates ports. Reuse assignments for unchanged
+	// configurations, matching components by name even when reordered.
+	ports := make(map[string]string, len(oldTemplate.Components))
+	for _, c := range oldTemplate.Components {
+		ports[c.Name] = c.Template.Annotations[portallocator.PortAllocatorAnnotationKey]
+	}
+	for _, c := range newTemplate.Components {
+		if ports[c.Name] != c.Template.Annotations[portallocator.PortAllocatorAnnotationKey] {
+			return true
+		}
+	}
+	return false
 }
 
 // componentShapeChanges reports whether the component topology changes between

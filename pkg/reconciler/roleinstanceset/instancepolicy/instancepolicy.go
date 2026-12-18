@@ -25,11 +25,8 @@ limitations under the License.
 package instancepolicy
 
 import (
-	"strconv"
-
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
-	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 )
 
 // StripTemplateUpdatePolicy removes the controller-owned updatePolicy
@@ -72,76 +69,14 @@ func RenderUpdatePolicy(strategy *workloadsv1alpha2.RoleInstanceSetUpdateStrateg
 	return policy
 }
 
-// SyncUpdatePolicyAnnotation stamps the policy type into the annotation
-// carrier alongside spec.updatePolicy. The carrier survives structural pruning
-// on an outdated RoleInstance CRD, so a RecreatePod rollout keeps rebuilding
-// member Pods during a controller/CRD skew. Only a Pod-rebuilding policy is
-// stamped, so default-strategy sets are not rewritten on upgrade.
-func SyncUpdatePolicyAnnotation(instance *workloadsv1alpha2.RoleInstance, policy *workloadsv1alpha2.RoleInstanceUpdatePolicy) {
-	if instance.Annotations == nil {
-		instance.Annotations = make(map[string]string)
-	}
-	if policy != nil && policy.Type == workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod {
-		instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey] = string(workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod)
-		return
-	}
-	delete(instance.Annotations, constants.RoleInstanceUpdatePolicyAnnotationKey)
-}
-
-// SyncStrategyGraceAnnotation stamps the set-level in-place update grace
-// period into the legacy annotation carrier. The spec snapshot takes
-// precedence, but the annotation keeps the grace period available when an
-// outdated RoleInstance CRD prunes the spec field — including for directly
-// created RoleInstanceSets, whose grace period has no RBG-rendered set
-// annotation to fall back to. It never removes the annotation: an
-// RBG-rendered set can carry a grace annotation that its own
-// spec.updateStrategy does not express, and removal stays owned by
-// SyncSetOwnedAnnotations when the set no longer carries the key.
-func SyncStrategyGraceAnnotation(instance *workloadsv1alpha2.RoleInstance, strategy *workloadsv1alpha2.RoleInstanceSetUpdateStrategy) {
-	if strategy == nil || strategy.InPlaceUpdateStrategy == nil || strategy.InPlaceUpdateStrategy.GracePeriodSeconds <= 0 {
-		return
-	}
-	if instance.Annotations == nil {
-		instance.Annotations = make(map[string]string)
-	}
-	instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] =
-		strconv.Itoa(int(strategy.InPlaceUpdateStrategy.GracePeriodSeconds))
-}
-
-// EffectiveUpdatePolicy returns the instance's update policy: the spec
-// snapshot when present, otherwise the annotation carrier left behind by an
-// outdated RoleInstance CRD that pruned the spec field. An empty result keeps
-// the default behavior.
-func EffectiveUpdatePolicy(instance *workloadsv1alpha2.RoleInstance) workloadsv1alpha2.RoleInstanceUpdatePolicy {
-	if instance == nil {
-		return workloadsv1alpha2.RoleInstanceUpdatePolicy{}
-	}
-	if instance.Spec.UpdatePolicy != nil {
-		return *instance.Spec.UpdatePolicy
-	}
-	if instance.Annotations[constants.RoleInstanceUpdatePolicyAnnotationKey] == string(workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod) {
-		return workloadsv1alpha2.RoleInstanceUpdatePolicy{
-			Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
-		}
-	}
-	return workloadsv1alpha2.RoleInstanceUpdatePolicy{}
-}
-
 // PropagateControllerState returns a post-patch callback for propagated
-// spec moves. It re-stamps the controller-owned update-policy snapshot,
-// set-owned annotations and the in-place-scheduling owner-UID label, and fills
-// missing or stale port annotations, so an instance that keeps its identity
-// never carries controller state from an older set revision. An unfillable
-// port allocation aborts the move before the half-moved spec is persisted.
-func PropagateControllerState(set *workloadsv1alpha2.RoleInstanceSet) func(*workloadsv1alpha2.RoleInstance) error {
+// spec moves. Refresh set-owned metadata without changing assigned ports.
+func PropagateControllerState(set *workloadsv1alpha2.RoleInstanceSet) func(*workloadsv1alpha2.RoleInstance) {
 	policy := RenderUpdatePolicy(&set.Spec.UpdateStrategy)
-	return func(updated *workloadsv1alpha2.RoleInstance) error {
+	return func(updated *workloadsv1alpha2.RoleInstance) {
 		updated.Spec.UpdatePolicy = policy.DeepCopy()
-		SyncUpdatePolicyAnnotation(updated, policy)
 		SyncSetOwnedAnnotations(updated, set)
 		SyncOwnerUIDLabel(updated, set)
-		SyncStrategyGraceAnnotation(updated, &set.Spec.UpdateStrategy)
-		return portallocator.EnsurePortsForInstance(updated, set)
 	}
 }
 

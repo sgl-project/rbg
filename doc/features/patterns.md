@@ -278,7 +278,7 @@ customComponentsPattern:
 **Delete order**: router first → leader/worker (parallel)  
 Under gang scheduling, a member that must be rebuilt — a `RecreatePod`
 revision that changes Pod-affecting fields, a member that cannot be updated in
-place, a missing newly assigned port, or a member on an unknown revision —
+place, or a member on an unknown revision —
 rebuilds all member Pods of the instance in one batch and intentionally
 bypasses this deletion ordering: podgroup integrity takes precedence over
 per-component gates. A revision that changes only controller-side policy fields

@@ -10,9 +10,9 @@ Installing RBG to a Kubernetes Cluster
 
 ## Upgrade note for existing RecreatePod users
 
-Installing the controller and CRDs alone does not trigger a rollout. On the
+Upgrade CRDs before the controller. Installing both alone does not trigger a rollout. On the
 first subsequent same-topology rollout without legacy `spec.lifecycle`, each
-updated RoleInstance keeps its UID and restart budget. An image change still
+updated RoleInstance keeps its UID if the port configuration is unchanged. Restart budgets follow revision changes. An image change still
 replaces member Pods. Changing only restart limits or readiness gates no
 longer restarts them. Check any automation that relies on instance deletion
 or a fresh restart budget before upgrading.

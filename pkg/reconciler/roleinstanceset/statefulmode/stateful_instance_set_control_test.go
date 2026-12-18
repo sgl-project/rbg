@@ -590,9 +590,7 @@ func (f *fakeInplaceControl) Update(instance *workloadsv1alpha2.RoleInstance, _,
 		f.beforeUpdate()
 	}
 	for _, fn := range opts.PostPatchSpecFuncs {
-		if err := fn(instance); err != nil {
-			return instanceinplace.UpdateResult{InPlaceUpdate: f.canUpdateInPlace, UpdateErr: err}
-		}
+		fn(instance)
 	}
 	return instanceinplace.UpdateResult{InPlaceUpdate: f.canUpdateInPlace}
 }

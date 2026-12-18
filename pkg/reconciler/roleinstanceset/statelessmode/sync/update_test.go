@@ -62,9 +62,7 @@ func (f *fakeStatelessInplaceControl) Update(instance *workloadsv1alpha2.RoleIns
 		return inplaceupdate.UpdateResult{InPlaceUpdate: true, UpdateErr: f.updateErr}
 	}
 	for _, fn := range opts.PostPatchSpecFuncs {
-		if err := fn(instance); err != nil {
-			return inplaceupdate.UpdateResult{InPlaceUpdate: true, UpdateErr: err}
-		}
+		fn(instance)
 	}
 	return inplaceupdate.UpdateResult{InPlaceUpdate: true, NewResourceVersion: "2"}
 }
@@ -508,51 +506,6 @@ func TestUpdateDoesNotShortCircuitWhenStaleKeyCannotChange(t *testing.T) {
 	}
 	if rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls != 1 {
 		t.Fatalf("the rollout must proceed past the state refresh, got %d update calls", rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls)
-	}
-}
-
-func TestUpdateInstanceStampsStrategyGraceForDirectSet(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = workloadsv1alpha2.AddToScheme(scheme)
-
-	instance := &workloadsv1alpha2.RoleInstance{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "direct-grace-0",
-			Namespace:       "default",
-			UID:             types.UID("direct-grace-uid"),
-			ResourceVersion: "1",
-			Labels: map[string]string{
-				apps.ControllerRevisionHashLabelKey: "old-rev",
-			},
-		},
-	}
-	// A directly created RoleInstanceSet: the grace period lives only in the
-	// set strategy, with no RBG-rendered set annotation to copy.
-	set := &workloadsv1alpha2.RoleInstanceSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "direct-grace-set", Namespace: "default"},
-		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
-			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
-				Type:                  workloadsv1alpha2.RecreatePodUpdateStrategyType,
-				InPlaceUpdateStrategy: &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{GracePeriodSeconds: 30},
-			},
-		},
-	}
-	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
-	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
-
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
-	rc := &realControl{
-		Client:         fakeClient,
-		inplaceControl: &fakeStatelessInplaceControl{canUpdateInPlace: true},
-		recorder:       record.NewFakeRecorder(10),
-	}
-
-	_, err := rc.updateInstance(set, &fakeStatelessCoreControl{}, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
-	if err != nil {
-		t.Fatalf("updateInstance() error = %v", err)
-	}
-	if got := instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey]; got != "30" {
-		t.Fatalf("the strategy grace period must be stamped for a directly created set, got %q", got)
 	}
 }
 

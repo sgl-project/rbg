@@ -781,3 +781,18 @@ func TestPatchUpdateSpecKeepsIdentity(t *testing.T) {
 		t.Errorf("the update did not take: image is %q, expected %q", got, "nginx:2.0")
 	}
 }
+
+func TestPortConfigurationRequiresReplacement(t *testing.T) {
+	template := &workloadsv1alpha2.RoleInstanceTemplate{}
+	template.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}, {Name: "leader"}}
+	target := template.DeepCopy()
+	target.Components[0].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/port-allocator": "config"}
+	if !canNotInPlaceUpdate(target, template) || !canNotInPlaceUpdate(template, target) {
+		t.Fatal("adding or removing port allocations must replace the instance")
+	}
+	reordered := target.DeepCopy()
+	reordered.Components[0], reordered.Components[1] = reordered.Components[1], reordered.Components[0]
+	if canNotInPlaceUpdate(reordered, target) {
+		t.Fatal("reordering must preserve unchanged allocations")
+	}
+}

@@ -46,8 +46,7 @@ deletes and recreates the member Pods. The RoleInstance UID and its
 controller-owned annotations survive; only the Pod identities change.
 
 For revisions that keep the component names and sizes unchanged, the rebuild
-covers any Pod-affecting field inside `components`, such as an image or a port
-allocation. A revision that
+covers any Pod-affecting field inside `components`, such as an image or command. A revision that
 changes only controller-side fields (`restartPolicyConfig`, `readinessGates` —
 neither renders into a Pod spec) still moves the RoleInstance spec, and the
 new policy governs subsequent reconciles immediately, but member Pods are not
@@ -56,7 +55,7 @@ the Deployment behavior where only pod-template changes restart Pods. To force
 a full restart of an otherwise unchanged template, change a Pod-affecting
 field or delete the Pods.
 
-Two paths still replace the RoleInstance object itself:
+Three paths still replace the RoleInstance object itself:
 
 - Sets that use the legacy `spec.lifecycle` protocol keep the established
   delete-and-recreate behavior so the deletion hooks keep their original
@@ -67,15 +66,15 @@ Two paths still replace the RoleInstance object itself:
   keep the replacement path so a new size revision receives fresh per-group
   restart budgets and no member Pod runs with template state derived from the
   old group size.
+- Changes to a component’s port allocator annotation use the creation path
+  to allocate ports. Unchanged configurations reuse existing assignments.
 
 When an instance moves to a new revision, state follows these rules.
 
 | State | Lifetime across an update |
 | --- | --- |
-| Instance UID and restart history | Survive a spec move. A replacement starts a new instance. |
+| Instance UID | Preserved on a spec update. Restart budgets still reset when the budget revision changes. |
 | Update policy and set-owned annotations | Refreshed from the set when the spec moves. |
-| Role-scoped ports | Follow the set's current assignment. |
-| Pod-scoped ports | Retain assignments by Pod name and port name. References follow the declared scope even if an old annotation remains. |
 | In-place restart baselines | Apply only to the observed Pod UID. |
 
 The instance-level behavior is carried by `spec.updatePolicy` on each
@@ -87,16 +86,9 @@ strategy the field remains unset — unset means the default `InPlaceIfPossible`
 behavior — and any stale directly written value is cleared by the next
 propagated spec move.
 
-Update the RoleInstance CRD together with the controller. An outdated CRD
-prunes the field on write, but the controller also stamps the policy type into
-the `rbg.workloads.x-k8s.io/update-policy` annotation, which
-survives structural pruning, so a `RecreatePod` rollout that changes
-Pod-affecting fields still rebuilds the member Pods during a controller/CRD
-skew (the legacy grace-period annotation
-fallback applies the same way). The reverse skew matters too: an older
-controller performing read-modify-writes on the RoleInstance can drop a stored
-snapshot, which the next propagated spec move re-stamps. The field is optional
-and not part of any revision hash, so installing the CRD alone rolls nothing.
+Upgrade the RoleInstance CRD before the controller. Running a new controller
+with an outdated schema is unsupported. Existing instances without a policy
+retain the default behavior. Installing the new CRD alone does not start a rollout.
 
 Under gang scheduling, a `RecreatePod` rollout selects all member Pods of an
 instance for replacement in the same rollout step instead of deleting them one
