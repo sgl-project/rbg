@@ -6,4 +6,4 @@ resources:
 images:
 - name: controller
   newName: rolebasedgroup/rbgs-controller
-  newTag: v0.9.0-31bae2a7
+  newTag: v0.10.0-90a23da2
