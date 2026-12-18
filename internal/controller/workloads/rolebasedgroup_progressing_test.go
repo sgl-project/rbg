@@ -3186,8 +3186,8 @@ func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhole(t *testing.T) {
 
 func TestRBGCurrentBlockerKeepsTheOwnMessageUnderAHugeRoleList(t *testing.T) {
 	// Many children report the same family, so the summary is the truncated shape that ends with
-	// "; and N more". The own message has to survive that, or the per-generation warning gate
-	// stops matching and the warning re-fires on every retry.
+	// "; and N more". The own message has to survive that: it is the actionable diagnostic a user
+	// reads in the condition, and cutting it would leave only the role list.
 	observations := make(map[string]risObservation, 4000)
 	for i := 0; i < 4000; i++ {
 		role := fmt.Sprintf("role-%04d-with-a-long-name", i)
@@ -3209,7 +3209,7 @@ func TestRBGCurrentBlockerKeepsTheOwnMessageUnderAHugeRoleList(t *testing.T) {
 	require.True(t, strings.HasSuffix(message, own), "the own message survives whole")
 
 	require.True(t, preCheckBlockerUnchanged(
-		rbgCarryingCondition(storedBlocker(message, 5)), storedBlocker(message, 5)),
+		rbgCarryingCondition(storedBlocker(message, 5)), storedBlocker(message, 5), own),
 		"the second reconcile stores the same blocker, so its warning is not repeated")
 }
 
@@ -3241,7 +3241,7 @@ func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhenItFits(t *testing.T) {
 		"the own message survives whole when the combined text fits")
 
 	require.True(t, preCheckBlockerUnchanged(
-		rbgCarryingCondition(storedBlocker(message, 4)), storedBlocker(message, 4)),
+		rbgCarryingCondition(storedBlocker(message, 4)), storedBlocker(message, 4), own),
 		"an unchanged blocker does not re-fire its warning")
 }
 
@@ -3280,7 +3280,7 @@ func TestRBGBlockerJoinedMessageDoesNotRepeatTheWarningWhenTruncated(t *testing.
 	rbg := rbgCarryingCondition(previous)
 	recorder := record.NewFakeRecorder(4)
 	r := &RoleBasedGroupReconciler{recorder: recorder}
-	r.emitPreCheckEvents(rbg, previous.DeepCopy(), []preCheckEvent{
+	r.emitPreCheckEvents(rbg, previous.DeepCopy(), own, []preCheckEvent{
 		{reason: FailedReconcileWorkload, message: "Failed to validate role role-000 declaration, err: oversized"},
 	})
 	require.Empty(t, recorder.Events,
@@ -3289,7 +3289,7 @@ func TestRBGBlockerJoinedMessageDoesNotRepeatTheWarningWhenTruncated(t *testing.
 	// Control: a different blocker in the same generation is a new failure and still warns.
 	changed := storedBlocker(
 		workloadconstants.ProgressingReasonInvalidSpec+" affects 200 roles; role-001 failed too", 4)
-	r.emitPreCheckEvents(rbgCarryingCondition(changed), previous.DeepCopy(), []preCheckEvent{
+	r.emitPreCheckEvents(rbgCarryingCondition(changed), previous.DeepCopy(), own, []preCheckEvent{
 		{reason: FailedReconcileWorkload, message: "Failed to validate role role-000 declaration, err: oversized"},
 	})
 	require.Len(t, recorder.Events, 1, "a changed blocker still emits its warning")
@@ -3312,4 +3312,45 @@ func rbgCarryingCondition(cond *metav1.Condition) *workloadsv1alpha2.RoleBasedGr
 	}
 	apimeta.SetStatusCondition(&rbg.Status.Conditions, *cond)
 	return rbg
+}
+
+// TestPreCheckBlockerUnchangedAcrossAChildReadFlap pins the gate against the child part of
+// the message moving underneath an unchanged preCheck failure. The writer stores the
+// child-aggregated "<family> affects roles ...; <own>" form when the RoleInstanceSet read
+// succeeds and the bare own message when it fails, and a role list that shrinks changes the
+// aggregate; none of those flips is a new failure, so none of them may replay the warning.
+func TestPreCheckBlockerUnchangedAcrossAChildReadFlap(t *testing.T) {
+	const own = `annotations "rbg.workloads.x-k8s.io/group-gang-scheduling" and ` +
+		`"rbg.workloads.x-k8s.io/role-instance-gang-scheduling" cannot be set simultaneously`
+	aggregated := workloadconstants.ProgressingReasonInvalidSpec +
+		" affects 2 roles prefill, decode; " + own
+	shrunk := workloadconstants.ProgressingReasonInvalidSpec +
+		" affects 1 role prefill; " + own
+
+	// The retry's read failed, so it stored the bare own message over the aggregate.
+	bare := rbgCarryingCondition(storedBlocker(own, 4))
+	require.True(t, preCheckBlockerUnchanged(bare, storedBlocker(aggregated, 4), own),
+		"a read failure that drops the child aggregate must not replay the warning")
+
+	// A role list that shrank changed the aggregate but not the failure.
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(shrunk, 4)), storedBlocker(aggregated, 4), own),
+		"a changed child role list must not replay the warning")
+
+	// The buffer itself stays quiet on the flap.
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(bare, storedBlocker(aggregated, 4), own, []preCheckEvent{
+		{reason: InvalidGangSchedulingAnnotations, message: own},
+	})
+	require.Empty(t, recorder.Events, "the flap must not replay the buffered warning")
+
+	// Control: a different preCheck failure in the same generation is still reported.
+	other := own + "; a second, different failure"
+	require.False(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(other, 4)), storedBlocker(aggregated, 4), other),
+		"a new failure is a new warning")
+	r.emitPreCheckEvents(rbgCarryingCondition(storedBlocker(other, 4)), storedBlocker(aggregated, 4), other,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: other}})
+	require.Len(t, recorder.Events, 1, "a new failure must still emit")
 }

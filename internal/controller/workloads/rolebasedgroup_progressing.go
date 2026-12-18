@@ -1203,6 +1203,22 @@ const rbgBlockerOwnMessageSeparator = "; "
 // rbgConditionMessageEllipsis marks a message boundConditionMessage cut short.
 const rbgConditionMessageEllipsis = "..."
 
+// rbgBlockerMessageCarriesOwnMessage reports whether a stored blocker message carries the
+// controller's own message: as the whole text, in its bounded form, or as the tail
+// rbgCurrentBlocker appends to the child aggregate. It sits next to that composition so a
+// change to the join cannot leave a reader behind.
+//
+// The preCheck warning gate uses it to tell "the same failure" from "a new failure" while
+// the child part of the message moves underneath: a RoleInstanceSet read that fails turns
+// the aggregated message into the bare own message, and a child role list that shrinks
+// changes the aggregate, but neither changes the preCheck error. A message cut inside the
+// own text carries neither form; the gate falls back to comparing the whole stored text
+// for that case, which is unchanged whenever the same oversized blocker is written twice.
+func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
+	return stored == own || stored == boundConditionMessage(own) ||
+		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own)
+}
+
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
 // reconcile. Unlike the entry blocker it is a current fact, so it needs no
 // generation confirmation to compete in the blocker precedence.
