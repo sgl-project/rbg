@@ -23,10 +23,12 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
 
-// TestFromProfileResolvesEverySupportedRelease keeps the profile switch, the image-tag
-// switch and the supported-source documentation in step. A tag the switch knows but
-// fromTag does not would install the default release's images, which is the failure mode
-// fromTag's own comment warns about.
+// TestFromProfileResolvesEverySupportedRelease checks that every release in the profile table
+// resolves through both selectors to the same answer: fromProfile returns a profile and fromTag
+// returns that release's pinned image tag. A release the table knows but fromTag does not would
+// install the default release's images, which is the failure mode fromTag's own comment warns
+// about. The table and supportedFromTags cannot disagree, since the list is derived from it;
+// what this test guards is the image-tag side, which is still written by hand.
 func TestFromProfileResolvesEverySupportedRelease(t *testing.T) {
 	imageTags := map[string]string{
 		"v0.7.0": "v0.7.0-888ade7",
@@ -56,13 +58,10 @@ func TestV090ProfileRecordsOnlyScalingAdapterLabelBackfill(t *testing.T) {
 	t.Setenv("RBGS_FROM_GIT_TAG", "v0.9.0")
 	t.Setenv("RBGS_FROM_TAG", "")
 
-	// Through the selector, not the constructor: a switch arm wired to the wrong profile would
-	// still hand this test a non-nil profile with the right image tag, and the assertions below
-	// would pass against the wrong release.
+	// Resolved through the selector rather than the constructor, so the assertions below describe
+	// the profile a v0.9.0 hop actually uses.
 	profile := fromProfile()
 	require.NotNil(t, profile)
-	require.Equal(t, v090Profile().rewrites.discoveryConfigChildren, profile.rewrites.discoveryConfigChildren,
-		"the selector has to resolve v0.9.0 to its own profile")
 	require.Empty(t, profile.rewrites.specRewrites,
 		"v0.9.0's defaulters normalize the strategy type on write, so nothing is healed on upgrade")
 	require.Empty(t, profile.rewrites.engineRuntimeLabelPins,

@@ -18,6 +18,7 @@ package upgrade
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/onsi/ginkgo/v2"
@@ -99,13 +100,8 @@ type bundleMarker struct {
 // are release-specific, and a guessed one would either install the wrong images
 // or tolerate and require the wrong changes, both vacuously.
 func fromProfile() *releaseProfile {
-	switch fromGitTag() {
-	case "v0.7.0":
-		return v070Profile()
-	case "v0.8.0":
-		return v080Profile()
-	case "v0.9.0":
-		return v090Profile()
+	if profile, ok := fromProfiles[fromGitTag()]; ok {
+		return profile()
 	}
 	ginkgo.Fail(fmt.Sprintf(
 		"RBGS_FROM_GIT_TAG=%q is not a release this suite can upgrade from; known: %s",
@@ -113,10 +109,26 @@ func fromProfile() *releaseProfile {
 	return nil
 }
 
-// supportedFromTags lists the releases this suite can upgrade from. The profile switch's
-// error message and the tests that keep the switches in step both read it, so a tag added to
-// one cannot leave the others behind.
-var supportedFromTags = []string{"v0.7.0", "v0.8.0", "v0.9.0"}
+// fromProfiles maps every release this suite can upgrade from to its profile. It is the one
+// place a release is registered: fromProfile resolves through it and supportedFromTags is
+// derived from it, so an arm cannot be added without the list, the error message and the tests
+// that check the image tags following along.
+var fromProfiles = map[string]func() *releaseProfile{
+	"v0.7.0": v070Profile,
+	"v0.8.0": v080Profile,
+	"v0.9.0": v090Profile,
+}
+
+// supportedFromTags lists the releases this suite can upgrade from, derived from the profile
+// table rather than kept beside it.
+var supportedFromTags = func() []string {
+	tags := make([]string, 0, len(fromProfiles))
+	for tag := range fromProfiles {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	return tags
+}()
 
 // v0.7.0 and v0.8.0 store legacy strategy values; v0.9.0's defaulters normalize the
 // spelling on write, which is why v090Profile does not use this. Only the named objects
