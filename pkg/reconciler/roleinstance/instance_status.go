@@ -214,7 +214,8 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 					restartCounts[cs.Name] = cs.RestartCount
 				}
 				for cName, baseline := range containerBaselines {
-					if rc, ok := restartCounts[cName]; !ok || rc < baseline.RestartCount {
+					if rc, ok := restartCounts[cName]; !ok || rc < baseline.RestartCount ||
+						(baseline.PodUID != "" && baseline.PodUID != pod.UID) {
 						delete(containerBaselines, cName)
 					}
 				}
@@ -381,6 +382,7 @@ func recordReadyRestartBaselines(newStatus *workloadsv1alpha2.RoleInstanceStatus
 			podBaselines[cs.Name] = workloadsv1alpha2.ContainerUpdateBaseline{
 				RestartCount: cs.RestartCount,
 				ImageID:      cs.ImageID,
+				PodUID:       pod.UID,
 			}
 			changed = true
 		}

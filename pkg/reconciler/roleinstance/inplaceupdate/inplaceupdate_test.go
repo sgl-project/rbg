@@ -17,8 +17,14 @@ limitations under the License.
 package inplaceupdate
 
 import (
+	"context"
 	"errors"
 	"testing"
+
+	apps "k8s.io/api/apps/v1"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	podinplaceupdate "sigs.k8s.io/rbgs/pkg/inplace/pod/inplaceupdate"
 )
 
 func TestSplitComponentControllerRevisionNilInput(t *testing.T) {
@@ -29,5 +35,19 @@ func TestSplitComponentControllerRevisionNilInput(t *testing.T) {
 	}
 	if !errors.Is(err, ErrNilControllerRevision) {
 		t.Fatalf("expected ErrNilControllerRevision, got %v", err)
+	}
+}
+
+func TestRecreateDeclinesMemberUpdatesOnlyAcrossRevisions(t *testing.T) {
+	c := &realControl{}
+	opts := &podinplaceupdate.UpdateOptions{ForceRecreate: true}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "target"}}
+	ctx := context.Background()
+	if c.CanUpdateInPlace(ctx, old, target, opts) || !c.CanUpdateInPlace(ctx, target.DeepCopy(), target, opts) {
+		t.Fatal("only outdated gang members should trigger a batch rebuild")
+	}
+	if result := c.Update(ctx, &v1.Pod{}, old, target, opts); result.InPlaceUpdate || result.UpdateErr != nil {
+		t.Fatalf("expected ordinary replacement fallback, got %+v", result)
 	}
 }

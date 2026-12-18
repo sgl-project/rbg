@@ -103,3 +103,10 @@ func TestGetUpdateOptionsPrefersSpecPolicyOverAnnotation(t *testing.T) {
 	require.Equal(t, int32(30), opts.GracePeriodSeconds,
 		"instances written before the spec field existed keep honoring the annotation")
 }
+
+func TestRecreateIsOptIn(t *testing.T) {
+	instance := &workloadsv1alpha2.RoleInstance{}
+	require.False(t, New(instance).GetUpdateOptions().ForceRecreate)
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	require.True(t, New(instance).GetUpdateOptions().ForceRecreate)
+}
