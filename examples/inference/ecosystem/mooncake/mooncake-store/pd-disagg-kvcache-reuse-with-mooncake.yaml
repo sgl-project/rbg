@@ -28,13 +28,6 @@
 #   - GPU nodes with CUDA support
 #   - Internet access for downloading model from HuggingFace
 #
-# Note: This is the v1alpha2 API version of the deprecated v1alpha1 example.
-# The main differences are:
-#   - Uses standalonePattern instead of inline template
-#   - Uses RoleTemplates for shared configuration
-#   - Uses RoleInstanceSet workload type (default)
-#   - Updated label selectors to v1alpha2 format
-
 ---
 apiVersion: workloads.x-k8s.io/v1alpha2
 kind: RoleBasedGroup
