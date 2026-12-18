@@ -62,8 +62,14 @@ func New(instance *workloadsv1alpha2.RoleInstance) Control {
 	}
 }
 
+// NewForUpdate uses the selected revision even before status observes it.
+func NewForUpdate(instance *workloadsv1alpha2.RoleInstance, target string) Control {
+	return &commonControl{RoleInstance: instance, targetRevision: target}
+}
+
 type commonControl struct {
 	*workloadsv1alpha2.RoleInstance
+	targetRevision string
 }
 
 func (c *commonControl) SetRevisionTemplate(revisionSpec map[string]interface{}, componentTemplates []interface{}) {
@@ -168,6 +174,7 @@ func (c *commonControl) GetUpdateOptions() *podinplaceupdate.UpdateOptions {
 	podinplaceupdate.SetOptionsDefaults(opts)
 	policy := c.Spec.GetUpdatePolicy()
 	opts.ForceRecreate = policy.RecreatesPods()
+	opts.TargetRevision = c.targetRevision
 	if seconds := policy.GetInPlaceUpdateGracePeriodSeconds(); seconds > 0 {
 		opts.GracePeriodSeconds = seconds
 	} else if v, ok := c.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey]; ok {

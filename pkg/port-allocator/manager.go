@@ -320,6 +320,31 @@ func CollectAllPortsForInstance(instanceSetAnnotations map[string]string, compon
 	return result
 }
 
+// ValidateReplacementPorts checks the shared assignments a replacement would
+// copy. Instance creation can allocate PodScoped ports, but not RoleScoped ones.
+func ValidateReplacementPorts(set *workloadsv1alpha2.RoleInstanceSet) error {
+	for i := range set.Spec.RoleInstanceTemplate.Components {
+		component := &set.Spec.RoleInstanceTemplate.Components[i]
+		if !HasPortAllocatorConfig(&component.Template) {
+			continue
+		}
+		config, err := ParsePortAllocatorConfigFromTemplate(&component.Template)
+		if err != nil {
+			return fmt.Errorf("invalid port configuration for %s: %w", component.Name, err)
+		}
+		if config == nil {
+			continue
+		}
+		for _, alloc := range config.GetRoleScopedAllocations() {
+			key := FormatRoleScopedPortKey(component.Name, alloc.Name)
+			if _, err := parsePortValue(set.Annotations[key]); err != nil {
+				return fmt.Errorf("cannot replace instance: missing or invalid RoleScoped port %s on RoleInstanceSet %s", key, set.Name)
+			}
+		}
+	}
+	return nil
+}
+
 // AllocatePortsForInstance derives RoleScoped ports and allocates PodScoped ports for an instance
 func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) {
 	if instance.Annotations == nil {

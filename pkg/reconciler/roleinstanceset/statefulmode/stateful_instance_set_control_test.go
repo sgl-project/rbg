@@ -107,6 +107,50 @@ func TestTruncateHistoryUsesDefaultLimitWhenRevisionHistoryLimitIsNil(t *testing
 	}
 }
 
+func TestReusedSurgeRequiresObservedUpdate(t *testing.T) {
+	set := buildSet("surge", 1, nil, nil)
+	surge := buildInst(set.Name, 1, testUpdateRev, true, true)
+	surge.Generation = 2
+	surge.Status.ObservedGeneration = 1
+	surge.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: ptr.To[int32](1)}}
+	surge.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "worker", UpdatedReplicas: 1}}
+	count := func() int {
+		return countAvailableSurge(set, []*workloadsv1alpha2.RoleInstance{nil, surge}, topology{surgeStart: 1, endOrdinal: 2}, testUpdateRev)
+	}
+	require.Zero(t, count())
+	surge.Status.ObservedGeneration = 2
+	surge.Status.ComponentStatuses[0].UpdatedReplicas = 0
+	require.Zero(t, count())
+	surge.Status.ComponentStatuses[0].UpdatedReplicas = 1
+	require.Equal(t, 1, count())
+}
+
+func TestReplacementWaitsForSharedPort(t *testing.T) {
+	set := buildSet("ports", 1, nil, nil)
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	set.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		"rolebasedgroup.workloads.x-k8s.io/port-allocator": `{"allocations":[{"name":"http","env":"HTTP"},{"name":"rpc","scope":"RoleScoped","env":"RPC"}]}`,
+	}
+	manager := &fakeInstanceObjectManager{}
+	control := &defaultStatefulInstanceSetControl{
+		instanceControl: NewStatefulInstanceControlFromManager(manager, record.NewFakeRecorder(10)),
+		inplaceControl:  &fakeInplaceControl{},
+	}
+	target := buildInst(set.Name, 0, testOldRev, true, true)
+	old, next := newStatefulRevision(testOldRev, 1), newStatefulRevision(testUpdateRev, 2)
+	apply := func() error {
+		_, err := control.applyTargetUpdate(context.Background(), set, &workloadsv1alpha2.RoleInstanceSetStatus{},
+			target, old, next, []*apps.ControllerRevision{old, next}, false, false)
+		return err
+	}
+	require.ErrorContains(t, apply(), "worker.rpc")
+	require.Empty(t, manager.deleted)
+	set.Annotations = map[string]string{"worker.rpc": "31000"}
+	require.NoError(t, apply())
+	require.Contains(t, manager.deleted, target.Name)
+}
+
 func newStatefulRevision(name string, revision int64) *apps.ControllerRevision {
 	return &apps.ControllerRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: name},

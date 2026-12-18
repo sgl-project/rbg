@@ -278,10 +278,10 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		updateRolloutSpec(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) {
 			current.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:1.0"
 		})
-		// The rollback recycles the surge as a new object: its old incarnation
-		// held the B revision, so the A surge cannot keep that identity.
+		// Depending on reconcile timing the surge ordinal can be reused or
+		// recycled. Either way the B member must have been replaced.
 		surgeA := awaitRolloutInstance(setKey, 2, "", "nginx:1.0")
-		Expect(surgeA.UID).NotTo(Equal(surgeB.UID), "the rollback surge must be a recycled object")
+		Expect(surgeA.pod.UID).NotTo(Equal(surgeB.pod.UID), "the rollback must replace the B surge Pod")
 		makeRolloutPodReady(surgeA)
 		baseA := awaitRolloutInstance(setKey, 1, baseB.UID, "nginx:1.0")
 		awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {

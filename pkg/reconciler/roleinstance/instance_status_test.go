@@ -2295,3 +2295,75 @@ func TestLegacyBaselineStatusConverges(t *testing.T) {
 	next.SetRestartContainerBaselines(nil)
 	require.True(t, r.inconsistentStatus(instance, next), "intentional clears still require a write")
 }
+
+func TestRecreatePodSupersedesOldMembers(t *testing.T) {
+	for _, scenario := range []string{"completed", "current completion", "obsolete grace", "current grace"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			instance := newReadinessTestInstance()
+			instance.Spec.Components = instance.Spec.Components[:1]
+			instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			revisions := revisioncontrol.NewRevisionControl()
+			target, err := revisions.NewRevision(instance, 2, new(int32))
+			require.NoError(t, err)
+			old := target.DeepCopy()
+			old.Name = "revision-old"
+			pod := newReadinessTestPod(instance, "router")
+			pod.UID = "member"
+			pod.Labels = map[string]string{constants.ComponentNameLabelKey: "router", constants.ComponentIDLabelKey: "0"}
+			instanceutil.WriteRevisionHash(pod, old.Name)
+			current := strings.HasPrefix(scenario, "current")
+			if current {
+				instanceutil.WriteRevisionHash(pod, target.Name)
+			}
+			var active, inactive []*v1.Pod
+			if strings.HasSuffix(scenario, "grace") {
+				// Refreshing this unfinished patch would fail before deletion.
+				pod.Annotations = map[string]string{constants.InPlaceUpdateGraceKey: "{}"}
+				active = []*v1.Pod{pod}
+			} else {
+				pod.Status.Phase = v1.PodSucceeded
+				inactive = []*v1.Pod{pod}
+			}
+			c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance, pod).Build()
+			recorder := record.NewFakeRecorder(20)
+			control := synccontrol.New(c, c, recorder, nil)
+			t.Cleanup(func() { control.ClearRestarting(instance) })
+			r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: recorder}
+			status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: target.Name}
+			result := r.syncInstance(ctx, instance, status, old, target, []*apps.ControllerRevision{old, target}, active, inactive)
+			if scenario == "current grace" {
+				require.ErrorContains(t, result.err, constants.InPlaceUpdateGraceKey)
+			} else {
+				require.NoError(t, result.err)
+			}
+			err = c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})
+			if current {
+				require.NoError(t, err)
+			} else {
+				require.True(t, apierrors.IsNotFound(err), "outdated member must release its name: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecreateStartAfterUsesReadyTargetMembers(t *testing.T) {
+	instance := newReadinessTestInstance()
+	instance.Spec.Components[0].Template.Annotations = map[string]string{
+		"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["sidecar"]}`,
+	}
+	instance.Spec.Components[1].Size = ptr.To[int32](2)
+	instance.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "sidecar", Size: 1, ReadyReplicas: 1}}
+	old := newReadinessTestPod(instance, "sidecar")
+	instanceutil.WriteRevisionHash(old, "old")
+	terminating := old.DeepCopy()
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	current := old.DeepCopy()
+	instanceutil.WriteRevisionHash(current, "target")
+	_, inactive := prepareRecreatePods(instance, "target", []*v1.Pod{old, current}, []*v1.Pod{terminating})
+	require.Len(t, inactive, 1)
+	require.EqualValues(t, 2, instance.Status.ComponentStatuses[1].Size)
+	require.EqualValues(t, 1, instance.Status.ComponentStatuses[1].ReadyReplicas)
+	prepareRecreatePods(instance, "target", nil, []*v1.Pod{terminating})
+	require.Zero(t, instance.Status.ComponentStatuses[1].ReadyReplicas)
+}

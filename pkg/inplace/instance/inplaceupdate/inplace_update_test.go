@@ -101,6 +101,12 @@ func TestAbortWritesToReplacedOrDeletingInstance(t *testing.T) {
 					return nil, nil
 				},
 			}}
+			if state == "deleting" {
+				InjectRoleInstanceReadinessGate(current)
+				if res := control.Refresh(current, nil); res.RefreshErr != nil {
+					t.Fatalf("terminating instance must not block sibling refresh: %v", res.RefreshErr)
+				}
+			}
 			if err := control.updateCondition(original, workloadsv1alpha2.RoleInstanceCondition{Status: corev1.ConditionFalse}, nil); err == nil {
 				t.Fatal("expected status update to abort")
 			}

@@ -92,6 +92,9 @@ func New(c client.Client, revisionAdapter revisionadapter.Interface) Interface {
 }
 
 func (c *realControl) Refresh(instance *workloadsv1alpha2.RoleInstance, opts *UpdateOptions) RefreshResult {
+	if instance.DeletionTimestamp != nil {
+		return RefreshResult{}
+	}
 	opts = SetOptionsDefaults(opts)
 	if err := opts.CheckRoleInstanceUpdateCompleted(instance); err != nil {
 		return RefreshResult{}

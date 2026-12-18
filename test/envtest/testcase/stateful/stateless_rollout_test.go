@@ -673,6 +673,9 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			if pod.UID != initialPod.UID {
 				return fmt.Errorf("the member Pod was restarted for a readiness-gates-only change")
 			}
+			if instance.Status.ObservedGeneration < instance.Generation {
+				return fmt.Errorf("waiting for the instance to observe the readiness gate")
+			}
 			if currentSet.Status.ReadyReplicas != 0 {
 				return fmt.Errorf("waiting for the new gate to block readiness")
 			}

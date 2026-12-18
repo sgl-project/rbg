@@ -88,6 +88,11 @@ func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevi
 }
 
 func (c *realControl) Refresh(ctx context.Context, pod *v1.Pod, opts *podinplaceupdate.UpdateOptions) podinplaceupdate.RefreshResult {
+	// Finishing a superseded grace patch can fail admission indefinitely and
+	// prevent the replacement. Current members still need readiness refresh.
+	if opts != nil && opts.ForceRecreate && opts.TargetRevision != "" && !instanceutil.EqualToRevisionHash("", pod, opts.TargetRevision) {
+		return podinplaceupdate.RefreshResult{}
+	}
 	return c.inplaceControl.Refresh(pod, opts)
 }
 

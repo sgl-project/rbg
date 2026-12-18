@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/specifieddelete"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
@@ -162,7 +163,7 @@ func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSe
 		var markNotReady bool
 		if gs.Spec.Lifecycle != nil && gs.Spec.Lifecycle.InPlaceUpdate != nil {
 			markNotReady = gs.Spec.Lifecycle.InPlaceUpdate.MarkNotReady
-		} else if gs.Spec.Lifecycle == nil && gs.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType {
+		} else if gs.Spec.Lifecycle == nil && instance.Spec.GetUpdatePolicy().RecreatesPods() {
 			// Release a removed hook only when the active revision has completed.
 			markNotReady = lifecycle.HasPreparingUpdateNotReadyKey(instance)
 		}
@@ -269,6 +270,9 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 		klog.Warningf("InstanceSet %s/%s can not update instance %s in-place, so it will back off to ReCreate", set.Namespace, set.Name, instance.Name)
 	}
 
+	if err := portallocator.ValidateReplacementPorts(set); err != nil {
+		return 0, err
+	}
 	klog.V(2).Infof("InstanceSet %s/%s start to patch instance %s specified-delete for update %s", set.Namespace, set.Name, instance.Name, updateRevision.Name)
 
 	if patched, err := specifieddelete.PatchRoleInstanceSpecifiedDelete(rc.Client, instance, "true"); err != nil {

@@ -40,6 +40,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	instancelifecycle "sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/utils"
@@ -846,6 +847,10 @@ func countAvailableSurge(
 		if inst == nil || !isCreated(inst) || getInstanceRevision(inst) != updateRev {
 			continue
 		}
+		// A reused surge can carry Ready from before the spec move.
+		if instanceinplace.DefaultCheckInPlaceUpdateCompleted(inst) != nil {
+			continue
+		}
 		available, wait := isInstanceRunningAndAvailable(inst, set.Spec.MinReadySeconds)
 		if available {
 			out++
@@ -976,6 +981,9 @@ func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(
 	}
 	transitioned := inplacing
 	if !inplacing {
+		if err := portallocator.ValidateReplacementPorts(set); err != nil {
+			return false, err
+		}
 		_, actualDeleting, err := ssc.deleteInstance(set, target)
 		if err != nil {
 			return false, err

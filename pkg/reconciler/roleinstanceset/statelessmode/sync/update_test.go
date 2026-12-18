@@ -250,6 +250,10 @@ func checkStaleUpdateRecovery(t *testing.T, state constants.RoleInstanceLifecycl
 		if lifecycle.GetRoleInstanceLifecycleState(live) != state || !lifecycle.HasPreparingUpdateNotReadyKey(live) {
 			t.Fatal("must keep the active update and its readiness gate until completion")
 		}
+		// A strategy-only edit does not change the active revision's policy.
+		if !exhausted {
+			set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+		}
 		instance.Status.RestartBudgetExhausted = false
 		instance.Status.ComponentStatuses[0].UpdatedReplicas = 1
 		changed, _, err = rc.refreshInstanceState(set, core.New(set), instance)
