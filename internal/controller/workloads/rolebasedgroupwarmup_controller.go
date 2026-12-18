@@ -18,6 +18,8 @@ package workloads
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -32,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -55,6 +58,14 @@ const (
 	LabelManagedKey = constants.ManagedLabelKey
 	LabelWarmupUID  = "workloads.x-k8s.io/warmup-uid"
 	LabelNodeName   = "workloads.x-k8s.io/node-name"
+
+	// AnnotationNodeName records the full name of the Node a warmup Pod targets. The
+	// LabelNodeName label value is capped at 63 characters while a Node name may be up
+	// to 253, so the label carries a label-safe form of the name (see
+	// nodeNameLabelValue) and the controller reads the Node name from this annotation.
+	// Pods created by earlier controllers have no annotation; their label holds the
+	// full Node name, which warmupPodNodeName falls back to.
+	AnnotationNodeName = "workloads.x-k8s.io/node-name"
 
 	// MaxRequeueDelay caps long requeue intervals to avoid workqueue scheduling drift.
 	// Even for multi-day TTLs, the controller wakes up at most every 10 minutes to recheck.
@@ -194,6 +205,24 @@ func (r *RoleBasedGroupWarmupReconciler) reconcileFinished(ctx context.Context, 
 	return ctrl.Result{}, nil
 }
 
+// finishLegacyMigration ends a reconcile that deleted legacy hostname-pinned
+// warmup Pods. The Pod watch requeues on those deletions. Creating the
+// replacements from that later reconcile, against a cache that has observed the
+// deletes, narrows the window in which a stale cache shows the Node as
+// unoccupied. It does not close the informer lag after the replacement's create:
+// a reconcile enqueued by the status write in that same pass can still run
+// before the create is observed, the same race retries already have on main.
+// The migration may have dropped CustomizedActionResults recorded for
+// wrong-bound Pods, so status is persisted when they changed.
+func (r *RoleBasedGroupWarmupReconciler) finishLegacyMigration(ctx context.Context,
+	warmup *workloadsv1alpha2.RoleBasedGroupWarmup, observed *workloadsv1alpha2.RoleBasedGroupWarmupStatus) error {
+	log.FromContext(ctx).V(1).Info("Deleted legacy hostname-pinned warmup Pods; replacements are created on the next reconcile")
+	if apiequality.Semantic.DeepEqual(observed.CustomizedActionResults, warmup.Status.CustomizedActionResults) {
+		return nil
+	}
+	return r.Status().Update(ctx, warmup)
+}
+
 func (r *RoleBasedGroupWarmupReconciler) reconcileUnfinished(ctx context.Context, warmup *workloadsv1alpha2.RoleBasedGroupWarmup) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
@@ -206,10 +235,22 @@ func (r *RoleBasedGroupWarmupReconciler) reconcileUnfinished(ctx context.Context
 		!warmup.Status.StartTime.IsZero()
 	target := targetObservation{observedStatus: warmup.Status.DeepCopy()}
 
+	// The legacy-pod migration does not depend on a valid spec, so it runs first: the
+	// InvalidWarmupSpec failure path must not count or keep wrong-bound legacy Pods either.
+	activePods, succeededPods, failedPods, migrated, err := r.replaceLegacyHostnamePinnedPods(ctx, warmup,
+		activePods, succeededPods, failedPods)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if err := validateWarmupSpec(warmup.Spec); err != nil {
 		logger.Error(err, "invalid warmup specification")
 		return ctrl.Result{}, r.failWarmupJob(ctx, warmup, activePods, succeededPods, failedPods, nil,
 			"InvalidWarmupSpec", err.Error())
+	}
+
+	if migrated {
+		return ctrl.Result{}, r.finishLegacyMigration(ctx, warmup, target.observedStatus)
 	}
 
 	// Fetch the target RoleBasedGroup and its Pods once. Desired nodes and target
@@ -390,14 +431,14 @@ func (r *RoleBasedGroupWarmupReconciler) requeueAfterReconcile(warmup *workloads
 func countUnsucceededNodes(succeededPods, failedPods []*corev1.Pod) int32 {
 	succeededNodeSet := make(map[string]bool, len(succeededPods))
 	for _, pod := range succeededPods {
-		if nodeName, ok := pod.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(pod); nodeName != "" {
 			succeededNodeSet[nodeName] = true
 		}
 	}
 
 	unsucceededNodeSet := make(map[string]bool, len(failedPods))
 	for _, pod := range failedPods {
-		if nodeName, ok := pod.Labels[LabelNodeName]; ok && !succeededNodeSet[nodeName] {
+		if nodeName := warmupPodNodeName(pod); nodeName != "" && !succeededNodeSet[nodeName] {
 			unsucceededNodeSet[nodeName] = true
 		}
 	}
@@ -604,7 +645,7 @@ func warmupReachedTerminalState(desiredNodes map[string][]workloadsv1alpha2.Warm
 
 	terminalNodes := make(map[string]bool, len(desiredNodes))
 	for _, pod := range succeededPods {
-		if nodeName, ok := pod.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(pod); nodeName != "" {
 			if _, desired := desiredNodes[nodeName]; desired {
 				terminalNodes[nodeName] = true
 			}
@@ -658,10 +699,35 @@ func validateWarmupActions(target string, action workloadsv1alpha2.WarmupActions
 	return nil
 }
 
+// maxEchoedNodeNameLen bounds how much of an invalid Node name is echoed into the
+// Failed condition message, so an oversized entry cannot push the status update past
+// the condition message limit and leave the job non-terminal.
+const maxEchoedNodeNameLen = 64
+
+// truncatedQuote quotes s, keeping at most n bytes of it followed by "..." when longer.
+func truncatedQuote(s string, n int) string {
+	if len(s) <= n {
+		return fmt.Sprintf("%q", s)
+	}
+	return fmt.Sprintf("%q...", s[:n])
+}
+
 func validateWarmupSpec(spec workloadsv1alpha2.RoleBasedGroupWarmupSpec) error {
 	if spec.TargetNodes != nil {
 		if err := validateWarmupActions("spec.targetNodes", spec.TargetNodes.WarmupActions); err != nil {
 			return err
+		}
+		// Warmup Pods match their Node through a metadata.name field selector, which
+		// the API server validates as a Node name. The CRD accepts any string here, so
+		// reject entries that are not Node names up front instead of letting one bad
+		// entry fail every Pod Create and block the valid nodes on each retry. Names
+		// longer than the 63-character label value limit are fine: the tracking label
+		// carries a label-safe form of the name (see nodeNameLabelValue).
+		for i, nodeName := range spec.TargetNodes.NodeNames {
+			if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
+				return fmt.Errorf("spec.targetNodes.nodeNames[%d]: invalid Node name %s (length %d): %s",
+					i, truncatedQuote(nodeName, maxEchoedNodeNameLen), len(nodeName), strings.Join(errs, "; "))
+			}
 		}
 	}
 	if spec.TargetRoleBasedGroup != nil {
@@ -690,7 +756,7 @@ func (r *RoleBasedGroupWarmupReconciler) computePermanentlyFailedNodes(ctx conte
 
 	nodeFailCount := make(map[string]int)
 	for _, p := range failedPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			nodeFailCount[nodeName]++
 		}
 	}
@@ -713,12 +779,12 @@ func collectPendingNodes(
 ) []string {
 	occupiedNodes := make(map[string]bool, len(activePods)+len(succeededPods))
 	for _, p := range activePods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			occupiedNodes[nodeName] = true
 		}
 	}
 	for _, p := range succeededPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			occupiedNodes[nodeName] = true
 		}
 	}
@@ -800,7 +866,7 @@ func nextWarmupAttempts(failedPods []*corev1.Pod) map[string]int64 {
 	failedCounts := make(map[string]int64)
 	maxAttempts := make(map[string]int64)
 	for _, pod := range failedPods {
-		nodeName := pod.Labels[LabelNodeName]
+		nodeName := warmupPodNodeName(pod)
 		if nodeName == "" {
 			continue
 		}
@@ -930,14 +996,14 @@ func (r *RoleBasedGroupWarmupReconciler) failWarmupJob(ctx context.Context, warm
 
 	succeededNodeSet := make(map[string]bool)
 	for _, p := range succeededPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			succeededNodeSet[nodeName] = true
 		}
 	}
 
 	failedNodeSet := make(map[string]bool)
 	for _, p := range failedPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			failedNodeSet[nodeName] = true
 		}
 	}
@@ -1127,11 +1193,194 @@ func (r *RoleBasedGroupWarmupReconciler) listWarmupPods(ctx context.Context, war
 			succeededPods = append(succeededPods, &p)
 		} else if p.Status.Phase == corev1.PodFailed {
 			failedPods = append(failedPods, &p)
-		} else if p.DeletionTimestamp.IsZero() {
+		} else if p.DeletionTimestamp.IsZero() || wrongBoundLegacyPod(&p) {
+			// A terminating wrong-bound legacy Pod can still run for its grace
+			// period. It stays in activePods so it keeps its Node occupied and
+			// counts against parallelism until it is gone (see
+			// replaceLegacyHostnamePinnedPods).
 			activePods = append(activePods, &p)
 		}
 	}
 	return activePods, succeededPods, failedPods, nil
+}
+
+// nodeNameLabelValue returns the LabelNodeName value for a warmup Pod on nodeName.
+// A Node name that is a valid label value is used as is, which keeps the label of
+// every Node name of up to 63 characters unchanged. A longer name (Node names may be
+// up to 253 characters) keeps a prefix of the name followed by a hash of the whole
+// name, so Pod Create cannot fail on the label-value limit. The result is a
+// deterministic label-safe representation of the name, not a unique Node identity:
+// a short Node may be named exactly the value generated for a long one. The full
+// name is recorded in AnnotationNodeName, which all accounting treats as
+// authoritative.
+func nodeNameLabelValue(nodeName string) string {
+	if len(validation.IsValidLabelValue(nodeName)) == 0 {
+		return nodeName
+	}
+	sum := sha256.Sum256([]byte(nodeName))
+	hash := hex.EncodeToString(sum[:])[:16]
+	prefix := nodeName
+	if maxPrefix := validation.LabelValueMaxLength - 1 - len(hash); len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	prefix = strings.TrimRight(prefix, "-_.")
+	if value := prefix + "-" + hash; prefix != "" && len(validation.IsValidLabelValue(value)) == 0 {
+		return value
+	}
+	return hash
+}
+
+// warmupPodNodeName returns the name of the Node a warmup Pod targets: the
+// AnnotationNodeName annotation, or the LabelNodeName label for Pods created before
+// the annotation existed, whose label always holds the full Node name.
+func warmupPodNodeName(pod *corev1.Pod) string {
+	if nodeName := pod.Annotations[AnnotationNodeName]; nodeName != "" {
+		return nodeName
+	}
+	return pod.Labels[LabelNodeName]
+}
+
+// warmupNodeAffinity pins a warmup Pod to the Node named nodeName.
+//
+// nodeName is a Node object name: either a target Pod's spec.nodeName or an entry of
+// spec.targetNodes. The kubernetes.io/hostname label carries the kubelet's hostname
+// instead, which differs from the Node name whenever the kubelet runs with
+// --hostname-override or the cloud provider names Nodes after something other than
+// the host. Selecting on that label could then leave the Pod unschedulable (Pending
+// until the global timeout, if one is set) or, when another Node carries that
+// hostname label, run it on the wrong Node. Match the Node by metadata.name instead,
+// as the DaemonSet controller does.
+func warmupNodeAffinity(nodeName string) *corev1.Affinity {
+	return &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchFields: []corev1.NodeSelectorRequirement{{
+						Key:      metav1.ObjectNameField,
+						Operator: corev1.NodeSelectorOpIn,
+						Values:   []string{nodeName},
+					}},
+				}},
+			},
+		},
+	}
+}
+
+// legacyHostnamePinned reports whether pod is a warmup Pod built by a controller
+// that pinned it with nodeSelector kubernetes.io/hostname instead of the required
+// metadata.name affinity of warmupNodeAffinity.
+func legacyHostnamePinned(pod *corev1.Pod) bool {
+	if _, ok := pod.Spec.NodeSelector[corev1.LabelHostname]; !ok {
+		return false
+	}
+	return pod.Spec.Affinity == nil || pod.Spec.Affinity.NodeAffinity == nil ||
+		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil
+}
+
+// wrongBoundLegacyPod reports whether pod is a warmup Pod pinned by the legacy
+// kubernetes.io/hostname selector that is not bound to the Node it tracks: still
+// unscheduled, or bound to another Node that carries the matching hostname label.
+func wrongBoundLegacyPod(pod *corev1.Pod) bool {
+	nodeName := warmupPodNodeName(pod)
+	return legacyHostnamePinned(pod) && nodeName != "" && pod.Spec.NodeName != nodeName
+}
+
+// replaceLegacyHostnamePinnedPods is the one-hop migration for warmup Pods that an
+// earlier controller pinned by the kubernetes.io/hostname label. Such a Pod is
+// deleted, whatever its phase, when it is not bound to the Node it tracks (see
+// wrongBoundLegacyPod): an unscheduled one may name no Node and stay Pending until
+// the global timeout, if any, and one bound to another Node did its work on the
+// wrong Node. collectPendingNodes then sees the Node as unoccupied and a replacement
+// Pod with the metadata.name affinity is created. A legacy Pod already bound to its
+// own Node is left to finish.
+//
+// Wrong-bound legacy Pods are dropped from the succeeded and failed lists, including
+// those already terminating: deletion is asynchronous, so a Pod deleted here can
+// still reach Succeeded or Failed during its grace period, and that result must
+// neither mark the tracked Node warmed nor count against backoffLimitPerNode. A
+// terminating one that has not reached a terminal phase may still be running, so it
+// stays in the active list: it keeps its Node occupied and counts against
+// parallelism and Status.Active until it is gone or terminal, and only then is the
+// replacement created. A CustomizedActionResult recorded from a wrong-bound Pod is
+// removed from the in-memory status, since that action ran on another Node. The delete is
+// conditioned on the observed resourceVersion, so a reconcile against a stale cache
+// does not delete the same Pod again, and ReplacedLegacyPod is recorded only for a
+// delete that took effect. A Conflict only proves the observation is stale (often a
+// kubelet status write), not that the Pod is being deleted, so it is returned and
+// the delete is retried with a fresh observation. NotFound means the cache is
+// stale and the Pod's DELETE event is still pending.
+// deleted reports whether a delete took effect in this call or found the Pod
+// already gone; either way replacements wait for the next reconcile.
+func (r *RoleBasedGroupWarmupReconciler) replaceLegacyHostnamePinnedPods(ctx context.Context,
+	warmup *workloadsv1alpha2.RoleBasedGroupWarmup, activePods, succeededPods, failedPods []*corev1.Pod,
+) (active, succeeded, failed []*corev1.Pod, deleted bool, err error) {
+	logger := log.FromContext(ctx)
+	migrate := func(pods []*corev1.Pod) ([]*corev1.Pod, error) {
+		kept := pods[:0:0]
+		for _, pod := range pods {
+			if !wrongBoundLegacyPod(pod) {
+				kept = append(kept, pod)
+				continue
+			}
+			dropCustomizedActionResultsForPod(warmup, pod.Name)
+			if !pod.DeletionTimestamp.IsZero() {
+				if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+					kept = append(kept, pod)
+				}
+				continue
+			}
+			nodeName := warmupPodNodeName(pod)
+			logger.Info("Replacing warmup Pod pinned by the legacy hostname selector",
+				"pod", klog.KObj(pod), "node", nodeName, "boundNode", pod.Spec.NodeName, "phase", pod.Status.Phase)
+			err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+			switch {
+			case err == nil:
+				deleted = true
+				r.Recorder.Eventf(warmup, corev1.EventTypeNormal, "ReplacedLegacyPod",
+					"Deleted warmup Pod %s for node %s pinned by the legacy kubernetes.io/hostname selector; if the node is still desired, the next reconcile creates a replacement pinned by Node name",
+					pod.Name, nodeName)
+			case apierrors.IsNotFound(err):
+				// The cache still lists a Pod the API server no longer has, so its
+				// DELETE event is pending. Gate replacement creation on the reconcile
+				// that event enqueues, as for a delete issued here (the replacement
+				// uses GenerateName, so AlreadyExists cannot deduplicate a second
+				// one), but record no event: this call deleted nothing.
+				deleted = true
+			default:
+				return nil, fmt.Errorf("delete legacy hostname-pinned warmup Pod %s: %w", pod.Name, err)
+			}
+		}
+		return kept, nil
+	}
+	if active, err = migrate(activePods); err != nil {
+		return activePods, succeededPods, failedPods, deleted, err
+	}
+	if succeeded, err = migrate(succeededPods); err != nil {
+		return activePods, succeededPods, failedPods, deleted, err
+	}
+	if failed, err = migrate(failedPods); err != nil {
+		return activePods, succeededPods, failedPods, deleted, err
+	}
+	return active, succeeded, failed, deleted, nil
+}
+
+// dropCustomizedActionResultsForPod removes the CustomizedActionResult recorded from
+// podName, if any, from warmup's in-memory status.
+func dropCustomizedActionResultsForPod(warmup *workloadsv1alpha2.RoleBasedGroupWarmup, podName string) {
+	results := warmup.Status.CustomizedActionResults
+	kept := results[:0:0]
+	for i := range results {
+		if results[i].PodName != podName {
+			kept = append(kept, results[i])
+		}
+	}
+	if len(kept) == len(results) {
+		return
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	warmup.Status.CustomizedActionResults = kept
 }
 
 // buildWarmupPod constructs a Pod specification for warming up images on a specific node.
@@ -1213,7 +1462,10 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 				LabelManagedKey: constants.ManagedLabelValue,
 				LabelWarmupName: warmup.Name,
 				LabelWarmupUID:  string(warmup.UID),
-				LabelNodeName:   nodeName,
+				LabelNodeName:   nodeNameLabelValue(nodeName),
+			},
+			Annotations: map[string]string{
+				AnnotationNodeName: nodeName,
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -1223,9 +1475,7 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 			RestartPolicy:         corev1.RestartPolicyNever,
 			Tolerations:           warmup.Spec.Tolerations,
 			ActiveDeadlineSeconds: minimumCustomizedActionTimeout(actions),
-			NodeSelector: map[string]string{
-				"kubernetes.io/hostname": nodeName,
-			},
+			Affinity:              warmupNodeAffinity(nodeName),
 		},
 	}
 	if len(customizedMappings) > 0 {
@@ -1234,9 +1484,7 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 			r.Recorder.Eventf(warmup, corev1.EventTypeWarning, "CustomizedActionMappingError",
 				"Failed to record customized action container mappings for node %s: %v", nodeName, err)
 		} else {
-			pod.Annotations = map[string]string{
-				AnnotationCustomizedActionContainers: string(mappingJSON),
-			}
+			pod.Annotations[AnnotationCustomizedActionContainers] = string(mappingJSON)
 		}
 	}
 
@@ -1406,14 +1654,14 @@ func (r *RoleBasedGroupWarmupReconciler) updateStatusWithTarget(ctx context.Cont
 	// Count nodes at each state (node-level, not pod-level)
 	succeededNodeSet := make(map[string]bool)
 	for _, p := range succeededPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			succeededNodeSet[nodeName] = true
 		}
 	}
 
 	activeNodeSet := make(map[string]bool)
 	for _, p := range activePods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			if !succeededNodeSet[nodeName] && !permanentlyFailedNodes[nodeName] {
 				activeNodeSet[nodeName] = true
 			}

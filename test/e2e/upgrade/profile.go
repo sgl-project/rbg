@@ -67,6 +67,17 @@ type releaseProfile struct {
 	// See recordedRewrites.
 	rewrites recordedRewrites
 
+	// warmupNodeNameHop reports whether the hop records the warmup node-name
+	// migrations (see warmup_node_name.go): the release has the Warmup API, pins
+	// warmup Pods with the kubernetes.io/hostname node selector, and stores any
+	// nodeNames string. A pre-upgrade non-terminal Warmup with an entry that is not
+	// a Node name enters Failed/InvalidWarmupSpec and its Pods are deleted on the
+	// first reconcile if it is Running or has no phase yet, or once resumed if it
+	// is Paused, and a hostname-pinned Pod that is not bound to its Node is
+	// replaced by one pinned by Node name, whatever its phase. v0.7.0 has no
+	// Warmup API.
+	warmupNodeNameHop bool
+
 	// exclusiveTopologyFromLabel is the generated selector key in the from-release.
 	// Its replacement is allowed to roll only the isolated exclusive-topology fixture.
 	exclusiveTopologyFromLabel string
@@ -176,6 +187,7 @@ func v080Profile() *releaseProfile {
 			present:     risStrategyEnumPresent,
 		},
 		prunesRestartPolicyConfig:  false,
+		warmupNodeNameHop:          true,
 		rewrites:                   rewrites,
 		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
 	}

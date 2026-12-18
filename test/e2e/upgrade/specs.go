@@ -36,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
@@ -93,15 +94,23 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// preUpgradeMark bounds the event search: only pod-removal events recorded
 		// after this point can have been caused by the upgrade.
 		preUpgradeMark metav1.Time
-		// mutated collects RBGs whose churn a spec asked for -- phase 2's mid-rollout
-		// fixture and the objects phase 4 disturbs -- so the "everything else is still
-		// untouched" checks can exclude them.
+		// mutated collects the fixtures whose churn a spec asked for -- phase 2's
+		// mid-rollout fixture, the objects phase 4 disturbs, and the Warmup fixtures
+		// whose legacy Pods the upgrade deletes -- so the "everything else is still
+		// untouched" checks can exclude them. RBG names feed both the snapshot
+		// exclude() and the pod-removal event filter; Warmup names only matter to the
+		// event filter, where ownedByAny's name-prefix match covers the warmup Pods
+		// they own (exclude() ignores them since no RBG carries those names).
 		mutated []string
 		// midRollPodsBefore are the mid-rollout fixture's pods as they were before phase 2
 		// started rolling it. Every one of them must be gone once the partition is lifted
 		// and the rollout converges, which is the only way to tell a finished rollout from
 		// a stalled one.
 		midRollPodsBefore map[string]PodFacts
+		// legacyWarmupPods are the hostname-pinned warmup Pods the from-release created
+		// for the warmup node-name hop fixtures, by Warmup name. Nil when the
+		// from-release has no Warmup API or the upgrade target is not source-built.
+		legacyWarmupPods map[string]types.UID
 		// midRollPodsAtPartition are the same pods once the rollout has halted at the
 		// partition, immediately before helm runs: the instances still at the old revision
 		// plus the ones already replaced. The upgrade must leave all of them alone, which
@@ -275,6 +284,22 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		gomega.Eventually(func(g gomega.Gomega) {
 			exclusiveBefore = captureExclusiveTopology(g, f, exclusiveGroup, legacyLabel)
 		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("[phase 1] records Warmup Pods pinned by the legacy hostname selector", func() {
+		if !fromProfile().warmupNodeNameHop {
+			ginkgo.Skip(fmt.Sprintf("%s has no RoleBasedGroupWarmup API", fromGitTag()))
+		}
+		if !warmupNodeNameTargetBuilt() {
+			// Without the fixtures the phase 3 warmup specs skip too.
+			ginkgo.Skip("only a source-built upgrade target (RBGS_TO_TAG) runs the warmup node-name checks")
+		}
+		legacyWarmupPods = map[string]types.UID{
+			fxWarmupInvalidNodeName: createLegacyWarmup(f, fxWarmupInvalidNodeName, warmupInvalidNodeNameEntry),
+			fxWarmupLegacyPin:       createLegacyWarmup(f, fxWarmupLegacyPin, warmupLegacyPinNodeName),
+		}
+		// The upgrade deletes these Pods on purpose; keep them out of the churn checks.
+		mutated = append(mutated, fxWarmupInvalidNodeName, fxWarmupLegacyPin)
 	})
 
 	// ---------------------------------------------------------------------------
@@ -553,6 +578,20 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(
 				gomega.Equal(exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
 		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("[phase 3] fails a pre-upgrade Warmup whose nodeNames entry is not a Node name", func() {
+		if legacyWarmupPods == nil {
+			ginkgo.Skip("no pre-upgrade Warmup fixtures")
+		}
+		expectInvalidNodeNameWarmupFailed(f, legacyWarmupPods[fxWarmupInvalidNodeName])
+	})
+
+	ginkgo.It("[phase 3] replaces a pre-upgrade Warmup Pod pinned by the hostname label", func() {
+		if legacyWarmupPods == nil {
+			ginkgo.Skip("no pre-upgrade Warmup fixtures")
+		}
+		expectLegacyPinnedPodReplaced(f, legacyWarmupPods[fxWarmupLegacyPin])
 	})
 
 	ginkgo.It("[phase 3] creates the direct legacy RBG's discovery ConfigMap", func() {
