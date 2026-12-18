@@ -56,7 +56,13 @@ func TestV090ProfileRecordsOnlyScalingAdapterLabelBackfill(t *testing.T) {
 	t.Setenv("RBGS_FROM_GIT_TAG", "v0.9.0")
 	t.Setenv("RBGS_FROM_TAG", "")
 
-	profile := v090Profile()
+	// Through the selector, not the constructor: a switch arm wired to the wrong profile would
+	// still hand this test a non-nil profile with the right image tag, and the assertions below
+	// would pass against the wrong release.
+	profile := fromProfile()
+	require.NotNil(t, profile)
+	require.Equal(t, v090Profile().rewrites.discoveryConfigChildren, profile.rewrites.discoveryConfigChildren,
+		"the selector has to resolve v0.9.0 to its own profile")
 	require.Empty(t, profile.rewrites.specRewrites,
 		"v0.9.0's defaulters normalize the strategy type on write, so nothing is healed on upgrade")
 	require.Empty(t, profile.rewrites.engineRuntimeLabelPins,

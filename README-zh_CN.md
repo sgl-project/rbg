@@ -301,12 +301,13 @@ RBG 集成生态组件用于生产级 LLM 推理：
 通过 `RBGS_FROM_GIT_TAG` 指定。v0.7.0 这一跳会触发两项多跳改写：KEP-260 共享 Service
 选择器默认值、group-unique-hash 改为 group-uid。v0.8.0 这一跳只触发后一项，因为 v0.8.0 已经
 把共享 Service 的选择解析为 LeaderOnly，但仍然用 group-unique-hash 生成独占拓扑的选择器。
-这两跳都不期望 discovery ConfigMap 的内容被改写：在 KEP-576 注解出现之前创建的
+这两跳都不期望 set 子对象的 discovery ConfigMap 改变格式：在 KEP-576 注解出现之前创建的
 RoleBasedGroupSet 子对象会保留其 v1alpha1 内容格式，这正是该 KEP 对既有未标注对象的要求。
-这里说的是内容，而不是 ConfigMap 对象本身：当前控制器会补上旧版本没有写入的 `group-name`
-标签，因此升级过程中其元数据可能变化。覆盖内容保证的是两项检查，它们针对的子对象并不相同：
-阶段 3 检查两个 set 子对象中每个有状态角色的成员数量，阶段 4 只对 `fxSet` 执行扩容，并检查其
-ConfigMap 继续跟随模板且格式未发生变化。
+这里保证的是格式，以及阶段 3 检查的成员关系，而不是内容本身：其他 fixture 可以在保持旧格式的
+同时改变内容，例如 `fxLwp` 只有一个副本、两个组件，旧版本 builder 只生成一个地址，而当前版本
+为每个组件生成一个地址。这也不是针对 ConfigMap 对象本身：当前控制器会补上旧版本没有写入的
+`group-name` 标签，因此升级过程中其元数据可能变化。阶段 3 检查两个 set 子对象中每个有状态角色
+的成员数量，阶段 4 只对 `fxSet` 执行扩容，并检查其 ConfigMap 继续跟随模板且格式未发生变化。
 v0.9.0 这一跳不触发其中任何一项：它是生产升级路径，用于验证升级后不会移动任何工作负载
 （仅回填 has-scaling-adapter 标签）。
 

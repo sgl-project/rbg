@@ -305,14 +305,16 @@ from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises 
 rewrites: the KEP-260 shared Service selector default and group-unique-hash to group-uid. The
 v0.8.0 leg exercises the second only, because v0.8.0 already resolves the shared Service
 selection to LeaderOnly but still derives the exclusive-topology selector from group-unique-hash.
-Neither of those legs expects the discovery ConfigMap content to be rewritten: a
+Neither of those legs expects the discovery ConfigMap of a set child to change format: a
 RoleBasedGroupSet child created before the KEP-576 annotation existed keeps its v1alpha1 content
-format, which is what the KEP requires of an existing unannotated object. That is about the
-content, not the ConfigMap object: the current controller adds the `group-name` label the older
-releases did not write, so the metadata may change during the upgrade. Two checks cover the
-content guarantee, and they do not cover the same children: phase 3 checks the member count of
-every stateful role of both set children, and phase 4 scales one of them -- `fxSet` -- and checks
-that its ConfigMap keeps following the template without the format changing. The v0.9.0 leg exercises none of the rewrites: it is the
+format, which is what the KEP requires of an existing unannotated object. The guarantee is the
+format and the membership phase 3 checks, not the bytes: another fixture can change content while
+keeping the legacy format, as `fxLwp` does, because the older builders emit one address for its
+single replica where the current one emits a component address per component. It is not about the
+ConfigMap object either: the current controller adds the `group-name` label the older releases did
+not write, so the metadata may change during the upgrade. Phase 3 checks the member count of every
+stateful role of both set children, and phase 4 scales one of them -- `fxSet` -- and checks that
+its ConfigMap keeps following the template without the format changing. The v0.9.0 leg exercises none of the rewrites: it is the
 production hop and asserts that the upgrade moves nothing.
 
 Run it against a disposable cluster with no existing RBG install: the suite installs and

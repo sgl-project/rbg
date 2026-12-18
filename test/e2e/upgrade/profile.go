@@ -278,11 +278,13 @@ func v090Profile() *releaseProfile {
 	// rewrites either.
 	//
 	// The has-scaling-adapter label is the one thing this hop still writes: v0.9.0 does not
-	// set it at all, and the controller backfills it on the first reconcile of any RBG with
-	// an enabled scaling adapter, so the fixture that has one carries the label afterwards
-	// on every hop. Leaving it unrecorded made phase 3 report "up-sa: false -> true" as an
-	// unrecorded metadata change on the v0.9.0 leg, which is a gap in this profile rather
-	// than a defect in the hop.
+	// set it at all, and the controller backfills it on the first reconcile, so fxScaling --
+	// the one fixture with an enabled scaling adapter -- carries the label afterwards on every
+	// hop. Leaving it unrecorded made phase 3 report "up-sa: false -> true" as an unrecorded
+	// metadata change on the v0.9.0 leg, which is a gap in this profile rather than a defect in
+	// the hop. The backfill is not universal: reconcileScalingAdapterLabel skips the patch when
+	// defaulting would change the stored spec, which the legacy-strategy case in
+	// TestReconcileScalingAdapterLabel covers, so the claim is scoped to the fixture here.
 	//
 	// The KEP-260 selector narrowing, the KEP-576 discovery ConfigMap rewrite and the
 	// group-unique-hash -> group-uid rename all landed before v0.9.0, so a v0.9.0 cluster
