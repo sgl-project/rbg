@@ -678,11 +678,6 @@ type RoleBasedGroupStatus struct {
 	// object for which every role workload was last verified as rolled out.
 	// +optional
 	ObservedRolloutRequest string `json:"observedRolloutRequest,omitempty"`
-
-	// CoordinationMaxUnavailablePods sums each covered role's resolved unavailable-instance
-	// budget times its Pods per replica. It is zero when no rule enables parallelAdvance.
-	// +optional
-	CoordinationMaxUnavailablePods int32 `json:"coordinationMaxUnavailablePods,omitempty"`
 }
 
 // RoleStatus shows the current state of a specific role

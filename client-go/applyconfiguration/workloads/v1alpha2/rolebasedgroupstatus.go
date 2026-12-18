@@ -24,11 +24,10 @@ import (
 // RoleBasedGroupStatusApplyConfiguration represents a declarative configuration of the RoleBasedGroupStatus type for use
 // with apply.
 type RoleBasedGroupStatusApplyConfiguration struct {
-	ObservedGeneration             *int64                           `json:"observedGeneration,omitempty"`
-	Conditions                     []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
-	RoleStatuses                   []RoleStatusApplyConfiguration   `json:"roleStatuses,omitempty"`
-	ObservedRolloutRequest         *string                          `json:"observedRolloutRequest,omitempty"`
-	CoordinationMaxUnavailablePods *int32                           `json:"coordinationMaxUnavailablePods,omitempty"`
+	ObservedGeneration     *int64                           `json:"observedGeneration,omitempty"`
+	Conditions             []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
+	RoleStatuses           []RoleStatusApplyConfiguration   `json:"roleStatuses,omitempty"`
+	ObservedRolloutRequest *string                          `json:"observedRolloutRequest,omitempty"`
 }
 
 // RoleBasedGroupStatusApplyConfiguration constructs a declarative configuration of the RoleBasedGroupStatus type for use with
@@ -76,13 +75,5 @@ func (b *RoleBasedGroupStatusApplyConfiguration) WithRoleStatuses(values ...*Rol
 // If called multiple times, the ObservedRolloutRequest field is set to the value of the last call.
 func (b *RoleBasedGroupStatusApplyConfiguration) WithObservedRolloutRequest(value string) *RoleBasedGroupStatusApplyConfiguration {
 	b.ObservedRolloutRequest = &value
-	return b
-}
-
-// WithCoordinationMaxUnavailablePods sets the CoordinationMaxUnavailablePods field in the declarative configuration to the given value
-// and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the CoordinationMaxUnavailablePods field is set to the value of the last call.
-func (b *RoleBasedGroupStatusApplyConfiguration) WithCoordinationMaxUnavailablePods(value int32) *RoleBasedGroupStatusApplyConfiguration {
-	b.CoordinationMaxUnavailablePods = &value
 	return b
 }

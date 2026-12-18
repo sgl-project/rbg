@@ -39,7 +39,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -4108,7 +4107,7 @@ func Test_CalculateNextRollingTarget_QuotedNumericMaxSkewUsesTheCountPath(t *tes
 // as progress would withhold the release for good: prefill at 55 of 1000 and decode at 5 of
 // 10 with integer skew 50 and decode pinned at 5 leaves prefill stuck at 55. With the
 // partition ceiling in the decision, prefill is released and its partition lets it move.
-func Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerStillReleases(t *testing.T) {
+func Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerHoldsTheRule(t *testing.T) {
 	maxSkew := intstr.FromInt32(50)
 	replicas := func(n int32) *int32 { return &n }
 
@@ -4149,13 +4148,14 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionPinnedFollowerStillReleas
 
 	r := &RoleBasedGroupReconciler{}
 	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, policyRule, roleStatuses, nil, nil)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "cannot be satisfied",
+		"decode is pinned by its own partition, so prefill cannot advance inside the bound and the rule has to say so")
 
 	prefill, ok := strategies["prefill"]
 	require.True(t, ok, "prefill has no rolling update strategy")
 	require.NotNil(t, prefill.Partition, "prefill has no partition")
-	require.Less(t, prefill.Partition.IntVal, int32(1000-55),
-		"prefill must be allowed past its pinned count of 55 rather than waiting on decode forever")
+	require.Equal(t, int32(1000-55), prefill.Partition.IntVal,
+		"prefill holds at its observed 55 updated replicas instead of being released past the bound")
 
 	decode, ok := strategies["decode"]
 	require.True(t, ok, "decode has no rolling update strategy")
@@ -4212,7 +4212,7 @@ func Test_CalculateRollingUpdateForPolicyRule_InvalidMaxSkewFailsTheRound(t *tes
 // a follower advancing and is held at 2. The merge then keeps rule 2's larger partition and
 // pins A at 1, so the advance never lands and the state repeats for ever. The release
 // decision has to see the merged ceiling, which is what effectiveRolePartitions supplies.
-func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStillReleases(t *testing.T) {
+func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionHolds(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 	maxSkewOne := intstr.FromInt32(1)
 	partitionOne := intstr.FromInt32(1)
@@ -4254,15 +4254,17 @@ func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStill
 
 	r := &RoleBasedGroupReconciler{}
 	strategies, err := r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, roleStatuses, nil)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "cannot be satisfied",
+		"a is pinned by its own rule, so rule a-b cannot advance b inside the bound and has to say so")
 
-	// A is pinned by rule 2 at one updated replica, so rule 1 must not count it as a
-	// follower that advances, and B has to be allowed past its two updated replicas.
+	// A is pinned by rule 2 at one updated replica, so rule 1 cannot count it as a follower
+	// that advances. B therefore holds at its observed two updated replicas instead of being
+	// released past the bound, and A keeps the user's partition.
 	b, ok := strategies["b"]
 	require.True(t, ok, "b has no rolling update strategy")
 	require.NotNil(t, b.Partition, "b has no partition")
-	require.Less(t, b.Partition.IntVal, int32(3),
-		"b must be allowed to advance rather than waiting on a pinned follower for ever")
+	require.Equal(t, int32(3), b.Partition.IntVal,
+		"b holds at its observed mix: 5 replicas, 2 updated")
 
 	a, ok := strategies["a"]
 	require.True(t, ok, "a has no rolling update strategy")
@@ -4272,11 +4274,10 @@ func Test_CalculateRollingUpdateForAllCoordination_OverlappingRulePartitionStill
 }
 
 // Test_CalculateRollingUpdateForPolicyRule_QuotedCountBudgetReachesTheChild covers a rule-level
-// maxUnavailable written as a quoted count. Admission accepts it, canonicalCountOrPercent counts it
-// in status.coordinationMaxUnavailablePods, and the child's parser rejects a non-percentage string:
+// maxUnavailable written as a quoted count. The child's parser rejects a non-percentage string, so
 // copying the raw field into the rendered strategy made the stateless child roll with a budget of 0
-// while status reported the count. The rendered budget has to resolve to the same number the
-// aggregate reports, on the success path and on the held path.
+// while the policy asked for one. The rendered budget has to resolve to the count, on the success
+// path and on the held path.
 func Test_CalculateRollingUpdateForPolicyRule_QuotedCountBudgetReachesTheChild(t *testing.T) {
 	replicas := func(n int32) *int32 { return &n }
 	maxSkew := intstr.FromInt32(1)
@@ -5315,7 +5316,14 @@ func Test_CalculateNextRollingTarget_IntegerSkewNeverMovesBackwards(t *testing.T
 				if round > ts.roundBudget {
 					t.Fatalf("still rolling after %d rounds, budget %d: updated=%v", round, ts.roundBudget, updated)
 				}
-				target := rollingTargetFor(t, maxSkewArg(ts.maxSkew), roles, ts.desired, updated, ts.desired, nil)
+				target, err := rollingTargetErr(t, maxSkewArg(ts.maxSkew), roles, ts.desired, updated, ts.desired, nil)
+				if err != nil {
+					// The bound is a guarantee: the rollout stops here and the warning names
+					// the roles, rather than being released past maxSkew.
+					require.ErrorContains(t, err, "cannot be satisfied")
+					require.Positive(t, round, "the hold must not fire before the first round")
+					break
+				}
 				done := true
 				for role := range roles {
 					if target[role] < updated[role] {
@@ -5342,6 +5350,13 @@ func rollingTargetFor(t *testing.T, maxSkew *intstr.IntOrString, roles sets.Set[
 	target, err := calculateNextRollingTarget(maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated, true)
 	require.NoError(t, err)
 	return target
+}
+
+// rollingTargetErr is rollingTargetFor for the rounds that hold instead of advancing: the
+// unreachable bound comes back as the error the reconciler turns into a warning.
+func rollingTargetErr(t *testing.T, maxSkew *intstr.IntOrString, roles sets.Set[string], desiredReplicas, updatedReplicas, readyReplicas, maxUpdated map[string]int32) (map[string]int32, error) {
+	t.Helper()
+	return calculateNextRollingTarget(maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated, true)
 }
 
 // maxSkewArg turns a maxSkew string from a test table into the IntOrString the
@@ -5419,7 +5434,11 @@ func Test_CalculateNextRollingTarget_IntegerSkewIsAnAllowanceRelativeToObservedP
 // round, the hold is released so the rollout can finish, and that release crosses the band
 // from inside it: prefill goes to 85, a spread of 75 replicas. Both halves are documented in
 // doc/features/coordinated-policy.md.
-func Test_CalculateNextRollingTarget_ReleaseCrossesBandWhenNoFollowerAdvances(t *testing.T) {
+// Test_CalculateNextRollingTarget_HoldsWhenTheBandIsUnreachable covers the review's 1000/10
+// shape with an integer bound of 50: while decode can still move the band holds prefill, and
+// once decode reaches its desired count no role can advance, so the round fails with the
+// numbers instead of releasing the bound.
+func Test_CalculateNextRollingTarget_HoldsWhenTheBandIsUnreachable(t *testing.T) {
 	maxSkew := "50"
 	roles := sets.New[string]("prefill", "decode")
 	desiredReplicas := map[string]int32{"prefill": 1000, "decode": 10}
@@ -5431,21 +5450,20 @@ func Test_CalculateNextRollingTarget_ReleaseCrossesBandWhenNoFollowerAdvances(t 
 		"the held role must not move while another role is still updating")
 
 	released := map[string]int32{"prefill": 60, "decode": 10}
-	require.Equal(t,
-		map[string]int32{"prefill": 85, "decode": 10},
-		rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, released, desiredReplicas, nil),
-		"the release should let the last role continue past the band")
+	_, err := rollingTargetErr(t, maxSkewArg(maxSkew), roles, desiredReplicas, released, desiredReplicas, nil)
+	require.ErrorContains(t, err, "cannot be satisfied",
+		"an unreachable integer bound holds the rollout instead of being released past it")
+	require.ErrorContains(t, err, "prefill has 60 of 1000 replicas updated")
 }
 
-// Test_CalculateNextRollingTarget_ThreeRoleCountBandReleasesWhenNoRoleAdvances covers a
+// Test_CalculateNextRollingTarget_ThreeRoleCountBandHoldsWhenNoRoleAdvances covers a
 // deadlock the two-role shapes cannot show, using the numbers from review: integer maxSkew
 // 50, prefill at 100 of 1000 updated and slowest by ratio, encoder at 200 of 400, decode at
-// 9 of 10. Prefill is held at 100 by its band from decode, and encoder is held at 200 by
-// its ceiling from prefill's observed count. Once decode reaches 10 neither of them can
-// move, because each ceiling is measured from the other's observed count, so releasing
-// only when every other role is at its desired replicas leaves both waiting for good. The
-// release fires when no other role advances in the round, and the rollout then finishes.
-func Test_CalculateNextRollingTarget_ThreeRoleCountBandReleasesWhenNoRoleAdvances(t *testing.T) {
+// 9 of 10. Prefill is held at 100 by its band from decode, and encoder is held at 200 by its
+// ceiling from prefill's observed count. Once decode reaches 10 none of the three can move,
+// because each ceiling is measured from another role's observed count. The bound is a
+// guarantee, so the round fails with the numbers rather than releasing past it.
+func Test_CalculateNextRollingTarget_ThreeRoleCountBandHoldsWhenNoRoleAdvances(t *testing.T) {
 	maxSkew := "50"
 	roles := sets.New[string]("prefill", "encoder", "decode")
 	desiredReplicas := map[string]int32{"prefill": 1000, "encoder": 400, "decode": 10}
@@ -5458,25 +5476,10 @@ func Test_CalculateNextRollingTarget_ThreeRoleCountBandReleasesWhenNoRoleAdvance
 		updatedReplicas[role] = target[role]
 	}
 
-	for round := 2; ; round++ {
-		if round > 60 {
-			t.Fatalf("still rolling after %d rounds: updated=%v", round, updatedReplicas)
-		}
-		target = rollingTargetFor(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
-		done := true
-		for role := range roles {
-			if target[role] < updatedReplicas[role] {
-				t.Fatalf("round %d moves %s backwards: updated=%d target=%d", round, role, updatedReplicas[role], target[role])
-			}
-			updatedReplicas[role] = target[role]
-			if target[role] < desiredReplicas[role] {
-				done = false
-			}
-		}
-		if done {
-			return
-		}
-	}
+	_, err := rollingTargetErr(t, maxSkewArg(maxSkew), roles, desiredReplicas, updatedReplicas, desiredReplicas, nil)
+	require.ErrorContains(t, err, "cannot be satisfied",
+		"with no role able to advance inside the bound the round has to hold and say so")
+	require.ErrorContains(t, err, "prefill has 100 of 1000 replicas updated")
 }
 
 // Test_CalculateNextRollingTarget_ParallelAdvancesSeveralRolesInOneRound pins the
@@ -5740,273 +5743,6 @@ func mergedStrategiesFor(
 	return merged
 }
 
-// Test_coordinationMaxUnavailablePods_SumsOnlyTheRulesThatOptIn pins the number the status
-// field reports: only rules that enable parallelAdvance roll their roles together, so only
-// they contribute, and 100, 10 and 1 replicas at 10% resolve to 10, 1 and 1 pods.
-func Test_coordinationMaxUnavailablePods_SumsOnlyTheRulesThatOptIn(t *testing.T) {
-	rbg := &workloadsv1alpha2.RoleBasedGroup{
-		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-			Roles: []workloadsv1alpha2.RoleSpec{
-				{Name: "prefill", Replicas: ptr.To(int32(100))},
-				{Name: "decode", Replicas: ptr.To(int32(10))},
-				{Name: "router", Replicas: ptr.To(int32(1))},
-			},
-		},
-	}
-	tenPercent := intstr.FromString("10%")
-	policy := &workloadsv1alpha2.CoordinatedPolicy{
-		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
-				{
-					Name:  "pd",
-					Roles: []string{"prefill", "decode", "router"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxUnavailable: &tenPercent,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	require.Equal(t, int32(0), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
-		"a rule that keeps the default rolls one role at a time and contributes nothing")
-
-	policy.Spec.Policies[0].Strategy.RollingUpdate.ParallelAdvance = true
-	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
-		"100, 10 and 1 replicas at 10%% resolve to 10, 1 and 1 pods")
-
-	// With no maxUnavailable anywhere, the children fall back to the RoleInstanceSet default, so
-	// the aggregate must resolve that default rather than report 0 for a role that can lose 10%.
-	policy.Spec.Policies[0].Strategy.RollingUpdate.MaxUnavailable = nil
-	require.Equal(t, int32(12), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
-		"the unset case resolves the 10%% child default: 10 + 1 + 1")
-}
-
-// Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate covers the lifecycle the review
-// asked for: enabling parallelAdvance records the aggregate in the persisted status, changing the
-// policy records the new number, and deleting the policy resets the field and drops the warning
-// entry. Step 3's status apply has already run by the time Step 5 computes the aggregate, and on a
-// healthy RBG no later writer runs, so the value has to be written here rather than assumed to ride
-// along with one that may never come.
-func Test_HandleCoordinationStrategies_PersistsAndClearsTheAggregate(t *testing.T) {
-	ctx := context.Background()
-	replicas := func(n int32) *int32 { return &n }
-	tenPercent := intstr.FromString("10%")
-	twentyPercent := intstr.FromString("20%")
-	maxSkew := intstr.FromString("10%")
-	key := types.NamespacedName{Name: "pd", Namespace: "default"}
-
-	rbg := &workloadsv1alpha2.RoleBasedGroup{
-		ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
-		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-			Roles: []workloadsv1alpha2.RoleSpec{
-				{Name: "prefill", Replicas: replicas(100)},
-				{Name: "decode", Replicas: replicas(10)},
-				{Name: "router", Replicas: replicas(1)},
-			},
-		},
-	}
-	policy := &workloadsv1alpha2.CoordinatedPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
-		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
-				{
-					Name:  "pd",
-					Roles: []string{"prefill", "decode", "router"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxSkew:         &maxSkew,
-							MaxUnavailable:  &tenPercent,
-							ParallelAdvance: true,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	scheme := runtime.NewScheme()
-	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rbg).WithObjects(rbg, policy).Build()
-	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(10)}
-	stored := &workloadsv1alpha2.RoleBasedGroup{}
-
-	_, err := r.handleCoordinationStrategies(ctx, rbg, nil, nil)
-	require.NoError(t, err)
-	require.Equal(t, int32(12), rbg.Status.CoordinationMaxUnavailablePods,
-		"100, 10 and 1 replicas at 10%% resolve to 12")
-	require.NoError(t, c.Get(ctx, key, stored))
-	require.Equal(t, int32(12), stored.Status.CoordinationMaxUnavailablePods,
-		"the aggregate must be persisted, not only assigned in memory")
-
-	require.NoError(t, c.Get(ctx, key, policy))
-	policy.Spec.Policies[0].Strategy.RollingUpdate.MaxUnavailable = &twentyPercent
-	require.NoError(t, c.Update(ctx, policy))
-	_, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
-	require.NoError(t, err)
-	require.NoError(t, c.Get(ctx, key, stored))
-	require.Equal(t, int32(23), stored.Status.CoordinationMaxUnavailablePods,
-		"20%% of 100, 10 and 1 resolves to 20 + 2 + 1")
-
-	r.coordinationWarnings.Store(key, coordinationWarningSignature{detail: "pd/1/boom"})
-	require.NoError(t, c.Delete(ctx, policy))
-	_, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
-	require.NoError(t, err)
-	require.NoError(t, c.Get(ctx, key, stored))
-	require.Equal(t, int32(0), stored.Status.CoordinationMaxUnavailablePods,
-		"a deleted policy must not leave a stale aggregate on the RBG")
-	_, seen := r.coordinationWarnings.Load(key)
-	require.False(t, seen, "a deleted policy must drop its warning entry")
-}
-
-// Test_coordinationMaxUnavailablePods_RoundsLikeTheChild pins the rounding rule. The child rounds
-// a percentage maxUnavailable up only when maxSurge resolves to 0, so 10% of 15 replicas is 2
-// without a surge allowance and 1 with one.
-func Test_coordinationMaxUnavailablePods_RoundsLikeTheChild(t *testing.T) {
-	rbg := &workloadsv1alpha2.RoleBasedGroup{
-		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-			Roles: []workloadsv1alpha2.RoleSpec{
-				{Name: "a", Replicas: ptr.To(int32(15))},
-				{Name: "b", Replicas: ptr.To(int32(15))},
-			},
-		},
-	}
-	tenPercent := intstr.FromString("10%")
-	maxSkew := intstr.FromString("10%")
-	surge := intstr.FromInt32(1)
-	policy := &workloadsv1alpha2.CoordinatedPolicy{
-		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
-				{
-					Name:  "a-b",
-					Roles: []string{"a", "b"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxSkew:         &maxSkew,
-							MaxUnavailable:  &tenPercent,
-							ParallelAdvance: true,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	require.Equal(t, int32(4), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
-		"without maxSurge the child rounds 10%% of 15 up, so 2 + 2")
-
-	rbg.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
-		RollingUpdate: &workloadsv1alpha2.RollingUpdate{MaxSurge: &surge},
-	}
-	require.Equal(t, int32(3), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
-		"a role with maxSurge 1 rounds 10%% of 15 down to 1, and the other role still rounds up to 2")
-}
-
-func Test_coordinationMaxUnavailablePods_FloorsStatefulBudgetWithoutSurge(t *testing.T) {
-	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-		Roles: []workloadsv1alpha2.RoleSpec{
-			{Name: "stateful", Replicas: ptr.To(int32(4)), Pattern: workloadsv1alpha2.Pattern{LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{Size: ptr.To(int32(3))}}},
-			{Name: "surge", Replicas: ptr.To(int32(4))},
-			{Name: "stateless", Replicas: ptr.To(int32(4)), Annotations: map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}},
-		},
-	}}
-	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"stateful", "surge", "stateless"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
-		}}},
-	}}
-	zero, surge := intstr.FromInt32(0), intstr.FromInt32(1)
-	strategies := map[string]workloadsv1alpha2.RollingUpdate{
-		"stateful": {MaxUnavailable: &zero}, "surge": {MaxUnavailable: &zero, MaxSurge: &surge}, "stateless": {MaxUnavailable: &zero},
-	}
-	require.EqualValues(t, 3, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
-		"only the no-surge stateful role floors its budget to one instance (three Pods)")
-}
-
-func Test_coordinationMaxUnavailablePods_NegativeSurgeFollowsTheRolePattern(t *testing.T) {
-	// 5 replicas at 25% and maxSurge: -1. The stateful child clamps the surge to zero, rounds
-	// the budget up and floors it to one instance, so it reports 2. The stateless child keeps
-	// the negative value, rounds down and has no floor, so it reports 1. Deriving no-surge from
-	// the negative value alone reported 2 for both.
-	quarter := intstr.FromString("25%")
-	negativeSurge := intstr.FromInt32(-1)
-	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"stateful", "stateless"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
-		}}},
-	}}
-
-	for _, tc := range []struct {
-		name      string
-		stateless bool
-		want      int32
-	}{
-		{name: "stateful", want: 2},
-		{name: "stateless", stateless: true, want: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			role := workloadsv1alpha2.RoleSpec{Name: tc.name, Replicas: ptr.To(int32(5))}
-			if tc.stateless {
-				role.Annotations = map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}
-			}
-			rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{role}}}
-			strategies := map[string]workloadsv1alpha2.RollingUpdate{
-				tc.name: {MaxUnavailable: &quarter, MaxSurge: &negativeSurge},
-			}
-			require.EqualValues(t, tc.want, coordinationMaxUnavailablePods(rbg, policy, strategies, nil))
-		})
-	}
-}
-
-// Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules covers a role that sits
-// in two rules that both opt in. The rendered strategy for such a role is the merged one, which
-// keeps the smaller maxUnavailable, so summing per rule would report 30 for a set the children can
-// only take 20 down from.
-func Test_coordinationMaxUnavailablePods_MergesRolesSharedByOverlappingRules(t *testing.T) {
-	rbg := &workloadsv1alpha2.RoleBasedGroup{
-		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-			Roles: []workloadsv1alpha2.RoleSpec{
-				{Name: "a", Replicas: ptr.To(int32(10))},
-				{Name: "b", Replicas: ptr.To(int32(10))},
-				{Name: "c", Replicas: ptr.To(int32(10))},
-			},
-		},
-	}
-	ten := intstr.FromInt32(10)
-	five := intstr.FromInt32(5)
-	policy := &workloadsv1alpha2.CoordinatedPolicy{
-		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
-				{
-					Name:  "a-b",
-					Roles: []string{"a", "b"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxUnavailable:  &ten,
-							ParallelAdvance: true,
-						},
-					},
-				},
-				{
-					Name:  "a-c",
-					Roles: []string{"a", "c"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxUnavailable:  &five,
-							ParallelAdvance: true,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	require.Equal(t, int32(20), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
-		"role a merges to the smaller 5, so the union is 5 + 10 + 5 rather than 10 + 10 + 5 + 5")
-}
-
 // Test_EffectiveRolePartitions_KeepsThePinOfARoleWithoutSpecReplicas covers a role that omits
 // spec.replicas, which defaults to 1. The guard used to skip such a role, leaving no entry, and
 // the step partition then overwrote the user's partition for it.
@@ -6215,96 +5951,6 @@ func Test_calculateNextRollingTargetFromPolicy_ZeroRenderedRoleLeavesTheBand(t *
 	}
 }
 
-// Test_coordinationMaxUnavailablePods_UsesTheMergedStrategy covers a role that one parallel rule
-// and one default rule share. The child renders the merged strategy, which keeps the smaller
-// maxUnavailable, so the aggregate has to report the sequential rule's cap rather than the
-// parallel rule's allowance: 5 + 10, not 10 + 10.
-func Test_coordinationMaxUnavailablePods_UsesTheMergedStrategy(t *testing.T) {
-	replicas := func(n int32) *int32 { return &n }
-	rbg := &workloadsv1alpha2.RoleBasedGroup{
-		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-			Roles: []workloadsv1alpha2.RoleSpec{
-				{Name: "prefill", Replicas: replicas(100)},
-				{Name: "decode", Replicas: replicas(100)},
-				{Name: "router", Replicas: replicas(100)},
-			},
-		},
-	}
-	ten := intstr.FromInt32(10)
-	five := intstr.FromInt32(5)
-	policy := &workloadsv1alpha2.CoordinatedPolicy{
-		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
-				{
-					Name:  "parallel",
-					Roles: []string{"prefill", "decode"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxUnavailable:  &ten,
-							ParallelAdvance: true,
-						},
-					},
-				},
-				{
-					Name:  "sequential",
-					Roles: []string{"prefill", "router"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxUnavailable: &five,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	require.Equal(t, int32(15), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
-		"prefill rolls with the sequential rule's 5, decode with 10, and the router does not opt in")
-}
-
-// Test_coordinationMaxUnavailablePods_CountsPodsForMultiPodRoles covers the field's promise: it
-// is a Pod count, and a leader-worker replica renders Size pods, so a role allowed 2 instances
-// at Size 4 can lose 8 Pods, not 2.
-func Test_coordinationMaxUnavailablePods_CountsPodsForMultiPodRoles(t *testing.T) {
-	replicas := func(n int32) *int32 { return &n }
-	two := intstr.FromInt32(2)
-	rbg := &workloadsv1alpha2.RoleBasedGroup{
-		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-			Roles: []workloadsv1alpha2.RoleSpec{
-				{
-					Name:     "prefill",
-					Replicas: replicas(10),
-					Pattern: workloadsv1alpha2.Pattern{
-						LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{
-							Size: ptr.To(int32(4)),
-						},
-					},
-				},
-				{Name: "decode", Replicas: replicas(10)},
-			},
-		},
-	}
-	policy := &workloadsv1alpha2.CoordinatedPolicy{
-		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
-				{
-					Name:  "pd",
-					Roles: []string{"prefill", "decode"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxUnavailable:  &two,
-							ParallelAdvance: true,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	require.Equal(t, int32(10), coordinationMaxUnavailablePods(rbg, policy, mergedStrategiesFor(t, rbg, policy), nil),
-		"prefill allows 2 instances of 4 Pods each and decode 2 Pods of its own")
-}
-
 // Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards covers the floor in default
 // mode. The bound is measured from the fastest role, so it can sit below what the slowest role
 // already reached; without the floor that role would be rolled back, which no release did.
@@ -6316,15 +5962,9 @@ func Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards(t *testing.T
 	ready := map[string]int32{"big": 100, "small": 9}
 
 	targets, err := calculateNextRollingTarget(&maxSkew, coordinationRoles, desired, updated, ready, nil, false)
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, targets["big"], updated["big"],
-		"the slowest role must never be given a target below its observed count")
-	require.GreaterOrEqual(t, targets["small"], updated["small"])
-	// The floor alone would still pass if the release were gated on parallelAdvance: big would be
-	// held at its observed 100 and only never move backwards. The release is not gated, so the
-	// slowest role advances by its step of maxSkew/2 here, and that is what this pins.
-	require.Equal(t, int32(125), targets["big"],
-		"the release must let the slowest role advance in default mode")
+	require.ErrorContains(t, err, "cannot be satisfied",
+		"an unreachable integer bound holds the rollout in default mode too")
+	require.Nil(t, targets)
 }
 
 // Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole pins the documented
@@ -6358,88 +5998,6 @@ func Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole(t
 	require.NoError(t, err)
 	require.Empty(t, targets,
 		"one rendered role leaves no band, which is the one-role case")
-}
-
-// Test_handleCoordinationStrategies_ConflictRequeues covers the requeue the aggregate write
-// needs. A status conflict is not fatal, but it is not nothing either: the value the write
-// carries is not persisted, and RBGPredicate ignores status-only changes, so a
-// reconcile that swallowed the requeue would leave the recorded aggregate stale for ever.
-func Test_handleCoordinationStrategies_ConflictRequeues(t *testing.T) {
-	replicas := func(n int32) *int32 { return &n }
-	ctx := context.Background()
-	tenPercent := intstr.FromString("10%")
-	maxSkewTen := intstr.FromString("10%")
-	key := types.NamespacedName{Name: "pd", Namespace: "default"}
-
-	rbg := &workloadsv1alpha2.RoleBasedGroup{
-		ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
-		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-			Roles: []workloadsv1alpha2.RoleSpec{
-				{Name: "prefill", Replicas: replicas(10)},
-				{Name: "decode", Replicas: replicas(10)},
-			},
-		},
-	}
-	policy := &workloadsv1alpha2.CoordinatedPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
-		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
-				{
-					Name:  "pd",
-					Roles: []string{"prefill", "decode"},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxSkew:         &maxSkewTen,
-							MaxUnavailable:  &tenPercent,
-							ParallelAdvance: true,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	scheme := runtime.NewScheme()
-	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
-	conflicts := 0
-	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(rbg).
-		WithObjects(rbg, policy).
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourcePatch: func(
-				ctx context.Context, cl client.Client, subresource string,
-				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption,
-			) error {
-				if subresource == "status" && conflicts == 0 {
-					conflicts++
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: workloadsv1alpha2.GroupVersion.Group, Resource: "rolebasedgroups"},
-						obj.GetName(), errors.New("simulated conflict"))
-				}
-				return cl.Status().Patch(ctx, obj, patch, opts...)
-			},
-		}).Build()
-	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(10)}
-
-	plan, err := r.handleCoordinationStrategies(ctx, rbg, nil, nil)
-	strategies, requeue := plan.strategies, plan.requeue
-	require.NoError(t, err, "a conflict-only status error must not abort the reconcile")
-	require.NotNil(t, strategies, "the roles must still be rendered with the coordination applied")
-	require.True(t, requeue, "the conflicted aggregate write must ask for a requeue")
-
-	stored := &workloadsv1alpha2.RoleBasedGroup{}
-	require.NoError(t, c.Get(ctx, key, stored))
-	require.Equal(t, int32(0), stored.Status.CoordinationMaxUnavailablePods,
-		"the conflicted write must not have landed")
-
-	// The next pass reads the object again, so the in-memory value is the persisted one.
-	require.NoError(t, c.Get(ctx, key, rbg))
-	plan, err = r.handleCoordinationStrategies(ctx, rbg, nil, nil)
-	require.NoError(t, err)
-	require.False(t, plan.requeue, "the retried write must not ask for another requeue")
-	require.NoError(t, c.Get(ctx, key, stored))
-	require.Equal(t, int32(2), stored.Status.CoordinationMaxUnavailablePods,
-		"the retry must record the aggregate the conflict dropped")
 }
 
 // Test_handleCoordinationStrategies_UnreadableMaxUnavailableHoldsTheRoles covers the third
@@ -6654,102 +6212,6 @@ func Test_handleCoordinationStrategies_RaisesTheGangMinimumBeforeTheHold(t *test
 		"role b is outside the gang and still renders at its 4 spec replicas")
 }
 
-func Test_preferCoordinationRetry(t *testing.T) {
-	delayed := ctrl.Result{RequeueAfter: incompatibleGangConfigRequeue}
-	require.Equal(t, delayed, preferCoordinationRetry(delayed, false))
-	got := preferCoordinationRetry(delayed, true)
-	require.Zero(t, got.RequeueAfter, "the delayed gang retry must not mask the workqueue retry")
-	require.True(t, got.Requeue) //nolint:staticcheck // Use the workqueue's backoff.
-}
-
-// Test_Reconcile_CoordinationConflictRequeues covers the requeue's whole path. RBGPredicate
-// ignores status-only changes, so a requeue lost between the coordination step and the
-// returned ctrl.Result would leave status.coordinationMaxUnavailablePods stale until the next spec
-// edit, and nothing would notice.
-func Test_Reconcile_CoordinationConflictRequeues(t *testing.T) {
-	ctx := ctrl.LoggerInto(context.Background(), zap.New())
-	testScheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
-	require.NoError(t, workloadsv1alpha2.AddToScheme(testScheme))
-
-	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").Obj()
-	second := *rbg.Spec.Roles[0].DeepCopy()
-	second.Name = "second"
-	rbg.Spec.Roles = append(rbg.Spec.Roles, second)
-
-	tenPercent := intstr.FromString("10%")
-	maxSkewTen := intstr.FromString("10%")
-	policy := &workloadsv1alpha2.CoordinatedPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: rbg.Name, Namespace: rbg.Namespace},
-		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
-				{
-					Name:  "both",
-					Roles: []string{rbg.Spec.Roles[0].Name, second.Name},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-							MaxSkew:         &maxSkewTen,
-							MaxUnavailable:  &tenPercent,
-							ParallelAdvance: true,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Only the patch that carries the aggregate conflicts: Step 3's status apply writes the field
-	// as zero and has to go through, so the reconcile reaches the coordination step.
-	conflicts := 0
-	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).
-		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).
-		WithObjects(rbg, policy).
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourcePatch: func(
-				ctx context.Context, cl client.Client, subresource string,
-				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption,
-			) error {
-				if subresource == "status" && conflicts == 0 {
-					if u, ok := obj.(*unstructured.Unstructured); ok {
-						aggregate, found, _ := unstructured.NestedInt64(u.Object, "status", "coordinationMaxUnavailablePods")
-						if found && aggregate > 0 {
-							conflicts++
-							return apierrors.NewConflict(
-								schema.GroupResource{Group: "workloads.x-k8s.io", Resource: "rolebasedgroups"},
-								obj.GetName(), errors.New("simulated conflict"))
-						}
-					}
-				}
-				return cl.Status().Patch(ctx, obj, patch, opts...)
-			},
-		}).Build()
-
-	r := &RoleBasedGroupReconciler{
-		client:             fakeClient,
-		apiReader:          fakeClient,
-		scheme:             testScheme,
-		recorder:           record.NewFakeRecorder(50),
-		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
-	}
-	request := reconcile.Request{NamespacedName: types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}}
-
-	result, err := r.Reconcile(ctx, request)
-	require.NoError(t, err)
-	require.True(t, result.Requeue, //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
-		"the conflicted aggregate write must requeue the reconcile")
-
-	stored := &workloadsv1alpha2.RoleBasedGroup{}
-	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, stored))
-	require.Zero(t, stored.Status.CoordinationMaxUnavailablePods, "the conflicted write did not land")
-
-	result, err = r.Reconcile(ctx, request)
-	require.NoError(t, err)
-	require.False(t, result.Requeue, //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
-		"the retried write must not requeue again")
-	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, stored))
-	require.NotZero(t, stored.Status.CoordinationMaxUnavailablePods, "the retry records the aggregate")
-}
-
 // Test_CalculateRollingUpdateForAllCoordination_ScaleDownCannotHold covers the window where a
 // coordinated scale-down leaves a role reporting more updated replicas than it now renders with.
 // The partition that would freeze it is negative, and clamping it to zero would let the child
@@ -6842,49 +6304,4 @@ func Test_calculateRollingUpdateForPolicyRule_HoldErrorsAreOrdered(t *testing.T)
 	}
 	require.Less(t, strings.Index(first, `role "decode"`), strings.Index(first, `role "prefill"`),
 		"the held roles are named in sorted order")
-}
-
-func Test_coordinationMaxUnavailablePods_ClampsToTheRenderedPods(t *testing.T) {
-	// Admission accepts counts close to the int32 limit. Two roles at 2000000000 used to wrap
-	// the int32 sum to a wrong or negative field, and a large count on a multi-Pod replica
-	// reported more Pods than the role renders.
-	huge := intstr.FromInt32(2000000000)
-	policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"prefill", "decode"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
-		}}},
-	}}
-
-	rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{
-		{Name: "prefill", Replicas: ptr.To(int32(2))},
-		{Name: "decode", Replicas: ptr.To(int32(2))},
-	}}}
-	strategies := map[string]workloadsv1alpha2.RollingUpdate{
-		"prefill": {MaxUnavailable: &huge}, "decode": {MaxUnavailable: &huge},
-	}
-	require.EqualValues(t, 4, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
-		"two roles that render two Pods each can take down four, not two billion")
-
-	rbg.Spec.Roles[1].Pattern = workloadsv1alpha2.Pattern{
-		LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{Size: ptr.To(int32(3))},
-	}
-	require.EqualValues(t, 8, coordinationMaxUnavailablePods(rbg, policy, strategies, nil),
-		"the clamped instance budget still multiplies by the three Pods a replica renders")
-
-	// Two billion instances on a two-Pod replica is four billion Pods: the product has to be
-	// computed in int64 and saturated, not multiplied in int32 where it wraps negative.
-	rbg.Spec.Roles = []workloadsv1alpha2.RoleSpec{
-		{
-			Name: "prefill", Replicas: ptr.To(int32(2000000000)),
-			Pattern: workloadsv1alpha2.Pattern{LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{Size: ptr.To(int32(2))}},
-		},
-	}
-	single := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-		Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{Roles: []string{"prefill", "other"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{ParallelAdvance: true},
-		}}},
-	}}
-	require.EqualValues(t, math.MaxInt32,
-		coordinationMaxUnavailablePods(rbg, single, map[string]workloadsv1alpha2.RollingUpdate{"prefill": {MaxUnavailable: &huge}}, nil),
-		"four billion Pods saturates the field instead of wrapping negative")
 }

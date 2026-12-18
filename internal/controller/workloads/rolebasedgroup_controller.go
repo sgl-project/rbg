@@ -86,14 +86,6 @@ import (
 // or a --scheduler-name switch. It is a slow backstop rather than a retry loop.
 const incompatibleGangConfigRequeue = 5 * time.Minute
 
-// statusConflictRequeue reports whether a classified status result asks for a requeue. A
-// conflict-only status error is not fatal, but it is not nothing either: the value the write
-// carries is not persisted, and RBGPredicate ignores status-only changes, so
-// nothing retries the write without this requeue.
-func statusConflictRequeue(result ctrl.Result) bool {
-	return result.Requeue //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
-}
-
 func reconcileStatusError(ctx context.Context, err error) (ctrl.Result, error) {
 	if isConflictOnly(err) {
 		log.FromContext(ctx).V(1).Info("RBG status apply conflicted with a newer resourceVersion, requeueing")
@@ -422,14 +414,13 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// stopped early, and the joined error still requeues.
 	if gangErr != nil && !gangcommon.IsIncompatibleGangConfig(gangErr) {
 		r.recorder.Event(rbg, corev1.EventTypeWarning, FailedReconcilePodGroup, gangErr.Error())
-		return ctrl.Result{}, stderrors.Join(gangErr, plan.statusErr)
+		return ctrl.Result{}, gangErr
 	}
 	if err := r.setGangConfiguredCondition(ctx, rbg, gangStrategy, gangErr); err != nil {
 		return reconcileStatusError(ctx, err)
 	}
 	if gangErr != nil {
-		result, incompatibleErr := r.handleIncompatibleGangConfig(ctx, rbg, entryBlockers, gangErr)
-		return preferCoordinationRetry(result, plan.requeue), stderrors.Join(incompatibleErr, plan.statusErr)
+		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlockers, gangErr)
 	}
 
 	if raised := raiseScalingTargetsToGangMinimum(scalingTargets, rbg, gangStrategy); len(raised) > 0 {
@@ -447,23 +438,14 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// A coordination status write that failed is reported here rather than from Step 4, so an
 	// informational field cannot stop role rendering, gang scheduling or cleanup. finishReconcile
 	// joins it the way it joins Step 3's status error.
-	statusErr := stderrors.Join(plan.statusErr, r.reportRoleReconcileOutcome(
+	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
 		roleStatuses, expectedRolesRevisionHash, entryBlockers,
-	))
+	)
 
 	// Step 8: Cleanup orphaned resources.
 	operationErr := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr)
-	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr, plan.requeue)
-}
-
-// preferCoordinationRetry prevents the delayed gang retry from masking a status
-// conflict's workqueue retry: controller-runtime gives RequeueAfter precedence.
-func preferCoordinationRetry(gangResult ctrl.Result, statusConflict bool) ctrl.Result {
-	if statusConflict {
-		return ctrl.Result{Requeue: true} //nolint:staticcheck // Use the workqueue's backoff.
-	}
-	return gangResult
+	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr)
 }
 
 func (r *RoleBasedGroupReconciler) handleIncompatibleGangConfig(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, entryBlockers *rbgEntryBlockers, cause error) (ctrl.Result, error) {
@@ -484,7 +466,6 @@ func (r *RoleBasedGroupReconciler) finishReconcile(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	expectedRolesRevisionHash map[string]string,
 	operationErr, statusErr error,
-	requeue bool,
 ) (ctrl.Result, error) {
 	if operationErr != nil {
 		return ctrl.Result{}, stderrors.Join(operationErr, statusErr)
@@ -502,11 +483,6 @@ func (r *RoleBasedGroupReconciler) finishReconcile(
 	request := rbg.Annotations[constants.RolloutRequestAnnotationKey]
 	if request != "" && request != rbg.Status.ObservedRolloutRequest {
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-	}
-	if requeue {
-		// A coordination status write conflicted earlier in this pass, so the value it carries is
-		// not persisted yet, and nothing else enqueues a status-only change.
-		return ctrl.Result{Requeue: true}, nil //nolint:staticcheck // RequeueAfter resets the workqueue's backoff.
 	}
 	return ctrl.Result{}, nil
 }
@@ -1639,8 +1615,7 @@ func toRBGApplyConfigurationForStatus(rbg *workloadsv1alpha2.RoleBasedGroup) *ap
 	status := applyconfiguration.RoleBasedGroupStatus().
 		WithObservedGeneration(rbg.Status.ObservedGeneration).
 		WithRoleStatuses(toRoleStatusApplyConfiguration(rbg.Status.RoleStatuses)...).
-		WithConditions(toConditionApplyConfigurations(rbg.Status.Conditions)...).
-		WithCoordinationMaxUnavailablePods(rbg.Status.CoordinationMaxUnavailablePods)
+		WithConditions(toConditionApplyConfigurations(rbg.Status.Conditions)...)
 	// Both status writers apply the whole status as one field manager, so omitting the
 	// acknowledgement from either would clear it.
 	if rbg.Status.ObservedRolloutRequest != "" {
@@ -2056,50 +2031,25 @@ func (r *RoleBasedGroupReconciler) recordCoordinationWarning(
 	r.coordinationWarnings.Store(key, signature)
 }
 
-// recordCoordinationMaxUnavailablePods persists the aggregate a coordination can take down at
-// once. The value is computed in Step 4 with the coordination strategies, after the role-status
-// apply in Step 3 has already run,
-// so it is written here: on a stable RBG neither the reconcile-outcome report nor the rollout
-// finalizer writes status, and the value would otherwise never leave memory. The write only
-// happens when the value changes, so a steady RBG does not patch its status every reconcile.
-func (r *RoleBasedGroupReconciler) recordCoordinationMaxUnavailablePods(
-	ctx context.Context,
-	rbg *workloadsv1alpha2.RoleBasedGroup,
-	aggregate int32,
-) error {
-	if rbg.Status.CoordinationMaxUnavailablePods == aggregate {
-		return nil
-	}
-	rbg.Status.CoordinationMaxUnavailablePods = aggregate
-	return r.applyGroupStatus(ctx, rbg, false)
-}
-
-// clearCoordinationState drops what a deleted CoordinatedPolicy leaves behind: the recorded
-// aggregate and the warning de-duplication entry. Without it a non-zero aggregate persisted
-// during a rollout stays on the RBG for the life of the object, and a recreated policy that
-// reaches the same failure would match the stale signature and lose its first warning event.
+// clearCoordinationState drops the warning de-duplication entry a deleted CoordinatedPolicy
+// leaves behind. Without it a recreated policy that reaches the same failure would match the
+// stale signature and lose its first warning event.
 func (r *RoleBasedGroupReconciler) clearCoordinationState(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 ) error {
 	r.clearCoordinationWarning(rbg)
-	return r.recordCoordinationMaxUnavailablePods(ctx, rbg, 0)
+	return nil
 }
 
 // handleCoordinationStrategies calculates coordination scaling targets and rolling update strategies.
 // It fetches CoordinatedPolicy CR with the same name and namespace as the RBG.
 
 // coordinationPlan is what evaluating the CoordinatedPolicy hands the rest of the reconcile: the
-// per-role scaling targets and rolling update strategies to render with, whether a status
-// conflict asks for a requeue, and the error a status write produced. The status error is
-// carried in the plan rather than returned, because the aggregate it belongs to is an
-// informational field and failing to persist it must not abort before role rendering, gang
-// scheduling and orphan cleanup. Only a failure that has to stop the reconcile is returned.
+// per-role scaling targets and rolling update strategies to render with.
 type coordinationPlan struct {
 	scalingTargets map[string]int32
 	strategies     map[string]workloadsv1alpha2.RollingUpdate
-	requeue        bool
-	statusErr      error
 }
 
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
@@ -2114,11 +2064,12 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			// No CoordinatedPolicy found, return empty maps. A policy that was deleted leaves
-			// its aggregate and its warning entry behind, so clear both here: nothing else on a
-			// healthy RBG writes that field, and a stale non-zero value would contradict the
-			// field's contract that it is zero when no policy applies.
-			clearResult, clearErr := reconcileStatusError(ctx, r.clearCoordinationState(ctx, rbg))
-			return coordinationPlan{requeue: statusConflictRequeue(clearResult), statusErr: clearErr}, nil
+			// its warning entry behind, so clear it here: a recreated policy reaching the same
+			// failure would otherwise match the stale signature and lose its first warning.
+			if clearErr := r.clearCoordinationState(ctx, rbg); clearErr != nil {
+				return coordinationPlan{}, clearErr
+			}
+			return coordinationPlan{}, nil
 		}
 		return coordinationPlan{}, err
 	}
@@ -2130,16 +2081,6 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			rbg, corev1.EventTypeWarning, FailedCalculateScaling,
 			"Failed to calculate scaling targets for %s: %v", rbg.Name, err,
 		)
-		// This path returns before the recording call below, so a value persisted by an earlier
-		// reconcile would survive an edit that removed parallelAdvance or lowered maxUnavailable.
-		// Nothing else on a healthy RBG writes the field, so clear it rather than leave a number
-		// that no longer describes the policy.
-		if clearErr := r.recordCoordinationMaxUnavailablePods(ctx, rbg, 0); clearErr != nil {
-			// Report the scaling failure the caller acts on rather than the status write: the
-			// error return already requeues with backoff, and the next pass clears the field
-			// again, so a conflict here must not hide the original cause.
-			ctrl.LoggerFrom(ctx).V(1).Info("Could not clear the recorded coordination aggregate", "error", clearErr.Error())
-		}
 		return coordinationPlan{}, err
 	}
 
@@ -2158,24 +2099,9 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses, scalingTargets)
 	r.recordCoordinationWarning(ctx, rbg, coordinatedPolicy, err)
 
-	// Parallel advance is opt-in per rule, so the aggregate a coordination can take down at
-	// once exists only for the rules that enable it. Record the resolved number in status so
-	// an operator can read what the policy allows instead of deriving it from percentages and
-	// replica counts. Rules that keep the default are not summed: they roll one role at a time.
-	//
-	// This runs after Step 3's status apply, and on a healthy RBG no later writer runs, so the
-	// value is persisted here rather than waiting for one that may never come.
-	aggregateResult, aggregateErr := reconcileStatusError(ctx, r.recordCoordinationMaxUnavailablePods(ctx, rbg, coordinationMaxUnavailablePods(rbg, coordinatedPolicy, rollingUpdateStrategies, scalingTargets)))
-
-	// A plain status conflict is not a reason to abort before role rendering, gang scheduling
-	// and cleanup, so the reconcile continues and carries the requeue to the caller. Without
-	// that requeue nothing retries the write and the recorded value stays stale. A real write
-	// error is carried the same way, and finishReconcile reports it after the roles are done.
 	return coordinationPlan{
 		scalingTargets: scalingTargets,
 		strategies:     rollingUpdateStrategies,
-		requeue:        statusConflictRequeue(aggregateResult),
-		statusErr:      aggregateErr,
 	}, nil
 }
 
@@ -2911,22 +2837,16 @@ func calculateNextRollingTarget(
 		}
 	}
 
-	// A count band can be unreachable from the current state: with 50 replicas of skew, a
-	// 1000 replica role at 100 is 91 pods ahead of a 10 replica role at 9, and the
-	// trailing role can only reach 10, so waiting can never close the gap. Release the
-	// slowest role once no other role advances this round, which counts both a role
-	// already at its desired replicas and a role held by its own ceiling as not
-	// advancing. Waiting only for "every other role is at desired" is not enough with
-	// three roles: prefill at 100 of 1000, encoder at 200 of 400 and decode at 9 of 10
-	// leaves prefill held at 100 by its band from decode and encoder held at 200 by its
-	// ceiling from prefill's observed count, and once decode reaches 10 neither of them
-	// can move, because each ceiling is measured from the other's observed count.
-	// The comparison is against this round's target, not against whether a role could move if
-	// the band let it: a role held by the band from the slowest role's observed count has
-	// progress of its own but no reachable target, and treating it as advancing keeps the
-	// three-role case above stuck for ever. In default mode no follower moves in a round, so
-	// this branch fires as soon as the slowest role is blocked; that is the documented
-	// default-mode reading, and the release is what lets such a rollout finish at all.
+	// A count band can be unreachable from the current state: with maxSkew 50, a 1000 replica
+	// role at 100 updated and a 10 replica role at 9 cannot get any closer, because the trailing
+	// role can only reach 10 and the bound is measured from the leader's observed count. The
+	// bound is a guarantee, so the rollout holds here rather than being released past it: the
+	// rule fails with the numbers below, its roles are pinned at their observed mix, and the
+	// warning names the policy so the operator can widen maxSkew or change the replica counts.
+	//
+	// Holding is the behaviour for an integer maxSkew. A percentage keeps the pre-existing
+	// reading of the field, which never had a release either; whether percentages should gain
+	// one is a separate discussion, so this branch covers both forms.
 	anyOtherRoleAdvanced := false
 	for role := range coordinationRoles {
 		if role != slowestRole && rollingTarget[role] > updatedReplicas[role] {
@@ -2934,17 +2854,16 @@ func calculateNextRollingTarget(
 			break
 		}
 	}
-	// The release is not gated on parallelAdvance: a role pinned by its own partition can never
-	// advance, in either mode, so the slowest role has to be let through or the rollout stops
-	// for good. That does change default-mode pacing for objects that never set the field, which
-	// test/e2e/upgrade/profile.go records as an accepted interpretation change, with
-	// Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards pinning the floor that goes
-	// with it.
 	if !anyOtherRoleAdvanced &&
-		rollingTarget[slowestRole] == updatedReplicas[slowestRole] &&
+		rollingTarget[slowestRole] <= updatedReplicas[slowestRole] &&
 		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
-		rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, desiredReplicas[slowestRole])
-		rollingTarget[slowestRole] = capByPartition(rollingTarget[slowestRole], maxUpdated, slowestRole)
+		return nil, fmt.Errorf(
+			"maxSkew %s cannot be satisfied: %s has %d of %d replicas updated and %s has %d of %d, "+
+				"so no coordinated role can advance inside the bound; raise maxSkew or adjust the replica counts",
+			maxSkewValue.String(),
+			slowestRole, updatedReplicas[slowestRole], desiredReplicas[slowestRole],
+			fastestRole, updatedReplicas[fastestRole], desiredReplicas[fastestRole],
+		)
 	}
 	return rollingTarget, nil
 }
@@ -2972,129 +2891,6 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 		return roles[i] < roles[j]
 	})
 	return roles[coordinationRoles.Len()-1], roles[0]
-}
-
-// coordinationMaxUnavailablePods is the number of pods that can be unavailable at once for a
-// coordination whose rules enable parallelAdvance: the sum, over those rules, of each role's
-// resolved maxUnavailable. It is the number doc/features/coordinated-policy.md describes, and
-// it is only meaningful for the rules that actually roll their roles together, so a rule that
-// keeps the default contributes nothing. A role resolves against the count it renders with, and
-// a role that sets no maxUnavailable anywhere resolves to the RoleInstanceSet default the child
-// itself would use, so the number matches what the children actually roll with. An unreadable
-// maxUnavailable resolves to that default here rather than being left out: the reconciler holds
-// the rule before it renders, so this is only read for a policy whose values it can parse, and
-// counting the default keeps the sum consistent with resolvedMaxUnavailable.
-//
-// mergedStrategies is the map CalculateRollingUpdateForAllCoordination returns, so the reported
-// number reads the same merge the renderer applies. Deriving it here from the rules instead was a
-// second implementation of that merge, and every divergence between the two showed up as a wrong
-// number in status.
-func coordinationMaxUnavailablePods(
-	rbg *workloadsv1alpha2.RoleBasedGroup,
-	policy *workloadsv1alpha2.CoordinatedPolicy,
-	mergedStrategies map[string]workloadsv1alpha2.RollingUpdate,
-	scalingTargets map[string]int32,
-) int32 {
-	if rbg == nil || policy == nil {
-		return 0
-	}
-	// Only roles that a rule with parallelAdvance rolls together contribute. A rule that keeps
-	// the default pacing advances one role per round, so the field reports the opt-in blast
-	// radius only: two default rules that each advance one role in the same round can still take
-	// Pods down concurrently while this number reads 0. Counting them here would report a number
-	// the opt-in does not describe, so the field's documentation states the scope instead.
-	covered := sets.New[string]()
-	for i := range policy.Spec.Policies {
-		rule := &policy.Spec.Policies[i]
-		if rule.Strategy.RollingUpdate == nil || !rule.Strategy.RollingUpdate.ParallelAdvance || len(rule.Roles) <= 1 {
-			continue
-		}
-		covered.Insert(rule.Roles...)
-	}
-
-	var total int64
-	for roleName := range covered {
-		replicas := renderedReplicas(rbg, roleName, scalingTargets)
-		if replicas <= 0 {
-			continue
-		}
-		// Resolve the value from the strategy the child actually renders, which is the merge of
-		// every rule naming the role and keeps the smaller maxUnavailable. Reading the parallel
-		// rule alone would report a role's parallel allowance while a sequential rule sharing it
-		// is what caps the rollout. A covered role the renderer returned no strategy for falls
-		// back to the role's own settings, which is what the child renders then.
-		strategy, ok := mergedStrategies[roleName]
-		if !ok {
-			strategy = roleRollingUpdate(rbg, roleName)
-		}
-		// Resolve the value through the same helper the merge uses, so an unset maxUnavailable is
-		// the RoleInstanceSet default the child falls back to and an unreadable or negative one
-		// does not silently contribute zero or subtract from the total. Skipping the role would
-		// report 0 for a child that can take 10% down.
-		resolved := resolvedMaxUnavailable(strategy.MaxUnavailable)
-		maxUnavailable := &resolved
-		// The child rounds a percentage maxUnavailable up only when it has no surge allowance
-		// (see calculateDiffsWithExpectation), so mirror that: always rounding up here would
-		// report 2 where a child with maxSurge allows 1.
-		// The two children read a negative allowance differently. The stateful child clamps it to
-		// zero, then rounds up and floors the budget to one instance, while the stateless child
-		// keeps the negative value, rounds down and has no floor. Only a zero allowance rounds up
-		// for both, so a negative one follows the pattern of the role it belongs to.
-		roundUp := true
-		if strategy.MaxSurge != nil {
-			surge, surgeErr := intstr.GetScaledValueFromIntOrPercent(strategy.MaxSurge, int(replicas), true)
-			if surgeErr == nil {
-				roundUp = surge == 0 || (surge < 0 && roleIsStateful(rbg, roleName))
-			}
-		}
-		value, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, int(replicas), roundUp)
-		if err != nil {
-			continue
-		}
-		// A role cannot take down more Pods than it renders, and admission accepts counts close
-		// to the int32 limit, so clamp the instance budget to the rendered count before it turns
-		// into Pods. The field is a Pod count, and a leader-worker or custom-components replica
-		// renders several Pods, so an instance count under-reports the blast radius of those
-		// roles. The sum is accumulated in int64 and clamped on the way out: two roles at
-		// maxUnavailable 2000000000 would otherwise wrap the field to a wrong or negative number.
-		instances := int32(min(value, int(replicas)))
-		total += coordinationRolePodBudget(rbg, roleName, instances, roundUp)
-	}
-	if total > math.MaxInt32 {
-		return math.MaxInt32
-	}
-	return int32(total)
-}
-
-// roleIsStateful reports whether the named role renders a stateful RoleInstanceSet. A role the
-// spec does not name is not treated as stateful here.
-func roleIsStateful(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) bool {
-	for i := range rbg.Spec.Roles {
-		if rbg.Spec.Roles[i].Name == roleName {
-			return workloadsv1alpha2.IsStatefulRole(&rbg.Spec.Roles[i])
-		}
-	}
-	return false
-}
-
-// coordinationRolePodBudget applies the stateful child's no-surge floor, then
-// converts the resolved instance budget to Pods. Stateless roles keep their
-// resolved budget, including zero.
-func coordinationRolePodBudget(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string, instances int32, noSurge bool) int64 {
-	for i := range rbg.Spec.Roles {
-		role := &rbg.Spec.Roles[i]
-		if role.Name != roleName {
-			continue
-		}
-		if noSurge && workloadsv1alpha2.IsStatefulRole(role) {
-			instances = max(instances, 1)
-		}
-		// The product is computed in int64: a schema-valid role can render two billion
-		// instances, and multiplying that by a leader-worker size in int32 wraps negative
-		// before the caller's clamp can see it.
-		return int64(instances) * int64(max(workloadsv1alpha2.ComputeSubGroupSize(role), 1))
-	}
-	return int64(instances)
 }
 
 // roleRollingUpdate returns a copy of the role's own rolling update strategy, which is what
