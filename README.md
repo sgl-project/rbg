@@ -302,6 +302,17 @@ cluster that installed v0.7.0 or v0.8.0 and has already completed the migration 
 A cluster that has not, including anything from v0.6.0 or earlier, which has no
 `RoleInstanceSet`, upgrades to v0.9.0 first and then to v0.10.0.
 
+The target release also requires Kubernetes 1.28 or later, as `doc/install.md` states, so a direct
+hop from a cluster running an older Kubernetes still needs the control plane upgraded first: the
+compatibility table above lists the minimum for the release it names, not for this one.
+
+A direct v0.7.0 hop carries the KEP-260 service-selector change. A `leaderWorkerPattern` role that
+leaves `sharedServiceSelection` unset resolves to `LeaderOnly`, so its worker Pod IPs leave the
+shared Service's DNS record and EndpointSlice while the Pods keep running. Workloads that resolve
+those addresses need `sharedServiceSelection: All`, which replaces the worker Pods and should be
+planned for a window that tolerates a worker rollout. See the
+[KEP-260 upgrade considerations](keps/260-leaderonly-service/README.md#upgrade-considerations).
+
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
 from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
 rewrites: the KEP-260 shared Service selector default and group-unique-hash to group-uid. The

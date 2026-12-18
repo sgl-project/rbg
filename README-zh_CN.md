@@ -298,6 +298,15 @@ RBG 集成生态组件用于生产级 LLM 推理：
 v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，包括 v0.6.0 及更早版本（其中没有
 `RoleInstanceSet`），请先升级到 v0.9.0，再升级到 v0.10.0。
 
+目标版本还要求 Kubernetes 1.28 或更高版本（见 `doc/install.md`），因此从更低版本的
+Kubernetes 直接升级前仍需先升级控制面：上表中的版本是各发行版本自身的最低要求，不是本版本的要求。
+
+从 v0.7.0 直接升级会带来 KEP-260 的 Service 选择器变更。`leaderWorkerPattern` 角色若未设置
+`sharedServiceSelection`，会解析为 `LeaderOnly`，其 worker Pod 的 IP 将从共享 Service 的 DNS
+记录和 EndpointSlice 中移除，而 Pod 仍在运行。依赖这些地址的工作负载需要设置
+`sharedServiceSelection: All`，这会重建 worker Pod，应安排在允许 worker 滚动的窗口内。参见
+[KEP-260 升级注意事项](keps/260-leaderonly-service/README.md#upgrade-considerations)。
+
 升级测试套件（`make test-e2e-upgrade`）可以选择 v0.7.0、v0.8.0 或 v0.9.0 作为来源版本，
 通过 `RBGS_FROM_GIT_TAG` 指定。v0.7.0 这一跳会触发两项多跳改写：KEP-260 共享 Service
 选择器默认值、group-unique-hash 改为 group-uid。v0.8.0 这一跳只触发后一项，因为 v0.8.0 已经

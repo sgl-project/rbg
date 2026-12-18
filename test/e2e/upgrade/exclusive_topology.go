@@ -44,6 +44,29 @@ type exclusiveTopologySnapshot struct {
 	roleRevision string
 }
 
+// expectExclusiveTopologyUnchanged asserts that the fixture came through a phase untouched. The
+// fixture is outside captureAll, so this is the only place its Pod metadata and its revisions are
+// compared: a phase can rewrite a Pod annotation, add a ControllerRevision or move the child's role
+// revision label while the child's own revision and the Pod's hash stay put.
+func expectExclusiveTopologyUnchanged(g gomega.Gomega, before, after exclusiveTopologySnapshot) {
+	g.Expect(after.ris.UID).To(gomega.Equal(before.ris.UID))
+	g.Expect(after.ris.Generation).To(gomega.Equal(before.ris.Generation))
+	g.Expect(after.ris.Status.UpdateRevision).To(gomega.Equal(before.ris.Status.UpdateRevision))
+	g.Expect(after.pod.UID).To(gomega.Equal(before.pod.UID))
+	g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(
+		gomega.Equal(before.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
+	g.Expect(podContainerRestarts(after.pod)).To(gomega.Equal(podContainerRestarts(before.pod)))
+	g.Expect(podLabelDiff(before.pod.Labels, after.pod.Labels, podLabelMigrationEnabled())).To(
+		gomega.BeEmpty(), "the pod labels must not change")
+	g.Expect(stringMapDiff(before.pod.Annotations, after.pod.Annotations)).To(
+		gomega.BeEmpty(), "the pod annotations must not change")
+	g.Expect(after.revisions).To(gomega.Equal(before.revisions),
+		"no ControllerRevision may be added")
+	g.Expect(after.roleRevision).To(gomega.Equal(before.roleRevision),
+		"the role revision label must not move")
+	g.Expect(after.roleRevision).ToNot(gomega.BeEmpty(), "the fixture has no role revision label to compare")
+}
+
 func createExclusiveTopologyFixture(f *framework.Framework, selectorKey string) *workloadsv1alpha2.RoleBasedGroup {
 	// The upgraded anti-affinity would block the rest of the fixtures on a single node.
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "up-exclusive-"}}

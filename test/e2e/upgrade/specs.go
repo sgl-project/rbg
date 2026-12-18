@@ -440,37 +440,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 					gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision),
 					"this hop has no legacy selector to migrate, so the child revision must not move",
 				)
-				g.Expect(after.pod.UID).To(gomega.Equal(exclusiveBefore.pod.UID),
-					"this hop has no legacy selector to migrate, so the pod must not be replaced")
-				g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(
-					gomega.Equal(exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
-				// A container that restarts and recovers keeps the pod's UID and its revision
-				// label, so those two assertions pass over it. This fixture is also outside the
-				// captureAll restart comparison, so the counts are checked here.
-				g.Expect(podContainerRestarts(after.pod)).To(gomega.Equal(podContainerRestarts(exclusiveBefore.pod)),
-					"this hop has no legacy selector to migrate, so no container may restart")
-				// The fixture runs in its own namespace, so captureAll never compares its Pod
-				// metadata either. A dropped label such as role-name would take the Pod out of
-				// its headless Service's selector while the UID, affinity, revision hash and
-				// restart counts above all still matched.
-				g.Expect(podLabelDiff(
-					exclusiveBefore.pod.Labels, after.pod.Labels, podLabelMigrationEnabled())).To(gomega.BeEmpty(),
-					"this hop has no legacy selector to migrate, so the pod labels must not change")
-				// Both releases inject the exclusive-topology annotation, and this fixture bypasses
-				// checkPodMetadataStable, so an in-place edit that dropped it would leave every
-				// other assertion in this branch intact.
-				g.Expect(stringMapDiff(exclusiveBefore.pod.Annotations, after.pod.Annotations)).To(gomega.BeEmpty(),
-					"this hop has no legacy selector to migrate, so the pod annotations must not change")
-				// The child's UpdateRevision and the pod's hash can stay put while a revision is
-				// added to the group or the child's role revision label moves, because the
-				// exclusive-topology annotation is folded into the role hashes. This fixture is
-				// outside captureAll, so those two are compared here.
-				g.Expect(after.revisions).To(gomega.Equal(exclusiveBefore.revisions),
-					"this hop has no legacy selector to migrate, so no ControllerRevision may be added")
-				g.Expect(after.roleRevision).To(gomega.Equal(exclusiveBefore.roleRevision),
-					"this hop has no legacy selector to migrate, so the role revision label must not move")
-				g.Expect(after.roleRevision).ToNot(gomega.BeEmpty(),
-					"the fixture has no role revision label to compare")
+				// Nothing about this fixture may move on a hop with no legacy selector to migrate.
+				expectExclusiveTopologyUnchanged(g, exclusiveBefore, after)
 				return
 			}
 			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision))
@@ -696,11 +667,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			runDetectors(fs, f, baseline, captureAll(gomega.Default, f), mark, recordedRewrites{}, nil)
 			fs.report()
 			after := captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey)
-			gomega.Expect(after.ris.Generation).To(gomega.Equal(exclusiveBaseline.ris.Generation))
-			gomega.Expect(after.ris.Status.UpdateRevision).To(gomega.Equal(exclusiveBaseline.ris.Status.UpdateRevision))
-			gomega.Expect(after.pod.UID).To(gomega.Equal(exclusiveBaseline.pod.UID))
-			gomega.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(
-				gomega.Equal(exclusiveBaseline.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
+			expectExclusiveTopologyUnchanged(gomega.Default, exclusiveBaseline, after)
 		},
 	)
 
@@ -716,6 +683,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// conversion caBundle while it replaces the CRDs.
 			mark := metav1.Now()
 			baseline := captureAll(gomega.Default, f)
+			exclusiveBaseline := captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey)
 
 			runHelmUpgrade(f)
 			waitForUpgradeReady(f, fxStandalone)
@@ -729,6 +697,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// content, so there is no per-start allowance to scale with the delta.
 			runDetectors(fs, f, baseline, captureAll(gomega.Default, f), mark, recordedRewrites{}, nil)
 			fs.report()
+			expectExclusiveTopologyUnchanged(gomega.Default, exclusiveBaseline,
+				captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey))
 		},
 	)
 
