@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -670,6 +671,39 @@ func TestUpdateInstanceRecreatePodWithLifecycleKeepsReplacement(t *testing.T) {
 	}
 	if _, ok := updated.Labels[constants.RoleInstanceDeleteLabelKey]; !ok {
 		t.Fatal("expected specified-delete label to be set for a lifecycle set")
+	}
+}
+
+func TestPartitionRollbackChecksOldTemplatePorts(t *testing.T) {
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "partition", Namespace: "default"}}
+	set.Spec.Replicas = ptr.To[int32](3)
+	set.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(2))
+	set.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	oldSet := set.DeepCopy()
+	oldSet.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		"rolebasedgroup.workloads.x-k8s.io/port-allocator": `{"allocations":[{"name":"rpc","scope":"RoleScoped","env":"RPC"}]}`,
+	}
+	raw, err := json.Marshal(oldSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Data.Raw = raw
+	next := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	instances := make([]*workloadsv1alpha2.RoleInstance, 0, 3)
+	for _, member := range []struct{ name, hash string }{{"a", "old"}, {"b", "new"}, {"c", "new"}} {
+		instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+			Name: member.name, Labels: map[string]string{apps.ControllerRevisionHashLabelKey: member.hash},
+		}}
+		instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"}}
+		instances = append(instances, instance)
+	}
+	rc := &realControl{inplaceControl: &fakeStatelessInplaceControl{}, recorder: record.NewFakeRecorder(10)}
+	err = rc.Update(set, old, next, []*apps.ControllerRevision{old, next}, instances)
+	if err == nil || !strings.Contains(err.Error(), "worker.rpc") {
+		t.Fatalf("rollback must check the old template before deleting a serving member: %v", err)
 	}
 }
 

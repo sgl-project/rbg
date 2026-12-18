@@ -75,9 +75,17 @@ func (rc *realControl) Update(
 	}
 
 	// 3. find all matched instances can update
-	targetRevision := updateRevision
+	targetRevision, targetSet := updateRevision, set
 	if diffRes.updateNum < 0 {
 		targetRevision = currentRevision
+		// Raising partition can replace a newer member with the old template.
+		// Check the ports that template needs against the live set annotations.
+		template, err := inplaceupdate.GetTemplateFromRevision(currentRevision)
+		if err != nil {
+			return err
+		}
+		targetSet = set.DeepCopy()
+		targetSet.Spec.RoleInstanceTemplate = *template
 	}
 	var waitUpdateIndexes []int
 	for i, instance := range instances {
@@ -118,7 +126,7 @@ func (rc *realControl) Update(
 	// 6. update instances
 	for _, idx := range waitUpdateIndexes {
 		instance := instances[idx]
-		duration, err := rc.updateInstance(set, coreControl, targetRevision, revisions, instance)
+		duration, err := rc.updateInstance(targetSet, coreControl, targetRevision, revisions, instance)
 		if duration > 0 {
 			utils.DurationStore.Push(key, duration)
 		}
