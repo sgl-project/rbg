@@ -64,7 +64,8 @@ func TestV090ProfileRecordsNoRewrites(t *testing.T) {
 	require.Empty(t, profile.rewrites.leaderOnlyServices,
 		"KEP-260 landed before v0.9.0")
 	require.Empty(t, profile.rewrites.discoveryConfigChildren)
-	require.Empty(t, profile.rewrites.discoveryConfigRBGs)
+	require.Empty(t, profile.rewrites.scalingAdapterLabelPins,
+		"v0.9.0 already backfills the has-scaling-adapter label")
 
 	require.True(t, profile.normalizesStrategyTypeOnWrite,
 		"v0.9.0 stores the normalized strategy type, so the fixtures are created already normalized")
@@ -113,17 +114,6 @@ func TestV090FixturesUseOnlyRoleInstanceSet(t *testing.T) {
 		}
 	}
 
-	// The v1alpha1 fixtures go through the conversion webhook, which carries the same
-	// admission gate, so their roles must not select a deprecated type either.
-	v1alpha1Roles := append(
-		buildV1alpha1Fixture("upgrade-e2e", profile).Spec.Roles,
-		buildV1alpha1SetFixture("upgrade-e2e", profile).Spec.Template.Roles...,
-	)
-	require.NotEmpty(t, v1alpha1Roles)
-	for _, role := range v1alpha1Roles {
-		require.Equal(t, "RoleInstanceSet", role.Workload.Kind,
-			"v1alpha1 role %s would be refused on a v0.9.0 install", role.Name)
-	}
 }
 
 // TestEarlierFixturesKeepDeprecatedWorkloads is the other half of the switch: the
@@ -153,10 +143,6 @@ func TestEarlierFixturesKeepDeprecatedWorkloads(t *testing.T) {
 				require.True(t, names[name], "%s is missing from the %s fixture set", name, tc.gitTag)
 			}
 
-			roles := buildV1alpha1Fixture("upgrade-e2e", profile).Spec.Roles
-			require.Len(t, roles, 2)
-			require.Equal(t, "StatefulSet", roles[0].Workload.Kind)
-			require.Equal(t, "LeaderWorkerSet", roles[1].Workload.Kind)
 		})
 	}
 }

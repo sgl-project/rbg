@@ -117,24 +117,24 @@ its deletion deadline (for example on a finalizer that is never removed), a
 gone; remove the foreign finalizer or force-delete the stuck Pod and the wave then completes
 on its own.
 
-`activateAfter` is supported by native RoleInstanceSet workloads. LeaderWorkerSet-backed
-roles keep the policy they had; their behavior is already ungated (LWS recreates the group on
-`ContainerRestarted` or `PodDeleted` with no start or Ready gate) and the vendored LWS v0.7
-adapter exposes no field to express the distinction. StatefulSet and Deployment roles have no
-instance-level recreate path.
+`activateAfter` is supported by native RoleInstanceSet workloads, which v0.10.0 renders
+for every role the controller still reconciles. A stored non-RoleInstanceSet selector is
+frozen by preCheck before rendering; migrate it to `RoleInstanceSet` before its
+reconciliation resumes.
 
-**Deleting a single member now rebuilds the whole RoleInstance.** That is the intended
+**Deleting a single member rebuilds the whole RoleInstance.** That is the intended
 semantics for this policy — the members of a multi-rank workload agree on a one-shot
-membership at startup, so replacing one rank in place does not recover it — and it matches
-LeaderWorkerSet. Use the `restart-trigger-policy: Ignore` annotation on auxiliary components
+membership at startup, so replacing one rank in place does not recover it. Use the
+`restart-trigger-policy: Ignore` annotation on auxiliary components
 whose failures should not affect the main workload.
 
-Both served RBG APIs accept the existing restart policy, but **only v1alpha2 expresses
-`activateAfter`**, in the pattern's `restartPolicyConfig`. v1alpha1 has only
-`spec.roles[].restartPolicy`. A GET through v1alpha1 omits `activateAfter` from the response;
-it neither drops the persisted configuration nor changes running behavior. A
-read-modify-write through v1alpha1 drops the setting and resolves to the default `Ready`,
-as it already does for the backoff delays. Use v1alpha2 to preserve these settings.
+**`activateAfter` is expressed only in v1alpha2**, in the pattern's
+`restartPolicyConfig`. Before the v0.10.0 cutoff, v1alpha1 had only
+`spec.roles[].restartPolicy`, and a v1alpha1 read-modify-write dropped
+`activateAfter` and resolved it to the default `Ready`, as it already did for the
+backoff delays. In v0.10.0 and later the four dual-version CRDs serve v1alpha2
+only, so use v1alpha2 to preserve these settings. See
+[v1alpha1 to v1alpha2 migration](../migration-v1alpha1-to-v1alpha2.md).
 
 ## Configuration
 
@@ -287,12 +287,12 @@ kubectl get rbg -A -o json | jq -r '.items[] | . as $g | .spec.roles[]
 Run the same query for `rbgs` (RoleBasedGroupSet) with `.spec.groupTemplate.spec.roles[]`.
 
 `maxGroupRestarts` is supported only by v1alpha2, like `activateAfter` and the
-backoff delays. Configure the budget through v1alpha2. A GET through v1alpha1
-omits these fields but does not change the persisted object. A v1alpha1
-read-modify-write of the spec drops them: an omitted budget means unlimited
-recovery, not the previous limit. Do not use v1alpha1 spec writes to manage a
-budgeted workload. This compatibility boundary is covered by conversion tests
-and the real API-server conversion path.
+backoff delays; configure the budget through v1alpha2. Before the v0.10.0
+cutoff, a v1alpha1 read-modify-write of the spec dropped these fields: an
+omitted budget meant unlimited recovery, not the previous limit. In v0.10.0
+and later the four dual-version CRDs serve v1alpha2 only, so this cross-version
+write hazard no longer applies to a cluster on current CRDs. The conversion
+boundary itself remains covered by the conversion unit tests.
 
 For native RoleInstanceSet workloads, set `restartPolicyConfig.maxGroupRestarts` on
 `leaderWorkerPattern` or `customComponentsPattern` (or on a directly managed
@@ -307,8 +307,7 @@ restartPolicyConfig:
 
 The optional non-negative limit applies to the native
 `RecreateRoleInstanceOnPodRestart` policy with either activation setting.
-Specify `type` explicitly when setting a budget. `None` and backing
-LeaderWorkerSet, Deployment, and StatefulSet workloads do not support a budget.
+Specify `type` explicitly when setting a budget. `None` does not support a budget.
 An unset limit preserves unbounded automatic recovery. `0` permits healthy initial
 creation, but stops recovery on the first eligible fault; `2` permits exactly two
 accepted whole-group rebuilds, then stops on the next eligible fault. Ignored
@@ -400,7 +399,12 @@ On exhaustion, the controller first acquires the internal
 `rbg.workloads.x-k8s.io/group-restart-budget-cleanup` finalizer on the RI,
 **before** persisting exhaustion or retaining/deleting Pods. A healthy budgeted
 RI does not acquire this cleanup finalizer. The RI reports `Degraded=True`, reason
-`GroupRestartBudgetExceeded`, and `RoleInstanceReady=False`. The controller stops
+`GroupRestartBudgetExceeded`, `RoleInstanceReady=False`, and
+`Progressing=True` with the same reason; RIS and RBG report the alerting fact in
+`Degraded`. For RBGs whose roles all use RoleInstanceSet, their `Progressing`
+reason is `RestartBudgetExceeded` only when no operation blocker or active
+workflow remains. Mixed-backend RBGs retain their legacy RBG status while their
+RoleInstanceSet roles still report the RI/RIS facts. The controller stops
 replacement creation and in-place updates, adds the same finalizer to **all owned
 Pods that can still receive it**, then requests deletion of the complete group. Pods
 already deleting cannot acquire a new finalizer. Suppression is persisted in RI
@@ -416,15 +420,20 @@ The owning RoleInstanceSet exposes the same fact as `Degraded=True` with reason
 Current operation blockers take precedence in `Progressing`, followed by active
 creation, recovery, update and scaling. An exhausted instance waiting for recovery
 contributes no activity of its own. While its budget is exhausted, the RI reports
-`Progressing=True` with reason `GroupRestartBudgetExceeded`. When only readiness
-remains, the RIS reports `InstancesNotReady`. Instances being deleted are excluded
-from the exhaustion report.
+`Progressing=True` with reason `GroupRestartBudgetExceeded`. The RIS treats
+exhaustion as the lowest-priority `Progressing` fact: when only readiness or
+completion remains, it reports `RestartBudgetExceeded` and names the action needed
+to recover; `InstancesNotReady` is used only for ordinary readiness. Instances being
+deleted are excluded from the exhaustion report.
 If the RIS cannot list or claim its instances, it reports `Degraded=Unknown` with
 reason `ObservationIncomplete` instead of reusing a previous `False`. It keeps
 any exhaustion already confirmed for the current RIS generation.
 
 An RBG reports `Degraded=True` when any owned RoleInstanceSet confirms exhaustion,
-even if another role cannot be observed. Each RIS condition must describe its current generation. If no exhaustion is
+even if another role cannot be observed. Its `Progressing` reason follows the same
+lowest-priority rule as the RIS: operation blockers and active work win, and
+`RestartBudgetExceeded` replaces only generic role readiness or completion. Each RIS
+condition must describe its current generation. If no exhaustion is
 confirmed and any role is missing (unless deliberately not yet created because its dependencies are unmet and at least one other owned set confirms clearing), unreadable, awaiting adoption, or has no current
 clearing, the condition is `Unknown`. Large reports show up to five names and the
 total. Inspect the individual RoleInstances for the complete list. The RI emits a Warning after persisting exhaustion. The RIS and RBG each
@@ -470,9 +479,9 @@ barrier, `Degraded=True` keeps reason `GroupRestartBudgetExceeded` and its messa
 reports how many old owned Pod objects remain, using the authoritative remaining
 Pod list after deletion/finalizer-release attempts. The waiting message changes
 only when that count changes, not as time passes. Generic status recomputation
-preserves it across reads and writes. `RoleInstanceReady` remains False with
-reason `GroupRestartBudgetExceeded`; waiting does not redefine Ready or add an
-API field.
+preserves it across reads and writes. `RoleInstanceReady` remains False and
+`Progressing` remains True with reason `GroupRestartBudgetExceeded`; waiting does
+not redefine Ready, report repair activity, or add an API field.
 
 Only after that barrier does the controller commit the status reset, clearing
 suppression, the durable count and backoff tracking, then remove the RI budget

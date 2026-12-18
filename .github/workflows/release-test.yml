@@ -382,13 +382,13 @@ jobs:
           kind delete cluster --name rbgs-manifest-e2e || true
 
   # Upgrade-compatibility test. Runs once per from-release in the matrix: installs
-  # that published release, creates RBGs on it, then lets the suite upgrade the
-  # release in place to the chart in this PR and assert that no already-running pod
-  # was recreated or restarted. The other two jobs install one version from scratch,
-  # so neither can see an upgrade-only regression.
+  # that published release, creates v1alpha2 RoleInstanceSet RBGs on it, then lets
+  # the suite upgrade the release in place to the chart in this PR. Only the
+  # exclusive topology migration expects pod replacement. The other two jobs install
+  # one version from scratch, so neither can see an upgrade-only regression.
   #
-  # Test the published images selected by the chart defaults and use a separate
-  # source-built target to exercise the opt-in Pod cache and label migration.
+  # Both releases upgrade to source-built images. A separate v0.8.0 leg
+  # exercises the chart defaults, and another enables Pod cache migration.
   #
   # One value is not a chart default: the suite enables portAllocator, on the
   # from-release install and on the upgrade alike, which is how the other e2e
@@ -410,25 +410,21 @@ jobs:
         from:
           - git_tag: v0.7.0
             image_tag: v0.7.0-888ade7
-            target: published
+            target: source
+          - git_tag: v0.8.0
+            image_tag: v0.8.0-16705159
+            target: source
           - git_tag: v0.8.0
             image_tag: v0.8.0-16705159
             target: published
           - git_tag: v0.8.0
             image_tag: v0.8.0-16705159
             target: pod-cache
-            to_tag: pod-cache-e2e
-          # The production hop: v0.9.0 is the release v0.10.0 upgrades from, and the
-          # last one whose chart defaults the deprecated workload types to enabled.
-          #
-          # The target is built from this checkout, not the chart's published defaults:
-          # the hop's new-bundle marker is the DEGRADED printer column, which only exists
-          # in the version under test, so upgrading onto the published v0.9.0 images would
-          # apply v0.9.0 CRDs onto themselves and never see the marker.
+          # The v0.10.0 release's production hop: v0.9.0 is the last release whose chart
+          # still defaults controller.deprecatedWorkloadTypes.enabled to true.
           - git_tag: v0.9.0
             image_tag: v0.9.0-f19ec8a4
             target: source
-            to_tag: upgrade-e2e
     env:
       GOPATH: ${{ github.workspace }}
       GO111MODULE: on
@@ -550,17 +546,15 @@ jobs:
             kind load image-archive "${image_archive}" --name rbgs-upgrade-e2e
           done < /tmp/chart-images.txt
 
-      # Both source-built targets upgrade onto images from this checkout: pod-cache because it
-      # exercises an opt-in feature, source because the hop's bundle marker only exists here.
-      - name: Build and load images for the source-built targets
-        if: matrix.from.target == 'pod-cache' || matrix.from.target == 'source'
+      - name: Build and load the images under test
+        if: matrix.from.target != 'published'
         run: |
           set -euo pipefail
-          make docker-build-controller docker-build-crd-upgrader TAG=${{ matrix.from.to_tag }}
+          make docker-build-controller docker-build-crd-upgrader TAG=upgrade-e2e
           image_archive=$(mktemp "${RUNNER_TEMP}/kind-image.XXXXXX")
           trap 'rm -f "${image_archive}"' EXIT
           docker image save --platform "${KIND_IMAGE_PLATFORM}" --output "${image_archive}" \
-            rolebasedgroup/rbgs-controller:${{ matrix.from.to_tag }} rolebasedgroup/rbgs-upgrade-crd:${{ matrix.from.to_tag }}
+            rolebasedgroup/rbgs-controller:upgrade-e2e rolebasedgroup/rbgs-upgrade-crd:upgrade-e2e
           kind load image-archive "${image_archive}" --name rbgs-upgrade-e2e
 
       - name: Run upgrade-compatibility E2E tests
@@ -568,12 +562,17 @@ jobs:
           CI: "true"
           RBGS_FROM_GIT_TAG: ${{ matrix.from.git_tag }}
           RBGS_FROM_TAG: ${{ matrix.from.image_tag }}
-          RBGS_TO_TAG: ${{ matrix.from.to_tag || '' }}
+          RBGS_TO_TAG: ${{ matrix.from.target != 'published' && 'upgrade-e2e' || '' }}
           RBGS_POD_CACHE_SCOPE: ${{ matrix.from.target == 'pod-cache' && 'filtered' || '' }}
           RBGS_WATCH_LIST_CLIENT: ${{ matrix.from.target == 'pod-cache' && 'true' || '' }}
           RBGS_POD_LABEL_MIGRATION: ${{ matrix.from.target == 'pod-cache' && 'true' || '' }}
         run: |
           make test-e2e-upgrade
+          # Ginkgo exits successfully when BeforeSuite skips every spec.
+          if ! jq -e 'any(.[].SpecReports[]; .LeafNodeType == "It" and .State == "passed")' test/e2e/upgrade/artifacts/report.json; then
+            echo "::error::No upgrade spec passed. Check the suite prerequisites."
+            exit 1
+          fi
 
       - name: Collect logs on failure
         if: failure()

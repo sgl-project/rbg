@@ -6,7 +6,7 @@ More importantly, the Instance supports the in-place update of its Pods.
 
 ![instanceset](../img/instanceset.jpeg)
 
-> **Note**: `Instance` is a v1alpha1 CRD described on this page. In v1alpha2, `RoleBasedGroup`'s `customComponentsPattern` uses its own `RoleInstanceSet`/`RoleInstance` resources rather than the v1alpha1 `Instance` resource. Users of v1alpha2 patterns typically work with the v1alpha2 APIs directly.
+> **Note**: `Instance` is a historical v1alpha1 CRD described on this page. `v0.10.0` no longer installs the CRD; the operator deletes it as part of the migration guide once no objects remain. In v1alpha2, `RoleBasedGroup`'s `customComponentsPattern` uses its own `RoleInstanceSet`/`RoleInstance` resources rather than the v1alpha1 `Instance` resource.
 
 ## Instance Ready Status
 
@@ -196,4 +196,4 @@ root@nginx-leader-0:/#
 
 ## Relation to RoleBasedGroup v1alpha2
 
-In v1alpha2, RoleBasedGroup's `customComponentsPattern` uses Instance (or RoleInstance) as the underlying workload for heterogeneous pod groups. See [Workload Patterns](patterns.md) for more information.
+In v1alpha2, RoleBasedGroup's `customComponentsPattern` uses RoleInstanceSet (with RoleInstance members) as the underlying workload for heterogeneous pod groups. Instance remains only the historical v1alpha1 backend. See [Workload Patterns](patterns.md) for more information.

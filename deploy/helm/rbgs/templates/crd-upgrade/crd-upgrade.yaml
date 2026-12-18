@@ -56,16 +56,14 @@ rules:
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["create"]
-  # Named access is restricted to the CRDs shipped in this chart.
-  # Keep in sync with config/crd/bases (baked into the upgrade image).
+  # Named access is restricted to the CRDs the upgrade hook installs or
+  # replaces. Keep this list in sync with config/crd/bases.
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["get", "update", "patch"]
     resourceNames:
       - clusterengineruntimeprofiles.workloads.x-k8s.io
       - coordinatedpolicies.workloads.x-k8s.io
-      - instances.workloads.x-k8s.io
-      - instancesets.workloads.x-k8s.io
       - rolebasedgroups.workloads.x-k8s.io
       - rolebasedgroupscalingadapters.workloads.x-k8s.io
       - rolebasedgroupsets.workloads.x-k8s.io

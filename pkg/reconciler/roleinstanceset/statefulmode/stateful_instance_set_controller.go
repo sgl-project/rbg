@@ -20,6 +20,7 @@ package statefulmode
 
 import (
 	"context"
+	stderrors "errors"
 	"flag"
 	"fmt"
 	"sync"
@@ -162,6 +163,7 @@ func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
 
 	// new a client
 	sigsruntimeClient = utilclient.NewClientFromManager(mgr, "stateful-instanceset-controller")
+	statusUpdater := NewRealStatefulInstanceSetStatusUpdater(sigsruntimeClient, roleInstanceSetLister, recorder)
 
 	return &ReconcileStatefulInstanceSet{
 		control: NewDefaultStatefulInstanceSetControl(
@@ -171,10 +173,11 @@ func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
 				recorder),
 			instanceinplace.New(utilclient.NewClientFromManager(mgr, "stateful-instanceset-controller"), revisionadapter.NewDefaultImpl()),
 			instancelifecycle.New(utilclient.NewClientFromManager(mgr, "stateful-instanceset-controller")),
-			NewRealStatefulInstanceSetStatusUpdater(sigsruntimeClient, roleInstanceSetLister, recorder),
+			statusUpdater,
 			utilhistory.NewHistory(sigsruntimeClient),
 			recorder,
 		),
+		statusUpdater:         statusUpdater,
 		instanceControl:       &realInstanceControl{sigsruntimeClient, recorder},
 		roleInstanceLister:    roleInstanceLister,
 		roleInstanceSetLister: roleInstanceSetLister,
@@ -187,7 +190,8 @@ var _ reconcile.Reconciler = &ReconcileStatefulInstanceSet{}
 type ReconcileStatefulInstanceSet struct {
 	// control returns an interface capable of syncing a stateful set.
 	// Abstracted out for testing.
-	control StatefulInstanceSetControlInterface
+	control       StatefulInstanceSetControlInterface
+	statusUpdater StatusUpdaterInterface
 	// instanceControl is used for managing instances.
 	instanceControl InstanceControlInterface
 	// roleInstanceLister is able to list/get role instances from a shared informer's store
@@ -199,13 +203,8 @@ type ReconcileStatefulInstanceSet struct {
 	lastHealthPrune  time.Time
 }
 
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=instances,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=instances/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=instancesets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=instancesets/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=instancesets/finalizers,verbs=update
 
 // Reconcile reads that state of the cluster for a InstanceSet object and makes changes based on the state read
 // and what is in the InstanceSet.Spec
@@ -253,7 +252,18 @@ func (ssc *ReconcileStatefulInstanceSet) Reconcile(ctx context.Context, request 
 	}
 
 	if err := ssc.adoptOrphanRevisions(ctx, set); err != nil {
-		return reconcile.Result{}, err
+		// Observe existing owners without adopting or releasing instances on this error path.
+		instances, listErr := ssc.roleInstanceLister.RoleInstances(namespace).List(labels.Everything())
+		if listErr != nil {
+			return reconcile.Result{}, setprogressing.ReportSetDegradedObservationError(ctx, sigsruntimeClient, set, stderrors.Join(err, listErr))
+		}
+		var owned []*workloadsv1alpha2.RoleInstance
+		for _, instance := range instances {
+			if metav1.IsControlledBy(instance, set) {
+				owned = append(owned, instance)
+			}
+		}
+		return reconcile.Result{}, ssc.statusUpdater.ReportRevisionError(ctx, set, owned, err)
 	}
 
 	instances, err := ssc.getInstancesForInstanceSet(ctx, set, selector)

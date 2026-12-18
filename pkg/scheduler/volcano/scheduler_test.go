@@ -527,3 +527,149 @@ func TestCreateOrUpdateOwnPodGroupUpdated(t *testing.T) {
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(pg), after))
 	assert.Equal(t, int32(2), after.Spec.MinMember, "own PodGroup should be updated")
 }
+
+type queueDefaulting int
+
+const (
+	storesEmptyQueue queueDefaulting = iota
+	crdDefaultsQueue
+	webhookDefaultsQueueOnCreate
+	webhookAssignsNamespaceQueueOnCreate
+)
+
+const namespaceQueue = "team-a"
+
+func queueClient(scheme *runtime.Scheme, defaulting queueDefaulting, created, updated *[]string, objs ...client.Object) client.WithWatch {
+	fill := func(obj client.Object) {
+		if pg, ok := obj.(*volcanoschedulingv1beta1.PodGroup); ok && pg.Spec.Queue == "" {
+			pg.Spec.Queue = volcanoschedulingv1beta1.DefaultQueue
+		}
+	}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if pg, ok := obj.(*volcanoschedulingv1beta1.PodGroup); ok {
+				*created = append(*created, pg.Spec.Queue)
+			}
+			if defaulting != storesEmptyQueue {
+				fill(obj)
+			}
+			if pg, ok := obj.(*volcanoschedulingv1beta1.PodGroup); ok && defaulting == webhookAssignsNamespaceQueueOnCreate {
+				pg.Spec.Queue = namespaceQueue
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if pg, ok := obj.(*volcanoschedulingv1beta1.PodGroup); ok {
+				*updated = append(*updated, pg.Spec.Queue)
+			}
+			if defaulting == crdDefaultsQueue || defaulting == webhookAssignsNamespaceQueueOnCreate {
+				fill(obj)
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
+}
+
+func TestCreateOrUpdateQueue(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, volcanoschedulingv1beta1.AddToScheme(scheme))
+
+	tests := []struct {
+		name              string
+		defaulting        queueDefaulting
+		storedQueue       *string
+		orphan            bool
+		minMember         int32
+		annotation        string
+		wantUpdatedQueues []string
+		wantQueue         string
+	}{
+		{name: "crd default, created without annotation", defaulting: crdDefaultsQueue, wantQueue: "default"},
+		{name: "crd default, queue in sync", defaulting: crdDefaultsQueue, storedQueue: ptr.To("default"), minMember: 2, wantQueue: "default"},
+		{
+			name: "crd default, minMember drifted", defaulting: crdDefaultsQueue, storedQueue: ptr.To("default"), minMember: 1,
+			wantUpdatedQueues: []string{"default"}, wantQueue: "default",
+		},
+		{
+			name: "crd default, annotation removed", defaulting: crdDefaultsQueue, storedQueue: ptr.To("inference"), minMember: 2,
+			wantUpdatedQueues: []string{""}, wantQueue: "default",
+		},
+		{
+			name: "crd default, orphan in another queue", defaulting: crdDefaultsQueue, storedQueue: ptr.To("inference"), orphan: true, minMember: 2,
+			wantUpdatedQueues: []string{""}, wantQueue: "default",
+		},
+		{
+			name: "crd default, orphan in the default queue", defaulting: crdDefaultsQueue, storedQueue: ptr.To("default"), orphan: true, minMember: 2,
+			wantUpdatedQueues: []string{"default"}, wantQueue: "default",
+		},
+		{
+			name: "crd default, annotation names another queue", defaulting: crdDefaultsQueue, storedQueue: ptr.To("default"), minMember: 2,
+			annotation: "inference", wantUpdatedQueues: []string{"inference"}, wantQueue: "inference",
+		},
+		{name: "webhook default, created without annotation", defaulting: webhookDefaultsQueueOnCreate, wantQueue: "default"},
+		{
+			name: "webhook default, minMember drifted", defaulting: webhookDefaultsQueueOnCreate, storedQueue: ptr.To("default"), minMember: 1,
+			wantUpdatedQueues: []string{"default"}, wantQueue: "default",
+		},
+		{
+			name: "namespace queue is still overwritten after the create", defaulting: webhookAssignsNamespaceQueueOnCreate,
+			wantUpdatedQueues: []string{""}, wantQueue: "default",
+		},
+		{name: "no default, created without annotation", defaulting: storesEmptyQueue, wantQueue: ""},
+		{name: "no default, stored default without annotation", defaulting: storesEmptyQueue, storedQueue: ptr.To("default"), minMember: 2, wantQueue: "default"},
+		{
+			name: "no default, annotation names the default queue", defaulting: storesEmptyQueue, storedQueue: ptr.To(""), minMember: 2,
+			annotation: "default", wantUpdatedQueues: []string{"default"}, wantQueue: "default",
+		},
+		{name: "no default, queue empty", defaulting: storesEmptyQueue, storedQueue: ptr.To(""), minMember: 2, wantQueue: ""},
+		{
+			name: "no default, annotation removed", defaulting: storesEmptyQueue, storedQueue: ptr.To("inference"), minMember: 2,
+			wantUpdatedQueues: []string{""}, wantQueue: "",
+		},
+		{
+			name: "no default, annotation removed and minMember drifted", defaulting: storesEmptyQueue, storedQueue: ptr.To("inference"), minMember: 1,
+			wantUpdatedQueues: []string{""}, wantQueue: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rbg := rbgWithRoles(standaloneRole("prefill", 2, ""))
+			rbg.UID = "rbg-uid"
+			if tt.annotation != "" {
+				rbg.Annotations = map[string]string{constants.GangSchedulingVolcanoQueueKey: tt.annotation}
+			}
+			strategy := &common.GangStrategy{Roles: sets.New("prefill")}
+
+			var objs []client.Object
+			if tt.storedQueue != nil {
+				pg := &volcanoschedulingv1beta1.PodGroup{
+					ObjectMeta: metav1.ObjectMeta{Name: rbg.Name, Namespace: rbg.Namespace},
+					Spec:       volcanoschedulingv1beta1.PodGroupSpec{MinMember: tt.minMember, Queue: *tt.storedQueue},
+				}
+				if !tt.orphan {
+					pg.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(rbg, workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))}
+				}
+				objs = append(objs, pg)
+			}
+			var created, updated []string
+			c := queueClient(scheme, tt.defaulting, &created, &updated, objs...)
+
+			scheduler := New(c)
+			for i := 0; i < 3; i++ {
+				require.NoError(t, scheduler.createOrUpdate(context.Background(), rbg, strategy, c))
+			}
+
+			if tt.storedQueue == nil {
+				assert.Equal(t, []string{tt.annotation}, created, "the create leaves an unset queue to Volcano")
+			} else {
+				assert.Empty(t, created)
+			}
+			assert.Equal(t, tt.wantUpdatedQueues, updated, "queues of the PodGroup updates over three reconciles")
+			after := &volcanoschedulingv1beta1.PodGroup{}
+			require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: rbg.Name, Namespace: rbg.Namespace}, after))
+			assert.Equal(t, tt.wantQueue, after.Spec.Queue)
+			assert.Equal(t, int32(2), after.Spec.MinMember)
+			assert.True(t, metav1.IsControlledBy(after, rbg))
+		})
+	}
+}

@@ -19,499 +19,98 @@ package reconciler
 import (
 	"testing"
 
-	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
-// TestNewWorkloadReconciler tests the NewWorkloadReconciler function
-// It verifies that the correct reconciler is returned for each workload type
 func TestNewWorkloadReconciler(t *testing.T) {
 	scheme := runtime.NewScheme()
-	_ = appsv1.AddToScheme(scheme)
-	_ = lwsv1.AddToScheme(scheme)
-	_ = workloadsv1alpha2.AddToScheme(scheme)
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-
-	tests := []struct {
-		name         string
-		workloadType workloadsv1alpha2.WorkloadSpec
-		expectError  bool
-		expectedType string
+	for _, tc := range []struct {
+		name      string
+		workload  workloadsv1alpha2.WorkloadSpec
+		wantError bool
 	}{
 		{
-			name: "Deployment workload type",
-			workloadType: workloadsv1alpha2.WorkloadSpec{
-				APIVersion: "apps/v1",
-				Kind:       "Deployment",
-			},
-			expectError:  false,
-			expectedType: "*reconciler.DeploymentReconciler",
+			name:      "RoleInstanceSet",
+			workload:  workloadsv1alpha2.WorkloadSpec{APIVersion: "workloads.x-k8s.io/v1alpha2", Kind: "RoleInstanceSet"},
+			wantError: false,
 		},
 		{
-			name: "StatefulSet workload type",
-			workloadType: workloadsv1alpha2.WorkloadSpec{
-				APIVersion: "apps/v1",
-				Kind:       "StatefulSet",
-			},
-			expectError:  false,
-			expectedType: "*reconciler.StatefulSetReconciler",
+			name:      "Deployment is removed",
+			workload:  workloadsv1alpha2.WorkloadSpec{APIVersion: "apps/v1", Kind: "Deployment"},
+			wantError: true,
 		},
 		{
-			name: "LeaderWorkerSet workload type",
-			workloadType: workloadsv1alpha2.WorkloadSpec{
-				APIVersion: "leaderworkerset.x-k8s.io/v1",
-				Kind:       "LeaderWorkerSet",
-			},
-			expectError:  false,
-			expectedType: "*reconciler.LeaderWorkerSetReconciler",
+			name:      "StatefulSet is removed",
+			workload:  workloadsv1alpha2.WorkloadSpec{APIVersion: "apps/v1", Kind: "StatefulSet"},
+			wantError: true,
 		},
 		{
-			name: "Unsupported workload type",
-			workloadType: workloadsv1alpha2.WorkloadSpec{
-				APIVersion: "apps/v1",
-				Kind:       "UnsupportedWorkload",
-			},
-			expectError:  true,
-			expectedType: "",
+			name:      "LeaderWorkerSet is removed",
+			workload:  workloadsv1alpha2.WorkloadSpec{APIVersion: "leaderworkerset.x-k8s.io/v1", Kind: "LeaderWorkerSet"},
+			wantError: true,
 		},
-	}
-
-	for _, tt := range tests {
-		t.Run(
-			tt.name, func(t *testing.T) {
-				reconciler, err := NewWorkloadReconciler(tt.workloadType, scheme, fakeClient)
-
-				if tt.expectError {
-					if err == nil {
-						t.Errorf("Expected error but got none")
-					}
-					return
-				}
-
-				if err != nil {
-					t.Fatalf("Unexpected error: %v", err)
-				}
-
-				if reconciler == nil {
-					t.Fatal("Expected reconciler to be created, but got nil")
-				}
-			},
-		)
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewWorkloadReconciler(tc.workload, scheme, client)
+			if gotError := err != nil; gotError != tc.wantError {
+				t.Fatalf("NewWorkloadReconciler() error = %v, want error = %v", err, tc.wantError)
+			}
+		})
 	}
 }
 
-// TestWorkloadEqual tests the WorkloadEqual function
-// It verifies that the function correctly compares different workload types
 func TestWorkloadEqual(t *testing.T) {
-	tests := []struct {
-		name        string
-		obj1        interface{}
-		obj2        interface{}
-		expectEqual bool
-		expectError bool
+	metadata := metav1.ObjectMeta{Name: "test-ris", Namespace: "default", Generation: 1}
+	status := workloadsv1alpha2.RoleInstanceSetStatus{Replicas: 1, ReadyReplicas: 1}
+
+	for _, tc := range []struct {
+		name      string
+		obj1      interface{}
+		obj2      interface{}
+		wantEqual bool
+		wantError bool
 	}{
 		{
-			name: "Equal deployments",
-			obj1: &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-deploy",
-					Namespace: "default",
-					UID:       "deploy-uid",
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To[int32](3),
-					Selector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{"app": "test"},
-					},
-					Template: corev1.PodTemplateSpec{
-						ObjectMeta: metav1.ObjectMeta{
-							Labels: map[string]string{"app": "test"},
-						},
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name:  "test-container",
-									Image: "test-image",
-								},
-							},
-						},
-					},
-				},
-			},
-			obj2: &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-deploy",
-					Namespace: "default",
-					UID:       "deploy-uid",
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To[int32](3),
-					Selector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{"app": "test"},
-					},
-					Template: corev1.PodTemplateSpec{
-						ObjectMeta: metav1.ObjectMeta{
-							Labels: map[string]string{"app": "test"},
-						},
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name:  "test-container",
-									Image: "test-image",
-								},
-							},
-						},
-					},
-				},
-			},
-			expectEqual: true,
-			expectError: false,
+			name:      "equal RoleInstanceSets",
+			obj1:      &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metadata, Status: status},
+			obj2:      &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metadata, Status: status},
+			wantEqual: true,
 		},
 		{
-			name: "Different deployments",
-			obj1: &appsv1.Deployment{
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To[int32](3),
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name:  "test-container",
-									Image: "test-image:v1",
-								},
-							},
-						},
-					},
-				},
+			name: "different RoleInstanceSet status",
+			obj1: &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metadata, Status: status},
+			obj2: &workloadsv1alpha2.RoleInstanceSet{
+				ObjectMeta: metadata,
+				Status:     workloadsv1alpha2.RoleInstanceSetStatus{Replicas: 2, ReadyReplicas: 1},
 			},
-			obj2: &appsv1.Deployment{
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To[int32](5),
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name:  "test-container",
-									Image: "test-image:v2",
-								},
-							},
-						},
-					},
-				},
-			},
-			expectEqual: false,
-			expectError: true,
+			wantError: true,
 		},
 		{
-			name: "Equal statefulsets",
-			obj1: &appsv1.StatefulSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sts",
-					Namespace: "default",
-					UID:       "sts-uid",
-				},
-				Spec: appsv1.StatefulSetSpec{
-					Replicas: ptr.To[int32](3),
-					Selector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{"app": "test"},
-					},
-					Template: corev1.PodTemplateSpec{
-						ObjectMeta: metav1.ObjectMeta{
-							Labels: map[string]string{"app": "test"},
-						},
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name:  "test-container",
-									Image: "test-image",
-								},
-							},
-						},
-					},
-				},
-			},
-			obj2: &appsv1.StatefulSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sts",
-					Namespace: "default",
-					UID:       "sts-uid",
-				},
-				Spec: appsv1.StatefulSetSpec{
-					Replicas: ptr.To[int32](3),
-					Selector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{"app": "test"},
-					},
-					Template: corev1.PodTemplateSpec{
-						ObjectMeta: metav1.ObjectMeta{
-							Labels: map[string]string{"app": "test"},
-						},
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name:  "test-container",
-									Image: "test-image",
-								},
-							},
-						},
-					},
-				},
-			},
-			expectEqual: true,
-			expectError: false,
+			name:      "mismatched workload types",
+			obj1:      &workloadsv1alpha2.RoleInstanceSet{},
+			obj2:      &workloadsv1alpha2.RoleInstance{},
+			wantError: true,
 		},
-		{
-			name: "Different statefulsets",
-			obj1: &appsv1.StatefulSet{
-				Spec: appsv1.StatefulSetSpec{
-					Replicas: ptr.To[int32](3),
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name:  "test-container",
-									Image: "test-image:v1",
-								},
-							},
-						},
-					},
-				},
-			},
-			obj2: &appsv1.StatefulSet{
-				Spec: appsv1.StatefulSetSpec{
-					Replicas: ptr.To[int32](5),
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name:  "test-container",
-									Image: "test-image:v2",
-								},
-							},
-						},
-					},
-				},
-			},
-			expectEqual: false,
-			expectError: true,
-		},
-		{
-			name: "Equal leaderworkerset",
-			obj1: &lwsv1.LeaderWorkerSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-lws",
-					Namespace: "default",
-					UID:       "lws-uid",
-				},
-				Spec: lwsv1.LeaderWorkerSetSpec{
-					Replicas: ptr.To[int32](3),
-					LeaderWorkerTemplate: lwsv1.LeaderWorkerTemplate{
-						Size: ptr.To(int32(2)),
-						LeaderTemplate: &corev1.PodTemplateSpec{
-							ObjectMeta: metav1.ObjectMeta{
-								Labels: map[string]string{"role": "leader"},
-							},
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{
-									{
-										Name:  "test-container",
-										Image: "test-image",
-									},
-								},
-							},
-						},
-						WorkerTemplate: corev1.PodTemplateSpec{
-							ObjectMeta: metav1.ObjectMeta{
-								Labels: map[string]string{"role": "worker"},
-							},
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{
-									{
-										Name:  "test-container",
-										Image: "test-image",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			obj2: &lwsv1.LeaderWorkerSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-lws",
-					Namespace: "default",
-					UID:       "lws-uid",
-				},
-				Spec: lwsv1.LeaderWorkerSetSpec{
-					Replicas: ptr.To[int32](3),
-					LeaderWorkerTemplate: lwsv1.LeaderWorkerTemplate{
-						Size: ptr.To(int32(2)),
-						LeaderTemplate: &corev1.PodTemplateSpec{
-							ObjectMeta: metav1.ObjectMeta{
-								Labels: map[string]string{"role": "leader"},
-							},
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{
-									{
-										Name:  "test-container",
-										Image: "test-image",
-									},
-								},
-							},
-						},
-						WorkerTemplate: corev1.PodTemplateSpec{
-							ObjectMeta: metav1.ObjectMeta{
-								Labels: map[string]string{"role": "worker"},
-							},
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{
-									{
-										Name:  "test-container",
-										Image: "test-image",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			expectEqual: true,
-			expectError: false,
-		},
-		{
-			name: "Different leaderworkerset",
-			obj1: &lwsv1.LeaderWorkerSet{
-				Spec: lwsv1.LeaderWorkerSetSpec{
-					Replicas: ptr.To[int32](3),
-					LeaderWorkerTemplate: lwsv1.LeaderWorkerTemplate{
-						LeaderTemplate: &corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{
-									{
-										Name:  "leader-container",
-										Image: "leader-image:v1",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			obj2: &lwsv1.LeaderWorkerSet{
-				Spec: lwsv1.LeaderWorkerSetSpec{
-					Replicas: ptr.To[int32](5),
-					LeaderWorkerTemplate: lwsv1.LeaderWorkerTemplate{
-						LeaderTemplate: &corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{
-									{
-										Name:  "leader-container",
-										Image: "leader-image:v2",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			expectEqual: false,
-			expectError: true,
-		},
-		{
-			name: "Unsupported workload type",
-			obj1: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-pod",
-				},
-			},
-			obj2: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-pod",
-				},
-			},
-			expectEqual: false,
-			expectError: true,
-		},
-		{
-			name:        "Mismatched workload types",
-			obj1:        &appsv1.Deployment{},
-			obj2:        &appsv1.StatefulSet{},
-			expectEqual: false,
-			expectError: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(
-			tt.name, func(t *testing.T) {
-				equal, err := WorkloadEqual(tt.obj1, tt.obj2)
-
-				// Check if error expectation matches
-				if tt.expectError {
-					if err == nil {
-						t.Error("Expected error but got none")
-					}
-				} else if err != nil {
-					t.Errorf("Unexpected error: %v", err)
-				}
-
-				// Check if equality result matches expectation
-				if equal != tt.expectEqual {
-					t.Errorf("Expected equal=%v, but got %v", tt.expectEqual, equal)
-				}
-			},
-		)
-	}
-}
-
-// TestWorkloadReconcilerInterface ensures all reconciler types implement the WorkloadReconciler interface
-func TestWorkloadReconcilerInterface(t *testing.T) {
-	// Setup test scheme
-	testScheme := runtime.NewScheme()
-	_ = appsv1.AddToScheme(testScheme)
-	_ = lwsv1.AddToScheme(testScheme)
-
-	// Create fake client
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(testScheme).
-		Build()
-
-	// Test that each reconciler implements the interface
-	var _ WorkloadReconciler = &DeploymentReconciler{}
-	var _ WorkloadReconciler = &StatefulSetReconciler{}
-	var _ WorkloadReconciler = &LeaderWorkerSetReconciler{}
-
-	// Test that we can create each reconciler type
-	reconcilers := []struct {
-		name       string
-		reconciler WorkloadReconciler
-	}{
-		{
-			name:       "DeploymentReconciler",
-			reconciler: NewDeploymentReconciler(testScheme, fakeClient),
-		},
-		{
-			name:       "StatefulSetReconciler",
-			reconciler: NewStatefulSetReconciler(testScheme, fakeClient),
-		},
-		{
-			name:       "LeaderWorkerSetReconciler",
-			reconciler: NewLeaderWorkerSetReconciler(testScheme, fakeClient),
-		},
-	}
-
-	// Verify each reconciler is not nil
-	for _, r := range reconcilers {
-		if r.reconciler == nil {
-			t.Errorf("Failed to create %s", r.name)
-		}
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			equal, err := WorkloadEqual(tc.obj1, tc.obj2)
+			if gotError := err != nil; gotError != tc.wantError {
+				t.Fatalf("WorkloadEqual() error = %v, want error = %v", err, tc.wantError)
+			}
+			if equal != tc.wantEqual {
+				t.Fatalf("WorkloadEqual() = %v, want %v", equal, tc.wantEqual)
+			}
+		})
 	}
 }
 
@@ -549,9 +148,9 @@ func TestNewWorkloadReconcilerMatchesAdmission(t *testing.T) {
 		})
 	}
 
-	// A value that is not apiVersion/kind is not a canonical selector, so admission
-	// rejects it, but the role does not stop the group: GetWorkloadSpec falls back
-	// to RoleInstanceSet whatever the value names.
+	// A value that is not apiVersion/kind is not a canonical selector. Admission
+	// rejects it, and GetWorkloadSpec returns an empty spec rather than silently
+	// treating the value as RoleInstanceSet.
 	for _, wt := range []string{"RoleInstanceSet", "StatefulSet", "/RoleInstanceSet"} {
 		t.Run("not apiVersion/kind "+wt, func(t *testing.T) {
 			role := workloadsv1alpha2.RoleSpec{
@@ -561,11 +160,11 @@ func TestNewWorkloadReconcilerMatchesAdmission(t *testing.T) {
 				t.Fatalf("admission accepts the non-canonical value %q", wt)
 			}
 			spec := role.GetWorkloadSpec()
-			if got := spec.APIVersion + "/" + spec.Kind; got != constants.RoleInstanceSetWorkloadType {
-				t.Fatalf("%q resolves to %q, want the RoleInstanceSet fallback", wt, got)
+			if spec.APIVersion != "" || spec.Kind != "" {
+				t.Fatalf("%q resolves to %q/%q, want an empty workload spec", wt, spec.APIVersion, spec.Kind)
 			}
-			if _, err := NewWorkloadReconciler(spec, scheme, client); err != nil {
-				t.Fatalf("the RoleInstanceSet fallback for %q has no reconciler: %v", wt, err)
+			if _, err := NewWorkloadReconciler(spec, scheme, client); err == nil {
+				t.Fatalf("a reconciler supports the malformed selector %q", wt)
 			}
 		})
 	}

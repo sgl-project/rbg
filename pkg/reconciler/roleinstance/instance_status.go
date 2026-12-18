@@ -500,6 +500,7 @@ func getInstanceReadyCondition(instance *workloadsv1alpha2.RoleInstance, podsRea
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	}
 	if instance.Status.RestartBudgetExhausted {
+		instanceReady.ObservedGeneration = instance.Generation
 		instanceReady.Reason = synccontrol.GroupRestartBudgetExceeded
 		instanceReady.Message = synccontrol.GroupRestartBudgetMessage
 		return instanceReady
@@ -769,6 +770,7 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 		clone.Status.LastPhaseCompleteGeneration = max(clone.Status.LastPhaseCompleteGeneration, liveBudget.LastPhaseCompleteGeneration)
 		if budgetManaged {
 			synccontrol.EnforceRestartBudgetConditions(clone)
+			preserveLiveBudgetTransitionTimes(clone, liveBudget)
 		}
 		// Preserve live restart tracking unless this reconcile intentionally changed it.
 		if !restartTrackingModified {
@@ -798,6 +800,24 @@ func preserveReadyStatus(cachedStatus, liveStatus, newStatus *workloadsv1alpha2.
 		!inconsistentBaselines(cachedStatus.GetRestartContainerBaselines(), newStatus.GetRestartContainerBaselines()) &&
 		inconsistentBaselines(newStatus.GetRestartContainerBaselines(), liveStatus.GetRestartContainerBaselines()) {
 		newStatus.SetRestartContainerBaselines(liveStatus.GetRestartContainerBaselines())
+	}
+}
+
+// preserveLiveBudgetTransitionTimes keeps the API object's transition time when
+// budget enforcement restores the same live condition status. A stale computed
+// status may temporarily replace a live True condition with False; the final
+// status is still True, so KEP-502 requires the original transition time.
+func preserveLiveBudgetTransitionTimes(instance *workloadsv1alpha2.RoleInstance, live workloadsv1alpha2.RoleInstanceStatus) {
+	for _, liveCondition := range live.Conditions {
+		if liveCondition.Reason != synccontrol.GroupRestartBudgetExceeded {
+			continue
+		}
+		for i := range instance.Status.Conditions {
+			final := &instance.Status.Conditions[i]
+			if final.Type == liveCondition.Type && final.Status == liveCondition.Status && final.Reason == liveCondition.Reason {
+				final.LastTransitionTime = liveCondition.LastTransitionTime
+			}
+		}
 	}
 }
 

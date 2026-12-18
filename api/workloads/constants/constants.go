@@ -16,10 +16,6 @@ limitations under the License.
 
 package constants
 
-import (
-	"strings"
-)
-
 // Unified prefix
 const (
 	ControllerName = "rbg-controller"
@@ -38,6 +34,16 @@ const HasEngineRuntimesLabelKey = RBGPrefix + "has-engine-runtimes"
 // HasEngineRuntimesLabelValue is the value carried by objects that reference
 // at least one engine runtime profile.
 const HasEngineRuntimesLabelValue = "true"
+
+// HasScalingAdapterLabelKey marks a RoleBasedGroup whose roles enable at least
+// one scaling adapter, so that consumers can narrow their List/Watch requests.
+// The RoleBasedGroup controllers derive it from the spec; it is excluded from
+// revision hashes and is not propagated to workload or Pod templates.
+const HasScalingAdapterLabelKey = RBGPrefix + "has-scaling-adapter"
+
+// HasScalingAdapterLabelValue is the value carried by objects that enable a
+// scaling adapter.
+const HasScalingAdapterLabelValue = "true"
 
 // ========== Enum Types ==========
 
@@ -116,6 +122,12 @@ const (
 	// ProgressingReasonSchedulerUnsupported reports a missing scheduler capability.
 	ProgressingReasonSchedulerUnsupported = "SchedulerUnsupported"
 
+	// ProgressingReasonRestartBudgetExceeded reports the RIS/RBG restart-budget
+	// blocker family: a child RoleInstance's group restart budget is exhausted,
+	// so creation or updates are suppressed until explicit recovery or a new
+	// target revision.
+	ProgressingReasonRestartBudgetExceeded = "RestartBudgetExceeded"
+
 	// ProgressingReasonIncompatibleGangConfig reports an unsatisfiable gang combination.
 	ProgressingReasonIncompatibleGangConfig = "IncompatibleGangConfig"
 
@@ -158,6 +170,9 @@ const (
 
 	// ProgressingReasonGroupRestartBudgetExceeded reports that automatic group
 	// recovery is blocked until explicit recovery or a new topology or Pod-template revision.
+	// It must stay identical to workloadsv1alpha2.ReasonGroupRestartBudgetExceeded.
+	// The versioned API package imports this package, so an alias would create an
+	// import cycle.
 	ProgressingReasonGroupRestartBudgetExceeded = "GroupRestartBudgetExceeded"
 
 	// DegradedReasonAsExpected reports that no degraded condition is currently active.
@@ -216,8 +231,7 @@ const (
 
 // DiscoveryConfigVersion selects the serialized content of the RBG discovery
 // ConfigMap. A missing annotation means v1alpha1 for existing objects; the
-// mutating webhook defaults new objects to v1, except objects whose deprecated
-// stateful roles cannot serialize the compact format and default to v1alpha1.
+// mutating webhook defaults new objects to v1.
 type DiscoveryConfigVersion string
 
 const (
@@ -229,9 +243,3 @@ const (
 	// serialized content starts with apiVersion: v1.
 	DiscoveryConfigVersionV1 DiscoveryConfigVersion = "v1"
 )
-
-// IsStatefulRole checks if a role is stateful (uses InstanceSet/RoleInstanceSet or StatefulSet workload)
-func IsStatefulRole(workloadKind string) bool {
-	kind := strings.ToLower(workloadKind)
-	return kind == "instanceset" || kind == "roleinstanceset" || kind == "statefulset"
-}

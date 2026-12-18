@@ -183,10 +183,8 @@ from the PR title when the PR has several commits. Before saying "ready", check:
       organization members and collaborators can start it, and its results are informational, so
       re-run it after new pushes. It runs `main`'s
       workflow on the PR head: the helm and manifest jobs and the published-target upgrade legs
-      install the chart's published images, and only the `pod-cache` upgrade leg builds the PR's
-      controller. So a new e2e spec that needs the PR's controller fails there until a release
-      ships it (#588), and a pass says little about controller changes; E2E Test, which builds
-      from source, and the cluster run cover those.
+      install the chart's published images. The source and pod-cache legs build the PR's
+      controller and CRD upgrader. Check the workflow on main when reviewing CI changes.
 - [ ] Never bypass the rules with an admin merge. Merge with
       `gh pr merge <n> --squash --match-head-commit <reviewed SHA>`, so a later push can't slip in.
 

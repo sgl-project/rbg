@@ -83,32 +83,25 @@ For detailed instructions, see [Installation Guide](doc/install.md).
 
 #### Deprecated workload types
 
-The `v1alpha1` API and the `Deployment` / `StatefulSet` / `LeaderWorkerSet` workload types are on
-their way out, superseded by `v1alpha2` and `RoleInstanceSet`. The v1alpha1 `InstanceSet` selector is
-deprecated too, but it has had no reconciler since v0.7.0. The chart value
-`controller.deprecatedWorkloadTypes.enabled` (controller flag
-`--enable-deprecated-workload-types`) selects which of the two worlds the controller serves:
+`v0.10.0` removes the `v1alpha1` API and the deprecated workload types. Only
+the `workloads.x-k8s.io/v1alpha2` API surface is served, and every role must
+use `workloads.x-k8s.io/v1alpha2/RoleInstanceSet`. On clusters upgraded from
+v0.9 or earlier, the stale v1alpha1-only Instance/InstanceSet CRDs may still
+serve `v1alpha1` until the operator removes them manually (see the migration
+guide).
 
-| Value | Behaviour |
-|:------|:----------|
-| `true` (chart default) | Compatibility mode: both `v1alpha1` and `v1alpha2` control logic stay active. Roles that already use a deprecated workload type keep reconciling (except the v1alpha1 `InstanceSet`), while **new** uses are rejected (including switching between deprecated types) — migrate those roles to `RoleInstanceSet`. |
-| `false` | Strict mode: the controller refuses the deprecated workload types outright — no RBAC is granted for them, none of them are watched, and the validating webhook rejects every create and update whose roles use one. |
+Complete the migration guide before upgrading: the controller only reconciles the
+v0.10 API surface and does not inspect how the cluster arrived at it.
 
-Every `v1alpha1` request returns a deprecation warning; `v1alpha1` will be removed in `0.10.0`.
-
-Choose by whether the cluster still has deprecated roles:
-
-- **New installation**: use `false`. This is the recommended starting point; only `RoleInstanceSet` is accepted, with the constraint enforced by the controller rather than by convention.
-- **Upgraded cluster with migration complete**: use `false` — no deprecated roles remain, reconciliation has finished, and old RBG-owned workloads are deleted.
-- **Upgraded cluster with deprecated roles**: keep `true` until those roles are migrated to `RoleInstanceSet`, reconciliation completes, and the old RBG-owned workloads are deleted; then switch to `false`. While `true`, the controller keeps RBAC, watches, and orphan cleanup for `Deployment`, `StatefulSet`, and `LeaderWorkerSet` so those remaining roles stay reconcilable.
+`--enable-deprecated-workload-types` is removed: the manager rejects unknown
+flags, so update command lines before upgrading. The former
+`controller.deprecatedWorkloadTypes` Helm value is no longer declared; Helm
+ignores unknown values. The controller no longer reads, reconciles, or cleans up
+Deployment, StatefulSet, or LeaderWorkerSet backings. The opt-in pod-label-migration
+hook shares the controller ServiceAccount, scans and marks only legacy-labeled Pods,
+and requires no additional RBAC.
 
 See the [manual v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) for role inventory, per-role rollout, RoleBasedGroupSet ordering, rollback, InstanceSet cleanup, and storage-version migration.
-
-> **v1alpha1 defaults to a deprecated workload type.** The `v1alpha1` schema defaults
-> `spec.roles[].workload` to `apps/v1 StatefulSet`, so a new `v1alpha1` object that never mentions
-> `workload` is rejected **in both modes**. To submit `v1alpha1`, set
-> `workload: {apiVersion: workloads.x-k8s.io/v1alpha2, kind: RoleInstanceSet}` on every role; prefer
-> submitting the object as `v1alpha2`, where `RoleInstanceSet` is already the default.
 
 ### 🎮 Quick Start
 

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	toolscache "k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -59,6 +60,8 @@ type engineRuntimeLabelStartupScanner struct {
 	cache      cache.Cache
 	retryAfter time.Duration
 	drift      chan struct{}
+
+	nextMismatchLog time.Time // only accessed by the scan loop
 }
 
 // SetEngineRuntimeLabelConverged records whether the has-engine-runtimes
@@ -147,7 +150,7 @@ func (s *engineRuntimeLabelStartupScanner) Start(ctx context.Context) error {
 			continue
 		}
 		epoch := BeginEngineRuntimeLabelScan()
-		converged, err := scanEngineRuntimeLabelState(ctx, s.reader)
+		converged, err := s.scan(ctx)
 		if err == nil {
 			if converged {
 				CompleteEngineRuntimeLabelScan(epoch)
@@ -258,29 +261,41 @@ func (s *engineRuntimeLabelStartupScanner) NeedLeaderElection() bool {
 	return false
 }
 
-// scanEngineRuntimeLabelState reports whether every live RoleBasedGroup and
+// scan reports whether every live RoleBasedGroup and
 // RoleBasedGroupSet carries the label state implied by its spec.
-func scanEngineRuntimeLabelState(ctx context.Context, reader client.Reader) (bool, error) {
+func (s *engineRuntimeLabelStartupScanner) scan(ctx context.Context) (bool, error) {
 	rbgList := &RoleBasedGroupList{}
-	if err := reader.List(ctx, rbgList); err != nil {
+	if err := s.reader.List(ctx, rbgList); err != nil {
 		return false, fmt.Errorf("list rolebasedgroups for engine runtime label convergence: %w", err)
 	}
 	for i := range rbgList.Items {
 		if !EngineRuntimeLabelMatchesSpec(rbgList.Items[i].Labels, &rbgList.Items[i].Spec) {
+			s.logMismatch(ctx, roleBasedGroupKind, &rbgList.Items[i])
 			return false, nil
 		}
 	}
 
 	rbgsList := &RoleBasedGroupSetList{}
-	if err := reader.List(ctx, rbgsList); err != nil {
+	if err := s.reader.List(ctx, rbgsList); err != nil {
 		return false, fmt.Errorf("list rolebasedgroupsets for engine runtime label convergence: %w", err)
 	}
 	for i := range rbgsList.Items {
 		if !EngineRuntimeLabelMatchesSpec(rbgsList.Items[i].Labels, &rbgsList.Items[i].Spec.GroupTemplate.Spec) {
+			s.logMismatch(ctx, roleBasedGroupSetKind, &rbgsList.Items[i])
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func (s *engineRuntimeLabelStartupScanner) logMismatch(ctx context.Context, kind string, obj client.Object) {
+	now := time.Now()
+	if now.Before(s.nextMismatchLog) {
+		return
+	}
+	s.nextMismatchLog = now.Add(s.retryAfter)
+	klog.FromContext(ctx).Info("Engine runtime label mismatch keeps profile lookups unscoped",
+		"kind", kind, "object", client.ObjectKeyFromObject(obj).String())
 }
 
 // EngineRuntimeLabelMatchesSpec reports whether an object's top-level label

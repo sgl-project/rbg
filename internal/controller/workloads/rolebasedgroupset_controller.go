@@ -577,14 +577,14 @@ func (r *RoleBasedGroupSetReconciler) needsUpdateStrategyTypeHeal(
 
 // needsTemplateLabelUpdate checks if the RBG labels need to be updated to
 // match GroupTemplate.Labels. System-managed labels are excluded from the
-// comparison; in particular, the engine-runtime label is derived from the
+// comparison; engine-runtime and scaling-adapter markers are derived from the
 // child's own spec rather than copied from the set template.
 func (r *RoleBasedGroupSetReconciler) needsTemplateLabelUpdate(
 	rbgset *workloadsv1alpha2.RoleBasedGroupSet, rbg *workloadsv1alpha2.RoleBasedGroup,
 ) bool {
 	templateLabels := rbgset.Spec.GroupTemplate.Labels
 	for k, v := range templateLabels {
-		if k == constants.HasEngineRuntimesLabelKey {
+		if k == constants.HasEngineRuntimesLabelKey || k == constants.HasScalingAdapterLabelKey {
 			continue
 		}
 		if rbg.Labels[k] != v {
@@ -593,11 +593,11 @@ func (r *RoleBasedGroupSetReconciler) needsTemplateLabelUpdate(
 	}
 	// Check if any template label was removed from the template but still exists on RBG
 	for k := range rbg.Labels {
-		// Skip system-managed labels. The has-engine-runtimes label is
-		// derived from the child's own spec (the group template's roles), so
-		// it is not template-owned and must not be treated as divergence.
+		// Skip system-managed labels. Engine-runtime and scaling-adapter markers
+		// are derived from the child's own spec, so they are not template-owned
+		// and must not be treated as divergence.
 		if k == constants.GroupSetNameLabelKey || k == constants.GroupSetIndexLabelKey ||
-			k == constants.HasEngineRuntimesLabelKey {
+			k == constants.HasEngineRuntimesLabelKey || k == constants.HasScalingAdapterLabelKey {
 			continue
 		}
 		if _, exists := templateLabels[k]; !exists {
@@ -640,7 +640,7 @@ func (r *RoleBasedGroupSetReconciler) needsTemplateAnnotationUpdate(
 		if !templatePresent && !childPresent {
 			continue
 		}
-		if rbg.Annotations[key] != desiredDiscoveryConfigVersion(templateAnnotations, rbg.Spec.Roles) {
+		if rbg.Annotations[key] != desiredDiscoveryConfigVersion(templateAnnotations) {
 			return true
 		}
 	}
@@ -716,6 +716,8 @@ func (r *RoleBasedGroupSetReconciler) syncRBGMetadata(
 	// it survives the whole-label replace instead of flapping against the
 	// admission defaulters and the profile controller's backfill.
 	workloadsv1alpha2.SetHasEngineRuntimesLabel(rbg)
+	// Derive the marker from the spec about to be written, as the RBG controller would.
+	workloadsv1alpha2.SetHasScalingAdapterLabel(rbg)
 
 	// Sync annotations: keys the controllers own are carried over from the child, template
 	// annotations are applied over them, and anything else is removed.
@@ -740,7 +742,7 @@ func (r *RoleBasedGroupSetReconciler) syncRBGMetadata(
 		// Keep the implicit v1alpha1 content implicit for legacy children;
 		// converge only when the template or the child already carries the key.
 		if templatePresent || childPresent {
-			newAnnotations[key] = desiredDiscoveryConfigVersion(rbgset.Spec.GroupTemplate.Annotations, rbg.Spec.Roles)
+			newAnnotations[key] = desiredDiscoveryConfigVersion(rbgset.Spec.GroupTemplate.Annotations)
 		}
 	}
 	if len(newAnnotations) == 0 {
@@ -777,7 +779,7 @@ func newRBGForSet(rbgset *workloadsv1alpha2.RoleBasedGroupSet, index int) *workl
 	// Materialize the effective discovery version before Create so the child
 	// does not fall back to the webhook's v1 default when the set predates
 	// KEP-576 or explicitly opted out.
-	rbgAnnotations = withChildDiscoveryConfigVersion(rbgAnnotations, spec.Roles, rbgset.Spec.GroupTemplate.Annotations)
+	rbgAnnotations = withChildDiscoveryConfigVersion(rbgAnnotations, rbgset.Spec.GroupTemplate.Annotations)
 	rbg := &workloadsv1alpha2.RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:   rbgset.Namespace,
@@ -791,20 +793,20 @@ func newRBGForSet(rbgset *workloadsv1alpha2.RoleBasedGroupSet, index int) *workl
 	// Stamp the engine-runtime reference marker the same way the admission
 	// defaulters do, so a fresh child is selectable from its first write.
 	workloadsv1alpha2.SetHasEngineRuntimesLabel(rbg)
+	// The scaling-adapter marker is not stamped by admission: it is derived from
+	// the template spec here so a fresh child is selectable from its first write.
+	workloadsv1alpha2.SetHasScalingAdapterLabel(rbg)
 	return rbg
 }
 
 // withChildDiscoveryConfigVersion returns child annotations carrying the
 // template-owned discovery-config-version. The template value wins; a set
 // without the key keeps its children on the historical v1alpha1 content.
-// A v1 template never reaches a child whose roles cannot serialize compact
-// content, so the resulting object cannot be rejected by admission.
 func withChildDiscoveryConfigVersion(
 	annotations map[string]string,
-	roles []workloadsv1alpha2.RoleSpec,
 	templateAnnotations map[string]string,
 ) map[string]string {
-	version := desiredDiscoveryConfigVersion(templateAnnotations, roles)
+	version := desiredDiscoveryConfigVersion(templateAnnotations)
 	if annotations == nil {
 		annotations = make(map[string]string, 1)
 	}
@@ -814,22 +816,12 @@ func withChildDiscoveryConfigVersion(
 
 // desiredDiscoveryConfigVersion returns the child value for the
 // template-owned discovery-config-version key: the template value, or the
-// historical v1alpha1 default when the template does not set it. A v1 value
-// is downgraded when the child roles cannot serialize compact content, so a
-// held deprecated revision never receives an admission-invalid combination.
-func desiredDiscoveryConfigVersion(
-	templateAnnotations map[string]string,
-	roles []workloadsv1alpha2.RoleSpec,
-) string {
-	version := templateAnnotations[constants.DiscoveryConfigVersionAnnotationKey]
-	if version == "" {
-		version = string(constants.DiscoveryConfigVersionV1Alpha1)
+// historical v1alpha1 default when the template does not set it.
+func desiredDiscoveryConfigVersion(templateAnnotations map[string]string) string {
+	if version := templateAnnotations[constants.DiscoveryConfigVersionAnnotationKey]; version != "" {
+		return version
 	}
-	if version == string(constants.DiscoveryConfigVersionV1) &&
-		!workloadsv1alpha2.SupportsCompactDiscoveryContent(roles) {
-		version = string(constants.DiscoveryConfigVersionV1Alpha1)
-	}
-	return version
+	return string(constants.DiscoveryConfigVersionV1Alpha1)
 }
 
 func groupSetForOrphanRBG(_ context.Context, obj client.Object) []reconcile.Request {

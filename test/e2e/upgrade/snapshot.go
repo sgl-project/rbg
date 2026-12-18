@@ -148,9 +148,9 @@ type RBGSnapshot struct {
 	DiscoveryConfigVersion string
 	// HasEngineRuntimeLabel records whether the root object carries the reserved
 	// has-engine-runtimes label. Like the discovery version, it is metadata the
-	// spec comparison cannot see; unlike that version, the upgrade is allowed to add it only
-	// to the objects recorded in engineRuntimeLabelPins.
-	HasEngineRuntimeLabel bool
+	// spec comparison cannot see.
+	HasEngineRuntimeLabel  bool
+	HasScalingAdapterLabel bool
 	// RBGReady is the RBG's Ready condition being True.
 	RBGReady bool
 }
@@ -186,9 +186,9 @@ func ownerSources() []ownerSource {
 // namespace, keyed by object name.
 //
 // It lists rather than taking a fixture list so that RBGs created indirectly are
-// covered too: the children of the RoleBasedGroupSet fixture, and the RBG created
-// through v1alpha1. Anything appearing or disappearing across the upgrade is itself
-// churn, and comparing the key sets catches it.
+// covered too: the children of the RoleBasedGroupSet fixture. Anything appearing
+// or disappearing across the upgrade is itself churn, and comparing the key sets
+// catches it.
 //
 // The set roots are captured because a child RBG can be intact while the object that
 // owns it was recreated or had its spec rewritten -- and the set is what would then
@@ -212,12 +212,13 @@ func captureAll(g gomega.Gomega, f *framework.Framework) map[string]RBGSnapshot 
 	for i := range setList.Items {
 		set := &setList.Items[i]
 		out[set.Name] = RBGSnapshot{
-			Kind:                  kindRBGSet,
-			Name:                  set.Name,
-			RBGUID:                set.UID,
-			Generation:            set.Generation,
-			Spec:                  specJSONMap(set.Spec),
-			HasEngineRuntimeLabel: set.Labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue,
+			Kind:                   kindRBGSet,
+			Name:                   set.Name,
+			RBGUID:                 set.UID,
+			Generation:             set.Generation,
+			Spec:                   specJSONMap(set.Spec),
+			HasEngineRuntimeLabel:  set.Labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue,
+			HasScalingAdapterLabel: set.Labels[constants.HasScalingAdapterLabelKey] == constants.HasScalingAdapterLabelValue,
 		}
 	}
 	return out
@@ -238,6 +239,7 @@ func captureRBG(g gomega.Gomega, f *framework.Framework, rbg *workloadsv1alpha2.
 
 		DiscoveryConfigVersion: string(rbg.GetDiscoveryConfigVersion()),
 		HasEngineRuntimeLabel:  rbg.Labels[constants.HasEngineRuntimesLabelKey] == constants.HasEngineRuntimesLabelValue,
+		HasScalingAdapterLabel: rbg.Labels[constants.HasScalingAdapterLabelKey] == constants.HasScalingAdapterLabelValue,
 	}
 
 	for _, role := range rbg.Spec.Roles {
@@ -335,11 +337,9 @@ func listOwnersForRBG(
 			client.MatchingLabels{constants.GroupNameLabelKey: rbg.Name},
 		)
 		if apimeta.IsNoMatchError(err) {
-			// An unregistered kind (LeaderWorkerSet on a cluster without the CRD)
-			// must not abort the snapshot; the fixtures that need it will fail to
-			// become ready and report that instead. Any other error is not tolerated:
-			// a kind missing from both snapshots would make checkOwnersStable pass
-			// without ever comparing it.
+			// An unregistered kind must not abort the snapshot. Any other error is
+			// not tolerated: a kind missing from both snapshots would make
+			// checkOwnersStable pass without ever comparing it.
 			ginkgo.GinkgoWriter.Printf("[snapshot] kind %s is not registered, skipping\n", source.kind)
 			continue
 		}
@@ -581,6 +581,7 @@ func checkSnapshotDiff(fs *findings, f *framework.Framework, before, after map[s
 	checkNoRevisionExplosion(fs, f, before, after, rec.revisionAdds)
 	checkDiscoveryConfigVersionStable(fs, before, after)
 	checkEngineRuntimeLabelStable(fs, before, after, rec.engineRuntimeLabelPins)
+	checkScalingAdapterLabelStable(fs, before, after, rec.scalingAdapterLabelPins)
 	checkStillReady(fs, before, after)
 }
 
@@ -817,97 +818,11 @@ func specJSONMap(spec any) map[string]any {
 	return m
 }
 
-// storedSpecDiff reports how two stored specs differ, as a path-level diff, ignoring the
-// one rewrite recorded in foldRestartPolicyShape. An empty result means they are
-// equivalent.
+// storedSpecDiff reports how two stored specs differ, as a path-level diff. An empty
+// result means they are equivalent.
 func storedSpecDiff(before, after any) string {
 	beforeMap, afterMap := specJSONMap(before), specJSONMap(after)
-	foldRestartPolicyShape(beforeMap)
-	foldRestartPolicyShape(afterMap)
 	return cmp.Diff(beforeMap, afterMap)
-}
-
-// Defaults the CRD materializes inside restartPolicyConfig once its parent object
-// exists. Kept here so a change to either default shows up as a failing diff rather
-// than being folded away silently.
-const (
-	defaultRestartBaseDelaySeconds = float64(30)
-	defaultRestartMaxDelaySeconds  = float64(600)
-)
-
-// foldRestartPolicyShape rewrites every role pattern's restartPolicyConfig back into the
-// deprecated restartPolicy string, so that comparing two stored specs ignores this one
-// rewrite and nothing else.
-//
-// The v1alpha1 write path materializes restartPolicyConfig where a from-release stored
-// the string, and the apiserver then fills in the two delay fields inside it. The pair
-// says the same thing, since the v1alpha2 getters fold the string in and default the
-// delays to these very values.
-//
-// It is recorded rather than reported because on the roles that reach this fold the
-// rewrite stops at the stored RBG spec. Only a LeaderWorkerPattern or a CustomComponents
-// role carries a restart policy at all, and every such role written through v1alpha1
-// here is reconciled into a LeaderWorkerSet, a workload with no restart policy the RBG
-// could move. That is narrower than it looks: on the RoleInstanceSet path the controller
-// writes the same shape into the RoleInstance template, so the identical flip would move
-// the revision hash and roll the role -- which is why the reconciler keeps writing the
-// deprecated string unless the role configures delays. No role that round-trips through
-// v1alpha1 here is on that path. The pod checks in the spec that calls this stay strict,
-// and they are what holds this reasoning to account.
-//
-// Only a config carrying the default delays is folded. Different delays would be a real
-// semantic change, and leaving such a config in place is what makes it show up as a
-// difference.
-func foldRestartPolicyShape(spec map[string]any) {
-	// A RoleBasedGroupSet holds its roles one level down, in the template it stamps out.
-	// The conversion webhook shares one function across both kinds, so the same rewrite
-	// lands there and the same fold has to reach it.
-	if template, ok := spec["groupTemplate"].(map[string]any); ok {
-		if inner, ok := template["spec"].(map[string]any); ok {
-			foldRestartPolicyShape(inner)
-		}
-	}
-
-	roles, _ := spec["roles"].([]any)
-	for _, role := range roles {
-		roleMap, ok := role.(map[string]any)
-		if !ok {
-			continue
-		}
-		for _, patternKey := range []string{
-			"leaderWorkerPattern", "customComponentsPattern", "standalonePattern",
-		} {
-			pattern, ok := roleMap[patternKey].(map[string]any)
-			if !ok {
-				continue
-			}
-			config, ok := pattern["restartPolicyConfig"].(map[string]any)
-			if !ok || !hasDefaultRestartDelays(config) {
-				continue
-			}
-			delete(pattern, "restartPolicyConfig")
-			if policyType, ok := config["type"].(string); ok && policyType != "" {
-				pattern["restartPolicy"] = policyType
-			}
-		}
-	}
-}
-
-// hasDefaultRestartDelays is whether a restartPolicyConfig carries exactly the delays
-// the v1alpha2 getters default the deprecated string to. A key that is absent does not
-// count as matching: the fold is only sound because the pair says the same thing, and a
-// config that is not the defaulted shape is a difference worth reporting.
-func hasDefaultRestartDelays(config map[string]any) bool {
-	for key, want := range map[string]float64{
-		"baseDelaySeconds": defaultRestartBaseDelaySeconds,
-		"maxDelaySeconds":  defaultRestartMaxDelaySeconds,
-	} {
-		value, present := config[key]
-		if !present || value != want {
-			return false
-		}
-	}
-	return true
 }
 
 // recordedRewrites is what one action is known to change. Each comparison passes the
@@ -956,16 +871,17 @@ type recordedRewrites struct {
 	// without the version annotation keep their historical content.
 	discoveryConfigChildren map[string]bool
 
-	// discoveryConfigRBGs are the direct legacy RoleBasedGroups whose ConfigMap
-	// phase 1 and phase 3 observe. The from-release leaves them without a
-	// ConfigMap; the upgraded controller must create, label, and own it.
-	discoveryConfigRBGs map[string]bool
-
 	// engineRuntimeLabelPins are the root objects whose has-engine-runtimes label
 	// the upgrade backfills. The entry asserts in both directions: the object must
 	// not carry the label before, and must carry it afterwards. Every other object
 	// has to keep the label state it had.
 	engineRuntimeLabelPins map[string]bool
+
+	// scalingAdapterLabelPins are the root objects whose has-scaling-adapter label
+	// the hop backfills. The entry asserts in both directions: the object must not
+	// carry the label before, and must carry it afterwards. Every other object has
+	// to keep the label state it had.
+	scalingAdapterLabelPins map[string]bool
 }
 
 // healStoredStrategyType is the rewrite the mutating webhook performs on a stored
@@ -1088,12 +1004,6 @@ func compareWithExpected(
 // A recreated Service loses its cluster IP, and a Service whose selector was rewritten
 // keeps every field a client can see while quietly matching nothing. Neither shows up in
 // any pod-level check, because the pods are fine -- it is the path to them that broke.
-//
-// leaderOnly names the Services whose narrowing to the leader component is recorded in
-// recordedRewrites. Being listed is a permission, not the fold itself: the narrowing has
-// to show up in this Service's selector diff before the non-leader endpoints it removes
-// are folded away, so a lost endpoint on a selector that never moved is still reported.
-// Every other difference on the same Service is reported either way.
 func checkServicesStable(
 	fs *findings,
 	before, after map[string]RBGSnapshot,
@@ -1241,8 +1151,8 @@ func checkNoRevisionExplosion(fs *findings, f *framework.Framework, before, afte
 }
 
 // checkDiscoveryConfigVersionStable fails when the discovery-config-version of a
-// RoleBasedGroup changes. Existing objects without the annotation keep the
-// historical v1alpha1 content, so an upgrade must not stamp a new value onto them.
+// RoleBasedGroup changes. The annotation selects the content of the discovery
+// ConfigMap the group's pods mount, so an upgrade must not restamp it.
 func checkDiscoveryConfigVersionStable(fs *findings, before, after map[string]RBGSnapshot) {
 	var problems []string
 	for name, beforeSnap := range before {
@@ -1259,14 +1169,13 @@ func checkDiscoveryConfigVersionStable(fs *findings, before, after map[string]RB
 	fs.add("the discovery config mode of RoleBasedGroups changed", problems)
 }
 
-// checkEngineRuntimeLabelStable records the root objects whose reserved
-// has-engine-runtimes label the upgrade is allowed to add. The label is metadata, so
-// neither the spec comparison nor a revision check sees it move; this detector keeps
-// the migration explicit and every other object's label state unchanged.
+// checkEngineRuntimeLabelStable fails when the reserved has-engine-runtimes label
+// state of a root object changes, except on the objects recorded in
+// engineRuntimeLabelPins, where it asserts the backfill happens in exactly that
+// direction. The label is metadata, so neither the spec comparison nor a revision
+// check sees it move.
 func checkEngineRuntimeLabelStable(
-	fs *findings,
-	before, after map[string]RBGSnapshot,
-	pins map[string]bool,
+	fs *findings, before, after map[string]RBGSnapshot, pins map[string]bool,
 ) {
 	var problems []string
 	for name, beforeSnap := range before {
@@ -1281,15 +1190,35 @@ func checkEngineRuntimeLabelStable(
 				problems = append(problems, fmt.Sprintf("%s: %t -> %t", name, was, is))
 			}
 		case was:
-			problems = append(problems, fmt.Sprintf(
-				"%s: already had the has-engine-runtimes label before, so the recorded backfill is stale", name))
+			problems = append(problems, fmt.Sprintf("%s: already had the has-engine-runtimes label before the recorded backfill", name))
 		case !is:
-			problems = append(problems, fmt.Sprintf(
-				"%s: did not gain the has-engine-runtimes label the upgrade is recorded to backfill", name))
+			problems = append(problems, fmt.Sprintf("%s: did not gain the has-engine-runtimes label recorded for backfill", name))
 		}
 	}
 	sort.Strings(problems)
 	fs.add("the has-engine-runtimes label changed outside the recorded backfill", problems)
+}
+
+func checkScalingAdapterLabelStable(fs *findings, before, after map[string]RBGSnapshot, pins map[string]bool) {
+	var problems []string
+	for name, beforeSnap := range before {
+		afterSnap, ok := after[name]
+		if !ok {
+			continue
+		}
+		was, is := beforeSnap.HasScalingAdapterLabel, afterSnap.HasScalingAdapterLabel
+		switch {
+		case !pins[name]:
+			if was != is {
+				problems = append(problems, fmt.Sprintf("%s: %t -> %t", name, was, is))
+			}
+		case was:
+			problems = append(problems, fmt.Sprintf("%s: already had the has-scaling-adapter label before the recorded backfill", name))
+		case !is:
+			problems = append(problems, fmt.Sprintf("%s: did not gain the has-scaling-adapter label recorded for backfill", name))
+		}
+	}
+	fs.add("the has-scaling-adapter label changed outside the recorded backfill", problems)
 }
 
 // describeRevisionChange renders one RBG's revision change, including a content diff
@@ -1474,8 +1403,9 @@ func checkStillReady(fs *findings, before, after map[string]RBGSnapshot) {
 // churnEventReasons are the event reasons that mean a pod appeared or went away.
 //
 // SuccessfulCreate is in here even though a create is not damage by itself. Every
-// fixture is running and ready before the mark, so any create after it is churn -- and
-// without it, a deletion of an object that is in neither snapshot cannot be attributed,
+// fixture except the deliberately Pending one is running and ready before the mark,
+// so any create after it is churn -- and without it, a deletion of an object that is
+// in neither snapshot cannot be attributed,
 // which is the difference between "the upgrade destroyed something that was running"
 // and "the upgrade created something it then reaped".
 var churnEventReasons = map[string]bool{

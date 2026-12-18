@@ -20,14 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -49,6 +46,48 @@ func ConstructRoleStatue(rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv
 		}
 	}
 	return status
+}
+
+func keyOfRbg(rbg *workloadsv1alpha2.RoleBasedGroup) string {
+	return fmt.Sprintf("%s/%s", rbg.Namespace, rbg.Name)
+}
+
+func validateRolloutStrategy(
+	rollingStrategy *workloadsv1alpha2.RolloutStrategy, replicas int,
+) (*workloadsv1alpha2.RolloutStrategy, error) {
+	if rollingStrategy == nil || rollingStrategy.RollingUpdate == nil {
+		return &workloadsv1alpha2.RolloutStrategy{
+			Type: workloadsv1alpha2.RollingUpdateStrategyType,
+			RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+				MaxSurge:       ptr.To(intstr.FromInt32(0)),
+				Partition:      ptr.To(intstr.FromInt32(0)),
+			},
+		}, nil
+	}
+
+	if rollingStrategy.RollingUpdate.Partition == nil {
+		rollingStrategy.RollingUpdate.Partition = ptr.To(intstr.FromInt32(0))
+	}
+
+	maxSurge, err := intstr.GetScaledValueFromIntOrPercent(rollingStrategy.RollingUpdate.MaxSurge, replicas, true)
+	if err != nil {
+		return nil, err
+	}
+	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(
+		rollingStrategy.RollingUpdate.MaxUnavailable, replicas, maxSurge == 0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if replicas > 0 && maxUnavailable == 0 && maxSurge == 0 {
+		return nil, fmt.Errorf(
+			"RollingUpdate is invalid: " +
+				"rolloutStrategy.rollingUpdate.maxUnavailable may not be 0 when maxSurge is 0",
+		)
+	}
+
+	return rollingStrategy, nil
 }
 
 // ConstructWorkloadRoleStatus handles the common pattern of constructing a role status
@@ -83,44 +122,48 @@ func ConstructWorkloadRoleStatus(
 	return ConstructRoleStatue(rbg, role, replicas, readyReplicas, updatedReplicas)
 }
 
-func CleanupOrphanedObjs(ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, gvk schema.GroupVersionKind) error {
+// CleanupOrphanedRoleInstanceSets deletes the RoleInstanceSets the RBG owns whose
+// name no longer maps to any role in the spec — the resources left behind when a
+// role is removed or renamed. It lists through the typed scheme, so the read is
+// served from the RoleInstanceSet informer cache instead of hitting the apiserver
+// on every reconcile. v0.10 reconciles only RoleInstanceSets, so there is exactly
+// one kind to sweep and no generic unstructured dispatch.
+func CleanupOrphanedRoleInstanceSets(
+	ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup,
+) error {
 	logger := log.FromContext(ctx)
 
-	objList := &unstructured.UnstructuredList{}
-	objList.SetGroupVersionKind(gvk)
-	// list obj managed by rbg
+	expected := sets.New[string]()
+	for i := range rbg.Spec.Roles {
+		expected.Insert(rbg.GetWorkloadName(&rbg.Spec.Roles[i]))
+	}
+
+	objList := &workloadsv1alpha2.RoleInstanceSetList{}
 	if err := c.List(
 		ctx, objList, client.InNamespace(rbg.Namespace),
-		client.MatchingLabels(
-			map[string]string{
-				constants.GroupNameLabelKey: rbg.Name,
-			},
-		),
+		client.MatchingLabels{constants.GroupNameLabelKey: rbg.Name},
 	); err != nil {
 		return err
 	}
 
-	for _, obj := range objList.Items {
-		if !v1.IsControlledBy(&obj, rbg) {
+	for i := range objList.Items {
+		obj := &objList.Items[i]
+		// The label pre-filter selects candidates; the controller reference is
+		// the authoritative ownership check.
+		if !v1.IsControlledBy(obj, rbg) {
 			continue
 		}
-		found := false
-		for _, role := range rbg.Spec.Roles {
-			if role.GetWorkloadSpec().Kind == obj.GetObjectKind().GroupVersionKind().Kind && rbg.GetWorkloadName(&role) == obj.GetName() {
-				found = true
-				break
-			}
+		if expected.Has(obj.GetName()) {
+			continue
 		}
-		if !found {
-			if err := c.Delete(ctx, &obj); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
-			}
-			// The deletion of headless services depends on its own reference
-			logger.Info("delete obj",
-				"gvk", obj.GetObjectKind().GroupVersionKind().String(),
-				"namespace", obj.GetNamespace(),
-				"obj", obj.GetName())
+		if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete obj %s error: %s", obj.GetName(), err.Error())
 		}
+		// The deletion of headless services depends on its own reference
+		logger.Info("delete obj",
+			"gvk", "workloads.x-k8s.io/v1alpha2, Kind=RoleInstanceSet",
+			"namespace", obj.GetNamespace(),
+			"obj", obj.GetName())
 	}
 
 	return nil
@@ -155,53 +198,10 @@ func checkWorkloadClaimable(obj v1.Object, rbg *workloadsv1alpha2.RoleBasedGroup
 	return nil
 }
 
-func RecreateObj(ctx context.Context, c client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, gvk schema.GroupVersionKind) error {
-	logger := log.FromContext(ctx)
-	if rbg == nil || role == nil {
-		return nil
-	}
-
-	objName := rbg.GetWorkloadName(role)
-	obj := &unstructured.Unstructured{}
-	obj.SetGroupVersionKind(gvk)
-
-	err := c.Get(ctx, types.NamespacedName{Name: objName, Namespace: rbg.Namespace}, obj)
-	// if obj is not found, skip delete obj
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
-
-	logger.Info(fmt.Sprintf("Recreate obj workload, delete obj kind: %s, namespace: %s, name: %s", gvk.Kind, rbg.Namespace, objName))
-	if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-
-	// wait new obj create
-	var retErr error
-	err = wait.PollUntilContextTimeout(
-		ctx, 5*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
-			newObj := &unstructured.Unstructured{}
-			newObj.SetGroupVersionKind(gvk)
-			retErr = c.Get(ctx, types.NamespacedName{Name: objName, Namespace: rbg.Namespace}, newObj)
-			if retErr != nil {
-				if apierrors.IsNotFound(retErr) {
-					return false, nil
-				}
-				return false, retErr
-			}
-			return true, nil
-		},
-	)
-
-	if err != nil {
-		logger.Error(retErr, "wait new obj creating error")
-		return retErr
-	}
-
-	return nil
+// CheckWorkloadClaimable exposes the workload ownership rule to callers that
+// observe an existing child before reconciling it.
+func CheckWorkloadClaimable(obj v1.Object, rbg *workloadsv1alpha2.RoleBasedGroup) error {
+	return checkWorkloadClaimable(obj, rbg)
 }
 
 // checkWorkloadReady returns true when readyReplicas matches desiredReplicas, or

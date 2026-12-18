@@ -59,7 +59,10 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
-	DescribeTable("converges converted v1alpha1 coordination through real policy SSA",
+	// The v1alpha1 coordination migration writer was removed in v0.10.0. What
+	// remains under test is that a v1alpha2 set carries the conversion annotation
+	// onto its children without treating it as template drift.
+	DescribeTable("carries the converted v1alpha1 coordination annotation without policy migration",
 		func(strategy workloadsv1alpha2.GroupUpdateStrategyType) {
 			setName := "rbgs-coordination"
 			base := buildRollingSet(setName, testNs, 2, 0, 1, 0, 1)
@@ -95,47 +98,16 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 			set.Spec.GroupTemplate.Annotations["ordinary"] = "stable"
 			Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
 
-			policyUIDs := map[int]types.UID{}
-			assertPolicies := func(g Gomega) {
+			assertChildren := func(g Gomega) {
 				children := fetchChildren(testNs, setName)
 				g.Expect(children).To(HaveLen(2))
-				for ordinal, child := range children {
+				for _, child := range children {
 					g.Expect(child.Annotations).To(HaveKeyWithValue(coordinationKey, wantCoordination))
-					policy := &workloadsv1alpha2.CoordinatedPolicy{}
-					g.Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(child), policy)).To(Succeed())
-					g.Expect(policy.Spec.Policies).To(Equal([]workloadsv1alpha2.CoordinatedPolicyRule{{
-						Name: "rollout-and-scaling", Roles: roles,
-						Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
-							RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
-								MaxSkew: ptr.To(intstr.FromString(wantSkew)), Partition: ptr.To(intstr.FromString("0%")),
-								MaxUnavailable: ptr.To(intstr.FromString("100%")),
-							},
-							Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{
-								MaxSkew: ptr.To(intstr.FromString(wantSkew)), Progression: workloadsv1alpha2.OrderScheduledProgression,
-							},
-						},
-					}}))
-					g.Expect(policy.OwnerReferences).To(Equal([]metav1.OwnerReference{{
-						APIVersion: workloadsv1alpha2.GroupVersion.String(), Kind: "RoleBasedGroup",
-						Name: child.Name, UID: child.UID, BlockOwnerDeletion: ptr.To(true),
-					}}))
-					g.Expect(policy.ManagedFields).To(ContainElement(And(
-						HaveField("Manager", utils.FieldManager), HaveField("Operation", metav1.ManagedFieldsOperationApply),
-						HaveField("Subresource", ""),
-					)))
-					if uid, ok := policyUIDs[ordinal]; ok {
-						g.Expect(policy.UID).To(Equal(uid))
-					}
 				}
 			}
-			Eventually(assertPolicies, timeout, interval).Should(Succeed())
+			Eventually(assertChildren, timeout, interval).Should(Succeed())
 			oldRevision := waitRollout(testNs, setName, rolloutComplete).Status.CurrentRevision
 			before := fetchChildren(testNs, setName)
-			for ordinal, child := range before {
-				policy := &workloadsv1alpha2.CoordinatedPolicy{}
-				Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(child), policy)).To(Succeed())
-				policyUIDs[ordinal] = policy.UID
-			}
 			patchChild := func(mutate func(*workloadsv1alpha2.RoleBasedGroup)) {
 				Eventually(func() error {
 					child := &workloadsv1alpha2.RoleBasedGroup{}
@@ -163,7 +135,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 				set.Spec.GroupTemplate.Annotations[coordinationKey] = wantCoordination
 			})
 			assertUnchanged := func(g Gomega) {
-				assertPolicies(g)
+				assertChildren(g)
 				current := mustFetchSet(testNs, setName)
 				g.Expect(current.Status.ObservedGeneration).To(BeNumerically(">=", current.Generation))
 				g.Expect(current.Status.CurrentRevision).To(Equal(oldRevision))
@@ -190,7 +162,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 			Eventually(assertUnchanged, timeout, interval).Should(Succeed())
 			Consistently(assertUnchanged, 3*time.Second, interval).Should(Succeed())
 
-			By("repairing deleted and tampered coordination annotations on a settled child")
+			By("not treating coordination annotation drift as template drift")
 			for _, remove := range []bool{true, false} {
 				patchChild(func(child *workloadsv1alpha2.RoleBasedGroup) {
 					if remove {
@@ -204,9 +176,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 			}
 
 			if strategy == workloadsv1alpha2.RecreateStrategyType {
-				By("retaining current coordination intent and recreating owned policies during a normal spec rollout")
-				oldPolicyUIDs := policyUIDs
-				policyUIDs = nil
+				By("retaining current coordination intent during a normal spec rollout")
 				updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
 					setTemplateImage(set, updatedImage)
 					set.Spec.RolloutStrategy.Partition = ptr.To(intstr.FromInt32(0))
@@ -214,16 +184,14 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 				newRevision := waitUpdateRevision(testNs, setName, oldRevision)
 				final := waitRollout(testNs, setName, rolloutComplete)
 				Expect(final.Status.CurrentRevision).To(Equal(newRevision))
-				Eventually(assertPolicies, timeout, interval).Should(Succeed())
+				Eventually(assertChildren, timeout, interval).Should(Succeed())
 				for ordinal, child := range fetchChildren(testNs, setName) {
 					Expect(child.UID).NotTo(Equal(before[ordinal].UID))
 					Expect(child.Labels[constants.GroupSetRevisionLabelKey]).To(Equal(newRevision))
 					Expect(childImage(child)).To(Equal(updatedImage))
 					Expect(child.Labels).To(HaveKeyWithValue("ordinary", "stable"))
 					Expect(child.Annotations).To(HaveKeyWithValue("ordinary", "stable"))
-					policy := &workloadsv1alpha2.CoordinatedPolicy{}
-					Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(child), policy)).To(Succeed())
-					Expect(policy.UID).NotTo(Equal(oldPolicyUIDs[ordinal]))
+					Expect(child.Annotations).To(HaveKeyWithValue(coordinationKey, wantCoordination))
 				}
 			}
 		},
@@ -798,6 +766,53 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 		rbg.Spec.Roles[0].Annotations = map[string]string{constants.RoleInstancePatternKey: string(pattern)}
 		Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).To(Succeed())
 		waitChildReady(testNs, rbg.Name)
+		Eventually(func() error {
+			child := &workloadsv1alpha2.RoleBasedGroup{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(rbg), child); err != nil {
+				return err
+			}
+			progressing := meta.FindStatusCondition(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+			if progressing == nil || progressing.Status != metav1.ConditionFalse ||
+				progressing.Reason != constants.ProgressingReasonConverged {
+				return fmt.Errorf("RoleBasedGroup %s has not converged: %+v", child.Name, progressing)
+			}
+			return nil
+		}, timeout, interval).Should(Succeed())
+		risKey := client.ObjectKey{Name: rbg.GetWorkloadName(&rbg.Spec.Roles[0]), Namespace: rbg.Namespace}
+		setConverged := func() error {
+			set := &workloadsv1alpha2.RoleInstanceSet{}
+			if err := testutil.K8sClient.Get(testutil.Ctx, risKey, set); err != nil {
+				return err
+			}
+			if set.Status.ObservedGeneration < set.Generation {
+				return fmt.Errorf("RoleInstanceSet %s is at observedGeneration %d, want %d",
+					set.Name, set.Status.ObservedGeneration, set.Generation)
+			}
+			var progressing *workloadsv1alpha2.RoleInstanceSetCondition
+			for i := range set.Status.Conditions {
+				if set.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+					progressing = &set.Status.Conditions[i]
+					break
+				}
+			}
+			if progressing == nil || progressing.Status != corev1.ConditionFalse ||
+				progressing.Reason != constants.ProgressingReasonConverged {
+				return fmt.Errorf("RoleInstanceSet %s has not converged: %+v", set.Name, progressing)
+			}
+			var established *workloadsv1alpha2.RoleInstanceSetCondition
+			for i := range set.Status.Conditions {
+				if set.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetEstablished {
+					established = &set.Status.Conditions[i]
+					break
+				}
+			}
+			if established == nil || established.Status != corev1.ConditionTrue {
+				return fmt.Errorf("RoleInstanceSet %s is not established: %+v", set.Name, established)
+			}
+			return nil
+		}
+		Eventually(setConverged, timeout, interval).Should(Succeed())
+		Consistently(setConverged, 2*time.Second, interval).Should(Succeed())
 		Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKeyFromObject(rbg), rbg)).To(Succeed())
 		before := downstreamOf(Default, rbg)
 		revisions := &appsv1.ControllerRevisionList{}
