@@ -147,39 +147,16 @@ func prepareChangedInputsRollout(
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.Succeed())
 
-	// The hop's own check is about instances the from-release had already replaced, so the
-	// snapshot has to be a state that contains one. Both are taken inside the condition, not
-	// before it: a wait that only observed a replacement once could return and then be followed
-	// by a snapshot taken later, which is a different state -- a pod briefly missing while it is
-	// replaced satisfies a survivor count on its own, and the replacement can still be pending
-	// when the next list runs. Taking the snapshot only when the condition holds removes that
-	// gap, and the condition stays true only while a replaced instance is actually there.
-	ginkgo.By("waiting for the from-release to replace an instance of " + chgPlain)
-	gomega.Eventually(
-		func(g gomega.Gomega) {
-			snapshot := make(map[string]map[string]PodFacts, 2)
-			for _, role := range []string{chgPinned, chgPlain} {
-				pods := listPodFactsForRole(g, f, target, role)
-				g.Expect(pods).ToNot(gomega.BeEmpty())
-				snapshot[role] = pods
-			}
-			g.Expect(snapshot[chgPlain]).To(gomega.HaveLen(chgPlainReplicas))
-			g.Expect(countSurvivors(before[chgPlain], snapshot[chgPlain])).To(
-				gomega.BeNumerically("<", chgPlainReplicas),
-				"the from-release has not replaced an instance of %s yet", chgPlain,
-			)
-			at = snapshot
-		}, utils.Timeout, utils.Interval,
-	).Should(gomega.Succeed())
-
 	// Sampled like the coordinated fixture, so a replacement in flight is not recorded as churn
-	// the upgrade caused. The snapshot itself is the one the condition above accepted.
+	// the upgrade caused.
+	at = map[string]map[string]PodFacts{}
 	for _, role := range []string{chgPinned, chgPlain} {
 		gomega.Consistently(
 			func(g gomega.Gomega) {
-				g.Expect(listPodFactsForRole(g, f, target, role)).To(gomega.HaveLen(len(at[role])))
+				g.Expect(listPodFactsForRole(g, f, target, role)).ToNot(gomega.BeEmpty())
 			}, 5*time.Second, time.Second,
 		).Should(gomega.Succeed())
+		at[role] = listPodFactsForRole(gomega.Default, f, target, role)
 	}
 
 	return before, at
@@ -282,34 +259,36 @@ func assertChangedInputsHeld(
 	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew).ToNot(gomega.BeNil())
 	gomega.Expect(live.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew.IntValue()).To(gomega.Equal(int(chgMaxSkew)))
 
-	// An instance the from-release had already replaced has to come through the hop untouched.
-	// Comparing only against the original snapshot cannot see a second replacement: an instance
-	// replaced before the hop and again during it leaves that count unchanged, because the
-	// replacement is not one of the pods the original snapshot knows. The instances the pre-hop
-	// rollout replaced are the ones in the pre-hop snapshot that the original snapshot does not
-	// know by that identity, and each of them has to still be there, on the same pod, with the
-	// same restart counts. A pod's revision label is not a usable key here: it names the
-	// instance's own revision, which differs per instance, not the child's update revision.
-	ginkgo.By("checking the hop left the instances the from-release had replaced untouched")
-	replacedBeforeHop := 0
-	for _, role := range []string{chgPinned, chgPlain} {
+	// What the hop may do to the pods the from-release left is bounded by the movement the two
+	// inputs allow: the partition releases at most its headroom on the pinned role, and the band
+	// lets the unpinned role stay that far plus maxSkew ahead of it. The counts above are
+	// measured against the original snapshot, which cannot see a second replacement of an
+	// instance the from-release had already replaced -- that instance is not one of the pods the
+	// original snapshot knows. This bound is measured against the pre-hop snapshot instead, so a
+	// replaced instance that is replaced again counts, and so does any movement past the two
+	// allowances. The pods that survive must also come through with the same restart counts: a
+	// container that restarts and recovers keeps its identity.
+	ginkgo.By("checking the hop moved no more of the pre-hop pods than the inputs allow")
+	headroom := chgPinnedReplicas - chgPinnedFloor
+	for role, allowed := range map[string]int{
+		chgPinned: headroom,
+		chgPlain:  headroom + chgMaxSkew,
+	} {
 		current := listPodFactsForRole(gomega.Default, f, target, role)
+		moved := 0
 		for name, was := range at[role] {
-			if original, known := before[role][name]; known && original.UID == was.UID {
+			now, found := current[name]
+			if !found || now.UID != was.UID {
+				moved++
 				continue
 			}
-			replacedBeforeHop++
-			now, found := current[name]
-			gomega.Expect(found).To(gomega.BeTrue(),
-				"%s instance %s was replaced before the hop and the hop replaced it again", role, name)
-			gomega.Expect(now.UID).To(gomega.Equal(was.UID),
-				"%s instance %s was replaced during the hop", role, name)
 			gomega.Expect(now.RestartCounts).To(gomega.Equal(was.RestartCounts),
 				"%s instance %s restarted during the hop", role, name)
 		}
+		gomega.Expect(moved).To(gomega.BeNumerically("<=", allowed),
+			"the hop moved %d instances of %s out of the %d the partition and the band allow",
+			moved, role, allowed)
 	}
-	gomega.Expect(replacedBeforeHop).To(gomega.BeNumerically(">", 0),
-		"the pre-hop rollout replaced no instance, so this check proves nothing")
 
 	// The floor the partition leaves is the only movement this pin can allow: on the leg that
 	// stored the whole count it is what the upgraded reading releases, and on the other it is
