@@ -18,6 +18,8 @@ package v1alpha2
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -228,6 +230,48 @@ func TestValidateCoordinatedPolicyScaling(t *testing.T) {
 	}
 }
 
+// ParseScalingPercentage also runs on every reconcile and its error ends up in
+// a Warning event, so it must not echo arbitrarily long input.
+func TestParseScalingPercentageErrorIsBounded(t *testing.T) {
+	long := strings.Repeat("0", 200000)
+	for _, s := range []string{
+		long,
+		"101." + long + "%",
+		"1." + long + "x%",
+		"1" + long + "e400%",
+		"NaN" + long + "%",
+	} {
+		_, err := ParseScalingPercentage(s)
+		if assert.Error(t, err) {
+			assert.LessOrEqual(t, len(err.Error()), 160)
+		}
+	}
+	_, err := ParseScalingPercentage("1." + long + "x%")
+	assert.ErrorIs(t, err, strconv.ErrSyntax)
+	assert.ErrorContains(t, err, "must be a percentage")
+}
+
+// Distinct long values that share the displayed prefix must still produce
+// distinct messages, because the update ratchet keys violations by message text.
+func TestParseScalingPercentageTruncatedValuesStayDistinct(t *testing.T) {
+	zeros := strings.Repeat("0", 28)
+	_, errA := ParseScalingPercentage("101." + zeros + "1%")
+	_, errB := ParseScalingPercentage("101." + zeros + "2%")
+	if assert.Error(t, errA) && assert.Error(t, errB) {
+		assert.NotEqual(t, errA.Error(), errB.Error())
+	}
+}
+
+// The display cut backs off to a rune boundary instead of splitting a multi-byte
+// character into \xNN escapes.
+func TestParseScalingPercentageTruncatesOnRuneBoundary(t *testing.T) {
+	_, err := ParseScalingPercentage("1" + strings.Repeat("中", 20) + "%")
+	if assert.Error(t, err) {
+		assert.NotContains(t, err.Error(), `\x`)
+		assert.Contains(t, err.Error(), `"1中中中中中中中中中中"...`)
+	}
+}
+
 func TestCoordinatedPolicyValidatorRejectsAbsoluteScalingMaxSkew(t *testing.T) {
 	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
 	_, err := v.ValidateCreate(context.Background(), scalingPolicy(skewInt(5)))
@@ -301,6 +345,26 @@ func TestCoordinatedPolicyValidatorRatchetsStoredViolations(t *testing.T) {
 
 		_, err := v.ValidateUpdate(context.Background(), percentStored, updated)
 		assert.ErrorContains(t, err, "spec.policies[name=second].strategy.scaling.maxSkew")
+	})
+
+	t.Run("a different long violation with the same displayed prefix is rejected", func(t *testing.T) {
+		// Rejected values are shown truncated; the message must still identify
+		// the whole value, or the ratchet would treat the replacement as the
+		// stored violation.
+		zeros := strings.Repeat("0", 28)
+		longStored := scalingPolicy(skewString("101." + zeros + "1%"))
+		longStored.Name = "rbg"
+		longStored.Namespace = "default"
+
+		unchanged := longStored.DeepCopy()
+		unchanged.Labels = map[string]string{"team": "inference"}
+		_, err := v.ValidateUpdate(context.Background(), longStored, unchanged)
+		assert.NoError(t, err)
+
+		updated := longStored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.Scaling.MaxSkew = skewString("101." + zeros + "2%")
+		_, err = v.ValidateUpdate(context.Background(), longStored, updated)
+		assert.ErrorContains(t, err, `between "0%" and "100%"`)
 	})
 
 	t.Run("deleting a preceding rule keeps the stored violation updatable", func(t *testing.T) {

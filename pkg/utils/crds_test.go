@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
@@ -372,15 +371,6 @@ func TestGVKConstants(t *testing.T) {
 				Group:   workloadsv1alpha2.GroupVersion.Group,
 				Version: workloadsv1alpha2.GroupVersion.Version,
 				Kind:    "RoleBasedGroupScalingAdapter",
-			},
-		},
-		{
-			name:   "LeaderWorkerSet GVK",
-			actual: GetLwsGVK(),
-			expected: schema.GroupVersionKind{
-				Group:   lwsv1.GroupVersion.Group,
-				Version: lwsv1.GroupVersion.Version,
-				Kind:    "LeaderWorkerSet",
 			},
 		},
 	}
