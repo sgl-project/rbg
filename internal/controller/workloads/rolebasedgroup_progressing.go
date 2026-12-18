@@ -65,8 +65,8 @@ var rbgBlockerFamilyPriority = []string{
 const rbgMessageByteLimit = 32000
 
 // rbgBlockerOwnReserve is the room rbgBlockerMessage leaves for the controller's own message when
-// the two are joined, so the own message survives whole and the suffix checks that compare a
-// stored message with it keep matching.
+// the two are joined, so the actionable own diagnostic keeps its bytes instead of being crowded
+// out by a long role list.
 func rbgBlockerOwnReserve(own string) int {
 	if own == "" {
 		return 0
@@ -1184,9 +1184,10 @@ func rbgCurrentBlocker(
 			if own != "" {
 				// The own message is joined whole and only the combined text is bounded, so the
 				// summary gives up room first and the controller's own diagnostic keeps every byte
-				// the budget allows. A message that still does not fit is cut at the tail, which
-				// drops the suffix the warning gate matches on; that repeats the warning, which is
-				// the safe direction for a blocker nobody can confirm.
+				// the budget allows. A combined text that still does not fit is cut at the tail,
+				// which costs the end of the own message; the warning gate compares the stored
+				// condition with the previous one, so the cut costs text but does not make the
+				// warning repeat.
 				return family, boundConditionMessage(message + rbgBlockerOwnMessageSeparator + own)
 			}
 			return family, message
@@ -1201,21 +1202,6 @@ const rbgBlockerOwnMessageSeparator = "; "
 
 // rbgConditionMessageEllipsis marks a message boundConditionMessage cut short.
 const rbgConditionMessageEllipsis = "..."
-
-// rbgBlockerMessageCarriesOwnMessage reports whether a stored blocker message carries the
-// controller's own message, bare or as the suffix rbgCurrentBlocker appends. It sits next to
-// that composition so a change to the join cannot leave a reader behind. Both write paths store
-// the message through boundConditionMessage, so a blocker long enough to be truncated is
-// compared in its bounded form: comparing the raw text there would stop matching and the warning
-// would re-fire on every retry.
-//
-// A message cut at the tail carries neither form, because the truncation lands inside the own
-// message. That returns false, so the warning repeats rather than being suppressed on a match
-// that cannot be confirmed.
-func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
-	return stored == own || stored == boundConditionMessage(own) ||
-		strings.HasSuffix(stored, rbgBlockerOwnMessageSeparator+own)
-}
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
 // reconcile. Unlike the entry blocker it is a current fact, so it needs no

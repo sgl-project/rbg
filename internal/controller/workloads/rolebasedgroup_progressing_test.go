@@ -3166,38 +3166,6 @@ func TestUpdateRBGStatusEmitsWarningOnUnknownToTrue(t *testing.T) {
 	require.Empty(t, recorder.Events)
 }
 
-func TestRBGBlockerMessageCarriesOwnMessage(t *testing.T) {
-	const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
-	// The join below is the shape rbgCurrentBlocker writes: the family is the reason
-	// constant, then " affects roles <roles>; ", then the own message.
-	aggregated := workloadconstants.ProgressingReasonInvalidSpec + " affects 2 roles worker, leader; " + own
-
-	require.True(t, rbgBlockerMessageCarriesOwnMessage(own, own),
-		"the bare own message is what the writer stores when nothing is aggregated")
-	require.True(t, rbgBlockerMessageCarriesOwnMessage(aggregated, own),
-		"the aggregated form carries the own message as its suffix")
-	require.False(t, rbgBlockerMessageCarriesOwnMessage(
-		workloadconstants.ProgressingReasonInvalidSpec+" affects 2 roles worker, leader", own),
-		"an aggregated message without the own message does not report it")
-	require.False(t, rbgBlockerMessageCarriesOwnMessage(aggregated, own+" and more"),
-		"a longer own message is a different failure")
-}
-
-func TestRBGBlockerMessageCarriesOwnMessageThroughTruncation(t *testing.T) {
-	// A blocker long enough that both write paths store it through boundConditionMessage.
-	own := "spec.groupTemplate.spec.roles[0]: " + strings.Repeat("detail ", rbgMessageByteLimit/7+64)
-	bounded := boundConditionMessage(own)
-	require.NotEqual(t, own, bounded, "the fixture has to exceed the message limit to be truncated")
-
-	require.True(t, rbgBlockerMessageCarriesOwnMessage(bounded, own),
-		"a truncated bare message still carries the own message")
-	require.True(t, rbgBlockerMessageCarriesOwnMessage(own, own))
-
-	other := "spec.groupTemplate.spec.roles[1]: " + strings.Repeat("different ", rbgMessageByteLimit/10+64)
-	require.False(t, rbgBlockerMessageCarriesOwnMessage(boundConditionMessage(other), own),
-		"a different long blocker is a different failure")
-}
-
 func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhole(t *testing.T) {
 	// A role list large enough to spend the whole message budget on the summary, which ends with
 	// "; and N more" of its own.
@@ -3214,8 +3182,6 @@ func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhole(t *testing.T) {
 	joined := summary + rbgBlockerOwnMessageSeparator + boundConditionMessage(own)
 	require.LessOrEqual(t, len(joined), rbgMessageByteLimit)
 	require.True(t, strings.HasSuffix(joined, own), "the own message survives whole")
-	require.True(t, rbgBlockerMessageCarriesOwnMessage(joined, own),
-		"the exact suffix check matches the joined form, so the warning gate keeps working")
 }
 
 func TestRBGCurrentBlockerKeepsTheOwnMessageUnderAHugeRoleList(t *testing.T) {
@@ -3242,12 +3208,9 @@ func TestRBGCurrentBlockerKeepsTheOwnMessageUnderAHugeRoleList(t *testing.T) {
 	require.Contains(t, message, "; and ", "the fixture has to push the summary against the budget")
 	require.True(t, strings.HasSuffix(message, own), "the own message survives whole")
 
-	persisted := &metav1.Condition{
-		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionTrue,
-		Reason: workloadconstants.ProgressingReasonInvalidSpec, Message: message, ObservedGeneration: 5,
-	}
-	require.True(t, preCheckBlockerReported(persisted, 5, own),
-		"the second reconcile has to recognise its own blocker in the stored message")
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(message, 5)), storedBlocker(message, 5)),
+		"the second reconcile stores the same blocker, so its warning is not repeated")
 }
 
 func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhenItFits(t *testing.T) {
@@ -3277,18 +3240,17 @@ func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhenItFits(t *testing.T) {
 	require.True(t, strings.HasSuffix(message, rbgBlockerOwnMessageSeparator+own),
 		"the own message survives whole when the combined text fits")
 
-	persisted := &metav1.Condition{
-		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionTrue,
-		Reason: workloadconstants.ProgressingReasonInvalidSpec, Message: message, ObservedGeneration: 4,
-	}
-	require.True(t, preCheckBlockerReported(persisted, 4, own),
-		"the gate recognises the stored message, so the warning does not re-fire")
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(message, 4)), storedBlocker(message, 4)),
+		"an unchanged blocker does not re-fire its warning")
 }
 
-func TestRBGBlockerJoinedMessageRepeatsTheWarningWhenTruncated(t *testing.T) {
+func TestRBGBlockerJoinedMessageDoesNotRepeatTheWarningWhenTruncated(t *testing.T) {
 	// An own message larger than the whole budget cannot be carried at the tail of a bounded
-	// message. The truncation drops the suffix the gate matches on, so the warning repeats
-	// instead of being suppressed on a match that cannot be confirmed.
+	// message: the composed text is cut, so the stored blocker no longer ends with the own
+	// message. The gate compares the stored condition with the previous one rather than
+	// matching the own message inside it, so the warning still does not repeat. Matching the
+	// suffix here is what used to re-fire it on every retry of an oversized aggregate.
 	own := "spec.groupTemplate.spec.roles[0]: " + strings.Repeat("own-detail ", rbgMessageByteLimit/11+64)
 	require.Greater(t, len(own), rbgMessageByteLimit, "the fixture has to exceed the whole budget")
 
@@ -3309,10 +3271,45 @@ func TestRBGBlockerJoinedMessageRepeatsTheWarningWhenTruncated(t *testing.T) {
 	require.LessOrEqual(t, len(message), rbgMessageByteLimit, "the composed message has to fit the budget")
 	require.Contains(t, message, "affects 200 roles", "the summary still describes the family")
 
-	persisted := &metav1.Condition{
+	require.NotContains(t, message, own,
+		"the fixture has to be truncated inside the own message for the old suffix match to fail")
+
+	// The retry persists the same blocker, so nothing is emitted: the truncation no longer
+	// decides whether the warning repeats.
+	previous := storedBlocker(message, 4)
+	rbg := rbgCarryingCondition(previous)
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(rbg, previous.DeepCopy(), []preCheckEvent{
+		{reason: FailedReconcileWorkload, message: "Failed to validate role role-000 declaration, err: oversized"},
+	})
+	require.Empty(t, recorder.Events,
+		"an unchanged truncated blocker must not re-fire the buffered warning")
+
+	// Control: a different blocker in the same generation is a new failure and still warns.
+	changed := storedBlocker(
+		workloadconstants.ProgressingReasonInvalidSpec+" affects 200 roles; role-001 failed too", 4)
+	r.emitPreCheckEvents(rbgCarryingCondition(changed), previous.DeepCopy(), []preCheckEvent{
+		{reason: FailedReconcileWorkload, message: "Failed to validate role role-000 declaration, err: oversized"},
+	})
+	require.Len(t, recorder.Events, 1, "a changed blocker still emits its warning")
+}
+
+// storedBlocker builds the Progressing condition the status writer persists for a
+// configuration-family blocker, which is the shape the warning gate compares.
+func storedBlocker(message string, generation int64) *metav1.Condition {
+	return &metav1.Condition{
 		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionTrue,
-		Reason: workloadconstants.ProgressingReasonInvalidSpec, Message: message, ObservedGeneration: 4,
+		Reason: workloadconstants.ProgressingReasonInvalidSpec, Message: message,
+		ObservedGeneration: generation,
 	}
-	require.False(t, preCheckBlockerReported(persisted, 4, own),
-		"a truncated message cannot confirm the match, so the warning has to repeat")
+}
+
+// rbgCarryingCondition is the object a status write left carrying cond.
+func rbgCarryingCondition(cond *metav1.Condition) *workloadsv1alpha2.RoleBasedGroup {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rbg", Namespace: "default", Generation: cond.ObservedGeneration},
+	}
+	apimeta.SetStatusCondition(&rbg.Status.Conditions, *cond)
+	return rbg
 }
