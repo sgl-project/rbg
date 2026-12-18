@@ -114,10 +114,10 @@ func TestMainSchemeRegistration(t *testing.T) {
 	}))
 }
 
-// The manager Deployment's terminationGracePeriodSeconds in the Helm chart and
-// config/manager is the preStop sleep plus controller-runtime's default 30s
-// graceful shutdown (asserted in test/chart/manager_shutdown_test.go). If the
-// manager sets its own GracefulShutdownTimeout, raise that grace period to match.
+// The manager Deployment relies on Kubernetes' default 30s termination grace
+// period while controller-runtime's default graceful shutdown is also 30s. If
+// the manager sets a longer GracefulShutdownTimeout, set a matching
+// terminationGracePeriodSeconds in the Helm chart and config/manager.
 func TestManagerOptionsKeepDefaultGracefulShutdownTimeout(t *testing.T) {
 	for _, mode := range []string{WebhookModeAll, WebhookModeNone} {
 		opts := newManagerOptions(mode, nil, metricsserver.Options{}, ":8081", true)

@@ -46,8 +46,7 @@ kustomize (`config/`), and `deploy/kubectl/manifests.yaml`.
   served the new webhook entries.
 - **Validate the chart:**
   - `make test-chart` renders the chart with `helm template`, without a cluster, and checks the
-    deprecated-workload-types toggle, the Pod cache settings, and the manager's probes and preStop
-    drain.
+    deprecated-workload-types toggle, the Pod cache settings, and the manager's probes.
   - It needs helm 3.10 or later (`--set-json`; CI pins 3.11.1). Without helm it **skips** instead
     of failing, so a local pass without helm proves nothing.
   - Since #642 it parses only helm's stdout, so warnings on stderr, such as one about kubeconfig

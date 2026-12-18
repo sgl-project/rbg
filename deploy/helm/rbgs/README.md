@@ -190,11 +190,19 @@ kubectl delete -f config/crd/bases/
 [v1alpha1 migration](../../../doc/migration-v1alpha1-to-v1alpha2.md). The CRD upgrade
 hook applies the CRD changes; migration completeness is the operator's responsibility.
 
-Controller rollouts drain admission traffic: each old manager Pod sleeps 5s in a preStop hook
-before SIGTERM (`terminationGracePeriodSeconds: 35`). An upgrade that picks this up rolls only the
-controller Pods, which take about 5s longer to terminate; RBG workloads are not affected. On large
-clusters where endpoint propagation takes longer, raise both with a post-renderer or kustomize
-patch; keep the grace period at least the sleep plus 30s.
+During an upgrade from v0.9.0, existing controller Pods retain their 5 s `preStop` sleep and
+35 s termination grace period (#587). Pods created from the v0.10.0 template have no sleep
+and use the default 30 s grace period.
+
+When these new Pods terminate during a rollout, eviction or node drain, the API server may
+still route requests to a webhook that has stopped serving. Admission rejects those writes
+before persistence. Retry the affected request and make sure automation handles these failures.
+
+To restore the drain on clusters with slow endpoint propagation, use a Helm post-renderer or
+Kustomize patch. For Kubernetes 1.28 compatibility, set the controller container's
+`lifecycle.preStop.exec.command` to `["/bin/sleep", "5"]` and verify the image contains
+`/bin/sleep`. Set the Pod's `terminationGracePeriodSeconds` to at least 35 s to allow
+30 s for shutdown after the sleep.
 
 With `--reuse-values`, Helm keeps the old release's values in place of the new chart's defaults, so
 an upgrade from a chart without `controller.podDisruptionBudget` and
