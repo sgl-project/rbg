@@ -5967,6 +5967,73 @@ func Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards(t *testing.T
 	require.Nil(t, targets)
 }
 
+// Test_CalculateNextRollingTarget_AsyncRolloutComparesFlagOnAndOff simulates one role whose
+// workload applies a single replica per round while the other can apply its whole target, and
+// compares the two modes on the three numbers review asked for: how many rounds the rollout
+// takes, the largest gap in updated replicas observed between the roles, and the peak number
+// of replicas in flight (the unavailability a round can cause). The slow role is the pacing
+// limit in both modes; parallel advance lets the follower use the rounds the slow role spends
+// catching up, so the rollout finishes sooner at the cost of a wider gap and a larger peak.
+func Test_CalculateNextRollingTarget_AsyncRolloutComparesFlagOnAndOff(t *testing.T) {
+	type result struct {
+		rounds       int
+		maxGap       int32
+		peakInFlight int32
+	}
+
+	simulate := func(parallel bool) result {
+		maxSkew := intstr.FromInt32(2)
+		roles := sets.New[string]("prefill", "decode")
+		desired := map[string]int32{"prefill": 20, "decode": 20}
+		// prefill has a head start, so decode is the slowest role from the first round on.
+		updated := map[string]int32{"prefill": 1, "decode": 0}
+		// decode's workload applies one replica per round; prefill applies whatever it is given.
+		perRound := map[string]int32{"prefill": 1000, "decode": 1}
+
+		var out result
+		for round := 1; round <= 200; round++ {
+			target, err := calculateNextRollingTarget(&maxSkew, roles, desired, updated, updated, nil, parallel)
+			require.NoError(t, err, "round %d", round)
+
+			inFlight := int32(0)
+			done := true
+			for role := range roles {
+				move := min(target[role]-updated[role], perRound[role])
+				if move > 0 {
+					updated[role] += move
+					inFlight += move
+				}
+				if updated[role] < desired[role] {
+					done = false
+				}
+			}
+			out.peakInFlight = max(out.peakInFlight, inFlight)
+			out.maxGap = max(out.maxGap, updated["prefill"]-updated["decode"])
+			if done {
+				out.rounds = round
+				return out
+			}
+		}
+		t.Fatalf("rollout did not finish with parallel=%v: updated=%v", parallel, updated)
+		return out
+	}
+
+	serial := simulate(false)
+	parallel := simulate(true)
+
+	t.Logf("serial: %+v", serial)
+	t.Logf("parallel: %+v", parallel)
+
+	require.Less(t, parallel.rounds, serial.rounds,
+		"parallel advance has to finish sooner than the serial pacing")
+	require.Greater(t, parallel.peakInFlight, serial.peakInFlight,
+		"advancing together trades a larger peak in flight for the shorter rollout")
+	require.LessOrEqual(t, parallel.maxGap, int32(2),
+		"the observed gap has to stay inside maxSkew when the flag is on")
+	require.Equal(t, int32(1), serial.peakInFlight,
+		"with the flag off a round still moves one replica, which is the behaviour it keeps")
+}
+
 // Test_calculateNextRollingTargetFromPolicy_TwoRoleRuleWithZeroRenderedRole pins the documented
 // consequence of excluding zero-rendered roles: a two-role rule left with one rendered role has
 // no second progress to measure a band against, so it gets no skew target and the surviving role

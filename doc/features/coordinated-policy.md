@@ -84,16 +84,31 @@ allowance is what the test pins; it is not a guarantee of the API.
 
 A count band can be unreachable from the current state, for example a 1000 replica role
 against a 10 replica role with a skew of 50 replicas: once the 10 replica role is at its
-desired count, the larger role can only finish by running past the band. The skew step
-never moves a target backwards, but raising a role's partition can lower its target. The
-controller releases the hold once no other coordinated role advances in that round, which counts a role already at its desired replicas and a role held
-by its own ceiling as not advancing. With three roles that distinction matters: prefill at
-100 of 1000, encoder at 200 of 400 and decode at 9 of 10 leaves prefill held by its band
-from decode and encoder held by its ceiling from prefill's observed count, and once decode
-finishes neither of them can move. Release can take a target past the band from inside it
-as well: from zero, the same pair goes to 60 and 10 and then to 85 and 10, and the spread
-grows from 50 replicas to 75. Release is what keeps such a
-rollout converging, so the band is not enforced once no other role can advance in a round.
+desired count, the larger role can only finish by running past the band. The band is a
+guarantee, so the controller does not run past it: it holds, the rule reports that `maxSkew`
+cannot be satisfied together with the counts it compared, and the coordinated roles stay at
+their observed mix until the policy or the replica counts change. With three roles the same
+holds: prefill at 100 of 1000, encoder at 200 of 400 and decode at 9 of 10 leaves prefill
+held by its band from decode and encoder held by its ceiling from prefill's observed count,
+and once decode finishes none of the three can move, so the rule reports the block. The
+warning names the policy and the rule, so the operator can widen `maxSkew` or correct the
+replica counts.
+
+A percentage `maxSkew` keeps the reading it has had in earlier releases, including the whole
+replica of rounding described above, and it holds the same way when its band cannot be
+reached. Whether a percentage should get a different rounding rule is a separate discussion;
+this release does not change what a percentage means.
+
+### How the per-role budgets add up
+
+A coordination rule gives every role it covers one budget, that role's `maxUnavailable`,
+resolved against the role's own replicas. Without `parallelAdvance` only one role moves per
+round, so at most one role's budget is in flight at a time. With `parallelAdvance: true` the
+followers move in the same round as the slowest role, so the replicas that can be
+unavailable at once is the sum of the budgets of the roles that move in that round, not the
+budget of one role. Two rules that share a role do not add up: for a shared role the smaller
+`maxUnavailable` and the larger `partition` of the two rules win, so a role never carries two
+budgets at once.
 
 ### Example: Coordinated Rolling Update
 
@@ -152,22 +167,19 @@ spec:
 When the RoleBasedGroup is updated, the CoordinatedPolicy ensures:
 - Without `parallelAdvance` on the rule, as in this example, the roles do not advance together: only the slowest role moves per round
 - A follower role's next target is bounded against the slowest role's observed progress, inside the `maxSkew` bound plus whole-replica rounding; the slowest role's own step is bounded against the fastest role and never moves below what that role already reached, though a partition the user raises mid-rollout can still cap that role below its observed count. The bound applies per role and is not a cap on the spread between roles
-- By default only the slowest role advances in a round, which is the pacing every earlier release had. Setting `parallelAdvance: true` on the rule lets the followers advance in the same round as the slowest role holds, so the spread can exceed `maxSkew`, and it can exceed it further once no other role can advance in a round and the release lets the last role finish
+- By default only the slowest role advances in a round, which is the pacing every earlier release had. Setting `parallelAdvance: true` on the rule lets the followers advance in the same round, so the spread can exceed `maxSkew` while each role's own target stays inside its bound. A bound that cannot be reached from the current state is reported rather than crossed, and the coordinated roles hold
 - `maxUnavailable` sets a budget in instances for each role. When `parallelAdvance: true`, each role can roll in the same round, so the aggregate Pod budget adds each role's resolved `maxUnavailable` multiplied by the Pods each replica renders. A stateful role with no surge allowance counts at least one instance, because its child floors the budget to one so the rollout can progress. For single-Pod replicas, roles with 100, 10 and 1 replicas at `10%` contribute 10, 1 and 1 Pods, for 12 total. Without the opt-in, only one role advances per round.
 
 Because `parallelAdvance` lets every role roll in the same round, the total disruption during
 an update can rise even though each role's own limiter is unchanged. The numbers above are the
-update allowances the controller computes; peak unavailability across the coordination was not
-measured. The resolved sum is written to the RoleBasedGroup's
-`status.coordinationMaxUnavailablePods`, so the blast radius a policy allows is readable from
-the object instead of derived by hand. The number is each role's resolved `maxUnavailable` multiplied by
-its Pods per replica, with the stateful no-surge floor of one instance applied first, so it
-matches what the children roll with. It is `0` for a rule that keeps the default.
+update allowances the controller computes; peak unavailability across the coordination is not
+measured and is not reported on the RoleBasedGroup. Size the rule from the sum, and see
+[How the per-role budgets add up](#how-the-per-role-budgets-add-up).
 
 ### Upgrade Notes
 
-Five things an existing `CoordinatedPolicy` may already do resolve differently on this
-controller. None needs an edit to the object, and all five change a rollout that is in flight
+Four things an existing `CoordinatedPolicy` may already do resolve differently on this
+controller. None needs an edit to the object, and all four change a rollout that is in flight
 when the controller is upgraded.
 
 - A numeric `maxSkew`, written `maxSkew: 2` or `maxSkew: "2"`, is a band of two replicas
@@ -192,14 +204,6 @@ when the controller is upgraded.
   discarded the error and rolled with a budget of 0, which stalls the rollout when `maxSurge`
   is 0, and the stateful child failed its reconcile. The value is the same budget, so no
   instance is restarted, but a rollout that was stalled on the upgrade can now proceed.
-- The release that lets a rollout finish is not gated on `parallelAdvance`, so it applies to
-  every coordinated rollout, including one that never set the field. When no other coordinated
-  role advances in a round, the slowest role is let through instead of waiting for a role that
-  cannot move: a rule whose follower is pinned by its own partition used to stop there for good.
-  The floor is one replica step per round, capped by the role's own partition. The skew step does not move a role backwards,
-  but raising the partition can lower its target. A default-mode rollout that was stuck can therefore finish after the
-  upgrade, and the instances it moves are new progress rather than a restart of what already
-  rolled.
 
 The parallel advance is not one of them: it is opt-in through `parallelAdvance: true`, so an
 object that does not set it keeps moving one role per round. Setting it on a rule that is
