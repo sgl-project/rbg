@@ -236,5 +236,5 @@ spec:
       protocol: TCP
       targetPort: 8000
   selector:
-    rolebasedgroup.workloads.x-k8s.io/name: dynamo-pd-inference
-    rolebasedgroup.workloads.x-k8s.io/role: processor
+    rbg.workloads.x-k8s.io/group-name: dynamo-pd-inference
+    rbg.workloads.x-k8s.io/role-name: processor
