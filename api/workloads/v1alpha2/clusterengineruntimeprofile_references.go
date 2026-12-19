@@ -322,14 +322,20 @@ func (r EngineRuntimeProfileReference) String() string {
 // the admission webhook cannot trust informer cache freshness when
 // deciding whether a profile is frozen (KEP-531 Profile Mutability).
 //
-// The Lists are scoped to objects carrying the has-engine-runtimes label,
-// so a non-zero result's cost scales with the number of referencing
-// objects rather than the size of the cluster. The admission caller confirms
-// a zero result with the unscoped variant, which retains the cluster-wide
-// cost. The label is maintained on every RoleBasedGroup and
-// RoleBasedGroupSet write by the admission defaulters and backfilled by the
-// profile controller for objects that predate it; see
-// ListAllEngineRuntimeProfileReferences for the unscoped variant.
+// The Lists are scoped to objects carrying the has-engine-runtimes label.
+// The label bounds the response to objects labeled as using any engine
+// runtime profile, not the work kube-apiserver does to find them: it still
+// matches the selector against every RoleBasedGroup and RoleBasedGroupSet,
+// in memory from its watch cache or by reading every object from etcd,
+// depending on the Kubernetes and etcd versions (KEP-531 Profile
+// Mutability). The entries naming profileName are picked out locally. The
+// admission caller confirms a zero result with the unscoped variant, which
+// goes through every object again and returns them all, so a write to an
+// unreferenced profile costs more than the unscoped lookup alone. The label
+// is maintained on every RoleBasedGroup and RoleBasedGroupSet write by the
+// admission defaulters and backfilled by the profile controller for objects
+// that predate it; see ListAllEngineRuntimeProfileReferences for the
+// unscoped variant.
 func ListEngineRuntimeProfileReferences(
 	ctx context.Context,
 	reader client.Reader,
