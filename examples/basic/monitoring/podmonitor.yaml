@@ -28,7 +28,7 @@ spec:
           targetLabel: pod_namespace
         - action: replace
           sourceLabels:
-            - __meta_kubernetes_pod_label_rolebasedgroup_workloads_x_k8s_io_role
+            - __meta_kubernetes_pod_label_rbg_workloads_x_k8s_io_role_name
           regex: (.+)
           targetLabel: rbg_role
         # Allow to override workload-name with specific label

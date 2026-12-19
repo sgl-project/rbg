@@ -9,10 +9,10 @@
 
 1. Collect inference engine monitoring metrics
 
-   The PodMonitor configuration is available in the deprecated examples for reference:
-   
+   With the Prometheus Operator installed, apply the PodMonitor example.
+
    ```bash
-   kubectl apply -f examples/deprecated/v1alpha1/monitoring/podmonitor.yaml
+   kubectl apply -f examples/basic/monitoring/podmonitor.yaml
    ```
 
 2. Access the monitoring interfaces
