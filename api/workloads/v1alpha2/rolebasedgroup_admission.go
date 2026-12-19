@@ -118,6 +118,9 @@ func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtim
 	if err := ValidateRoleDependencies(rbg); err != nil {
 		allErrs = append(allErrs, err)
 	}
+	if err := ValidateRoleChildNameCollisions(rbg); err != nil {
+		allErrs = append(allErrs, err)
+	}
 	allErrs = append(allErrs, validateRBGStaticSpec(rbg)...)
 	if err := validateNoNewEngineRuntimeViolations(rbg.Spec.Roles, nil); err != nil {
 		allErrs = append(allErrs, err)
@@ -226,6 +229,7 @@ func ratchetUpdateableSpec(oldRBG, rbg *RoleBasedGroup, oldManaged, newManaged b
 		validateExcludedOrdinals,
 		func(g *RoleBasedGroup, _ bool) error { return ValidateRollingUpdate(g) },
 		func(g *RoleBasedGroup, _ bool) error { return ValidateRoleDependencies(g) },
+		func(g *RoleBasedGroup, _ bool) error { return ValidateRoleChildNameCollisions(g) },
 		func(g *RoleBasedGroup, _ bool) error { return ValidateDiscoveryConfigVersion(g) },
 	}
 	var newErrs, oldErrs []error
