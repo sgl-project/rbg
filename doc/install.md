@@ -8,6 +8,21 @@ Installing RBG to a Kubernetes Cluster
 - Kubernetes cluster has at least 1 node with 1+ CPUs and 1G of memory available for the RoleBasedGroup controller manager Deployment to run on.
 - The kubectl command-line tool has communication with your cluster.  Learn how to [install the Kubernetes tools](https://kubernetes.io/docs/tasks/tools/).
 
+## Upgrade note for existing RecreatePod users
+
+Upgrade CRDs before the controller. Installing both alone does not trigger a rollout. On the
+first subsequent same-topology rollout without legacy `spec.lifecycle`, each
+updated RoleInstance keeps its UID if the port configuration is unchanged. Restart budgets follow revision changes. An image change still
+replaces member Pods. Changing only restart limits or readiness gates no
+longer restarts them. Check any automation that relies on instance deletion
+or a fresh restart budget before upgrading.
+
+For a canary, record the instance and Pod UIDs and restart counts before the
+upgrade. Verify that the upgrade leaves the revision unchanged, then roll out
+a new image and compare the UIDs after readiness recovers. Use zero surge for
+a stateless canary so scale-in cannot remove original instances. See the
+[rollout exceptions and state lifetimes](features/update-strategy.md#recreatepod-strategy).
+
 ## Install a released version
 
 ### Install by kubectl

@@ -406,7 +406,8 @@ func TestDefaultCheckInPlaceUpdateCompletedWithGeneration(t *testing.T) {
 	}
 }
 
-func TestComponentSizeChanges(t *testing.T) {
+func TestComponentTopologyRequiresReplacement(t *testing.T) {
+	s0 := int32(0)
 	s1 := int32(1)
 	s2 := int32(2)
 	old := []workloadsv1alpha2.RoleInstanceComponent{
@@ -455,13 +456,35 @@ func TestComponentSizeChanges(t *testing.T) {
 			newComponents: []workloadsv1alpha2.RoleInstanceComponent{},
 			expected:      true,
 		},
+		{
+			// A zero size is a real size: the rename must be detected through
+			// key membership, not by comparing against the map zero value.
+			name:          "zero-size component renamed",
+			oldComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s0}},
+			newComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "b", Size: &s0}},
+			expected:      true,
+		},
+		{
+			name:          "duplicated new names",
+			oldComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "b", Size: &s1}},
+			newComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "a", Size: &s1}},
+			expected:      true,
+		},
+		{
+			name:          "duplicated old names",
+			oldComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "a", Size: &s2}},
+			newComponents: []workloadsv1alpha2.RoleInstanceComponent{{Name: "a", Size: &s1}, {Name: "b", Size: &s1}},
+			expected:      true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := componentSizeChanges(tt.oldComponents, tt.newComponents)
+			old, target := &workloadsv1alpha2.RoleInstanceTemplate{}, &workloadsv1alpha2.RoleInstanceTemplate{}
+			old.Components, target.Components = tt.oldComponents, tt.newComponents
+			result := canNotInPlaceUpdate(target, old)
 			if result != tt.expected {
-				t.Errorf("componentSizeChanges() = %v, want %v", result, tt.expected)
+				t.Errorf("canNotInPlaceUpdate() = %v, want %v", result, tt.expected)
 			}
 		})
 	}
@@ -758,5 +781,24 @@ func TestPatchUpdateSpecKeepsIdentity(t *testing.T) {
 	}
 	if got := patched.Spec.Components[0].Template.Spec.Containers[0].Image; got != "nginx:2.0" {
 		t.Errorf("the update did not take: image is %q, expected %q", got, "nginx:2.0")
+	}
+}
+
+func TestPortConfigurationRequiresReplacement(t *testing.T) {
+	template := &workloadsv1alpha2.RoleInstanceTemplate{}
+	template.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}, {Name: "leader"}}
+	target := template.DeepCopy()
+	target.Components[0].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/port-allocator": "config"}
+	if !canNotInPlaceUpdate(target, template) || !canNotInPlaceUpdate(template, target) {
+		t.Fatal("adding or removing port allocations must replace the instance")
+	}
+	reordered := target.DeepCopy()
+	reordered.Components[0], reordered.Components[1] = reordered.Components[1], reordered.Components[0]
+	if canNotInPlaceUpdate(reordered, target) {
+		t.Fatal("reordering must preserve unchanged allocations")
+	}
+	reordered.Components[1].Template.Annotations["rolebasedgroup.workloads.x-k8s.io/port-allocator"] = "changed"
+	if !canNotInPlaceUpdate(reordered, target) {
+		t.Fatal("reordering must not hide a changed port configuration")
 	}
 }

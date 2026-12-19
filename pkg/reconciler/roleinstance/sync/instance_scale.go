@@ -1451,7 +1451,7 @@ func isContainerRestartExpected(pod *v1.Pod, baselines map[string]map[string]wor
 			continue
 		}
 		baseline, recorded := containerBaselines[cs.Name]
-		if !recorded {
+		if !recorded || (baseline.PodUID != "" && baseline.PodUID != pod.UID) {
 			// No baseline explains this container restart.
 			return false
 		}

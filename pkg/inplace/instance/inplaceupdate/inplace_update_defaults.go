@@ -19,14 +19,18 @@ package inplaceupdate
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 
 	apps "k8s.io/api/apps/v1"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	inplaceapi "sigs.k8s.io/rbgs/api/workloads/pub/inplace_update"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	roleinstanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 	util "sigs.k8s.io/rbgs/pkg/utils"
 )
 
@@ -74,9 +78,8 @@ func defaultPatchUpdateSpecToRoleInstance(instance *workloadsv1alpha2.RoleInstan
 	return instance, nil
 }
 
-// defaultCalculateInPlaceUpdateSpec calculates diff between old and update revisions.
-// If the diff just contains replace operation of spec.containers[x].image, it will returns an UpdateSpec.
-// Otherwise, it returns nil which means can not use in-place update.
+// defaultCalculateInPlaceUpdateSpec allows a spec update only when component
+// topology and port allocator configuration are unchanged.
 func defaultCalculateInPlaceUpdateSpec(oldRevision, newRevision *apps.ControllerRevision, opts *UpdateOptions) *UpdateSpec {
 	if oldRevision == nil || newRevision == nil {
 		return nil
@@ -137,23 +140,64 @@ func defaultCheckInPlaceUpdateCompleted(instance *workloadsv1alpha2.RoleInstance
 	return nil
 }
 
-func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanceTemplate) bool {
-	return componentSizeChanges(newTemplate.Components, oldTemplate.Components)
+// validateReusablePorts exercises the creation-time injector on disposable
+// Pod specs. A matching allocator configuration alone does not guarantee the
+// instance still has its assignments. Never allocate ports during a spec move.
+func validateReusablePorts(instance *workloadsv1alpha2.RoleInstance, spec *UpdateSpec) error {
+	if spec.NewTemplate == nil {
+		return nil
+	}
+	for i := range spec.NewTemplate.Components {
+		component := &spec.NewTemplate.Components[i]
+		if !portallocator.HasPortAllocatorConfig(&component.Template) {
+			continue
+		}
+		if spec.OldTemplate != nil && reflect.DeepEqual(spec.OldTemplate.Components, spec.NewTemplate.Components) {
+			return nil // Controller-only changes leave every Pod running.
+		}
+		config, err := portallocator.ParsePortAllocatorConfigFromTemplate(&component.Template)
+		if err != nil {
+			return fmt.Errorf("invalid port configuration for %s: %w", component.Name, err)
+		}
+		if config == nil || len(config.Allocations)+len(config.References) == 0 {
+			continue
+		}
+		for id := int32(0); id < inplaceutil.GetComponentSize(component); id++ {
+			pod := &v1.Pod{Spec: *component.Template.Spec.DeepCopy()}
+			pod.Name = roleinstanceutil.FormatComponentPodName(instance.Name, component.Name, id, instance.GetRoleTemplateType())
+			if len(instance.Annotations) == 0 {
+				return fmt.Errorf("missing port assignments for %s", pod.Name)
+			}
+			if err := portallocator.InjectPortsIntoPod(pod, instance, config, component.Name); err != nil {
+				return fmt.Errorf("cannot reuse ports for %s: %w", pod.Name, err)
+			}
+		}
+	}
+	return nil
 }
 
-func componentSizeChanges(oldComponents, newComponents []workloadsv1alpha2.RoleInstanceComponent) bool {
-	if len(oldComponents) != len(newComponents) {
+// Only instance creation allocates ports. Match each component exactly once
+// by name so reordering is safe, but duplicates and zero-size renames are not.
+func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanceTemplate) bool {
+	if len(newTemplate.Components) != len(oldTemplate.Components) {
 		return true
 	}
-	oldComponentSize := make(map[string]int32, len(oldComponents))
-	for _, component := range oldComponents {
-		oldComponentSize[component.Name] = inplaceutil.GetComponentSize(&component)
-	}
-	for _, component := range newComponents {
-		size, ok := oldComponentSize[component.Name]
-		if !ok || size != inplaceutil.GetComponentSize(&component) {
+	remaining := make(map[string]*workloadsv1alpha2.RoleInstanceComponent, len(oldTemplate.Components))
+	for i := range oldTemplate.Components {
+		old := &oldTemplate.Components[i]
+		if remaining[old.Name] != nil {
 			return true
 		}
+		remaining[old.Name] = old
+	}
+	for i := range newTemplate.Components {
+		next := &newTemplate.Components[i]
+		old := remaining[next.Name]
+		if old == nil || inplaceutil.GetComponentSize(old) != inplaceutil.GetComponentSize(next) ||
+			old.Template.Annotations[portallocator.PortAllocatorAnnotationKey] != next.Template.Annotations[portallocator.PortAllocatorAnnotationKey] {
+			return true
+		}
+		delete(remaining, next.Name)
 	}
 	return false
 }

@@ -43,7 +43,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	inplaceupdatepod "sigs.k8s.io/rbgs/pkg/inplace/pod"
+	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
 	revisioncontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/revision"
 	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
@@ -210,6 +212,10 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 
 		requeueDuration time.Duration
 	)
+
+	if updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
+		filteredPods, inactivePods = prepareRecreatePods(updateInstance, updateRevision.Name, filteredPods, inactivePods)
+	}
 
 	var scaleRequeue time.Duration
 	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
@@ -641,4 +647,44 @@ func deepCopyBaselines(src map[string]map[string]workloadsv1alpha2.ContainerUpda
 		dst[podName] = dstContainers
 	}
 	return dst
+}
+
+// prepareRecreatePods builds the inputs for Scale and Update only. Status
+// calculation still sees the original active Pods from the ownership filter.
+func prepareRecreatePods(instance *workloadsv1alpha2.RoleInstance, revision string, active, inactive []*v1.Pod) ([]*v1.Pod, []*v1.Pod) {
+	// A completed old member still occupies its name. Route it through the
+	// ordinary update path, including gang and deletion dependency checks.
+	if len(inactive) > 0 {
+		inactive = slices.DeleteFunc(slices.Clone(inactive), func(p *v1.Pod) bool {
+			if p.Status.Phase != v1.PodSucceeded || p.DeletionTimestamp != nil || instanceutil.EqualToRevisionHash("", p, revision) {
+				return false
+			}
+			active = append(active, p)
+			return true
+		})
+	}
+	// startAfter must not use a Ready count from before the previous DELETE.
+	// Supply the scale copy with readiness of the target generation only.
+	if componentdiscovery.HasAnyDependency(instance.Spec.Components) {
+		control := instancecore.New(instance)
+		ready := make(map[string]int32)
+		for _, p := range active {
+			if instanceutil.EqualToRevisionHash("", p, revision) && control.IsPodUpdateReady(p, 0) {
+				ready[instanceutil.GetPodComponentName(p)]++
+			}
+		}
+		// The previous status size counts observed Pods. Missing replicas
+		// must still count toward the number required by startAfter.
+		instance.Status.ComponentStatuses = make([]workloadsv1alpha2.RoleInstanceComponentStatus, len(instance.Spec.Components))
+		for i := range instance.Spec.Components {
+			component := &instance.Spec.Components[i]
+			status := &instance.Status.ComponentStatuses[i]
+			status.Name = component.Name
+			if component.Size != nil {
+				status.Size = *component.Size
+			}
+			status.ReadyReplicas = ready[component.Name]
+		}
+	}
+	return active, inactive
 }

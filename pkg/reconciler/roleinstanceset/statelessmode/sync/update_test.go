@@ -18,6 +18,9 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 
 	apps "k8s.io/api/apps/v1"
@@ -25,32 +28,704 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceupdate "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
+	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
+	core "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
 )
 
 // fakeStatelessInplaceControl is a recording fake for the stateless inplace interface.
 type fakeStatelessInplaceControl struct {
-	canUpdateCalls int
-	updateCalls    int
+	canUpdateCalls   int
+	updateCalls      int
+	canUpdateInPlace bool
+	updateErr        error
 }
 
 func (f *fakeStatelessInplaceControl) CanUpdateInPlace(_, _ *apps.ControllerRevision, _ *inplaceupdate.UpdateOptions) bool {
 	f.canUpdateCalls++
-	return false
+	return f.canUpdateInPlace
 }
 
-func (f *fakeStatelessInplaceControl) Update(_ *workloadsv1alpha2.RoleInstance, _, _ *apps.ControllerRevision, _ *inplaceupdate.UpdateOptions) inplaceupdate.UpdateResult {
+func (f *fakeStatelessInplaceControl) Update(instance *workloadsv1alpha2.RoleInstance, _, _ *apps.ControllerRevision, opts *inplaceupdate.UpdateOptions) inplaceupdate.UpdateResult {
 	f.updateCalls++
-	return inplaceupdate.UpdateResult{}
+	for _, fn := range opts.AdditionalFuncs {
+		fn(instance)
+	}
+	if f.updateErr != nil {
+		return inplaceupdate.UpdateResult{InPlaceUpdate: true, UpdateErr: f.updateErr}
+	}
+	for _, fn := range opts.PostPatchSpecFuncs {
+		fn(instance)
+	}
+	return inplaceupdate.UpdateResult{InPlaceUpdate: true, NewResourceVersion: "2"}
 }
 
 func (f *fakeStatelessInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance, _ *inplaceupdate.UpdateOptions) inplaceupdate.RefreshResult {
 	return inplaceupdate.RefreshResult{}
+}
+
+func requireCustomReadyCondition(t *testing.T, instance *workloadsv1alpha2.RoleInstance) workloadsv1alpha2.RoleInstanceCondition {
+	t.Helper()
+	for i := range instance.Status.Conditions {
+		if instance.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceCustomReady {
+			return instance.Status.Conditions[i]
+		}
+	}
+	t.Fatal("RoleInstanceCustomReady condition must be present")
+	return workloadsv1alpha2.RoleInstanceCondition{}
+}
+
+func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+			// A controller annotation the set no longer carries: the spec move
+			// must remove it, and the grace annotation must be re-synced.
+			Annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "999",
+			},
+		},
+	}
+
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-set",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.RBGOwnerUIDLabelKey: "rbg-uid",
+			},
+			Annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "30",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err != nil {
+		t.Fatalf("updateInstance() error = %v", err)
+	}
+	if inplaceControl.updateCalls != 1 {
+		t.Fatalf("expected the spec move to run once, got %d", inplaceControl.updateCalls)
+	}
+	if policy := instance.Spec.GetUpdatePolicy(); policy.Type != workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod {
+		t.Fatalf("expected RecreatePod policy stamped on the moved instance, got %+v", instance.Spec.UpdatePolicy)
+	}
+	if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "30" {
+		t.Fatalf("expected the set-owned grace annotation re-synced to 30, got %q", instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey])
+	}
+	if instance.Labels[constants.RBGOwnerUIDLabelKey] != "rbg-uid" {
+		t.Fatalf("expected the RBG owner-UID label copied from the set to the moved instance, got %q",
+			instance.Labels[constants.RBGOwnerUIDLabelKey])
+	}
+	if _, ok := instance.Labels[constants.RoleInstanceDeleteLabelKey]; ok {
+		t.Fatal("identity-preserving RecreatePod must not set the specified-delete label")
+	}
+	select {
+	case event := <-rc.recorder.(*record.FakeRecorder).Events:
+		if !strings.Contains(event, "SuccessfulMoveInstanceSpec") ||
+			!strings.Contains(event, "member Pods are rebuilt when the revision changes Pod-affecting fields") {
+			t.Fatalf("the spec move must emit SuccessfulMoveInstanceSpec with the Pod-affecting rebuild scoping, got %q", event)
+		}
+	default:
+		t.Fatal("the spec move must emit a SuccessfulMoveInstanceSpec event")
+	}
+}
+
+func TestUpdateInstanceRecreatePodNormalizesStalePreparingUpdate(t *testing.T) {
+	t.Run("preparing", func(t *testing.T) {
+		checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStatePreparingUpdate, false)
+	})
+	t.Run("pod creation blocked while updating", func(t *testing.T) { checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStateUpdating, false) })
+	t.Run("exhausted while updating", func(t *testing.T) { checkStaleUpdateRecovery(t, constants.RoleInstanceLifecycleStateUpdating, true) })
+}
+
+func checkStaleUpdateRecovery(t *testing.T, state constants.RoleInstanceLifecycleStateType, exhausted bool) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// MarkNotReady recorded the preUpdateHook key before lifecycle was removed.
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey:        "old-rev",
+				constants.RoleInstanceSetLifecycleStateKey: string(state),
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			ReadinessGates: []workloadsv1alpha2.RoleInstanceReadinessGate{
+				{ConditionType: workloadsv1alpha2.RoleInstanceCustomReady},
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:    workloadsv1alpha2.RoleInstanceCustomReady,
+				Status:  "False",
+				Message: `[{"userAgent":"Lifecycle","key":"preUpdateHook"}]`,
+			}},
+		},
+	}
+	instance.Status.RestartBudgetExhausted = exhausted
+	size := int32(1)
+	instance.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: &size}}
+	instance.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "worker"}}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	rc := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeStatelessInplaceControl{canUpdateInPlace: true},
+		lifecycleControl: lifecycle.New(fakeClient),
+		recorder:         record.NewFakeRecorder(10),
+	}
+
+	patched, err := rc.moveInstanceSpecForRecreatePod(set, core.New(set), &apps.ControllerRevision{}, nil, instance)
+	if err != nil {
+		t.Fatalf("lifecycle recovery error = %v", err)
+	}
+	control := rc.inplaceControl.(*fakeStatelessInplaceControl)
+	if !patched {
+		t.Fatal("the selected instance must not be replaced")
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	if state == constants.RoleInstanceLifecycleStateUpdating {
+		if control.updateCalls != 1 {
+			t.Fatal("missing Pods must not block the corrective revision")
+		}
+		changed, _, err := rc.refreshInstanceState(set, core.New(set), instance)
+		if err != nil || changed {
+			t.Fatalf("incomplete revision must remain unavailable: changed=%v err=%v", changed, err)
+		}
+		if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+			t.Fatal(err)
+		}
+		if lifecycle.GetRoleInstanceLifecycleState(live) != state || !lifecycle.HasPreparingUpdateNotReadyKey(live) {
+			t.Fatal("must keep the active update and its readiness gate until completion")
+		}
+		// A strategy-only edit does not change the active revision's policy.
+		if !exhausted {
+			set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+		}
+		instance.Status.RestartBudgetExhausted = false
+		instance.Status.ComponentStatuses[0].UpdatedReplicas = 1
+		changed, _, err = rc.refreshInstanceState(set, core.New(set), instance)
+		if err != nil || !changed {
+			t.Fatalf("completed correction must release the gate: changed=%v err=%v", changed, err)
+		}
+	} else if control.updateCalls != 0 {
+		t.Fatal("preparing hook recovery must finish before writing the revision")
+	}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatalf("failed to read the live instance: %v", err)
+	}
+	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStateNormal {
+		t.Fatalf("stale update state must be normalized, got %q", state)
+	}
+	cond := requireCustomReadyCondition(t, live)
+	if cond.Status != "True" {
+		t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
+	}
+	if strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
+	}
+	if state == constants.RoleInstanceLifecycleStateUpdating {
+		return
+	}
+	moved, err := rc.moveInstanceSpecForRecreatePod(set, core.New(set), &apps.ControllerRevision{}, nil, live)
+	if err != nil || !moved || control.updateCalls != 1 {
+		t.Fatalf("the next reconcile must move the recovered instance exactly once: moved=%v calls=%d err=%v", moved, control.updateCalls, err)
+	}
+}
+
+func TestUpdateInstanceRecreatePodClearsStalePreparingUpdateNotReadyKey(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// A controller crash between the NotReady-key write and the PreparingUpdate
+	// label write left only the readiness key behind: the label is empty while
+	// RoleInstanceCustomReady still carries preUpdateHook.
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-partial-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-partial-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			ReadinessGates: []workloadsv1alpha2.RoleInstanceReadinessGate{
+				{ConditionType: workloadsv1alpha2.RoleInstanceCustomReady},
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:    workloadsv1alpha2.RoleInstanceCustomReady,
+				Status:  "False",
+				Message: `[{"userAgent":"Lifecycle","key":"preUpdateHook"}]`,
+			}},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "partial-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	rc := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeStatelessInplaceControl{canUpdateInPlace: true},
+		lifecycleControl: lifecycle.New(fakeClient),
+		recorder:         record.NewFakeRecorder(10),
+	}
+
+	_, err := rc.moveInstanceSpecForRecreatePod(set, core.New(set), &apps.ControllerRevision{}, nil, instance)
+	if err != nil {
+		t.Fatalf("lifecycle recovery error = %v", err)
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatalf("failed to read the live instance: %v", err)
+	}
+	cond := requireCustomReadyCondition(t, live)
+	if cond.Status != "True" {
+		t.Fatalf("RoleInstanceCustomReady must be True after clearing the stale preUpdateHook key, got %q (message %q)", cond.Status, cond.Message)
+	}
+	if strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("stale preUpdateHook key must be removed, got message %q", cond.Message)
+	}
+}
+
+func TestUpdateSkipsStaleUpdateRescueForPreparingDelete(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// An instance stuck in PreparingDelete with a stale preUpdate NotReady
+	// key must stay on the PreparingDelete rescue path: the Normal transition
+	// would remove the preDeleteHook key instead and prematurely flip the
+	// hook-held deletion.
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-preparing-delete-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-preparing-delete-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey:        "rev-old-aaa111",
+				constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStatePreparingDelete),
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:    workloadsv1alpha2.RoleInstanceCustomReady,
+				Status:  "False",
+				Message: `[{"userAgent":"Lifecycle","key":"preUpdateHook"}]`,
+			}},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "preparing-delete-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	rc := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeStatelessInplaceControl{canUpdateInPlace: true},
+		lifecycleControl: lifecycle.New(fakeClient),
+		recorder:         record.NewFakeRecorder(10),
+	}
+
+	patched, err := rc.rescueStalePreparingUpdate(set, instance)
+	if err != nil {
+		t.Fatalf("lifecycle recovery error = %v", err)
+	}
+	if patched {
+		t.Fatal("the stale-update rescue must not run for a PreparingDelete label")
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatalf("failed to read the live instance: %v", err)
+	}
+	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStatePreparingDelete {
+		t.Fatalf("the PreparingDelete label must be preserved, got %q", state)
+	}
+	if cond := requireCustomReadyCondition(t, live); !strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("the stale preUpdateHook key must be left for the PreparingDelete rescue path, got message %q", cond.Message)
+	}
+}
+
+func TestUpdateDoesNotShortCircuitWhenStaleKeyCannotChange(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// The gate was dropped from spec.readinessGates after a crash left only
+	// the stale preUpdateHook key; the label is already Normal. Reporting a
+	// patch here would short-circuit every Update reconcile and stall the
+	// rollout, while the key itself no longer gates readiness.
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-ungated-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-ungated-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey:        "rev-old-aaa111",
+				constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStateNormal),
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:    workloadsv1alpha2.RoleInstanceCustomReady,
+				Status:  "False",
+				Message: `[{"userAgent":"Lifecycle","key":"preUpdateHook"}]`,
+			}},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "ungated-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Replicas: ptr.To[int32](1),
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type:           workloadsv1alpha2.RecreatePodUpdateStrategyType,
+				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+			},
+		},
+	}
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old-aaa111"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new-bbb222"}}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	rc := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeStatelessInplaceControl{canUpdateInPlace: true},
+		lifecycleControl: lifecycle.New(fakeClient),
+		recorder:         record.NewFakeRecorder(10),
+	}
+
+	// The instance is outdated: Update must reach the spec move instead of
+	// returning early after the (no-op) state refresh.
+	err := rc.Update(set, oldRevision, updateRevision, []*apps.ControllerRevision{oldRevision}, []*workloadsv1alpha2.RoleInstance{instance})
+	if err != nil {
+		t.Fatalf("Update() error = %v", err)
+	}
+	if rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls != 1 {
+		t.Fatalf("the rollout must proceed past the state refresh, got %d update calls", rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls)
+	}
+}
+
+func TestUpdateLeavesStalePreparingUpdateWithoutSelectedTarget(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-paused-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-paused-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey:        "old-rev",
+				constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStatePreparingUpdate),
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			ReadinessGates: []workloadsv1alpha2.RoleInstanceReadinessGate{
+				{ConditionType: workloadsv1alpha2.RoleInstanceCustomReady},
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Conditions: []workloadsv1alpha2.RoleInstanceCondition{{
+				Type:    workloadsv1alpha2.RoleInstanceCustomReady,
+				Status:  "False",
+				Message: `[{"userAgent":"Lifecycle","key":"preUpdateHook"}]`,
+			}},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "paused-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type:   workloadsv1alpha2.RecreatePodUpdateStrategyType,
+				Paused: true,
+			},
+		},
+	}
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	rc := &realControl{
+		Client:           fakeClient,
+		inplaceControl:   &fakeStatelessInplaceControl{canUpdateInPlace: true},
+		lifecycleControl: lifecycle.New(fakeClient),
+		recorder:         record.NewFakeRecorder(10),
+	}
+
+	err := rc.Update(set, oldRevision, updateRevision, []*apps.ControllerRevision{oldRevision}, []*workloadsv1alpha2.RoleInstance{instance})
+	if err != nil {
+		t.Fatalf("Update() error = %v", err)
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatalf("failed to read the live instance: %v", err)
+	}
+	if live.ResourceVersion != instance.ResourceVersion {
+		t.Fatal("paused rollout wrote lifecycle state")
+	}
+	set.Spec.UpdateStrategy.Paused = false
+	set.Spec.Replicas = ptr.To[int32](1)
+	if err := rc.Update(set, oldRevision, oldRevision, []*apps.ControllerRevision{oldRevision}, []*workloadsv1alpha2.RoleInstance{instance}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatal(err)
+	}
+	if state := lifecycle.GetRoleInstanceLifecycleState(live); state != constants.RoleInstanceLifecycleStatePreparingUpdate {
+		t.Fatalf("unexpected lifecycle transition without a selected target, got %q", state)
+	}
+	if cond := requireCustomReadyCondition(t, live); !strings.Contains(cond.Message, "preUpdateHook") {
+		t.Fatalf("stale preUpdateHook key must be preserved without a selected target, got message %q", cond.Message)
+	}
+}
+
+func TestUpdateInstanceRecreatePodMoveErrorKeepsInstance(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+		},
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+		},
+	}
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	inplaceControl := &fakeStatelessInplaceControl{
+		canUpdateInPlace: true,
+		updateErr:        errors.New("transient update failure"),
+	}
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	// A transient spec-move failure must be retried, not turned into a
+	// replacement: the instance is kept without the specified-delete label.
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err == nil || !strings.Contains(err.Error(), "transient update failure") {
+		t.Fatalf("expected the move error to be returned, got %v", err)
+	}
+	updated := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated); err != nil {
+		t.Fatalf("failed to get updated instance: %v", err)
+	}
+	if _, ok := updated.Labels[constants.RoleInstanceDeleteLabelKey]; ok {
+		t.Fatal("a failed spec move must not fall back to specified-delete")
+	}
+}
+
+func TestUpdateInstanceRecreatePodWithLifecycleKeepsReplacement(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+		},
+	}
+
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.RecreatePodUpdateStrategyType,
+			},
+			Lifecycle: &workloadsv1alpha2.RoleInstanceSetLifecycle{},
+		},
+	}
+
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	// Even when the spec could move, a lifecycle set must keep replacement so
+	// its deletion hooks keep firing.
+	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err != nil {
+		t.Fatalf("updateInstance() error = %v", err)
+	}
+	if inplaceControl.canUpdateCalls != 0 || inplaceControl.updateCalls != 0 {
+		t.Fatalf("expected in-place control not called for a lifecycle set, got canUpdate=%d update=%d",
+			inplaceControl.canUpdateCalls, inplaceControl.updateCalls)
+	}
+	updated := &workloadsv1alpha2.RoleInstance{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated); err != nil {
+		t.Fatalf("failed to get updated instance: %v", err)
+	}
+	if _, ok := updated.Labels[constants.RoleInstanceDeleteLabelKey]; !ok {
+		t.Fatal("expected specified-delete label to be set for a lifecycle set")
+	}
+}
+
+func TestPartitionRollbackChecksOldTemplatePorts(t *testing.T) {
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "partition", Namespace: "default"}}
+	set.Spec.Replicas = ptr.To[int32](3)
+	set.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(2))
+	set.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-old"}}
+	oldSet := set.DeepCopy()
+	oldSet.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		"rolebasedgroup.workloads.x-k8s.io/port-allocator": `{"allocations":[{"name":"rpc","scope":"RoleScoped","env":"RPC"}]}`,
+	}
+	raw, err := json.Marshal(oldSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Data.Raw = raw
+	next := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "rev-new"}}
+	instances := make([]*workloadsv1alpha2.RoleInstance, 0, 3)
+	for _, member := range []struct{ name, hash string }{{"a", "old"}, {"b", "new"}, {"c", "new"}} {
+		instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+			Name: member.name, Labels: map[string]string{apps.ControllerRevisionHashLabelKey: member.hash},
+		}}
+		instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"}}
+		instances = append(instances, instance)
+	}
+	rc := &realControl{inplaceControl: &fakeStatelessInplaceControl{}, recorder: record.NewFakeRecorder(10)}
+	err = rc.Update(set, old, next, []*apps.ControllerRevision{old, next}, instances)
+	if err == nil || !strings.Contains(err.Error(), "worker.rpc") {
+		t.Fatalf("rollback must check the old template before deleting a serving member: %v", err)
+	}
+}
+
+func TestSurgeWaitsForSharedPort(t *testing.T) {
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "ports", Namespace: "default"}}
+	set.Spec.Replicas = ptr.To[int32](1)
+	set.Spec.UpdateStrategy.MaxSurge = ptr.To(intstr.FromInt32(1))
+	set.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+	current := set.DeepCopy()
+	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	set.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		"rolebasedgroup.workloads.x-k8s.io/port-allocator": `{"allocations":[{"name":"rpc","scope":"RoleScoped","env":"RPC"}]}`,
+	}
+	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+		Name: "ports-old", Labels: map[string]string{apps.ControllerRevisionHashLabelKey: "old"},
+	}}
+	instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"}}
+	rc := &realControl{recorder: record.NewFakeRecorder(10)}
+	scaled, err := rc.Scale(current, set, "old", "new", []*workloadsv1alpha2.RoleInstance{instance})
+	if scaled || err == nil || !strings.Contains(err.Error(), "worker.rpc") {
+		t.Fatalf("missing shared port must prevent surge creation, got scaled=%v err=%v", scaled, err)
+	}
 }
 
 func TestUpdateInstanceRecreatePodSkipsInPlace(t *testing.T) {
@@ -97,8 +772,10 @@ func TestUpdateInstanceRecreatePodSkipsInPlace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("updateInstance() error = %v", err)
 	}
-	if inplaceControl.canUpdateCalls != 0 || inplaceControl.updateCalls != 0 {
-		t.Fatalf("expected in-place control not called, got canUpdate=%d update=%d",
+	// The shape check runs, but the spec cannot move, so the instance is
+	// replaced through specified-delete instead of being updated in place.
+	if inplaceControl.canUpdateCalls != 1 || inplaceControl.updateCalls != 0 {
+		t.Fatalf("expected only the shape check without a spec move, got canUpdate=%d update=%d",
 			inplaceControl.canUpdateCalls, inplaceControl.updateCalls)
 	}
 	// Verify specified-delete label was applied
@@ -108,6 +785,124 @@ func TestUpdateInstanceRecreatePodSkipsInPlace(t *testing.T) {
 	}
 	if _, ok := updated.Labels[constants.RoleInstanceDeleteLabelKey]; !ok {
 		t.Fatal("expected specified-delete label to be set on instance")
+	}
+}
+
+func TestUpdateInstanceInPlaceStampsGracePolicy(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+		},
+	}
+
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type:                  workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType,
+				InPlaceUpdateStrategy: &workloadsv1alpha2.RoleInstanceSetInPlaceUpdateStrategy{GracePeriodSeconds: 30},
+			},
+		},
+	}
+
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err != nil {
+		t.Fatalf("updateInstance() error = %v", err)
+	}
+	policy := instance.Spec.GetUpdatePolicy()
+	if policy.InPlaceUpdatePolicy == nil || policy.InPlaceUpdatePolicy.GracePeriodSeconds != 30 {
+		t.Fatalf("expected grace period 30 to be stamped on the stateless in-place move, got %+v", instance.Spec.UpdatePolicy)
+	}
+}
+
+func TestUpdateInstanceStripsTemplateUpdatePolicyOnInPlaceUpdate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = workloadsv1alpha2.AddToScheme(scheme)
+
+	// A directly written value (mirroring the user-editable template) must not
+	// survive the stateless in-place spec replacement.
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "inst-0",
+			Namespace:       "default",
+			UID:             types.UID("uid-0"),
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				apps.ControllerRevisionHashLabelKey: "old-rev",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			UpdatePolicy: &workloadsv1alpha2.RoleInstanceUpdatePolicy{
+				Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+			},
+		},
+	}
+
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-set",
+			Namespace: "default",
+			Annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "30",
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			UpdateStrategy: workloadsv1alpha2.RoleInstanceSetUpdateStrategy{
+				Type: workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType,
+			},
+		},
+	}
+
+	oldRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old-rev"}}
+	updateRevision := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new-rev"}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+	inplaceControl := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+
+	rc := &realControl{
+		Client:         fakeClient,
+		inplaceControl: inplaceControl,
+		recorder:       record.NewFakeRecorder(10),
+	}
+	coreCtrl := &fakeStatelessCoreControl{}
+
+	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
+	if err != nil {
+		t.Fatalf("updateInstance() error = %v", err)
+	}
+	if inplaceControl.updateCalls != 1 {
+		t.Fatalf("expected in-place update called once, got %d", inplaceControl.updateCalls)
+	}
+	// A default strategy renders nil; a grace-period strategy stamps the
+	// controller-owned snapshot (spec-first at the RoleInstance controller).
+	if instance.Spec.UpdatePolicy != nil {
+		t.Fatalf("default strategy must keep the policy unset, got %+v", instance.Spec.UpdatePolicy)
+	}
+	if instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] != "30" {
+		t.Fatalf("the set-owned grace annotation must be re-synced on the in-place spec move, got %q",
+			instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey])
 	}
 }
 

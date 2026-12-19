@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -236,12 +237,15 @@ var _ = It("[restart-budget-status] exposes a peer rollout and a Pod quota block
 	}, timeout, interval).Should(Succeed())
 })
 
-var _ = It("[restart-budget-status] clears exhaustion after a Pod template change", func() {
+var _ = DescribeTable("[restart-budget-status] clears exhaustion after a Pod template change", func(pattern constants.InstancePatternType) {
 	ctx, cli := testutil.Ctx, testutil.K8sClient
 	ns := fmt.Sprintf("budget-template-%d", time.Now().UnixNano())
 	testutil.CreateNamespace(ns)
 	DeferCleanup(func() { testutil.DeleteNamespace(ns) })
-	role := budgetStatusRole("worker", constants.StatefulPattern)
+	role := budgetStatusRole("worker", pattern)
+	role.RolloutStrategy = &v2.RolloutStrategy{Type: v2.RollingUpdateStrategyType, RollingUpdate: &v2.RollingUpdate{
+		Type: v2.RecreatePodUpdateStrategyType, MaxSurge: ptr.To(intstr.FromInt32(0)), MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+	}}
 	group := &v2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "group", Namespace: ns}, Spec: v2.RoleBasedGroupSpec{Roles: []v2.RoleSpec{role}}}
 	Expect(cli.Create(ctx, group)).To(Succeed())
 	var pods v1.PodList
@@ -254,8 +258,19 @@ var _ = It("[restart-budget-status] clears exhaustion after a Pod template chang
 		return false
 	})).To(Succeed())
 	groupKey := client.ObjectKeyFromObject(group)
+	setKey := client.ObjectKey{Namespace: ns, Name: group.GetWorkloadName(&role)}
+	var exhausted v2.RoleInstance
 	Eventually(func(g Gomega) {
 		g.Expect(cli.Get(ctx, groupKey, group)).To(Succeed())
+		var instances v2.RoleInstanceList
+		g.Expect(cli.List(ctx, &instances, client.InNamespace(ns))).To(Succeed())
+		g.Expect(instances.Items).To(HaveLen(1))
+		exhausted = instances.Items[0]
+		g.Expect(exhausted.Status.RestartBudgetExhausted).To(BeTrue())
+		g.Expect(exhausted.Status.GroupRestartRevision).NotTo(BeEmpty())
+		set := &v2.RoleInstanceSet{}
+		g.Expect(cli.Get(ctx, setKey, set)).To(Succeed())
+		g.Expect(set.Status.Conditions).To(ContainElement(And(HaveField("Type", v2.RoleInstanceSetDegraded), HaveField("Status", v1.ConditionTrue))))
 		g.Expect(apimeta.IsStatusConditionTrue(group.Status.Conditions, string(v2.RoleBasedGroupDegraded))).To(BeTrue())
 	}, timeout, interval).Should(Succeed())
 	base := group.DeepCopy()
@@ -266,12 +281,36 @@ var _ = It("[restart-budget-status] clears exhaustion after a Pod template chang
 		g.Expect(cli.List(ctx, &instances, client.InNamespace(ns))).To(Succeed())
 		g.Expect(instances.Items).To(HaveLen(1))
 		instance := &instances.Items[0]
+		g.Expect(instance.UID).To(Equal(exhausted.UID))
+		g.Expect(instance.Status.GroupRestartRevision).NotTo(BeEmpty())
+		g.Expect(instance.Status.GroupRestartRevision).NotTo(Equal(exhausted.Status.GroupRestartRevision))
+		g.Expect(instance.Status.GroupRestartCount).To(BeZero())
 		g.Expect(instance.Status.RestartBudgetExhausted).To(BeFalse())
+		g.Expect(instance.Status.Conditions).NotTo(ContainElement(And(HaveField("Type", v2.RoleInstanceDegraded), HaveField("Status", v1.ConditionTrue))))
 		g.Expect(instance.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:2"))
 		set := &v2.RoleInstanceSet{}
-		g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: ns, Name: group.GetWorkloadName(&role)}, set)).To(Succeed())
-		g.Expect(set.Status.Conditions).To(ContainElement(And(HaveField("Type", v2.RoleInstanceSetDegraded), HaveField("Status", v1.ConditionFalse))))
+		for _, old := range pods.Items {
+			var replacement v1.Pod
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(&old), &replacement)).To(Succeed())
+			g.Expect(replacement.UID).NotTo(Equal(old.UID))
+			g.Expect(replacement.Spec.Containers[0].Image).To(Equal("nginx:2"))
+			if !testutil.ShouldSkipPodStatusUpdate(&replacement) {
+				g.Expect(testutil.UpdatePodStatusOnConflict(ctx, &replacement, func(p *v1.Pod) bool {
+					if testutil.ShouldSkipPodStatusUpdate(p) {
+						return true
+					}
+					testutil.SetPodRunningAndReady(p)
+					return false
+				})).To(Succeed())
+			}
+		}
+		g.Expect(instance.Status.Conditions).To(ContainElement(And(HaveField("Type", v2.RoleInstanceReady), HaveField("Status", v1.ConditionTrue))))
+		g.Expect(cli.Get(ctx, setKey, set)).To(Succeed())
+		g.Expect(set.Status.Conditions).To(ContainElement(And(HaveField("Type", v2.RoleInstanceSetDegraded), HaveField("Status", v1.ConditionFalse), HaveField("ObservedGeneration", set.Generation))))
 		g.Expect(cli.Get(ctx, groupKey, group)).To(Succeed())
-		g.Expect(apimeta.IsStatusConditionFalse(group.Status.Conditions, string(v2.RoleBasedGroupDegraded))).To(BeTrue())
+		degraded := apimeta.FindStatusCondition(group.Status.Conditions, string(v2.RoleBasedGroupDegraded))
+		g.Expect(degraded).NotTo(BeNil())
+		g.Expect(degraded.Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(degraded.ObservedGeneration).To(Equal(group.Generation))
 	}, timeout, interval).Should(Succeed())
-})
+}, Entry("stateful", constants.StatefulPattern), Entry("stateless", constants.StatelessPattern))

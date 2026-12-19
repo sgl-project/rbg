@@ -23,7 +23,7 @@ roles:
 | Type | Description | Use Case |
 |------|-------------|----------|
 | `RecreatePod` | Delete old pods before creating new ones | Stateful workloads, GPU pods |
-| `InPlaceIfPossible` | Update pod spec without recreation if possible | Image updates, resource changes |
+| `InPlaceIfPossible` | Update pod spec without recreation if possible | Image updates, pod metadata changes |
 | `InPlaceOnly` | **Deprecated.** Not separately implemented; behaves identically to `InPlaceIfPossible` | Use `InPlaceIfPossible` instead |
 
 ### RecreatePod Strategy
@@ -38,15 +38,90 @@ rolloutStrategy:
     maxUnavailable: 1
 ```
 
-Stateful RoleInstanceSet recreate rollouts and scale-down honor
-`spec.lifecycle.preDelete`. To hold deletion, the consumer must add a label
+For RoleInstanceSets without the legacy `spec.lifecycle` protocol — both the
+stateful and the stateless backend — a `RecreatePod` rollout keeps each
+**RoleInstance** object and replaces its member Pods: the RoleInstanceSet
+moves the instance spec to the update revision and the RoleInstance controller
+deletes and recreates the member Pods. The RoleInstance UID and its
+controller-owned annotations survive; only the Pod identities change.
+
+For revisions that keep the component names and sizes unchanged, the rebuild
+covers any Pod-affecting field inside `components`, such as an image or command. A revision that
+changes only controller-side fields (`restartPolicyConfig`, `readinessGates` —
+neither renders into a Pod spec) still moves the RoleInstance spec, and the
+new policy governs subsequent reconciles immediately, but member Pods are not
+restarted: a restart has no functional effect for these fields. This mirrors
+the Deployment behavior where only pod-template changes restart Pods. To force
+a full restart of an otherwise unchanged template, change a Pod-affecting
+field or delete the Pods.
+
+Three paths still replace the RoleInstance object itself:
+
+- Sets that use the legacy `spec.lifecycle` protocol keep the established
+  delete-and-recreate behavior so the deletion hooks keep their original
+  semantics: the pre-delete hook is the only lifecycle hook stateful mode
+  historically honored, and stateless RecreatePod users otherwise have no
+  hook that fires during an update.
+- Topology revisions replace the instance when component names or sizes
+  change, giving the new group fresh restart budgets. A change in role template
+  type also requires replacement because it can change Pod names even if
+  the component names and sizes stay the same.
+- Changes to a component’s port allocator annotation use the creation path
+  to allocate ports. Before replacing an instance, the controller checks that
+  the set already has the required `RoleScoped` assignments. Adding a shared
+  port without an assignment blocks replacement and keeps the old instance.
+  For unchanged configurations, the controller checks existing assignments
+  before committing a Pod-affecting update. Missing or invalid assignments
+  block the update until corrected. Policy-only changes skip this check.
+
+When an instance moves to a new revision, state follows these rules.
+
+| State | Lifetime across an update |
+| --- | --- |
+| Instance UID | Preserved on a spec update. Restart budgets still reset when the budget revision changes. |
+| Update policy and set-owned annotations | Refreshed from the set when the spec moves. |
+| In-place restart baselines | Apply only to the observed Pod UID. |
+
+The instance-level behavior is carried by `spec.updatePolicy` on each
+RoleInstance. It is a controller-owned snapshot rendered from the set-level
+update strategy, not part of the revision template, so changing the strategy
+does not create a new RoleInstanceSet ControllerRevision. Both backends refresh the snapshot
+when moving an existing instance to a new spec. Stateful sets also write it
+at creation, while stateless sets leave it unset until the first spec move.
+The snapshot is populated for `RecreatePod` or a configured grace period. For a default
+strategy the field remains unset — unset means the default `InPlaceIfPossible`
+behavior — and any stale directly written value is cleared by the next
+propagated spec move.
+
+Upgrade the RoleInstance CRD before the controller. Running a new controller
+with an outdated schema is unsupported. Existing instances without a policy
+retain the default behavior. Installing the new CRD alone does not start a rollout.
+
+Under gang scheduling, a `RecreatePod` rollout selects all member Pods of an
+instance for replacement in the same rollout step instead of deleting them one
+by one, so the controller never leaves a partially rebuilt podgroup behind and
+the gang scheduler dispatches the replacement subGroup as a whole.
+
+With a stateless `maxSurge`, the final set keeps `replicas - maxSurge`
+original identities plus `maxSurge` new ones: when the number of instances at
+the update revision (including not-yet-ready ones) reaches `replicas`, the
+last `maxSurge` old instances that were never updated are deleted without
+replacement and the instances created at the update revision take their place.
+With `maxSurge = 0` every stateless instance is moved and all identities are
+preserved. Stateful rollouts preserve all base identities and recycle the
+surge.
+
+RoleInstanceSet object-replacement paths — legacy-lifecycle recreate rollouts,
+topology revisions and scale-down — honor `spec.lifecycle.preDelete`. The
+identity-preserving `RecreatePod` path deletes member Pods directly and does
+not invoke the set-level pre-delete hook. To hold deletion, the consumer must add a label
 matching `labelsHandler` or a finalizer listed in `finalizersHandler` to the
 RoleInstance before it enters `PreparingDelete`. The controller waits until
 the matching markers are removed before requesting deletion.
 
 ### InPlaceIfPossible Strategy
 
-Updates pods in-place when only certain fields change (image, resources). Faster updates with less disruption:
+Updates pods in-place when only certain fields change (container images and pod metadata). Faster updates with less disruption:
 
 ```yaml
 rolloutStrategy:
@@ -60,10 +135,11 @@ rolloutStrategy:
 
 **Supported in-place updates**:
 - Container image changes
-- Resource requests/limits changes
-- Certain environment variable changes
+- Pod metadata changes (labels and annotations)
 
 **Not supported for in-place**:
+- Resource requests/limits changes
+- Environment variable changes
 - Pod spec changes (volumes, ports, etc.)
 - New containers added
 - Requires pod recreation
@@ -103,9 +179,10 @@ rollingUpdate:
 
 For stateful RoleInstanceSets, an early rollback (A → B → A before B has
 finished rolling out) retains existing surge while base instances are being
-replaced. The controller records the replacement scope in
-`status.rolloutReplacementState` before replacing an instance when `maxSurge`
-is greater than zero. This protects the surge across controller restarts.
+moved to the rollback revision or replaced. The controller records the
+affected scope in `status.rolloutReplacementState` before moving or replacing
+an instance when `maxSurge` is greater than zero. This protects the surge
+across controller restarts.
 
 Surge is released once every base instance in the current update range is
 Ready at the rollback revision, is not terminating, and has observed its current
@@ -120,7 +197,7 @@ gaps have been filled.
 
 Changing `partition` or `replicas` can consequently retain surge while newly
 eligible or unrelated members are missing or unhealthy, even after the original
-replacement recovers. Members outside the current update range do not delay
+transition recovers. Members outside the current update range do not delay
 completion. During scale-down, a healthy former base instance can serve as the
 remaining surge. Pausing retains unfinished protection; an empty current update
 range or a different target revision ends it.
