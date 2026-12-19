@@ -24,9 +24,10 @@ import (
 // RollingUpdateCoordinationStrategyApplyConfiguration represents a declarative configuration of the RollingUpdateCoordinationStrategy type for use
 // with apply.
 type RollingUpdateCoordinationStrategyApplyConfiguration struct {
-	MaxSkew        *intstr.IntOrString `json:"maxSkew,omitempty"`
-	Partition      *intstr.IntOrString `json:"partition,omitempty"`
-	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+	MaxSkew         *intstr.IntOrString `json:"maxSkew,omitempty"`
+	Partition       *intstr.IntOrString `json:"partition,omitempty"`
+	MaxUnavailable  *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+	ParallelAdvance *bool               `json:"parallelAdvance,omitempty"`
 }
 
 // RollingUpdateCoordinationStrategyApplyConfiguration constructs a declarative configuration of the RollingUpdateCoordinationStrategy type for use with
@@ -56,5 +57,13 @@ func (b *RollingUpdateCoordinationStrategyApplyConfiguration) WithPartition(valu
 // If called multiple times, the MaxUnavailable field is set to the value of the last call.
 func (b *RollingUpdateCoordinationStrategyApplyConfiguration) WithMaxUnavailable(value intstr.IntOrString) *RollingUpdateCoordinationStrategyApplyConfiguration {
 	b.MaxUnavailable = &value
+	return b
+}
+
+// WithParallelAdvance sets the ParallelAdvance field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ParallelAdvance field is set to the value of the last call.
+func (b *RollingUpdateCoordinationStrategyApplyConfiguration) WithParallelAdvance(value bool) *RollingUpdateCoordinationStrategyApplyConfiguration {
+	b.ParallelAdvance = &value
 	return b
 }

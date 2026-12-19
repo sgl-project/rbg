@@ -169,7 +169,7 @@ spec:
 
 ### 配置 CoordinatedPolicy
 
-`CoordinatedPolicy` 是一个独立的 CRD，用于定义跨角色的协作策略。它通过 `maxSkew` 参数控制各角色之间的更新进度差异。
+`CoordinatedPolicy` 是一个独立的 CRD，用于定义跨角色的协作策略。它通过 `maxSkew` 参数，以最慢角色的实际进度为参照限制每个角色的下一步推进幅度。该限制按角色分别计算，并不限制角色之间进度差距的上限。
 
 > **重要**：`CoordinatedPolicy` 与 `RoleBasedGroup` 的绑定关系基于**同一命名空间下的同名匹配**——即 `CoordinatedPolicy` 只会对与其**命名空间相同、名称相同**的 RBG 生效。因此，`CoordinatedPolicy` 的 `metadata.name` 和 `metadata.namespace` 必须与目标 RBG 完全一致。一个 RBG 至多绑定一个 CoordinatedPolicy。
 
@@ -234,23 +234,23 @@ spec:
 | --- | --- | --- | --- | --- |
 | `spec.policies[].name` | string | 是 | - | 策略名称，在 CoordinatedPolicy 内唯一 |
 | `spec.policies[].roles` | []string | 是 | - | 需要协作的角色名称列表 |
-| `spec.policies[].strategy.rollingUpdate.maxSkew` | string | 否 | `"100%"` | 允许的最大进度偏差（百分比）。值越小，协作越紧密 |
-| `spec.policies[].strategy.rollingUpdate.maxUnavailable` | string | 否 | - | 协作更新过程中允许不可用的最大实例比例 |
+| `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | 否 | 未设置 | 以最慢角色的实际进度为参照，允许跟随角色下一步推进的幅度。不设置该字段则不计算 skew 目标，`maxSkew` 不参与协调。百分比按角色实际渲染的副本数换算；整数（如 `2` 或 `"2"`）表示对应的副本数。值越小，协作越紧密 |
+| `spec.policies[].strategy.rollingUpdate.maxUnavailable` | intOrString | 否 | - | 协作更新过程中允许不可用的最大实例数。支持绝对值（如 `2`）、带引号的整数（如 `"2"`）或百分比（如 `"25%"`），该值在渲染前会先规范化 |
 
 ### 协作升级的工作原理
 
 假设 Prefill 有 7 个实例，Decode 有 3 个实例，`maxSkew: "10%"`：
 
 1. **计算更新进度**：每个角色的更新进度 = 已更新实例数 / 总实例数
-2. **控制进度差异**：Controller 会确保 Prefill 和 Decode 的更新进度差异不超过 10%
-3. **协调更新顺序**：如果 Prefill 更新过快，Controller 会暂停 Prefill 的更新，等待 Decode 跟上；反之亦然
+2. **限制单步幅度**：Controller 以最慢角色的实际进度为参照，限制每个角色在 `maxSkew` 允许范围（加上整副本取整）内的下一步推进幅度。该限制按角色计算，两个角色之间的差距仍可能超过 10%
+3. **协调更新顺序**：默认每轮只有最慢的角色推进，跟随角色最多只能推进到其相对最慢角色的允许幅度。设置 `parallelAdvance: true` 后跟随角色可在同一轮推进，此时差距可能超过 `maxSkew`
 
 **示例**：
 
 + Prefill 更新了 4/7 = 57% 的实例
 + Decode 更新了 1/3 = 33% 的实例
 + 进度差异 = 57% - 33% = 24% > 10%（超出 maxSkew）
-+ Controller 会暂停 Prefill 的更新，优先更新 Decode，直到进度差异 <= 10%
++ Controller 会暂停 Prefill 的更新，优先推进最慢的 Decode，推进幅度以 Prefill 的实际进度加 `maxSkew` 允许范围为上限；当该上限允许时 Prefill 才继续推进，两个角色之间的差距本身不以 10% 为上限
 
 ### maxSkew 的选择
 
@@ -259,7 +259,7 @@ spec:
 | `"1%"` | 几乎同步更新，进度差异极小 | 对版本一致性要求极高的场景 |
 | `"10%"` | 允许较小的进度差异 | 大多数生产环境 |
 | `"50%"` | 允许较大的进度差异 | 对更新速度要求较高，对一致性要求较低 |
-| `"100%"` | 不限制进度差异（默认值） | 不需要协作，各角色独立更新 |
+| `"100%"` | 不限制进度差异 | 不需要协作，各角色独立更新 |
 
 > **说明**：`maxSkew` 越小，更新速度越慢，但各角色的版本一致性越高。建议根据业务需求和集群规模选择合适的值。
 >

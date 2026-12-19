@@ -75,8 +75,9 @@ spec:
                               - type: integer
                               - type: string
                               description: |-
-                                MaxSkew is the maximum allowed skew between the update progress of different roles.
-                                Can be an absolute number (e.g., 5) or a percentage (e.g., "10%").
+                                MaxSkew bounds a follower's progress against the slowest role's observed count. A number
+                                is a replica count, a percentage a share of a role's replicas; the bound is per role, not
+                                a cap on the spread.
                               x-kubernetes-int-or-string: true
                             maxUnavailable:
                               anyOf:
@@ -86,6 +87,12 @@ spec:
                                 MaxUnavailable is the maximum number of replicas that can be unavailable during the update.
                                 Can be an absolute number or a percentage.
                               x-kubernetes-int-or-string: true
+                            parallelAdvance:
+                              description: |-
+                                ParallelAdvance lets roles advance together within maxSkew, and only changes pacing when
+                                maxSkew is set; without a band every role already advances on its own budget. Off by
+                                default.
+                              type: boolean
                             partition:
                               anyOf:
                               - type: integer

@@ -71,6 +71,16 @@ type releaseProfile struct {
 	// exclusiveTopologyFromLabel is the generated selector key in the from-release.
 	// Its replacement is allowed to roll only the isolated exclusive-topology fixture.
 	exclusiveTopologyFromLabel string
+
+	// admitsRoundedFullPartition reports whether the release accepts a percentage
+	// partition that rounds up to the whole replica count. v0.7.0 has no admission
+	// check on the partition, so a role pinned at "90%" of four replicas is stored
+	// with all four; v0.8.0's ValidateRollingUpdate rejects a partition at or above
+	// the replica count on CREATE, so that leg cannot hold the fixture at all. The
+	// changed-inputs fixture is built from this: where the release admits the value
+	// the hop is what releases an instance, and where it does not the fixture stores
+	// the count form and the hop has to leave it alone.
+	admitsRoundedFullPartition bool
 }
 
 // bundleMarker identifies one observable difference between the CRD bundle of the
@@ -100,6 +110,50 @@ func fromProfile() *releaseProfile {
 	return nil
 }
 
+// Coordinated rolling updates: recorded interpretation changes.
+//
+// A hop changes how an existing CoordinatedPolicy is read, for objects nobody edited:
+//
+//   - a maxUnavailable written as a quoted count ("1") was copied into the child as the raw
+//     string, which the child's parser rejects: the stateless child dropped the error and rolled
+//     with a budget of 0, and the stateful child failed its reconcile. It now renders the count,
+//     which is the same budget without restarting an instance;
+//   - a numeric maxSkew ("2", or 2) was resolved as a percentage, so the band was zero
+//     width and only the slowest role ever moved; it is now a band of that many replicas;
+//   - a percentage partition is resolved with CalculatePartitionReplicas against the
+//     replica count the role renders with, so "90%" of four replicas pins three instances
+//     rather than four;
+//   - a partition or ceiling resolves against the rendered replica count, which includes
+//     the coordinated scaling target and the gang minimum, not spec.replicas;
+//   - two rules that cover the same role merge their budgets against that same rendered count,
+//     with an unset side counted as the RoleInstanceSet default of 10% rather than zero, so the
+//     budget that survives the merge, and the role's blast radius, can change.
+//
+// A band that cannot be reached from the current state is no longer released past the bound: the
+// rule holds and reports that maxSkew cannot be satisfied. That is a hold, not a movement, so it
+// is recorded in doc/features/coordinated-policy.md rather than pinned as permitted movement here.
+//
+// These changes affect default-mode rollouts that do not set parallelAdvance. They are accepted
+// as fixes that restore the documented semantics rather than as new behavior: parallelAdvance is
+// the only field the new pacing is gated behind, and it is opt-in. Recording them here is golden
+// rule 1's condition for letting an object that does not use the new field change behavior at
+// upgrade time.
+//
+// The fxCoordinated fixture is what the suite runs for this: a two-role group under a
+// CoordinatedPolicy, rolled to a halt at a role partition before helm runs, then required to
+// keep every pod it had and still finish its rollout afterwards. Its maxSkew is a percentage
+// and its partition a whole number, which resolve identically in both supported from-releases,
+// so the fixture's own hop carries none of the interpretation changes; it exists to prove the
+// new controller neither restarts nor rolls a coordinated rollout it inherits.
+//
+// fxChangedInputs is the fixture for the changes themselves: an integer maxSkew and a "90%"
+// role partition on a four-replica role, rolled under its policy before helm runs. It does not
+// demand that the hop keep every pod, because a rollout whose band or pin changed is expected
+// to move; it pins what the hop may move instead. The percentage partition leaves exactly one
+// instance of headroom where the from-release left none, the integer maxSkew bounds how far the
+// unpinned role may run ahead of the pinned one, no instance the from-release already replaced
+// is restarted, and lifting the partition still finishes the rollout.
+//
 // Both releases store legacy strategy values. Only the named objects below
 // may change when the upgraded controller reconciles them.
 func strategyHealRewrites() recordedRewrites {
@@ -191,6 +245,7 @@ func v070Profile() *releaseProfile {
 		prunesRestartPolicyConfig:  true,
 		rewrites:                   rewrites,
 		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
+		admitsRoundedFullPartition: true,
 	}
 }
 

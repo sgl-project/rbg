@@ -27,6 +27,7 @@ const (
 	FailedReconcileWorkload           = "FailedReconcileWorkload"
 	FailedCreateScalingAdapter        = "FailedCreateScalingAdapter"
 	FailedCalculateScaling            = "FailedCalculateScaling"
+	FailedCalculateRollingUpdate      = "FailedCalculateRollingUpdate"
 	Succeed                           = "Succeed"
 	FailedUpdateStatus                = "FailedUpdateStatus"
 	FailedCreatePodGroup              = "FailedCreatePodGroup"

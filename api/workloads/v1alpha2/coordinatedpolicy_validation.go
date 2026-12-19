@@ -136,6 +136,137 @@ func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
 	return utilerrors.NewAggregate(allErrs)
 }
 
+// ValidateCoordinatedPolicyRollingUpdate validates every rolling update strategy in the policy.
+//
+// A rolling update value is a replica count or a percentage. The reconciler canonicalises both
+// again at reconcile time as a fail-safe: a value it cannot read holds the rule and emits a
+// Warning. The repo convention is to reject the value where it is written and keep the
+// controller as the backstop, so a policy carrying maxSkew: "abc" or -5 fails admission instead
+// of surfacing later as a held rule.
+//
+// The grammar is the reconciler's canonicalCountOrPercent exactly, including its refusal of
+// whitespace padding. The child parses the raw string it is rendered with and does not trim, so
+// a lenient check here would admit " 5" and still leave the child at a budget of zero.
+func ValidateCoordinatedPolicyRollingUpdate(policy *CoordinatedPolicy) error {
+	var allErrs []error
+
+	for i := range policy.Spec.Policies {
+		rule := &policy.Spec.Policies[i]
+		rolling := rule.Strategy.RollingUpdate
+		if rolling == nil {
+			continue
+		}
+
+		for _, field := range []struct {
+			name  string
+			value *intstr.IntOrString
+		}{
+			{name: "maxSkew", value: rolling.MaxSkew},
+			{name: "maxUnavailable", value: rolling.MaxUnavailable},
+		} {
+			if field.value == nil {
+				continue
+			}
+			path := fmt.Sprintf("spec.policies[name=%s].strategy.rollingUpdate.%s", rule.Name, field.name)
+			if err := validateCountOrPercent(*field.value); err != nil {
+				allErrs = append(allErrs, fmt.Errorf("%s: %s", path, err))
+			}
+		}
+		if rolling.MaxSkew != nil {
+			// A band narrower than one replica can never advance: every round would find the
+			// slowest role unable to move inside the bound, and the rule would be held for as long
+			// as the value stands. Reject it here rather than surface it as a held rule later.
+			if err := validatePositiveMaxSkew(*rolling.MaxSkew); err != nil {
+				path := fmt.Sprintf("spec.policies[name=%s].strategy.rollingUpdate.maxSkew", rule.Name)
+				allErrs = append(allErrs, fmt.Errorf("%s: %w", path, err))
+			}
+		}
+		if rolling.Partition != nil {
+			path := fmt.Sprintf("spec.policies[name=%s].strategy.rollingUpdate.partition", rule.Name)
+			if err := validateRollingUpdatePartition(rolling.Partition); err != nil {
+				allErrs = append(allErrs, fmt.Errorf("%s: %w", path, err))
+			}
+		}
+	}
+
+	return utilerrors.NewAggregate(allErrs)
+}
+
+// validatePositiveMaxSkew rejects a maxSkew that cannot bound a band of at least one replica. A
+// count below 1 and a percentage that resolves to zero both produce a zero-width band, which the
+// controller can only hold: the slowest role never has room to advance, so every round fails with
+// "maxSkew cannot be satisfied" and the rule stays held for as long as the value stands. A
+// negative value is left to the grammar check, which already rejects it, so a single field
+// produces a single message.
+func validatePositiveMaxSkew(maxSkew intstr.IntOrString) error {
+	value := maxSkew.IntVal
+	if maxSkew.Type == intstr.String {
+		parsed, err := strconv.Atoi(strings.TrimSuffix(maxSkew.StrVal, "%"))
+		if err != nil {
+			// The grammar check already reported this value; a second message would only repeat it.
+			return nil
+		}
+		value = int32(parsed)
+	}
+	if value < 0 {
+		// The grammar check already reported a negative value; the range check owns only the
+		// values it can add something to, so one bad field yields one message.
+		return nil
+	}
+	if value < 1 {
+		return fmt.Errorf("%q must be at least 1: a narrower band cannot let any role advance", maxSkew.String())
+	}
+	return nil
+}
+
+// validateRollingUpdatePartition follows CalculatePartitionReplicas' input grammar
+// but checks the sign before its scaling and clamp. That parser accepts integer
+// fields and percent strings, not quoted counts.
+func validateRollingUpdatePartition(partition *intstr.IntOrString) error {
+	if _, err := intstr.GetScaledValueFromIntOrPercent(partition, 0, true); err != nil {
+		return err
+	}
+	value := int(partition.IntVal)
+	if partition.Type == intstr.String {
+		// The shared parser has already confirmed the suffix and the integer.
+		value, _ = strconv.Atoi(strings.TrimSuffix(partition.StrVal, "%"))
+	}
+	if value < 0 {
+		return fmt.Errorf("%q must not be negative", partition.String())
+	}
+	return nil
+}
+
+// validateCountOrPercent rejects any rolling update value the reconciler would treat as
+// unreadable, in the same grammar and with the same messages.
+func validateCountOrPercent(value intstr.IntOrString) error {
+	if value.Type != intstr.String {
+		if value.IntVal < 0 {
+			return fmt.Errorf("%q must not be negative", value.String())
+		}
+		return nil
+	}
+
+	raw := value.StrVal
+	if parsed, err := strconv.ParseInt(raw, 10, 32); err == nil {
+		if parsed < 0 {
+			return fmt.Errorf("%q must not be negative", raw)
+		}
+		return nil
+	}
+	if strings.HasSuffix(raw, "%") {
+		percent, err := strconv.ParseInt(strings.TrimSuffix(raw, "%"), 10, 32)
+		if err != nil {
+			return fmt.Errorf("%q is not a percentage", raw)
+		}
+		if percent < 0 {
+			return fmt.Errorf("%q must not be negative", raw)
+		}
+		return nil
+	}
+	return fmt.Errorf("%q is neither a replica count nor a percentage", raw)
+}
+
 // validateScalingPercentage rejects any maxSkew the scaling scaler would refuse at
 // reconcile time.
 func validateScalingPercentage(maxSkew *intstr.IntOrString) error {

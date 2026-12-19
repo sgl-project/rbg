@@ -70,12 +70,21 @@ func (r *RoleBasedGroupReconciler) finalizeRolloutStatus(
 func (r *RoleBasedGroupReconciler) targetRoleInstanceSet(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, expectedHash string,
 ) (*workloadsv1alpha2.RoleInstanceSet, error) {
+	return r.targetRoleInstanceSetWith(ctx, r.apiReader, rbg, role, expectedHash)
+}
+
+// targetRoleInstanceSetWith is the same lookup against a caller-chosen reader, so a path that
+// holds no uncached reader can still ask which revision a role's child carries.
+func (r *RoleBasedGroupReconciler) targetRoleInstanceSetWith(
+	ctx context.Context, reader client.Reader, rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec, expectedHash string,
+) (*workloadsv1alpha2.RoleInstanceSet, error) {
 	if role.GetWorkloadSpec().Kind != "RoleInstanceSet" {
 		return nil, fmt.Errorf("unsupported rollout workload kind %q", role.GetWorkloadSpec().Kind)
 	}
 	ris := &workloadsv1alpha2.RoleInstanceSet{}
 	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
-	if err := r.apiReader.Get(ctx, key, ris); err != nil {
+	if err := reader.Get(ctx, key, ris); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
 	if !metav1.IsControlledBy(ris, rbg) || !ris.GetDeletionTimestamp().IsZero() ||

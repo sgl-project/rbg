@@ -119,5 +119,6 @@ func (v *CoordinatedPolicyValidator) validate(obj runtime.Object) error {
 	return utilerrors.NewAggregate([]error{
 		ValidateCoordinatedPolicyGang(policy, v.PerRoleGangMinimumsSupported),
 		ValidateCoordinatedPolicyScaling(policy),
+		ValidateCoordinatedPolicyRollingUpdate(policy),
 	})
 }
