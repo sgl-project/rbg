@@ -963,10 +963,17 @@ Enforcement is a CERP validating webhook: on update it compares `old.spec` to
 consults references across RoleBasedGroups and RoleBasedGroupSets
 via an **uncached lookup**, scoped to the objects carrying the reserved
 `rbg.workloads.x-k8s.io/has-engine-runtimes` label. For a referenced
-profile, the non-zero result scales with the number of referencing objects
-rather than with the cluster: profile writes are rare platform operations,
-and skipping the informer cache removes the stale-cache variant of the window
-below. The RoleBasedGroup and
+profile, the label bounds the response to objects labeled as using any
+engine runtime profile (the webhook picks out the entries naming the profile
+itself), not the work kube-apiserver does to find them: it still matches the
+selector against every RoleBasedGroup and RoleBasedGroupSet. Where
+kube-apiserver serves consistent Lists from its watch cache
+(`ConsistentListFromCache`, on by default from Kubernetes 1.31, with etcd
+3.4.31+ or 3.5.13+), that is an in-memory scan of every cached object;
+otherwise, as by default on 1.28–1.30, it reads every object from etcd and
+filters by label afterwards. Profile writes are rare
+platform operations, and skipping the informer cache removes the stale-cache
+variant of the window below. The RoleBasedGroup and
 RoleBasedGroupSet admission defaulters maintain the label on every write; v1alpha1
 writes reach the same webhook through Equivalent matchPolicy. The label is
 derived from the roles' `engineRuntimes`, and the profile controller backfills
@@ -975,7 +982,9 @@ that backfill converges after an upgrade or restart, the webhook falls back
 to the unscoped lookup, so pre-label references still block writes; once a
 clean scan converges, the scoped lookup takes over, and a zero-result scoped
 lookup is confirmed with the unscoped live lookup before a profile write is
-admitted. Objects written with the
+admitted, so a write to an unreferenced profile pays the unscoped lookup's
+cluster-wide cost on top of the scoped lookup's own scan (where both Lists
+are read from etcd, twice the reads of the unscoped lookup alone). Objects written with the
 webhooks disabled (`--enable-webhooks=none`, a debugging mode) can drift from
 the label; that mode has no admission to protect anyway. With leader election
 enabled, non-leader replicas serve webhooks but never run the controller.
