@@ -301,17 +301,17 @@ v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，�
 目标版本还要求 Kubernetes 1.28 或更高版本（见 `doc/install.md`），因此从更低版本的
 Kubernetes 直接升级前仍需先升级控制面：上表中的版本是各发行版本自身的最低要求，不是本版本的要求。
 
-从 v0.7.0 升级会带来 KEP-260 的 Service 选择器变更，直接升级和分步升级都一样。从 v0.9.0 起，
+从 v0.7.0 升级会带来 KEP-260 的 Service 选择器变更，直接升级和分步升级都一样。从 v0.8.0 起，
 `RoleInstanceSet` 的 `leaderWorkerPattern` 角色若未设置 `sharedServiceSelection`，会解析为
 `LeaderOnly`，其 worker Pod 的 IP 将从共享 Service 的 DNS 记录和 EndpointSlice 中移除，而 Pod 仍在
-运行；v0.7.0 仍把所有 Pod 保留在该选择器中。分步升级到 v0.9.0 的集群会在第一跳就失去这些端点，
-因此依赖这些地址的工作负载需要在那一跳之前设置 `sharedServiceSelection: All`。设置该字段会重建
-worker Pod，应安排在允许 worker 滚动的窗口内。参见
+运行；v0.7.0 仍把所有 Pod 保留在该选择器中。依赖这些地址的工作负载需要在离开 v0.7.0 之前设置
+`sharedServiceSelection: All`，因为端点在第一跳就会消失，无论这一跳是 v0.8.0 还是 v0.9.0。参见
 [KEP-260 升级注意事项](keps/260-leaderonly-service/README.md#upgrade-considerations)。
 
-这一滚动也会影响已经设置 `sharedServiceSelection: All` 的角色：v0.7.0 即使在 `All` 下也不会为
-worker 组件渲染 `serviceName`，而 v0.9.0 及之后会渲染，因此模板发生变化，升级本身就会重建 worker
-Pod，无需修改 RBG。分步升级时，这一步发生在第一跳（v0.7.0 到 v0.9.0），而不是最后一跳。
+集群仍在 v0.7.0 时设置 `All` 不会改变 worker 模板：该版本即使在 `All` 下也不会为 worker 组件渲染
+`serviceName`，而 v0.8.0 及之后会渲染。因此 worker Pod 会在第一次升级到 v0.8.0 或更高版本时被重建，
+无需再修改 RBG，应把允许 worker 滚动的窗口安排在这一跳。已经设置 `All` 的角色同样如此：滚动来自
+升级本身，而不是来自该字段。
 
 v0.7.0 和 v0.8.0 这两跳还会把生成的独占拓扑选择器从 `group-unique-hash` 迁移为 `group-uid`，
 这会改变 RoleInstanceSet 模板并重建使用独占拓扑的角色的 Pod，包括正在运行的 Pod。升级前请确认

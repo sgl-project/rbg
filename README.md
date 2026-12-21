@@ -307,19 +307,19 @@ hop from a cluster running an older Kubernetes still needs the control plane upg
 compatibility table above lists the minimum for the release it names, not for this one.
 
 A cluster on v0.7.0 carries the KEP-260 service-selector change, on a direct upgrade and on the
-first hop of a staged one alike. From v0.9.0 on, a `RoleInstanceSet` role with a
+first hop of a staged one alike. From v0.8.0 on, a `RoleInstanceSet` role with a
 `leaderWorkerPattern` that leaves `sharedServiceSelection` unset resolves to `LeaderOnly`, so its
 worker Pod IPs leave the shared Service's DNS record and EndpointSlice while the Pods keep running;
-v0.7.0 kept every Pod in that selector. A cluster that stages through v0.9.0 therefore loses those
-endpoints on the first hop, and a workload that resolves them needs `sharedServiceSelection: All`
-set before that hop. Setting it replaces the worker Pods, so plan a window that tolerates a worker
-rollout. See the
+v0.7.0 kept every Pod in that selector. A workload that resolves those addresses needs
+`sharedServiceSelection: All` set before it leaves v0.7.0, because the endpoints go on that first
+hop, whether it lands on v0.8.0 or on v0.9.0. See the
 [KEP-260 upgrade considerations](keps/260-leaderonly-service/README.md#upgrade-considerations).
 
-That rollout also reaches a role that already sets `sharedServiceSelection: All`: v0.7.0 renders no
-`serviceName` on the worker component even under `All`, while v0.9.0 and later render one, so the
-template changes and the upgrade itself replaces the worker Pods without any edit to the RBG. On a
-staged upgrade it happens on the first hop, from v0.7.0 to v0.9.0, not on the last one.
+Setting `All` does not change the worker template while the cluster is still on v0.7.0: that
+release renders no `serviceName` on the worker component even under `All`, and v0.8.0 and later do.
+The worker Pods are therefore replaced on the first upgrade to v0.8.0 or later, with no further
+edit to the RBG, so plan a window that tolerates a worker rollout for that hop. The same applies to
+a role that already sets `All`: the rollout comes from the upgrade, not from the field.
 
 The v0.7.0 and v0.8.0 hops also migrate the generated exclusive-topology selector from
 `group-unique-hash` to `group-uid`, which changes the RoleInstanceSet template and replaces the Pods
