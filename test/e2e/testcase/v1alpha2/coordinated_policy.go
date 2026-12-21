@@ -175,11 +175,36 @@ func RunCoordinatedPolicyTestCases(f *framework.Framework) {
 
 			time.Sleep(2 * time.Second)
 
+			// countUpdatedRoleInstances measures against each child's own UpdateRevision, so a sample
+			// taken before a child observes the template change counts the previous rollout's
+			// instances and reads the full 8 and 4. Capture what the children render now and wait for
+			// both to move before any count means anything.
+			previousRevisionA := roleInstanceSetUpdateRevision(f, rbg, "role-a")
+			previousRevisionB := roleInstanceSetUpdateRevision(f, rbg, "role-b")
+			gomega.Expect(previousRevisionA).ShouldNot(gomega.BeEmpty())
+			gomega.Expect(previousRevisionB).ShouldNot(gomega.BeEmpty())
+
 			updateTemplate := buildPodTemplateWithStartupDelay(3, 3)
 			updateRbgV2(f, rbg, func(rbg *workloadsv1alpha2.RoleBasedGroup) {
 				rbg.Spec.Roles[0].StandalonePattern.Template = &updateTemplate
 				rbg.Spec.Roles[1].StandalonePattern.Template = &updateTemplate
 			})
+
+			gomega.Eventually(func() string {
+				return roleInstanceSetUpdateRevision(f, rbg, "role-a")
+			}, utils.Timeout, utils.Interval).ShouldNot(gomega.Equal(previousRevisionA),
+				"role-a has to observe the new template before its updated count is measured")
+			gomega.Eventually(func() string {
+				return roleInstanceSetUpdateRevision(f, rbg, "role-b")
+			}, utils.Timeout, utils.Interval).ShouldNot(gomega.Equal(previousRevisionB),
+				"role-b has to observe the new template before its updated count is measured")
+
+			// The smaller role has to be genuinely part-way through before the skew samples start,
+			// so they measure a rollout that is moving rather than one that has not begun.
+			gomega.Eventually(func() int {
+				return countUpdatedRoleInstances(f, rbg, "role-b")
+			}, utils.Timeout, utils.Interval).Should(gomega.BeNumerically(">=", 1),
+				"role-b has to have updated at least one instance before the skew is sampled")
 
 			withinSkew := func() bool {
 				roleAUpdated := countUpdatedRoleInstances(f, rbg, "role-a")
@@ -197,6 +222,17 @@ func RunCoordinatedPolicyTestCases(f *framework.Framework) {
 			})
 			gomega.Consistently(withinSkew, 30, 2).Should(gomega.BeTrue(),
 				"a scale-up must not move the scaled role past the skew bound it shares with its peer")
+
+			// The bound is only half the property: a rollout that stalls at one updated instance
+			// satisfies it too, and readiness says nothing about a coordinated rollout. Both roles
+			// have to reach the new template on every instance.
+			gomega.Eventually(func() [2]int {
+				return [2]int{
+					countUpdatedRoleInstances(f, rbg, "role-a"),
+					countUpdatedRoleInstances(f, rbg, "role-b"),
+				}
+			}, utils.Timeout, utils.Interval).Should(gomega.Equal([2]int{8, 8}),
+				"both roles have to finish their rollout, not merely stay inside the bound")
 
 			f.ExpectRbgV2Equal(rbg)
 		})
@@ -430,6 +466,21 @@ func RunCoordinatedPolicyTestCases(f *framework.Framework) {
 				"pods should be stable after coordinated scaling completes")
 		})
 	})
+}
+
+// roleInstanceSetUpdateRevision returns the revision the role's child currently renders, which is
+// what countUpdatedRoleInstances measures against. Reading it before a template change and again
+// after is how a test tells "the children have not seen the change yet" from "the rollout is done".
+func roleInstanceSetUpdateRevision(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) string {
+	ris := &workloadsv1alpha2.RoleInstanceSet{}
+	err := f.Client.Get(f.Ctx, client.ObjectKey{
+		Name:      fmt.Sprintf("%s-%s", rbg.Name, roleName),
+		Namespace: rbg.Namespace,
+	}, ris)
+	if err != nil {
+		return ""
+	}
+	return ris.Status.UpdateRevision
 }
 
 // countUpdatedRoleInstances returns the number of RoleInstances that have been updated
