@@ -93,6 +93,22 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// is a claim midRollPodsBefore cannot express because part of that set is meant to
 		// have been replaced by then.
 		midRollPodsAtPartition map[string]PodFacts
+		// coordinatedPodsBefore and coordinatedPodsAtPartition are the fxCoordinated
+		// fixture's pods per role before phase 2 rolled it and once the coordinated rollout
+		// halted, immediately before helm runs. The upgrade has to leave that halted state
+		// alone: the instances the partition pinned stay at the old revision and the ones
+		// already replaced stay where they are.
+		coordinatedPodsBefore      map[string]map[string]PodFacts
+		coordinatedPodsAtPartition map[string]map[string]PodFacts
+
+		// coordinatedPolicy is the policy bound to fxCoordinated, and changedPolicy the one
+		// bound to fxChangedInputs, which uses the inputs whose interpretation changed: an
+		// integer maxSkew and a percentage role partition.
+		coordinatedPolicy *workloadsv1alpha2.CoordinatedPolicy
+		changedPolicy     *workloadsv1alpha2.CoordinatedPolicy
+		// changedPodsBefore is fxChangedInputs' pods before its rollout, and
+		// changedPodsAtHalt once the from-release brought the rollout to a stop.
+		changedPodsBefore, changedPodsAtHalt map[string]map[string]PodFacts
 
 		exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
 		exclusiveBefore exclusiveTopologySnapshot
@@ -102,6 +118,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		func() {
 			rbgs = buildFixtures(f.Namespace)
 			rbgSet = buildSetFixture(f.Namespace)
+			coordinatedPolicy = buildCoordinatedPolicy(f.Namespace)
+			changedPolicy = buildChangedInputsPolicy(f.Namespace)
 			engineRuntimeSet = buildEngineRuntimeSetFixture(f.Namespace)
 			pending = buildPendingFixture(f.Namespace)
 			exclusiveGroup = createExclusiveTopologyFixture(f, fromProfile().exclusiveTopologyFromLabel)
@@ -173,6 +191,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(f.Client.Create(f.Ctx, rbgSet)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, engineRuntimeSet)).To(gomega.Succeed())
 			gomega.Expect(f.Client.Create(f.Ctx, pending)).To(gomega.Succeed())
+			gomega.Expect(f.Client.Create(f.Ctx, coordinatedPolicy)).To(gomega.Succeed())
+			gomega.Expect(f.Client.Create(f.Ctx, changedPolicy)).To(gomega.Succeed())
 
 			for _, rbg := range rbgs {
 				ginkgo.By("waiting for " + rbg.Name + " to be ready")
@@ -325,6 +345,9 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			).Should(gomega.Succeed())
 			midRollPodsAtPartition = listPodFactsForRole(gomega.Default, f, target, midRollRole)
 
+			coordinatedPodsBefore, coordinatedPodsAtPartition = prepareCoordinatedMidRollout(f, rbgs, &mutated)
+			changedPodsBefore, changedPodsAtHalt = prepareChangedInputsRollout(f, rbgs, &mutated)
+
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
 				gomega.Expect(logs).To(gomega.ContainSubstring("candidates=0 patched=0 failed=0 dry-run=false check=true"))
@@ -359,6 +382,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	// ---------------------------------------------------------------------------
 	// Phase 3: the actual claim.
 	// ---------------------------------------------------------------------------
+
+	ginkgo.It(
+		"[phase 3] leaves the coordinated half-rolled group alone and still finishes its rollout", func() {
+			assertCoordinatedMidRolloutHeld(f, rbgs, coordinatedPolicy, coordinatedPodsBefore, coordinatedPodsAtPartition)
+			assertChangedInputsHeld(f, rbgs, changedPolicy, changedPodsBefore, changedPodsAtHalt)
+		},
+	)
 
 	ginkgo.It(
 		"[phase 3] leaves every pod that was already running untouched", func() {
