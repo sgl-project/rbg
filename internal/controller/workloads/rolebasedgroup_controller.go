@@ -2597,7 +2597,7 @@ func decorationMismatch(
 		return true
 	}
 	inGang := gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy)
-	supplied := roleSuppliesGangMarker(role)
+	supplied := roleSuppliesGangMarker(rbg, role)
 	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
 		// Both directions: a gang the strategy now requires and the child lacks, and gang fields the
 		// renderer injected earlier and the strategy no longer asks for. A marker the role itself
@@ -2639,7 +2639,7 @@ func decorationMismatch(
 // preserves it whether or not a gang strategy exists, so reading it as one this controller injected
 // and then withdrew resets the role's progress on every reconcile and, in a serial rule, lets the
 // same role win the tie while its peer never advances.
-func roleSuppliesGangMarker(role *workloadsv1alpha2.RoleSpec) bool {
+func roleSuppliesGangMarker(rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) bool {
 	if role == nil {
 		return false
 	}
@@ -2655,6 +2655,15 @@ func roleSuppliesGangMarker(role *workloadsv1alpha2.RoleSpec) bool {
 			return true
 		}
 	}
+	// A role can carry its template by reference instead of inline, and the renderer preserves the
+	// label the referenced template declares. Checking only the inline bodies reads that label as one
+	// this controller injected and withdrew, which resets the role's progress on every reconcile: two
+	// such roles under serial coordination keep selecting the same one and leave its peer pinned.
+	if rbg != nil {
+		if resolved, err := role.GetResolvedTemplate(rbg); err == nil && gangDecorated(resolved) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -2665,6 +2674,7 @@ func roleSuppliesGangMarker(role *workloadsv1alpha2.RoleSpec) bool {
 // child renders changes. The exclusive topology decoration is deliberately not part of this: it is
 // folded into the revision label, so a label match already covers it.
 func gangDecorationMismatch(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
 	role *workloadsv1alpha2.RoleSpec,
 	ris *workloadsv1alpha2.RoleInstanceSet,
 	gangStrategy *gangcommon.GangStrategy,
@@ -2680,7 +2690,7 @@ func gangDecorationMismatch(
 	inGang := gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy)
 	// A marker the role supplies itself is not evidence either way: it is not this controller's to
 	// withdraw, so it cannot show that the child renders a decoration the strategy no longer asks for.
-	supplied := roleSuppliesGangMarker(role)
+	supplied := roleSuppliesGangMarker(rbg, role)
 	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
 		decorated := gangDecorated(component.Template)
 		if supplied && decorated {
@@ -2750,7 +2760,7 @@ func (r *RoleBasedGroupReconciler) mismatchedChildProgress(
 	label := ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)]
 	injectedScheduler, injectsScheduler := r.injectedSchedulerName(gangStrategy)
 	if label == scan.expectedHashes[status.Name] {
-		if gangDecorationMismatch(role, ris, gangStrategy, injectedScheduler, injectsScheduler) {
+		if gangDecorationMismatch(rbg, role, ris, gangStrategy, injectedScheduler, injectsScheduler) {
 			// A matching label is not evidence that the decorations are unchanged: enabling gang
 			// scheduling through the policy alone leaves the role hash untouched while the scheduler
 			// injects new pod-group markers into the child template. Crediting the previous

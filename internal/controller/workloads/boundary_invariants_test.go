@@ -412,18 +412,18 @@ func TestInvariant_GangMarkerAloneDoesNotEstablishTheSchedulingFields(t *testing
 			Spec: corev1.PodSpec{SchedulerName: "volcano"},
 		},
 	}}
-	assert.False(t, gangDecorationMismatch(role, ris, strategy, "volcano", true),
+	assert.False(t, gangDecorationMismatch(rbg, role, ris, strategy, "volcano", true),
 		"a child carrying the marker and the schedulerName the plugin writes is not a mismatch")
 
 	// The same child, rendered while the controller ran a different plugin: the marker is still
 	// there, and the field it would render with now is not.
 	ris.Spec.RoleInstanceTemplate.Components[0].Template.Spec.SchedulerName = "scheduler-plugins-scheduler"
-	assert.True(t, gangDecorationMismatch(role, ris, strategy, "volcano", true),
+	assert.True(t, gangDecorationMismatch(rbg, role, ris, strategy, "volcano", true),
 		"the marker cannot establish the scheduling fields when the schedulerName differs")
 
 	// A plugin that injects no schedulerName leaves the field to the cluster and the role template,
 	// so it is not evidence of a change either way.
-	assert.False(t, gangDecorationMismatch(role, ris, strategy, "", false),
+	assert.False(t, gangDecorationMismatch(rbg, role, ris, strategy, "", false),
 		"nothing was injected, so the schedulerName is not the controller's to compare")
 }
 
@@ -555,15 +555,39 @@ func TestInvariant_UserSuppliedGangMarkerIsNotAWithdrawnInjection(t *testing.T) 
 	}}
 
 	// No gang strategy, and the marker is the role's own: not a mismatch.
-	assert.False(t, gangDecorationMismatch(role, ris, nil, "", false),
+	assert.False(t, gangDecorationMismatch(rbg, role, ris, nil, "", false),
 		"a marker the role declares itself cannot show that a gang decoration was withdrawn")
 
 	// The same child with a role that does not declare it: that marker is this controller's, and with
 	// no strategy in force it is a withdrawal.
 	plainRole := role.DeepCopy()
 	plainRole.StandalonePattern.Template = &corev1.PodTemplateSpec{}
-	assert.True(t, gangDecorationMismatch(plainRole, ris, nil, "", false),
+	assert.True(t, gangDecorationMismatch(rbg, plainRole, ris, nil, "", false),
 		"an injected marker on a role that does not declare one is a decoration the strategy withdrew")
+
+	// The same marker carried by a referenced template: the role declares no inline body, and the
+	// renderer preserves the label the reference resolves to, so it is the role's own marker too.
+	shared := rbg.DeepCopy()
+	shared.Spec.RoleTemplates = []workloadsv1alpha2.RoleTemplate{{
+		Name: "shared",
+		Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{scheduler.KubePodGroupLabelKey: "external-group"},
+			},
+		},
+	}}
+	referencing := &workloadsv1alpha2.RoleSpec{
+		Name: "a",
+		Pattern: workloadsv1alpha2.Pattern{
+			StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+				TemplateSource: workloadsv1alpha2.TemplateSource{
+					TemplateRef: &workloadsv1alpha2.TemplateRef{Name: "shared"},
+				},
+			},
+		},
+	}
+	assert.False(t, gangDecorationMismatch(shared, referencing, ris, nil, "", false),
+		"a marker the role carries through a referenced template is its own, so it cannot show a withdrawal")
 }
 
 func abs32(v int32) int32 {
