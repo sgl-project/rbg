@@ -18,6 +18,7 @@ package workloads
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -580,16 +581,25 @@ func TestCleanupStaleInstances(t *testing.T) {
 				objs = append(objs, inst)
 			}
 
-			c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).Build()
+			lists := 0
+			c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+					return c.List(ctx, list, opts...)
+				},
+			}).Build()
 			r := &RoleInstanceSetReconciler{
 				client:   c,
 				recorder: record.NewFakeRecorder(0),
 			}
 
-			requeue, err := r.cleanupStaleInstances(context.Background(), set)
+			instances, err := r.listAndSyncRoleInstances(context.Background(), set)
+			require.NoError(t, err)
+			requeue, err := r.cleanupStaleInstances(context.Background(), set, instances)
 			if err != nil {
 				t.Fatalf("cleanupStaleInstances() error = %v", err)
 			}
+			require.Equal(t, 1, lists)
 			if requeue != tt.wantRequeue {
 				t.Errorf("cleanupStaleInstances() requeue = %v, want %v", requeue, tt.wantRequeue)
 			}
@@ -664,14 +674,18 @@ func TestCleanupStaleInstancesWaitsForPreDeleteFinalizer(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(set, stale).Build()
 	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
 
-	requeue, err := r.cleanupStaleInstances(context.Background(), set)
+	instances, err := r.listAndSyncRoleInstances(context.Background(), set)
+	require.NoError(t, err)
+	requeue, err := r.cleanupStaleInstances(context.Background(), set, instances)
 	if err != nil || !requeue {
 		t.Fatalf("must wait for the guard before dispatch, got requeue=%v, err=%v", requeue, err)
 	}
 	if err := c.Create(context.Background(), ready); err != nil {
 		t.Fatal(err)
 	}
-	requeue, err = r.cleanupStaleInstances(context.Background(), set)
+	instances, err = r.listAndSyncRoleInstances(context.Background(), set)
+	require.NoError(t, err)
+	requeue, err = r.cleanupStaleInstances(context.Background(), set, instances)
 	if err != nil {
 		t.Fatalf("cleanupStaleInstances() error = %v", err)
 	}
@@ -742,22 +756,32 @@ func TestSyncRoleInstanceLifecycleSnapshotsRecordsGenerationMarker(t *testing.T)
 		Build()
 	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
 
-	if err := r.syncRoleInstanceLifecycleSnapshots(context.Background(), set); err != nil {
-		t.Fatalf("syncRoleInstanceLifecycleSnapshots() error = %v", err)
-	}
+	// Schemaless templates written before KEP-527 can contain unknown keys.
+	// They must not trigger a spec or metadata patch on existing instances.
+	legacy := set.DeepCopy()
+	legacy.Spec.RoleInstanceTemplate.Lifecycle = nil
+	require.NoError(t, json.Unmarshal([]byte(`{"lifecycle":{"legacyKey":true}}`), &legacy.Spec.RoleInstanceTemplate))
+	require.NotNil(t, legacy.Spec.RoleInstanceTemplate.Lifecycle)
 	live := &workloadsv1alpha2.RoleInstance{}
-	if err := c.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(instance), live))
+	before := live.ResourceVersion
+	_, err := r.listAndSyncRoleInstances(context.Background(), legacy)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(instance), live))
+	require.Equal(t, before, live.ResourceVersion)
+	require.Nil(t, live.Spec.Lifecycle)
+
+	_, err = r.listAndSyncRoleInstances(context.Background(), set)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(instance), live))
 	if got := live.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey]; got != "2:3" {
 		t.Fatalf("lifecycle snapshot generation marker = %q, want 2:3 (base generation 2 + one spec write)",
 			got)
 	}
 }
 
-// A deleting instance still receives lifecycle snapshot updates: removing the
-// preDelete hook is the documented way to let a stuck deletion continue, and
-// that change must reach instances held by the reserved finalizer.
+// An active set propagates snapshot changes to deleting instances while
+// the reserved finalizer still holds them.
 func TestSyncRoleInstanceLifecycleSnapshotsUpdatesDeletingInstances(t *testing.T) {
 	setUID := types.UID("escape-set-uid")
 	matchLabels := map[string]string{"app": "escape-app"}
@@ -806,8 +830,8 @@ func TestSyncRoleInstanceLifecycleSnapshotsUpdatesDeletingInstances(t *testing.T
 		Build()
 	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
 
-	if err := r.syncRoleInstanceLifecycleSnapshots(context.Background(), set); err != nil {
-		t.Fatalf("syncRoleInstanceLifecycleSnapshots() error = %v", err)
+	if _, err := r.listAndSyncRoleInstances(context.Background(), set); err != nil {
+		t.Fatalf("listAndSyncRoleInstances() error = %v", err)
 	}
 	live := &workloadsv1alpha2.RoleInstance{}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
@@ -864,9 +888,9 @@ func TestSyncRoleInstanceLifecycleSnapshotsRejectsStatelessPattern(t *testing.T)
 		Build()
 	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
 
-	err := r.syncRoleInstanceLifecycleSnapshots(context.Background(), set)
+	_, err := r.listAndSyncRoleInstances(context.Background(), set)
 	if err == nil {
-		t.Fatal("syncRoleInstanceLifecycleSnapshots() must reject lifecycle hooks on a Stateless set")
+		t.Fatal("listAndSyncRoleInstances() must reject lifecycle hooks on a Stateless set")
 	}
 
 	live := &workloadsv1alpha2.RoleInstance{}
@@ -1046,8 +1070,8 @@ func TestSyncRoleInstanceLifecycleSnapshotsSyncsRoutingLabel(t *testing.T) {
 		Build()
 	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
 
-	if err := r.syncRoleInstanceLifecycleSnapshots(context.Background(), set); err != nil {
-		t.Fatalf("syncRoleInstanceLifecycleSnapshots() error = %v", err)
+	if _, err := r.listAndSyncRoleInstances(context.Background(), set); err != nil {
+		t.Fatalf("listAndSyncRoleInstances() error = %v", err)
 	}
 	live := &workloadsv1alpha2.RoleInstanceSet{}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(set), live); err != nil {
@@ -1063,8 +1087,8 @@ func TestSyncRoleInstanceLifecycleSnapshotsSyncsRoutingLabel(t *testing.T) {
 	if err := c.Update(context.Background(), live); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.syncRoleInstanceLifecycleSnapshots(context.Background(), live); err != nil {
-		t.Fatalf("syncRoleInstanceLifecycleSnapshots() error = %v", err)
+	if _, err := r.listAndSyncRoleInstances(context.Background(), live); err != nil {
+		t.Fatalf("listAndSyncRoleInstances() error = %v", err)
 	}
 	updated := &workloadsv1alpha2.RoleInstanceSet{}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(set), updated); err != nil {
@@ -1184,10 +1208,13 @@ func TestSyncRoleInstanceLifecycleSnapshotsRejectsInvalidLifecycle(t *testing.T)
 		Build()
 	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
 
-	err := r.syncRoleInstanceLifecycleSnapshots(context.Background(), set)
+	_, err := r.listAndSyncRoleInstances(context.Background(), set)
 	if err == nil || !strings.Contains(err.Error(), "role-instance-hook-state") {
-		t.Fatalf("syncRoleInstanceLifecycleSnapshots() error = %v, want a rejection naming the reserved key", err)
+		t.Fatalf("listAndSyncRoleInstances() error = %v, want a rejection naming the reserved key", err)
 	}
+	_, err = r.listAndSyncRoleInstances(context.Background(), set)
+	require.Error(t, err)
+	require.Len(t, r.recorder.(*record.FakeRecorder).Events, 1)
 
 	live := &workloadsv1alpha2.RoleInstance{}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {

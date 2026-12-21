@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
@@ -47,11 +48,12 @@ import (
 )
 
 type RoleInstanceSetReconciler struct {
-	statelessMode reconcile.Reconciler
-	statefulMode  reconcile.Reconciler
-	client        client.Client
-	apiReader     client.Reader
-	recorder      record.EventRecorder
+	statelessMode     reconcile.Reconciler
+	statefulMode      reconcile.Reconciler
+	client            client.Client
+	apiReader         client.Reader
+	recorder          record.EventRecorder
+	lifecycleWarnings lifecycle.WarningTracker
 }
 
 func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler, error) {
@@ -102,13 +104,14 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 	// Sync lifecycle snapshots before any cleanup or pattern dispatch can
 	// delete instances: the snapshot is what lets the RoleInstance controller
 	// install the reserved preDelete finalizer before deletion starts.
-	if err := r.syncRoleInstanceLifecycleSnapshots(ctx, set); err != nil {
+	instances, err := r.listAndSyncRoleInstances(ctx, set)
+	if err != nil {
 		return reconcile.Result{}, err
 	}
 	// Clean up RoleInstances that belong to a different pattern than the current one.
 	// This handles the case where the pattern annotation is changed (stateful ↔ stateless),
 	// leaving behind instances from the old pattern that the new reconciler won't manage.
-	if requeue, err := r.cleanupStaleInstances(ctx, set); err != nil {
+	if requeue, err := r.cleanupStaleInstances(ctx, set, instances); err != nil {
 		return reconcile.Result{}, err
 	} else if requeue {
 		return reconcile.Result{RequeueAfter: time.Second}, nil
@@ -129,51 +132,55 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 	}
 }
 
-// syncRoleInstanceLifecycleSnapshots propagates the desired KEP-527 lifecycle
+// listAndSyncRoleInstances selects members once for snapshot propagation and
+// stale-pattern cleanup. It propagates the desired KEP-527 lifecycle
 // configuration to existing RoleInstances without changing the workload
 // revision. The patch records the generation it creates in the same write, so
 // a lifecycle change never reclassifies the instance as mid-update and never
 // bypasses preRecover.
-func (r *RoleInstanceSetReconciler) syncRoleInstanceLifecycleSnapshots(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {
-	if set.DeletionTimestamp != nil {
-		return nil
-	}
-	desired := set.Spec.RoleInstanceTemplate.Lifecycle
-	// Admission may be disabled. Validate before writing routing metadata
-	// or propagating any snapshot to the RI controller.
-	if err := v1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
-		r.recorder.Event(set, corev1.EventTypeWarning, "InvalidLifecycle", err.Error())
-		return err
-	}
-	if err := r.syncLifecycleRoutingLabel(ctx, set, v1alpha2.HasRoleInstanceLifecycleHooks(desired)); err != nil {
-		return err
+func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) ([]v1alpha2.RoleInstance, error) {
+	desired := set.Spec.RoleInstanceTemplate.Lifecycle.Effective()
+	if set.DeletionTimestamp == nil {
+		// Admission may be disabled. Validate before writing routing metadata
+		// or propagating any snapshot to the RI controller.
+		if err := v1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
+			r.lifecycleWarnings.Observe(r.recorder, set, "InvalidLifecycle", err.Error())
+			return nil, err
+		}
+		r.lifecycleWarnings.Observe(r.recorder, set, "InvalidLifecycle", "")
+		if err := r.syncLifecycleRoutingLabel(ctx, set, desired != nil); err != nil {
+			return nil, err
+		}
 	}
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	instanceList := &v1alpha2.RoleInstanceList{}
 	if err := r.client.List(ctx, instanceList,
 		client.InNamespace(set.Namespace),
 		client.MatchingLabelsSelector{Selector: selector},
 	); err != nil {
-		return roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
+		return nil, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
+	}
+	if set.DeletionTimestamp != nil {
+		return instanceList.Items, nil
 	}
 	for i := range instanceList.Items {
 		instance := &instanceList.Items[i]
 		if !metav1.IsControlledBy(instance, set) {
 			continue
 		}
-		if equality.Semantic.DeepEqual(instance.Spec.Lifecycle, desired) {
+		if equality.Semantic.DeepEqual(instance.Spec.Lifecycle.Effective(), desired) {
 			continue
 		}
 		// A set-wide change also applies to instances already held by
 		// the reserved finalizer while the set is still active.
 		if err := r.patchLifecycleSnapshot(ctx, instance, desired); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return instanceList.Items, nil
 }
 
 // syncLifecycleRoutingLabel keeps the controller-set label that scopes the
@@ -360,24 +367,11 @@ func (r *RoleInstanceSetReconciler) drainPreDeleteInstances(ctx context.Context,
 
 // cleanupStaleInstances keeps pattern dispatch paused while old instances
 // wait for a preDelete guard or for deletion to complete.
-func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) (bool, error) {
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		return false, err
-	}
-
-	instanceList := &v1alpha2.RoleInstanceList{}
-	if err := r.client.List(ctx, instanceList,
-		client.InNamespace(set.Namespace),
-		client.MatchingLabelsSelector{Selector: selector},
-	); err != nil {
-		return false, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
-	}
-
+func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet, instances []v1alpha2.RoleInstance) (bool, error) {
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
 	var pending bool
-	for i := range instanceList.Items {
-		instance := &instanceList.Items[i]
+	for i := range instances {
+		instance := &instances[i]
 		if !metav1.IsControlledBy(instance, set) {
 			continue
 		}

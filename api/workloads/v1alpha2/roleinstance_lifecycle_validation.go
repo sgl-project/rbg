@@ -18,6 +18,7 @@ package v1alpha2
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	apps "k8s.io/api/apps/v1"
@@ -58,6 +59,15 @@ func HasRoleInstanceLifecycleHooks(lifecycle *RoleInstanceLifecycle) bool {
 	}
 	return lifecycle.PreUpdate != nil || lifecycle.PreRecover != nil ||
 		lifecycle.PostReady != nil || lifecycle.PreDelete != nil
+}
+
+// Effective treats an object containing only unknown pre-KEP fields as
+// absent. This keeps empty lifecycle snapshots out of generated children.
+func (lifecycle *RoleInstanceLifecycle) Effective() *RoleInstanceLifecycle {
+	if !HasRoleInstanceLifecycleHooks(lifecycle) {
+		return nil
+	}
+	return lifecycle
 }
 
 // ValidateRoleInstanceLifecycle validates the static KEP-527 configuration.
@@ -151,6 +161,7 @@ func ValidateRoleInstanceLifecycle(
 	if len(errs) == 1 {
 		return fmt.Errorf("%s", errs[0])
 	}
+	slices.Sort(errs)
 	return fmt.Errorf("invalid RoleInstance lifecycle: %s", strings.Join(errs, "; "))
 }
 

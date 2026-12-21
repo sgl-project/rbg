@@ -22,15 +22,45 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/lru"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
+
+// WarningTracker suppresses repeated warnings on retries of the same object.
+// Eviction or restart can repeat an event but never affects authorization.
+type WarningTracker struct {
+	once   sync.Once
+	recent *lru.Cache
+}
+
+// Observe reports a changed warning. An empty message clears the prior warning.
+func (w *WarningTracker) Observe(recorder record.EventRecorder, obj client.Object, reason, message string) {
+	w.once.Do(func() { w.recent = lru.New(4096) })
+	key := struct {
+		uid    types.UID
+		reason string
+	}{obj.GetUID(), reason}
+	if message == "" {
+		w.recent.Remove(key)
+		return
+	}
+	if key.uid != "" {
+		if prev, ok := w.recent.Get(key); ok && prev == message {
+			return
+		}
+		w.recent.Add(key, message)
+	}
+	recorder.Event(obj, v1.EventTypeWarning, reason, message)
+}
 
 // HookControl implements the KEP-527 runtime metadata protocol.
 type HookControl struct {

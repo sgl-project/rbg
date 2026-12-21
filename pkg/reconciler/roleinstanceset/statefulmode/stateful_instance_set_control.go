@@ -27,6 +27,7 @@ import (
 
 	apps "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -228,8 +229,33 @@ type defaultStatefulInstanceSetControl struct {
 	revisionEqualityCache *lru.Cache
 }
 
+// Snapshot propagation and the Stateful controller read from the cache
+// separately. A new set target can arrive between the reads, or the RI
+// watch may still predate a successful patch. Never publish the new target
+// to an instance before it has the matching lifecycle configuration.
+func lifecycleSnapshotsPending(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) bool {
+	if set.DeletionTimestamp != nil {
+		return false
+	}
+	desired := set.Spec.RoleInstanceTemplate.Lifecycle.Effective()
+	for _, instance := range instances {
+		if instance.DeletionTimestamp != nil {
+			continue
+		}
+		current := instance.Spec.Lifecycle.Effective()
+		if current != desired && !equality.Semantic.DeepEqual(current, desired) {
+			return true
+		}
+	}
+	return false
+}
+
 // UpdateStatefulInstanceSet executes the core logic loop for a stateful set managing instances
 func (ssc *defaultStatefulInstanceSetControl) UpdateStatefulInstanceSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) error {
+	if lifecycleSnapshotsPending(set, instances) {
+		durationStore.Push(getInstanceSetKey(set), time.Second)
+		return nil
+	}
 	set = set.DeepCopy()
 
 	// list all revisions and sort them

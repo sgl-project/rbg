@@ -424,8 +424,17 @@ func (c *realControl) reconcileRestartBudgetAtLimit(ctx context.Context, instanc
 	// suspected faults still require the authoritative member list below. A
 	// snapshot lagging a new fault only delays exhaustion to that Pod's watch
 	// event; acceptBudgetRestart revalidates live state, so it cannot overspend.
-	if len(podSnapshots) > 0 && !shouldRecreateInstance(fresh, podSnapshots[0], fresh.Status.GetRestartContainerBaselines()) {
-		return false, nil
+	if len(podSnapshots) > 0 {
+		if !shouldRecreateInstance(fresh, podSnapshots[0], fresh.Status.GetRestartContainerBaselines()) {
+			return false, nil
+		}
+		// A newer observedGeneration or restart baseline can arm a trigger
+		// the RI controller has not evaluated yet. Let its watch catch up
+		// before exhausting the budget and terminating the group.
+		if workloadsv1alpha2.HasRoleInstanceLifecycleHooks(instance.Spec.Lifecycle) &&
+			!shouldRecreateInstance(instance, podSnapshots[0], instance.Status.GetRestartContainerBaselines()) {
+			return true, nil
+		}
 	}
 	pods, err := c.listBudgetPods(ctx, fresh)
 	if err != nil {

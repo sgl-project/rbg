@@ -331,7 +331,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	} else {
 		roleInstanceTemplateConfig.WithRestartPolicy(role.GetRestartPolicy())
 	}
-	if role.Lifecycle != nil {
+	if workloadsv1alpha2.HasRoleInstanceLifecycleHooks(role.Lifecycle) {
 		roleInstanceTemplateConfig.WithLifecycle(roleLifecycleApplyConfiguration(role.Lifecycle))
 	}
 	var constructErr error

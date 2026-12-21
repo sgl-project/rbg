@@ -83,6 +83,7 @@ type reconciler struct {
 	syncControl       synccontrol.Interface
 	recorder          record.EventRecorder
 	hookControl       *lifecycle.HookControl
+	lifecycleWarnings lifecycle.WarningTracker
 	// revisionEqualityCache caches semantic revision equality results to avoid
 	// expensive ApplyRevision + buildPatch reconstruction on every reconcile.
 	revisionEqualityCache *lru.Cache
@@ -255,8 +256,9 @@ func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *wo
 // A skipped generation can also hide a successful Pod delete or in-place update.
 func needsRollbackSnapshotCheck(instance *workloadsv1alpha2.RoleInstance, target string) bool {
 	previous := &instance.Status
-	skippedGeneration := instanceutil.WorkloadGeneration(instance) > previous.ObservedGeneration+1
-	return instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
+	workloadGeneration := instanceutil.WorkloadGeneration(instance)
+	skippedGeneration := workloadGeneration > previous.ObservedGeneration+1
+	return instance.Spec.GetUpdatePolicy().RecreatesPods() && workloadGeneration > 1 &&
 		(previous.CurrentRevision != target || previous.UpdateRevision != target || skippedGeneration)
 }
 

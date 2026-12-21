@@ -1914,3 +1914,37 @@ func TestBudgetMissingMemberAcrossLifecycleSnapshots(t *testing.T) {
 	instance.Generation++
 	require.False(t, HasRestartTrigger(instance, []*v1.Pod{survivor}, nil), "a workload edit resets restart eligibility")
 }
+
+func TestPreRecoverBudgetWaitsForObservedTrigger(t *testing.T) {
+	ctx := context.Background()
+	c, ri, pods := budgetFixture(t, ptr.To[int32](0))
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/recover": "yes"}}}
+	ri.Generation = 2
+	require.NoError(t, c.Client.Update(ctx, ri))
+	cached := ri.DeepCopy()
+	ri.Status.ObservedGeneration = 2
+	require.NoError(t, c.Status().Update(ctx, ri))
+	pods[0].Status.Phase = v1.PodRunning
+	pods[0].Status.ContainerStatuses = []v1.ContainerStatus{{Name: "worker", RestartCount: 1}}
+	require.NoError(t, c.Status().Update(ctx, pods[0]))
+	require.False(t, HasRestartTrigger(cached, pods, nil))
+	require.True(t, HasRestartTrigger(ri, pods, nil))
+	rev := budgetTemplateRevision(t, ri)
+	blocked, err := c.reconcileRestartBudget(ctx, cached, rev, pods)
+	require.NoError(t, err)
+	require.True(t, blocked)
+	require.False(t, liveBudgetInstance(t, c, ri).Status.RestartBudgetExhausted)
+	for _, pod := range pods {
+		var actual v1.Pod
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), &actual))
+		require.Nil(t, actual.DeletionTimestamp)
+	}
+
+	// A later authorized pass must still enforce the actual limit.
+	ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateRecovering)}
+	require.NoError(t, c.Client.Update(ctx, ri))
+	blocked, err = c.reconcileRestartBudget(ctx, ri, rev, pods)
+	require.NoError(t, err)
+	require.True(t, blocked)
+	require.True(t, liveBudgetInstance(t, c, ri).Status.RestartBudgetExhausted)
+}
