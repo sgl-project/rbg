@@ -66,6 +66,10 @@ type realControl struct {
 }
 
 func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) bool {
+	if opts != nil && opts.ForceRecreate {
+		// Gang scheduling also checks members already at the target revision.
+		return oldRevision != nil && newRevision != nil && oldRevision.Name == newRevision.Name
+	}
 	componentRevisions, err := c.groupComponentControllerRevision(ctx, oldRevision, newRevision)
 	if err != nil {
 		return false
@@ -84,10 +88,19 @@ func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevi
 }
 
 func (c *realControl) Refresh(ctx context.Context, pod *v1.Pod, opts *podinplaceupdate.UpdateOptions) podinplaceupdate.RefreshResult {
+	// Finishing a superseded grace patch can fail admission indefinitely and
+	// prevent the replacement. Current members still need readiness refresh.
+	if opts != nil && opts.ForceRecreate && opts.TargetRevision != "" && !instanceutil.EqualToRevisionHash("", pod, opts.TargetRevision) {
+		return podinplaceupdate.RefreshResult{}
+	}
 	return c.inplaceControl.Refresh(pod, opts)
 }
 
 func (c *realControl) Update(ctx context.Context, pod *v1.Pod, oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) podinplaceupdate.UpdateResult {
+	// Decline even a revision-only patch on an unchanged sibling component.
+	if opts != nil && opts.ForceRecreate {
+		return podinplaceupdate.UpdateResult{}
+	}
 	componentsRvHistory, err := c.groupComponentControllerRevision(ctx, oldRevision, newRevision)
 	if err != nil {
 		return podinplaceupdate.UpdateResult{UpdateErr: err}

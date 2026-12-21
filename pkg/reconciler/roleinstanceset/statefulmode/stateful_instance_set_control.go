@@ -40,7 +40,9 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	instancelifecycle "sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/utils"
 	historyutil "sigs.k8s.io/rbgs/pkg/utils/history"
 )
@@ -699,8 +701,8 @@ func countUnhealthy(replicas, condemned []*workloadsv1alpha2.RoleInstance) (int,
 	return unhealthy, firstUnhealthyInstance
 }
 
-// progressUpdate is Phase C: drive the rolling update by replacing base
-// instances at non-update revision with their updateRev counterparts (in-place
+// progressUpdate is Phase C: drive the rolling update by moving base instances
+// at non-update revision to their updateRev counterparts (in-place spec move
 // or delete-and-recreate).
 //
 // Budget model:
@@ -797,7 +799,11 @@ func (ssc *defaultStatefulInstanceSetControl) progressUpdate(
 		if isTerminating(target) {
 			continue
 		}
-		if set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType {
+		if set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType && set.Spec.Lifecycle != nil && set.Spec.Lifecycle.PreDelete != nil {
+			// The hook may take a serving instance out of rotation immediately.
+			if err := portallocator.ValidateReplacementPorts(set); err != nil {
+				return status, err
+			}
 			blocked, err := ssc.prepareDelete(set, target)
 			if err != nil {
 				return status, err
@@ -843,6 +849,10 @@ func countAvailableSurge(
 		}
 		inst := replicas[idx]
 		if inst == nil || !isCreated(inst) || getInstanceRevision(inst) != updateRev {
+			continue
+		}
+		// A reused surge can carry Ready from before the spec move.
+		if instanceinplace.DefaultCheckInPlaceUpdateCompleted(inst) != nil {
 			continue
 		}
 		available, wait := isInstanceRunningAndAvailable(inst, set.Spec.MinReadySeconds)
@@ -935,8 +945,13 @@ func buildUpdateTargets(
 	return out
 }
 
-// applyTargetUpdate performs a single target's update — in-place when possible,
-// otherwise delete-and-recreate via Phase B on the next reconcile. Returns
+// applyTargetUpdate performs a single target's update. Without the legacy
+// RoleInstanceSet lifecycle protocol, a same-shape revision moves the target's
+// spec in place and the RoleInstance controller converges member Pods under
+// the update policy stamped on the instance. Topology revisions — a changed
+// component set or replica count — and legacy-lifecycle RecreatePod sets keep
+// the established replacement semantics; a legacy-lifecycle set with an
+// in-place strategy still uses the in-place move below. Returns
 // `decrementCurrent=true` when the operation actually transitioned the target
 // away from currentRevision (so caller can decrement status.CurrentReplicas).
 func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(
@@ -962,7 +977,7 @@ func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(
 	}
 	var inplacing bool
 	var err error
-	if set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType {
+	if set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType || instancepolicy.CanReuseForRecreatePod(set, target) {
 		inplacing, err = ssc.inPlaceUpdateInstance(set, target, updateRevision, revisions)
 		if err != nil {
 			return false, err
@@ -970,6 +985,9 @@ func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(
 	}
 	transitioned := inplacing
 	if !inplacing {
+		if err := portallocator.ValidateReplacementPorts(set); err != nil {
+			return false, err
+		}
 		_, actualDeleting, err := ssc.deleteInstance(set, target)
 		if err != nil {
 			return false, err
@@ -1046,7 +1064,7 @@ func (ssc *defaultStatefulInstanceSetControl) persistRolloutReplacementState(
 //	   waiting for the API to acknowledge).
 //	⑤ The observed in-memory snapshot for every base ord [partition,
 //	   replicas) shows: at updateRev, isCreated, isHealthy, !isTerminating,
-//	   and ObservedGeneration synced.
+//	   ObservedGeneration synced, and all RecreatePod members updated.
 //
 // We never write to the in-memory rev label after an in-place update (see
 // inPlaceUpdateInstance), so the snapshot is the unmodified Phase-A read.
@@ -1090,7 +1108,7 @@ func shouldAdvanceCurrentRevision(
 		if !isHealthy(inst) {
 			return false
 		}
-		if inst.Status.ObservedGeneration < inst.Generation {
+		if inst.Status.ObservedGeneration < inst.Generation || instanceinplace.RecreatePodUpdatePending(inst) {
 			return false
 		}
 	}
@@ -1323,6 +1341,11 @@ func (ssc *defaultStatefulInstanceSetControl) refreshInstanceState(
 
 	// if instance is updating and completed, refresh its state
 	if opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
+		if msg, ok := instancelifecycle.PendingHookHold(set, instance); ok {
+			if err := ssc.lifecycleControl.ReleaseHookHold(instance, msg); err != nil {
+				return false, 0, err
+			}
+		}
 		result := ssc.inplaceControl.Refresh(instance, opts)
 		if result.RefreshErr != nil {
 			return false, 0, result.RefreshErr
@@ -1364,12 +1387,20 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 			break
 		}
 	}
+
+	// The revision template does not carry the set-level update strategy,
+	// so the controller-owned snapshot must be re-stamped after every
+	// propagated spec replacement — including the legacy-lifecycle in-place
+	// path, whose template replacement would otherwise silently drop the
+	// snapshot. Only RecreatePod requires stable port configuration.
+	opts.RecreatePod = set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType
+	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
+
 	if currentRevision == nil {
 		// If no current revision found, cannot perform in-place update
 		return false, nil
 	}
 
-	// Check if can update in place
 	if !ssc.inplaceControl.CanUpdateInPlace(currentRevision, updateRevision, opts) {
 		return false, nil
 	}

@@ -189,6 +189,30 @@ func TestCancelScaleDownRestoresTargetRevisionAfterHookRemoval(t *testing.T) {
 	require.Equal(t, corev1.ConditionTrue, gate.Status)
 }
 
+func TestStatefulInterruptedDeleteAfterRecreatePodMove(t *testing.T) {
+	h := newRollbackTestHarness(t, "interrupted-delete", 1, 0, 0)
+	held := h.instance(0, h.current.Name, true)
+	held.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	c := holdPreDelete(t, h, true, held)
+	patchErr := errors.New("lifecycle patch failed")
+	h.control.lifecycleControl = instancelifecycle.New(interceptor.NewClient(c, interceptor.Funcs{
+		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+			return patchErr
+		},
+	}))
+	_, err := h.control.prepareDelete(h.set, held)
+	require.ErrorIs(t, err, patchErr)
+	require.Empty(t, readLifecycle(t, c, held))
+	require.Equal(t, corev1.ConditionFalse, readiness.GetReadinessCondition(held).Status)
+
+	// The hook was removed and the retained RI has completed the move.
+	h.set.Spec.Lifecycle = nil
+	h.reconcile(t, held)
+	h.assertDeleted(t)
+	require.Empty(t, readLifecycle(t, c, held))
+	require.Equal(t, corev1.ConditionTrue, readiness.GetReadinessCondition(held).Status)
+}
+
 func TestPreDeleteLifecyclePatchFailureStopsReconcile(t *testing.T) {
 	for _, test := range []struct {
 		name    string

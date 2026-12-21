@@ -280,6 +280,19 @@ func TestShouldRecreateInstanceTriggers(t *testing.T) {
 	}
 }
 
+func TestReplacementDoesNotInheritRestartAllowance(t *testing.T) {
+	pod := newRecreateTestPod()
+	pod.UID = "original"
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", ImageID: "v1"}}
+	status := &workloadsv1alpha2.RoleInstanceStatus{}
+	recordInPlaceUpdateBaselines(pod, status, []string{"main"})
+	pod.Status.ContainerStatuses[0].RestartCount = 1
+	pod.Status.ContainerStatuses[0].ImageID = "v2"
+	require.True(t, isContainerRestartExpected(pod, status.GetRestartContainerBaselines()))
+	pod.UID = "replacement"
+	require.False(t, isContainerRestartExpected(pod, status.GetRestartContainerBaselines()))
+}
+
 // TestMissingDesiredMember covers the level signal for a member that disappeared
 // without being observed as Terminating (#562): it only counts once every member is
 // known to have existed in the current group.

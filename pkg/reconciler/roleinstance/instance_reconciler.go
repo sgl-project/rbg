@@ -35,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
+	kubecontroller "k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/history"
 	"k8s.io/utils/lru"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -42,8 +43,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	inplaceupdatepod "sigs.k8s.io/rbgs/pkg/inplace/pod"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
 	revisioncontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/revision"
 	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
@@ -57,6 +61,7 @@ func NewReconciler(mgr ctrl.Manager, bindings *synccontrol.NodeBindingStore) rec
 	c := utilclient.NewClientWithUserAgent(mgr, "roleinstance")
 	return &reconciler{
 		Client:                c,
+		apiReader:             mgr.GetAPIReader(),
 		scheme:                mgr.GetScheme(),
 		recorder:              recorder,
 		controllerHistory:     historyutil.NewHistory(c),
@@ -69,6 +74,7 @@ func NewReconciler(mgr ctrl.Manager, bindings *synccontrol.NodeBindingStore) rec
 
 type reconciler struct {
 	client.Client
+	apiReader         client.Reader
 	scheme            *runtime.Scheme
 	controllerHistory history.Interface
 	statusUpdater     StatusUpdater
@@ -146,6 +152,27 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		LastReadyGeneration:         instance.Status.LastReadyGeneration,
 		LastPhaseCompleteGeneration: lastConfirmedPhaseGeneration(instance),
 	}
+	// A target can return before its last rollout completed (C -> A -> B -> A).
+	// A skipped generation can also hide a successful Pod delete or in-place update.
+	previous := &instance.Status
+	skippedGeneration := instance.Generation > previous.ObservedGeneration+1
+	if instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
+		(previous.CurrentRevision != newStatus.UpdateRevision || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
+		if newStatus.CurrentRevision == newStatus.UpdateRevision {
+			// Let calculateStatus confirm all target members before declaring success.
+			newStatus.CurrentRevision = ""
+		}
+		// Recording the target does not mean the Pod watch has caught up.
+		// A delayed ADD or Ready can precede the DELETE on a later reconcile.
+		current, err := r.rollbackSnapshotCurrent(ctx, instance, filteredPods, updateRevision.Name)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if !current {
+			logger.V(4).Info("Waiting for the Pod cache to reflect the target revision", "instance", klog.KObj(instance), "revision", updateRevision.Name)
+			return reconcile.Result{RequeueAfter: time.Second}, nil
+		}
+	}
 	newStatus.SetRestartContainerBaselines(instance.Status.GetRestartContainerBaselines())
 	*newStatus.CollisionCount = collisionCount
 
@@ -191,6 +218,39 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	return reconcile.Result{RequeueAfter: res.requeue}, res.err
 }
 
+// A same-name replacement changes the UID, while an in-place update can
+// change the revision without replacing the Pod.
+func (r *reconciler) rollbackSnapshotCurrent(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod, revision string) (bool, error) {
+	complete := podsMatchComponentTopology(instance, pods)
+	if complete {
+		// A mixed revision cannot complete the rollout and has no missing
+		// dependents to start. Avoid live reads until all members match.
+		for _, pod := range pods {
+			if !instanceutil.EqualToRevisionHash("", pod, revision) {
+				return true, nil
+			}
+		}
+	} else if !componentdiscovery.HasAnyDependency(instance.Spec.Components) {
+		return true, nil
+	}
+	for _, pod := range pods {
+		// A delayed Ready event can follow this snapshot but precede a
+		// DELETE. Confirm identity even for a currently unready member.
+		if !instanceutil.EqualToRevisionHash("", pod, revision) {
+			continue
+		}
+		live := &v1.Pod{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(pod), live); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		if live.UID != pod.UID || !metav1.IsControlledBy(live, instance) || !kubecontroller.IsPodActive(live) ||
+			!instanceutil.EqualToRevisionHash("", live, revision) || (!complete && readyForStartAfter(pod) && !readyForStartAfter(live)) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
 	filteredPods []*v1.Pod, inactivePods []*v1.Pod) syncResult {
@@ -210,6 +270,10 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 
 		requeueDuration time.Duration
 	)
+
+	if updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
+		filteredPods, inactivePods = prepareRecreatePods(updateInstance, updateRevision.Name, filteredPods, inactivePods)
+	}
 
 	var scaleRequeue time.Duration
 	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
@@ -641,4 +705,69 @@ func deepCopyBaselines(src map[string]map[string]workloadsv1alpha2.ContainerUpda
 		dst[podName] = dstContainers
 	}
 	return dst
+}
+
+// prepareRecreatePods builds the inputs for Scale and Update only. Status
+// calculation still sees the original active Pods from the ownership filter.
+func prepareRecreatePods(instance *workloadsv1alpha2.RoleInstance, revision string, active, inactive []*v1.Pod) ([]*v1.Pod, []*v1.Pod) {
+	// A completed old member still occupies its name. Route it through the
+	// ordinary update path, including gang and deletion dependency checks.
+	if len(inactive) > 0 {
+		inactive = slices.DeleteFunc(slices.Clone(inactive), func(p *v1.Pod) bool {
+			if p.Status.Phase != v1.PodSucceeded || p.DeletionTimestamp != nil || instanceutil.EqualToRevisionHash("", p, revision) {
+				return false
+			}
+			active = append(active, p)
+			return true
+		})
+	}
+	// startAfter must not use a Ready count from before the previous DELETE.
+	// Supply the scale copy with readiness of the target generation only.
+	if componentdiscovery.HasAnyDependency(instance.Spec.Components) {
+		ready := make(map[string]int32)
+		for _, p := range active {
+			if instanceutil.EqualToRevisionHash("", p, revision) && readyForStartAfter(p) {
+				ready[instanceutil.GetPodComponentName(p)]++
+			}
+		}
+		// The previous status size counts observed Pods. Missing replicas
+		// must still count toward the number required by startAfter.
+		instance.Status.ComponentStatuses = make([]workloadsv1alpha2.RoleInstanceComponentStatus, len(instance.Spec.Components))
+		for i := range instance.Spec.Components {
+			component := &instance.Spec.Components[i]
+			status := &instance.Status.ComponentStatuses[i]
+			status.Name = component.Name
+			if component.Size != nil {
+				status.Size = *component.Size
+			}
+			status.ReadyReplicas = ready[component.Name]
+		}
+	}
+	return active, inactive
+}
+
+// readyForStartAfter breaks the cycle where InstanceReady waits for the
+// dependent Pod to exist. This does not change the Pod's serving readiness.
+func readyForStartAfter(pod *v1.Pod) bool {
+	if !instanceutil.PodContainsReadinessGate(pod, constants.InstancePodReadyConditionType) {
+		return podPhaseRuntimeReady(pod) && podutil.IsPodReady(pod)
+	}
+	if !instanceutil.IsPodRuntimeReady(pod, 0) {
+		return false
+	}
+	held := false
+	for _, gate := range pod.Spec.ReadinessGates {
+		_, condition := podutil.GetPodCondition(&pod.Status, gate.ConditionType)
+		if condition == nil {
+			return false
+		}
+		if condition.Status == v1.ConditionTrue {
+			continue
+		}
+		if gate.ConditionType != constants.InstancePodReadyConditionType || !lifecycle.HeldOnlyByInstanceReady(condition) {
+			return false
+		}
+		held = true
+	}
+	return held || podutil.IsPodReady(pod)
 }

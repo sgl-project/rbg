@@ -214,7 +214,8 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 					restartCounts[cs.Name] = cs.RestartCount
 				}
 				for cName, baseline := range containerBaselines {
-					if rc, ok := restartCounts[cName]; !ok || rc < baseline.RestartCount {
+					if rc, ok := restartCounts[cName]; !ok || rc < baseline.RestartCount ||
+						(baseline.PodUID != "" && baseline.PodUID != pod.UID) {
 						delete(containerBaselines, cName)
 					}
 				}
@@ -381,6 +382,7 @@ func recordReadyRestartBaselines(newStatus *workloadsv1alpha2.RoleInstanceStatus
 			podBaselines[cs.Name] = workloadsv1alpha2.ContainerUpdateBaseline{
 				RestartCount: cs.RestartCount,
 				ImageID:      cs.ImageID,
+				PodUID:       pod.UID,
 			}
 			changed = true
 		}
@@ -570,7 +572,8 @@ func inconsistentBaselines(old, new map[string]map[string]workloadsv1alpha2.Cont
 		}
 		for cName, oldBaseline := range oldContainers {
 			newBaseline, exists := newContainers[cName]
-			if !exists || oldBaseline.RestartCount != newBaseline.RestartCount || oldBaseline.ImageID != newBaseline.ImageID {
+			if !exists || oldBaseline.RestartCount != newBaseline.RestartCount ||
+				oldBaseline.ImageID != newBaseline.ImageID || oldBaseline.PodUID != newBaseline.PodUID {
 				return true
 			}
 		}

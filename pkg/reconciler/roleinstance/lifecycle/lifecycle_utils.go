@@ -17,6 +17,8 @@ limitations under the License.
 package lifecycle
 
 import (
+	"encoding/json"
+
 	v1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -75,4 +77,13 @@ func (c *realControl) needUpdatePodStatus(pod *v1.Pod, markNotReady bool) bool {
 // nolint
 func getReadinessMessage(key string) podreadiness.Message {
 	return podreadiness.Message{UserAgent: "Lifecycle", Key: key}
+}
+
+// HeldOnlyByInstanceReady identifies the lifecycle hold that waits for all
+// members. Other writers can independently block the same readiness gate.
+func HeldOnlyByInstanceReady(condition *v1.PodCondition) bool {
+	var messages []podreadiness.Message
+	return condition.Status == v1.ConditionFalse &&
+		json.Unmarshal([]byte(condition.Message), &messages) == nil &&
+		len(messages) == 1 && messages[0] == getReadinessMessage("InstanceReady")
 }

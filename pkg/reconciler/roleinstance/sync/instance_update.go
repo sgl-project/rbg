@@ -43,7 +43,7 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 	}
 	logger := log.FromContext(ctx)
 	requeueDuration := requeueduration.Duration{}
-	coreControl := instancecore.New(instance)
+	coreControl := instancecore.NewForUpdate(instance, updateRevision.Name)
 
 	waitUpdateComponentPods := make(map[string][]*v1.Pod)
 	for i := range pods {
@@ -166,6 +166,7 @@ func recordInPlaceUpdateBaselines(pod *v1.Pod, newStatus *workloadsv1alpha2.Role
 			existing[cs.Name] = workloadsv1alpha2.ContainerUpdateBaseline{
 				RestartCount: cs.RestartCount,
 				ImageID:      cs.ImageID,
+				PodUID:       pod.UID,
 			}
 		}
 	}
