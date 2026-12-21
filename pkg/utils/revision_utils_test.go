@@ -1096,3 +1096,123 @@ func getRBGWithRoleTemplates() *workloadsv1alpha2.RoleBasedGroup {
 		},
 	}
 }
+
+// TestGetRolesTemplateHash_ResolvesTheRolePatch covers a role that references a shared roleTemplate
+// and overrides one field of it. The child renders the patched template, so editing the shared
+// template where the role overrides it changes nothing this role runs. Hashing the raw template
+// instead moves the projection, which the coordination reads as a template change: a role at two of
+// four updated then counts zero progress and the planner rolls an updated instance back.
+func TestGetRolesTemplateHash_ResolvesTheRolePatch(t *testing.T) {
+	revisionFor := func(name, sharedImage string) *appsv1.ControllerRevision {
+		raw := map[string]interface{}{
+			"spec": map[string]interface{}{
+				"roles": []interface{}{
+					map[string]interface{}{
+						"name": "a",
+						"standalonePattern": map[string]interface{}{
+							"templateRef": map[string]interface{}{
+								"name": "shared",
+								"patch": map[string]interface{}{
+									"spec": map[string]interface{}{"containers": []interface{}{
+										map[string]interface{}{"name": "c", "image": "nginx:v2"},
+									}},
+								},
+							},
+						},
+					},
+					map[string]interface{}{
+						"name": "b",
+						"standalonePattern": map[string]interface{}{
+							"templateRef": map[string]interface{}{"name": "shared"},
+						},
+					},
+				},
+				"roleTemplates": []interface{}{
+					map[string]interface{}{
+						"name": "shared",
+						"template": map[string]interface{}{
+							"spec": map[string]interface{}{"containers": []interface{}{
+								map[string]interface{}{"name": "c", "image": sharedImage},
+							}},
+						},
+					},
+				},
+			},
+		}
+		data, err := json.Marshal(raw)
+		require.NoError(t, err)
+		return &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Data:       runtime.RawExtension{Raw: data},
+		}
+	}
+
+	revisionForWithPatch := func(name, sharedImage, patchImage string) *appsv1.ControllerRevision {
+		templateRef := map[string]interface{}{"name": "shared"}
+		if patchImage != "" {
+			templateRef["patch"] = map[string]interface{}{
+				"spec": map[string]interface{}{"containers": []interface{}{
+					map[string]interface{}{"name": "c", "image": patchImage},
+				}},
+			}
+		}
+		raw := map[string]interface{}{
+			"spec": map[string]interface{}{
+				"roles": []interface{}{
+					map[string]interface{}{
+						"name": "a",
+						"standalonePattern": map[string]interface{}{
+							"templateRef": templateRef,
+						},
+					},
+				},
+				"roleTemplates": []interface{}{
+					map[string]interface{}{
+						"name": "shared",
+						"template": map[string]interface{}{
+							"spec": map[string]interface{}{"containers": []interface{}{
+								map[string]interface{}{"name": "c", "image": sharedImage},
+							}},
+						},
+					},
+				},
+			},
+		}
+		data, err := json.Marshal(raw)
+		require.NoError(t, err)
+		return &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Data:       runtime.RawExtension{Raw: data},
+		}
+	}
+
+	before, err := GetRolesTemplateHash(revisionFor("grp-1", "nginx:v1"))
+	require.NoError(t, err)
+	after, err := GetRolesTemplateHash(revisionFor("grp-2", "nginx:v1b"))
+	require.NoError(t, err)
+
+	assert.Equal(t, before["a"], after["a"],
+		"the role overrides the image, so the shared template edit does not change what it renders")
+	assert.NotEqual(t, before["b"], after["b"],
+		"the role that does not override the image renders the edit and has to move")
+
+	// The persisted role hash answers a different question: it decides the child's revision label and
+	// is what every earlier release wrote, so it keeps hashing the raw shared template and the raw
+	// patch. Resolving the patch there would relabel every child that overrides a shared field on
+	// controller upgrade, and leave the history scan unable to reconstruct the old label.
+	persistedBefore, err := GetRolesRevisionHash(revisionFor("grp-1", "nginx:v1"))
+	require.NoError(t, err)
+	persistedAfter, err := GetRolesRevisionHash(revisionFor("grp-2", "nginx:v1b"))
+	require.NoError(t, err)
+	assert.NotEqual(t, persistedBefore["a"], persistedAfter["a"],
+		"the persisted role hash covers the raw shared template, which is what earlier releases wrote")
+
+	// A patch that repeats what the shared template already renders changes nothing the child runs,
+	// so it must not move the projection either.
+	plain, err := GetRolesTemplateHash(revisionForWithPatch("grp-3", "nginx:v1", ""))
+	require.NoError(t, err)
+	redundant, err := GetRolesTemplateHash(revisionForWithPatch("grp-4", "nginx:v1", "nginx:v1"))
+	require.NoError(t, err)
+	assert.Equal(t, plain["a"], redundant["a"],
+		"a patch that repeats the shared template renders the same workload, so the projection stays")
+}

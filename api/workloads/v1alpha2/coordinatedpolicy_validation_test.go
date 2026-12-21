@@ -18,12 +18,15 @@ package v1alpha2
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 func gangPolicy(roles []string, minReplicas map[string]int32) *CoordinatedPolicy {
@@ -228,6 +231,152 @@ func TestValidateCoordinatedPolicyScaling(t *testing.T) {
 			assert.ErrorContains(t, err, "spec.policies[name=scaling].strategy.scaling.maxSkew")
 		})
 	}
+}
+
+func rollingPolicy(maxSkew, maxUnavailable *intstr.IntOrString) *CoordinatedPolicy {
+	return &CoordinatedPolicy{
+		Spec: CoordinatedPolicySpec{
+			Policies: []CoordinatedPolicyRule{
+				{
+					Name:  "rolling",
+					Roles: []string{"prefill", "decode"},
+					Strategy: CoordinatedPolicyStrategy{
+						RollingUpdate: &RollingUpdateCoordinationStrategy{
+							MaxSkew:        maxSkew,
+							MaxUnavailable: maxUnavailable,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestValidateCoordinatedPolicyRollingUpdate(t *testing.T) {
+	tests := []struct {
+		name        string
+		policy      *CoordinatedPolicy
+		errContains string
+	}{
+		{
+			name:   "no rolling update strategy",
+			policy: &CoordinatedPolicy{Spec: CoordinatedPolicySpec{Policies: []CoordinatedPolicyRule{{Roles: []string{"prefill"}}}}},
+		},
+		{
+			name:   "both values unset keep their defaults",
+			policy: rollingPolicy(nil, nil),
+		},
+		{
+			name:   "integer count",
+			policy: rollingPolicy(skewInt(2), skewInt(1)),
+		},
+		{
+			name:   "quoted count is a count",
+			policy: rollingPolicy(skewString("2"), skewString("1")),
+		},
+		{
+			name:   "percentage",
+			policy: rollingPolicy(skewString("50%"), skewString("10%")),
+		},
+		{
+			name:        "negative integer is rejected",
+			policy:      rollingPolicy(skewInt(-1), nil),
+			errContains: "must not be negative",
+		},
+		{
+			name:        "negative quoted count is rejected",
+			policy:      rollingPolicy(skewString("-2"), nil),
+			errContains: "must not be negative",
+		},
+		{
+			name:        "unparseable string is rejected",
+			policy:      rollingPolicy(skewString("abc"), nil),
+			errContains: "neither a replica count nor a percentage",
+		},
+		{
+			name:        "whitespace-padded count is rejected",
+			policy:      rollingPolicy(skewString(" 5"), nil),
+			errContains: "neither a replica count nor a percentage",
+		},
+		{
+			name:        "whitespace-padded maxUnavailable is rejected",
+			policy:      rollingPolicy(nil, skewString(" 5")),
+			errContains: "spec.policies[name=rolling].strategy.rollingUpdate.maxUnavailable",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateCoordinatedPolicyRollingUpdate(tt.policy)
+			if tt.errContains == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.errContains)
+			if !strings.Contains(tt.errContains, "spec.policies") {
+				assert.ErrorContains(t, err, "spec.policies[name=rolling].strategy.rollingUpdate.maxSkew")
+			}
+		})
+	}
+}
+
+func TestCoordinatedPolicyValidatorRatchetsStoredRollingUpdateViolations(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+
+	// A policy written before this webhook validated rolling update values.
+	stored := rollingPolicy(skewString("abc"), nil)
+	stored.Name = "rbg"
+	stored.Namespace = "default"
+
+	t.Run("label-only update of a stored violation is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Labels = map[string]string{"team": "inference"}
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("repairing the stored violation is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew = skewString("2")
+
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("a newly introduced rolling violation is rejected on create", func(t *testing.T) {
+		_, err := v.ValidateCreate(context.Background(), rollingPolicy(skewString("-2"), nil))
+		assert.ErrorContains(t, err, "must not be negative")
+	})
+}
+
+func TestCoordinatedPolicyValidatorValidatesAndRatchetsPartition(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+	withPartition := func(partition *intstr.IntOrString) *CoordinatedPolicy {
+		p := rollingPolicy(nil, nil)
+		p.Name = "rbg"
+		p.Namespace = "default"
+		p.Spec.Policies[0].Strategy.RollingUpdate.Partition = partition
+		return p
+	}
+	ctx := context.Background()
+	for _, partition := range []*intstr.IntOrString{nil, skewInt(0), skewInt(2), skewString("90%"), skewString("100%"), skewString("110%")} {
+		_, err := v.ValidateCreate(ctx, withPartition(partition))
+		assert.NoError(t, err)
+	}
+	for _, partition := range []*intstr.IntOrString{skewInt(-1), skewString("-1%"), skewString("abc"), skewString("2"), skewString(" 10%")} {
+		_, err := v.ValidateCreate(ctx, withPartition(partition))
+		assert.ErrorContains(t, err, "spec.policies[name=rolling].strategy.rollingUpdate.partition")
+	}
+	stored := withPartition(skewString("abc"))
+	updated := stored.DeepCopy()
+	updated.Labels = map[string]string{"team": "inference"}
+	_, err := v.ValidateUpdate(ctx, stored, updated)
+	assert.NoError(t, err)
+	_, err = v.ValidateUpdate(ctx, stored, withPartition(skewString("90%")))
+	assert.NoError(t, err)
+	_, err = v.ValidateUpdate(ctx, stored, withPartition(skewInt(-1)))
+	assert.ErrorContains(t, err, "must not be negative")
 }
 
 // ParseScalingPercentage also runs on every reconcile and its error ends up in
@@ -479,5 +628,91 @@ func TestCoordinatedPolicyValidatorRatchetsStoredViolations(t *testing.T) {
 		_, err := v.ValidateUpdate(context.Background(), stored, updated)
 		assert.ErrorContains(t, err, "spec.policies[name=second].strategy.scaling.maxSkew")
 		assert.NotContains(t, err.Error(), "spec.policies[name=scaling]")
+	})
+}
+
+// TestCoordinatedPolicyValidatorRatchetKeepsTheRuleInTheLeaf covers the update ratchet across rules.
+// Violations are compared by their leaf text, and wrapping the field path as a %w prefix meant the
+// leaf was the bare cause: a stored invalid partition on one rule allowed the same violation to be
+// introduced on another, because the two leaves were identical.
+func TestCoordinatedPolicyValidatorRatchetKeepsTheRuleInTheLeaf(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+	bad := skewString("abc")
+	twoRules := func(first, second *intstr.IntOrString) *CoordinatedPolicy {
+		p := rollingPolicy(nil, nil)
+		p.Name = "rbg"
+		p.Namespace = "default"
+		firstRule := p.Spec.Policies[0]
+		firstRule.Name = "first"
+		firstRule.Strategy.RollingUpdate.Partition = first
+		secondRule := firstRule
+		secondRule.Name = "second"
+		secondRule.Strategy.RollingUpdate = &RollingUpdateCoordinationStrategy{Partition: second}
+		p.Spec.Policies = []CoordinatedPolicyRule{firstRule, secondRule}
+		return p
+	}
+
+	stored := twoRules(bad, nil)
+	t.Run("the stored violation stays admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Labels = map[string]string{"team": "inference"}
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("the same violation on another rule is rejected", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[1].Strategy.RollingUpdate.Partition = bad
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.Error(t, err)
+		assert.ErrorContains(t, err, `spec.policies[name=second]`)
+		assert.ErrorContains(t, err, `"abc"`)
+	})
+
+	t.Run("two malformed values are distinguishable", func(t *testing.T) {
+		other := skewString("xyz")
+		storedOther := twoRules(bad, nil)
+		updated := storedOther.DeepCopy()
+		updated.Spec.Policies[1].Strategy.RollingUpdate.Partition = other
+		_, err := v.ValidateUpdate(context.Background(), storedOther, updated)
+		assert.Error(t, err)
+		assert.ErrorContains(t, err, `"xyz"`)
+	})
+}
+
+// TestParallelAdvanceRoundTrip pins the API convention for the optional flag. A plain bool with
+// omitempty loses an explicitly supplied false through a typed round trip, so the field is a pointer
+// and an unset field stays absent while an explicit false survives.
+func TestParallelAdvanceRoundTrip(t *testing.T) {
+	roundTrip := func(strategy *RollingUpdateCoordinationStrategy) *RollingUpdateCoordinationStrategy {
+		t.Helper()
+		data, err := json.Marshal(strategy)
+		require.NoError(t, err)
+		out := &RollingUpdateCoordinationStrategy{}
+		require.NoError(t, json.Unmarshal(data, out))
+		return out
+	}
+
+	t.Run("unset stays absent", func(t *testing.T) {
+		data, err := json.Marshal(&RollingUpdateCoordinationStrategy{})
+		require.NoError(t, err)
+		require.NotContains(t, string(data), "parallelAdvance")
+
+		out := roundTrip(&RollingUpdateCoordinationStrategy{})
+		require.Nil(t, out.ParallelAdvance)
+		require.False(t, out.IsParallelAdvanceEnabled())
+	})
+
+	t.Run("explicit false survives", func(t *testing.T) {
+		out := roundTrip(&RollingUpdateCoordinationStrategy{ParallelAdvance: ptr.To(false)})
+		require.NotNil(t, out.ParallelAdvance)
+		require.False(t, *out.ParallelAdvance)
+		require.False(t, out.IsParallelAdvanceEnabled())
+	})
+
+	t.Run("explicit true survives", func(t *testing.T) {
+		out := roundTrip(&RollingUpdateCoordinationStrategy{ParallelAdvance: ptr.To(true)})
+		require.NotNil(t, out.ParallelAdvance)
+		require.True(t, out.IsParallelAdvanceEnabled())
 	})
 }

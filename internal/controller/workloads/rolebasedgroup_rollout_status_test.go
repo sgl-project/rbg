@@ -269,7 +269,7 @@ func TestConstructRoleStatusesPublishesRolloutBarrier(t *testing.T) {
 			reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 			r := &RoleBasedGroupReconciler{client: c, apiReader: reader, scheme: scheme, recorder: record.NewFakeRecorder(10),
 				workloadReconciler: make(map[string]reconciler.WorkloadReconciler)}
-			_, err := r.constructAndUpdateRoleStatuses(ctx, rbg, map[string]string{"role": "target"}, nil)
+			_, _, err := r.constructAndUpdateRoleStatuses(ctx, rbg, map[string]string{"role": "target"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, 1, patches)
 			got := &workloadsv1alpha2.RoleBasedGroup{}
@@ -325,7 +325,7 @@ func TestPostApplicationRolloutCompletion(t *testing.T) {
 			r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme, recorder: record.NewFakeRecorder(10),
 				workloadReconciler: make(map[string]reconciler.WorkloadReconciler)}
 			expected := map[string]string{"role": "target"}
-			_, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
+			_, _, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
 			require.NoError(t, err)
 			require.True(t, apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress)))
 			require.NoError(t, r.finalizeRolloutStatus(ctx, rbg, expected))
@@ -356,6 +356,162 @@ func TestPostApplicationRolloutCompletion(t *testing.T) {
 }
 
 func TestRoleHashUpgradeConvergesWithoutChangingWorkloadTemplates(t *testing.T) {
+	// A coordinated group is the case the plain fixture cannot reach: the children are only part
+	// way through a rollout when the hash recipe changes, so the upgrade has to keep the progress
+	// they already made. A label that only describes the same template must not read as zero
+	// progress and hand the in-flight role a partition that rolls the remaining instances at once.
+	t.Run("coordinated", func(t *testing.T) {
+		ctx := context.Background()
+		rbg, objects := rolloutTestFixture(t)
+		rbg.APIVersion, rbg.Kind = workloadsv1alpha2.GroupVersion.String(), "RoleBasedGroup"
+		rbg.Annotations = map[string]string{
+			constants.DiscoveryConfigVersionAnnotationKey: "v1",
+			constants.GroupExclusiveTopologyKey:           "kubernetes.io/hostname",
+		}
+		first := &rbg.Spec.Roles[0]
+		first.Replicas = ptr.To(int32(4))
+		second := *first.DeepCopy()
+		second.Name = "other"
+		rbg.Spec.Roles = append(rbg.Spec.Roles, second)
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			role.Pattern = wrappersv2.BuildStandaloneRole(role.Name).Obj().Pattern
+			rolling := wrappersv2.BuildRollingUpdate(1, 0)
+			rolling.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+			rolling.Partition = ptr.To(intstr.FromInt32(0))
+			role.RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+				Type: workloadsv1alpha2.RollingUpdateStrategyType, RollingUpdate: &rolling,
+			}
+		}
+		skew := intstr.FromInt32(1)
+		policy := &workloadsv1alpha2.CoordinatedPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: rbg.Name, Namespace: rbg.Namespace},
+			Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+				Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+					Name:  "rule",
+					Roles: []string{first.Name, second.Name},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+						RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+					},
+				}},
+			},
+		}
+		scheme := rolloutTestScheme(t)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rbg, policy).
+			WithStatusSubresource(rbg, objects[0]).Build()
+		revision, err := utils.NewRevision(ctx, c, rbg, nil)
+		require.NoError(t, err)
+		revision.UID = "pre-upgrade-revision"
+		require.NoError(t, c.Create(ctx, revision))
+		legacyHashes, err := utils.GetRolesRevisionHash(revision)
+		require.NoError(t, err)
+		gang, err := scheduler.NewGangScheduler(scheduler.KubeSchedulerPlugin, c, "")
+		require.NoError(t, err)
+		reconcilers := make(map[string]reconciler.WorkloadReconciler, len(rbg.Spec.Roles))
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			rec, err := reconciler.NewWorkloadReconciler(role.GetWorkloadSpec(), scheme, c)
+			require.NoError(t, err)
+			rec.(reconciler.GangSchedulerSetter).SetGangScheduler(gang)
+			require.NoError(t, rec.Reconciler(ctx, rbg, role.DeepCopy(), nil, legacyHashes[role.Name]))
+			reconcilers[role.GetWorkloadType()] = rec
+		}
+		// Both roles have one of four instances on the target template: a coordinated rollout in
+		// flight when the recipe changes.
+		progress := map[string]int32{first.Name: 1, second.Name: 1}
+		before := make(map[string]*workloadsv1alpha2.RoleInstanceSet, len(rbg.Spec.Roles))
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			child := &workloadsv1alpha2.RoleInstanceSet{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{
+				Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role),
+			}, child))
+			child.Generation = 2
+			require.NoError(t, c.Update(ctx, child))
+			child.Status = workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: 2, Replicas: 4, UpdatedReplicas: progress[role.Name], ReadyReplicas: progress[role.Name],
+			}
+			require.NoError(t, c.Status().Update(ctx, child))
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), child))
+			require.Equal(t, legacyHashes[role.Name], child.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)])
+			before[role.Name] = child.DeepCopy()
+		}
+		r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme, recorder: record.NewFakeRecorder(20),
+			workloadReconciler: reconcilers}
+		expected, expectedTemplates, err := r.handleRevisions(ctx, rbg)
+		require.NoError(t, err)
+		require.NotEqual(t, legacyHashes[first.Name], expected[first.Name],
+			"the old fixture must exercise the changed hash recipe")
+		roleStatuses := make([]workloadsv1alpha2.RoleStatus, 0, len(rbg.Spec.Roles))
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			roleStatuses = append(roleStatuses, workloadsv1alpha2.RoleStatus{
+				Name: role.Name, Replicas: 4, UpdatedReplicas: progress[role.Name], ReadyReplicas: progress[role.Name],
+			})
+		}
+		plan, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, nil, nil, expected, expectedTemplates)
+		require.NoError(t, err)
+		strategy, ok := plan.strategies[first.Name]
+		require.True(t, ok, "the coordinated role must get a strategy")
+		require.NotNil(t, strategy.Partition)
+		// The same fixture with the label this controller writes is the reference: the two labels
+		// describe one template, so the hold must come out the same. Without that equivalence the
+		// legacy child reads as zero progress and the role loses the hold it already had.
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			child := &workloadsv1alpha2.RoleInstanceSet{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(before[role.Name]), child))
+			child.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] = expected[role.Name]
+			require.NoError(t, c.Update(ctx, child))
+		}
+		relabelled, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, nil, nil, expected, expectedTemplates)
+		require.NoError(t, err)
+		require.NotNil(t, relabelled.strategies[first.Name].Partition)
+		assert.Equal(t, relabelled.strategies[first.Name].Partition.IntVal, strategy.Partition.IntVal,
+			"a legacy label that describes the same template must hold the same partition as the label this controller writes")
+		// Put the legacy label back: the rest of the test is the upgrade from the earlier release.
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			child := &workloadsv1alpha2.RoleInstanceSet{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(before[role.Name]), child))
+			child.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] = legacyHashes[role.Name]
+			require.NoError(t, c.Update(ctx, child))
+		}
+
+		// The migration rewrites the label and nothing else: the template each child renders, its
+		// identity and its owner stay as they were, and the hold the strategy asked for is the hold
+		// the next pass asks for again.
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			rec := reconcilers[role.GetWorkloadType()]
+			// Render with the hold the strategy asked for, as the reconcile does: passing nothing
+			// would render the fixture's own partition of zero and skip the very hold this test
+			// exists to protect.
+			strategy, coordinated := plan.strategies[role.Name]
+			require.True(t, coordinated, "role %s must get a coordination strategy", role.Name)
+			require.NotNil(t, strategy.Partition)
+			// The coordination strategy goes through the same argument the reconcile passes, so the
+			// production override is what the assertion below exercises.
+			require.NoError(t, rec.Reconciler(ctx, rbg, role.DeepCopy(), &strategy, expected[role.Name]))
+			child := &workloadsv1alpha2.RoleInstanceSet{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(before[role.Name]), child))
+			assert.Equal(t, expected[role.Name], child.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)])
+			require.NotNil(t, child.Spec.UpdateStrategy.Partition, "role %s: the migrated child must render with the hold", role.Name)
+			assert.Equal(t, strategy.Partition.IntVal, child.Spec.UpdateStrategy.Partition.IntVal,
+				"role %s: the stored partition has to be the one the strategy asked for", role.Name)
+			assert.Equal(t, before[role.Name].GetUID(), child.UID)
+			assert.Equal(t, before[role.Name].GetOwnerReferences(), child.GetOwnerReferences())
+			assert.Equal(t, upgradeWorkloadTemplate(before[role.Name]), upgradeWorkloadTemplate(child))
+		}
+		for pass := 0; pass < 3; pass++ {
+			hashes, templates, err := r.handleRevisions(ctx, rbg)
+			require.NoError(t, err)
+			require.Equal(t, expected, hashes)
+			again, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, nil, nil, hashes, templates)
+			require.NoError(t, err)
+			require.Equal(t, plan.strategies, again.strategies, "repeated reconciliation must not move the hold")
+		}
+	})
 	for _, annotation := range []string{constants.GroupExclusiveTopologyKey, constants.GangSchedulingAnnotationKey} {
 		t.Run(annotation, func(t *testing.T) {
 			ctx := context.Background()
@@ -409,10 +565,10 @@ func TestRoleHashUpgradeConvergesWithoutChangingWorkloadTemplates(t *testing.T) 
 			require.NoError(t, err)
 			require.True(t, complete, "the fixture must already be serving before the upgrade")
 
-			expected, err := r.handleRevisions(ctx, rbg)
+			expected, _, err := r.handleRevisions(ctx, rbg)
 			require.NoError(t, err)
 			require.NotEqual(t, legacyHashes[role.Name], expected[role.Name], "the old fixture must exercise the changed hash recipe")
-			_, err = r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
+			_, _, err = r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
 			require.NoError(t, err)
 			require.True(t, apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress)))
 			require.NoError(t, rec.Reconciler(ctx, rbg, role.DeepCopy(), nil, expected[role.Name]))
@@ -426,7 +582,7 @@ func TestRoleHashUpgradeConvergesWithoutChangingWorkloadTemplates(t *testing.T) 
 			assert.Equal(t, upgradeWorkloadTemplate(before), upgradeWorkloadTemplate(workload))
 
 			for pass := 0; pass < 5; pass++ {
-				hashes, err := r.handleRevisions(ctx, rbg)
+				hashes, _, err := r.handleRevisions(ctx, rbg)
 				require.NoError(t, err)
 				require.Equal(t, expected, hashes)
 				require.NoError(t, rec.Reconciler(ctx, rbg, role.DeepCopy(), nil, hashes[role.Name]))
@@ -498,7 +654,7 @@ func TestConstructRoleStatusesWaitsForEveryRole(t *testing.T) {
 	r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme, recorder: record.NewFakeRecorder(10),
 		workloadReconciler: make(map[string]reconciler.WorkloadReconciler)}
 	expected := map[string]string{"role": "target", "other": "other-target"}
-	_, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
+	_, _, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
 	require.NoError(t, err)
 	assert.True(t, apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)))
 	assert.True(t, apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress)))
@@ -512,7 +668,7 @@ func TestConstructRoleStatusesWaitsForEveryRole(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), currentInstance))
 	currentInstance.Labels[appsv1.ControllerRevisionHashLabelKey] = current.Status.UpdateRevision
 	require.NoError(t, c.Update(ctx, currentInstance))
-	_, err = r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
+	_, _, err = r.constructAndUpdateRoleStatuses(ctx, rbg, expected, nil)
 	require.NoError(t, err)
 	assert.True(t, apimeta.IsStatusConditionFalse(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress)))
 }
@@ -574,4 +730,29 @@ func TestRBGPredicateMetadataOnlyUpdates(t *testing.T) {
 			assert.Equal(t, old.Generation, updated.Generation)
 		})
 	}
+}
+
+// TestRoleWorkloadRolloutCompleteWithChildRequiresOwnership covers the barrier an orphan must not
+// clear. The coordination read accepts a claimable orphan so its counts can serve as progress, but a
+// ready orphan is not a completed rollout for this RBG: adoption happens later in the reconcile, and
+// if it fails the group would report a rollout it never performed.
+func TestRoleWorkloadRolloutCompleteWithChildRequiresOwnership(t *testing.T) {
+	rbg, objects := rolloutTestFixture(t)
+	role := &rbg.Spec.Roles[0]
+	child := objects[0].(*workloadsv1alpha2.RoleInstanceSet)
+	scheme := rolloutTestScheme(t)
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+
+	complete, err := r.roleWorkloadRolloutCompleteWithChild(context.Background(), rbg, role, child, "target")
+	require.NoError(t, err)
+	require.True(t, complete, "a ready child this RBG owns completes the role")
+
+	// The same child, ready and on the expected hash, but not yet adopted by this RBG.
+	orphan := child.DeepCopy()
+	orphan.OwnerReferences = nil
+	orphan.Labels[constants.GroupNameLabelKey] = rbg.Name
+	complete, err = r.roleWorkloadRolloutCompleteWithChild(context.Background(), rbg, role, orphan, "target")
+	require.NoError(t, err)
+	assert.False(t, complete, "a ready orphan must not clear the rollout barrier before it is adopted")
 }

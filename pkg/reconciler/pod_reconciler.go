@@ -349,7 +349,7 @@ func setExclusiveAffinities(pod *corev1.PodTemplateSpec,
 	if len(topologyKey) == 0 {
 		return fmt.Errorf("topology key can't be nil")
 	}
-	if exclusiveAffinityApplied(*pod, topologyKey) {
+	if ExclusiveAffinityApplied(*pod, topologyKey) {
 		return nil
 	}
 	if pod.Spec.Affinity == nil {
@@ -403,7 +403,11 @@ func setExclusiveAffinities(pod *corev1.PodTemplateSpec,
 	return nil
 }
 
-func exclusiveAffinityApplied(podTemplateSpec corev1.PodTemplateSpec, topologyKey string) bool {
+// ExclusiveAffinityApplied reports whether a rendered pod template already carries the exclusive
+// topology affinity for the given key. A child rendered by a release that did not fold the group
+// annotations into its role hash carries the undecorated hash, and this is the evidence that the
+// annotations in effect now were also in effect when the child was rendered.
+func ExclusiveAffinityApplied(podTemplateSpec corev1.PodTemplateSpec, topologyKey string) bool {
 	if podTemplateSpec.Spec.Affinity == nil ||
 		podTemplateSpec.Spec.Affinity.PodAffinity == nil ||
 		podTemplateSpec.Spec.Affinity.PodAntiAffinity == nil {

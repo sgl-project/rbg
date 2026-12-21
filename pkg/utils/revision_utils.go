@@ -27,6 +27,7 @@ import (
 
 	"github.com/davecgh/go-spew/spew"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -306,6 +307,17 @@ func revisionName(prefix string, hash string, revisionNumber int64) string {
 }
 
 func GetRolesRevisionHash(revision *appsv1.ControllerRevision) (map[string]string, error) {
+	return rolesHash(revision, false)
+}
+
+// GetRolesTemplateHash returns each role's hash with its rollout strategy left out. The revision
+// hash covers the whole role, so a strategy-only edit moves it even though the generated child
+// template does not change; this hash is what tells the two apart.
+func GetRolesTemplateHash(revision *appsv1.ControllerRevision) (map[string]string, error) {
+	return rolesHash(revision, true)
+}
+
+func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[string]string, error) {
 	result := make(map[string]string)
 
 	if len(revision.Data.Raw) == 0 {
@@ -327,28 +339,9 @@ func GetRolesRevisionHash(revision *appsv1.ControllerRevision) (map[string]strin
 		return nil, fmt.Errorf("roles not found or wrong type")
 	}
 
-	templateLookup := make(map[string]map[string]interface{})
-	if rawTemplates, ok := spec["roleTemplates"]; ok {
-		templateSlice, ok := rawTemplates.([]interface{})
-		if !ok {
-			return nil, fmt.Errorf("roleTemplates not found or wrong type")
-		}
-
-		for _, t := range templateSlice {
-			templateMap, ok := t.(map[string]interface{})
-			if !ok {
-				return nil, fmt.Errorf("invalid roleTemplate structure")
-			}
-			if patch, ok := templateMap["$patch"].(string); ok && patch == replacePatchDirective {
-				continue
-			}
-
-			nameVal, ok := templateMap["name"].(string)
-			if !ok || nameVal == "" {
-				return nil, fmt.Errorf("roleTemplate missing name field")
-			}
-			templateLookup[nameVal] = templateMap
-		}
+	templateLookup, err := roleTemplateLookup(spec)
+	if err != nil {
+		return nil, err
 	}
 
 	for _, r := range roles {
@@ -364,6 +357,19 @@ func GetRolesRevisionHash(revision *appsv1.ControllerRevision) (map[string]strin
 			return nil, fmt.Errorf("role missing name field")
 		}
 
+		var patch interface{}
+		if withoutStrategy {
+			// Fields that render outside roleInstanceTemplate do not create a child revision, so
+			// they must not move the template hash either.
+			stripFieldsOutsideRoleTemplate(roleMap)
+			// The projection hashes the template the role actually renders, so the raw patch leaves
+			// the role JSON: a patch that repeats what the shared template already renders must not
+			// move the projection. The persisted role hash keeps it, which is what the child's
+			// revision label was built from in every earlier release.
+			patch = patternTemplateRef(roleMap)["patch"]
+			stripTemplateRefPatch(roleMap)
+		}
+
 		roleBytes, err := json.Marshal(roleMap)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal role: %w", err)
@@ -374,40 +380,196 @@ func GetRolesRevisionHash(revision *appsv1.ControllerRevision) (map[string]strin
 			hf.Write(roleBytes)
 		}
 
-		// Look for templateRef in v1alpha2 paths (Pattern and TemplateSource are inline):
-		// - standalonePattern.templateRef
-		// - leaderWorkerPattern.templateRef
-		var templateRef map[string]interface{}
-		if sp, ok := roleMap["standalonePattern"].(map[string]interface{}); ok {
-			templateRef, _ = sp["templateRef"].(map[string]interface{})
+		templateBytes, err := referencedTemplateBytes(roleMap, templateLookup, patch, withoutStrategy)
+		if err != nil {
+			return nil, err
 		}
-		if templateRef == nil {
-			if lw, ok := roleMap["leaderWorkerPattern"].(map[string]interface{}); ok {
-				templateRef, _ = lw["templateRef"].(map[string]interface{})
-			}
-		}
-
-		if templateRef != nil {
-			if templateName, ok := templateRef["name"].(string); ok && templateName != "" {
-				template, found := templateLookup[templateName]
-				if !found {
-					return nil, fmt.Errorf("role references unknown roleTemplate %q", templateName)
-				}
-
-				if templateSpec, ok := template["template"]; ok {
-					templateBytes, err := json.Marshal(templateSpec)
-					if err != nil {
-						return nil, fmt.Errorf("failed to marshal roleTemplate %q: %w", templateName, err)
-					}
-					hf.Write(templateBytes)
-				}
-			}
+		if len(templateBytes) > 0 {
+			hf.Write(templateBytes)
 		}
 
 		result[nameVal] = rand.SafeEncodeString(fmt.Sprint(hf.Sum32()))
 	}
 
 	return result, nil
+}
+
+// roleTemplateLookup indexes the revision's roleTemplates by name, skipping the replace directives
+// that carry no template of their own.
+func roleTemplateLookup(spec map[string]interface{}) (map[string]map[string]interface{}, error) {
+	lookup := make(map[string]map[string]interface{})
+	rawTemplates, ok := spec["roleTemplates"]
+	if !ok {
+		return lookup, nil
+	}
+
+	templateSlice, ok := rawTemplates.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("roleTemplates not found or wrong type")
+	}
+
+	for _, t := range templateSlice {
+		templateMap, ok := t.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("invalid roleTemplate structure")
+		}
+		if patch, ok := templateMap["$patch"].(string); ok && patch == replacePatchDirective {
+			continue
+		}
+
+		nameVal, ok := templateMap["name"].(string)
+		if !ok || nameVal == "" {
+			return nil, fmt.Errorf("roleTemplate missing name field")
+		}
+		lookup[nameVal] = templateMap
+	}
+
+	return lookup, nil
+}
+
+// stripFieldsOutsideRoleTemplate drops the role fields that render outside the child's
+// roleInstanceTemplate, so they cannot move the projected template hash: a strategy, readiness,
+// label or adapter edit creates no new child revision, and reading it as a template change would
+// reset the role's observed progress.
+func stripFieldsOutsideRoleTemplate(roleMap map[string]interface{}) {
+	for _, field := range []string{
+		"rolloutStrategy",
+		"minReadySeconds",
+		"podManagementPolicy",
+		"labels",
+		"scalingAdapter",
+		// A role's discovery dependencies and service ports are rendered outside the child template
+		// as well, so editing them creates no new child revision.
+		"dependencies",
+		"servicePorts",
+	} {
+		delete(roleMap, field)
+	}
+	stripAnnotationsOutsideRoleTemplate(roleMap)
+}
+
+// stripAnnotationsOutsideRoleTemplate keeps only the role annotation keys the renderer reads: role
+// annotations are written to the child's metadata, so an arbitrary one does not change what the
+// child renders, and keeping it would let an annotation-only edit reset the role's progress.
+func stripAnnotationsOutsideRoleTemplate(roleMap map[string]interface{}) {
+	raw, present := roleMap["annotations"]
+	if !present {
+		return
+	}
+
+	fields, isMap := raw.(map[string]interface{})
+	if !isMap {
+		// A null or non-object value carries nothing the renderer reads.
+		delete(roleMap, "annotations")
+		return
+	}
+
+	// Only the keys that change what the child renders are kept. The inplace-scheduling and
+	// instance-gang annotations are written to the child's metadata and read by the planner, not
+	// rendered into the roleInstanceTemplate: a stateless child's revision covers only that
+	// template, so keeping either one lets a purely metadata edit move the projected hash, reset a
+	// partially updated role's progress to zero and roll an already updated instance back.
+	kept := make(map[string]interface{}, 2)
+	for _, key := range []string{
+		constants.RoleInstancePatternKey,
+		constants.ExcludedOrdinalsAnnotationKey,
+	} {
+		if value, found := fields[key]; found {
+			kept[key] = value
+		}
+	}
+	if len(kept) == 0 {
+		delete(roleMap, "annotations")
+		return
+	}
+	roleMap["annotations"] = kept
+}
+
+// referencedTemplateBytes returns the template body the role points at through its pattern's
+// templateRef, or nil when the role uses no template reference.
+func referencedTemplateBytes(
+	roleMap map[string]interface{},
+	templateLookup map[string]map[string]interface{},
+	patch interface{},
+	resolvePatch bool,
+) ([]byte, error) {
+	templateRef := patternTemplateRef(roleMap)
+	if templateRef == nil {
+		return nil, nil
+	}
+
+	templateName, ok := templateRef["name"].(string)
+	if !ok || templateName == "" {
+		return nil, nil
+	}
+
+	template, found := templateLookup[templateName]
+	if !found {
+		return nil, fmt.Errorf("role references unknown roleTemplate %q", templateName)
+	}
+
+	templateSpec, ok := template["template"]
+	if !ok {
+		return nil, nil
+	}
+
+	templateBytes, err := json.Marshal(templateSpec)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal roleTemplate %q: %w", templateName, err)
+	}
+
+	// The role's own patch decides what the child actually renders, so the projection has to hash
+	// the resolved template: a role that overrides the shared template's image does not change what
+	// it renders when that shared image is edited, and hashing the raw template would read the edit
+	// as a template change and reset the role's progress. The persisted role hash still covers the
+	// patch itself, which is what the child's revision label is built from.
+	if resolvePatch && patch != nil {
+		patchBytes, err := json.Marshal(patch)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal roleTemplate patch %q: %w", templateName, err)
+		}
+		merged, err := strategicpatch.StrategicMergePatch(templateBytes, patchBytes, corev1.PodTemplateSpec{})
+		if err != nil {
+			// A patch the merge cannot apply is still part of what the child renders, and failing
+			// the hash here would stop the reconcile. The unpatched body is the closest reading.
+			return templateBytes, nil
+		}
+		return merged, nil
+	}
+
+	return templateBytes, nil
+}
+
+// stripTemplateRefPatch removes the raw patch from a role's template reference. The projection
+// hashes the resolved template instead, so the raw patch only adds a difference that the rendered
+// workload does not have.
+func stripTemplateRefPatch(roleMap map[string]interface{}) {
+	for _, pattern := range []string{"standalonePattern", "leaderWorkerPattern"} {
+		patternMap, ok := roleMap[pattern].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		ref, ok := patternMap["templateRef"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		delete(ref, "patch")
+	}
+}
+
+// patternTemplateRef returns the templateRef of whichever inline pattern the role uses.
+func patternTemplateRef(roleMap map[string]interface{}) map[string]interface{} {
+	if sp, ok := roleMap["standalonePattern"].(map[string]interface{}); ok {
+		if ref, ok := sp["templateRef"].(map[string]interface{}); ok {
+			return ref
+		}
+	}
+	if lw, ok := roleMap["leaderWorkerPattern"].(map[string]interface{}); ok {
+		if ref, ok := lw["templateRef"].(map[string]interface{}); ok {
+			return ref
+		}
+	}
+	return nil
 }
 
 // AddGroupAnnotationsToRoleHashes folds the group annotations that change generated Pod templates

@@ -26,6 +26,8 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -157,6 +159,12 @@ type RoleBasedGroupReconciler struct {
 	// scalingAdapterLabelBackfillFailures holds *scalingAdapterLabelBackfillFailureState
 	// per object while its label patch keeps failing.
 	scalingAdapterLabelBackfillFailures sync.Map
+	// coordinationWarnings records the last FailedCalculateRollingUpdate emitted for each RBG,
+	// keyed by the object's namespaced name. A policy that stays invalid would otherwise warn
+	// on every reconcile, because the error is swallowed and the reconcile succeeds; the entry
+	// is dropped as soon as the coordination calculates cleanly again, so it only ever holds
+	// the RBGs that are broken right now.
+	coordinationWarnings sync.Map
 }
 
 func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.SchedulerPluginType, schedulerProfileName string, bindings *instancesync.NodeBindingStore) (*RoleBasedGroupReconciler, error) {
@@ -321,7 +329,6 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 }
 
 func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
 	if err := r.applyRBGSAReplicasOverride(ctx, rbg); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -349,7 +356,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	}
 
 	// Step 1: Process revisions
-	expectedRolesRevisionHash, err := r.handleRevisions(ctx, rbg)
+	expectedRolesRevisionHash, expectedTemplateHashes, err := r.handleRevisions(ctx, rbg)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -381,22 +388,24 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	}
 
 	// Step 3: Construct role statuses and the independent rollout completion barrier.
-	roleStatuses, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlockers)
+	roleStatuses, children, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlockers)
 	if err != nil {
 		return reconcileStatusError(ctx, err)
 	}
 
 	// Step 4: Calculate coordination strategies for scaling and rolling update
 	// Coordination configuration is now fetched from CoordinatedPolicy CR with the same name/namespace.
-	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
+	// The gang strategy is resolved first: raising the scaling targets to the gang minimum
+	// has to happen before the rolling update strategies are computed, because a role is
+	// rendered with its scaling target rather than its spec replicas.
+	ctx, gangStrategy, gangErr := gangcommon.ResolveGangStrategy(ctx, r.client, rbg)
+	plan, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, children, gangStrategy, expectedRolesRevisionHash, expectedTemplateHashes)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	scalingTargets, rollingUpdateStrategies := plan.scalingTargets, plan.strategies
 
 	// Step 6: Reconcile PodGroup for gang scheduling.
-	// The strategy is resolved once here and carried on ctx so that the PodGroup
-	// spec and every role's pod template built in Step 7 agree on one value.
-	ctx, gangStrategy, gangErr := gangcommon.ResolveGangStrategy(ctx, r.client, rbg)
 	if gangErr == nil {
 		gangErr = r.reconcilePodGroup(ctx, rbg, gangStrategy)
 	}
@@ -411,10 +420,6 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlockers, gangErr)
 	}
 
-	if raised := raiseScalingTargetsToGangMinimum(scalingTargets, rbg, gangStrategy); len(raised) > 0 {
-		logger.V(1).Info("Raised coordinated scaling targets to the gang minimum", "roles", raised)
-	}
-
 	// Step 7: Reconcile roles. Even a failed role must not prevent cleanup of
 	// workloads removed from the spec.
 	// KEP-531: render outcomes are warning events only, never conditions
@@ -422,7 +427,9 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// passes emit their events at the failure site, so the error simply
 	// fails the reconcile.
 	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies)
-	// KEP-502: report operation failures as blockers without counting conflicts.
+	// KEP-502: report operation failures as blockers without counting conflicts. A failed role
+	// reconcile is reported here so it cannot stop gang scheduling or orphan cleanup; finishReconcile
+	// joins it the way it joins Step 3's status error.
 	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
 		roleStatuses, expectedRolesRevisionHash, entryBlockers,
@@ -430,7 +437,39 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 
 	// Step 8: Cleanup orphaned resources.
 	operationErr := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr)
-	return r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr)
+	result, finishErr := r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr)
+	if finishErr == nil && result.RequeueAfter == 0 && revisionLabelsPending(children, expectedRolesRevisionHash) {
+		// This pass re-rendered a child whose role-revision label was not the one it now writes. That
+		// rewrite is a label-only change, and WorkloadPredicate filters those, so nothing would run
+		// the pass that can read the repaired label: a role held because the retained history no
+		// longer describes its child's revision would stay held for ever. One requeue is enough;
+		// once the child carries the expected label the condition is gone.
+		result.RequeueAfter = revisionLabelRequeue
+	}
+	return result, finishErr
+}
+
+// revisionLabelRequeue is how long to wait before re-reading a child whose role-revision label this
+// pass rewrote. It is long enough for the child update to land and short enough that a held rollout
+// resumes in the same round of reconciles.
+const revisionLabelRequeue = 2 * time.Second
+
+// revisionLabelsPending reports whether any child still carries a role-revision label other than the
+// one this pass writes, which is what makes the pass a label-only change for that child.
+func revisionLabelsPending(
+	children map[string]*workloadsv1alpha2.RoleInstanceSet,
+	expectedHashes map[string]string,
+) bool {
+	for roleName, hash := range expectedHashes {
+		child, ok := children[roleName]
+		if !ok || child == nil {
+			continue
+		}
+		if child.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, roleName)] != hash {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RoleBasedGroupReconciler) handleIncompatibleGangConfig(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, entryBlockers *rbgEntryBlockers, cause error) (ctrl.Result, error) {
@@ -548,18 +587,18 @@ func flattenJoinedErrors(err error) []error {
 	return []error{err}
 }
 
-func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) (map[string]string, error) {
+func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) (map[string]string, map[string]string, error) {
 	logger := log.FromContext(ctx)
 
 	currentRevision, err := r.getCurrentRevision(ctx, rbg)
 	if err != nil {
 		logger.Error(err, "Failed get or create revision")
-		return nil, err
+		return nil, nil, err
 	}
 
 	expectedRevision, err := utils.NewRevision(ctx, r.client, rbg, currentRevision)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if !utils.EqualRevision(currentRevision, expectedRevision) {
@@ -576,7 +615,7 @@ func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *wor
 			if err := r.client.Create(ctx, expectedRevision); err != nil {
 				logger.Error(err, fmt.Sprintf("Failed to create revision %v", expectedRevision))
 				r.recorder.Event(rbg, corev1.EventTypeWarning, FailedCreateRevision, "Failed create revision for RoleBasedGroup")
-				return nil, err
+				return nil, nil, err
 			} else {
 				logger.Info(fmt.Sprintf("Create revision [%s] successfully", expectedRevision.Name))
 				r.recorder.Event(rbg, corev1.EventTypeNormal, SucceedCreateRevision, "Successful create revision for RoleBasedGroup")
@@ -587,11 +626,20 @@ func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *wor
 	expectedRolesRevisionHash, err := utils.GetRolesRevisionHash(expectedRevision)
 	if err != nil {
 		logger.Error(err, "Failed to get roles revision hash")
-		return nil, err
+		return nil, nil, err
 	}
 	utils.AddGroupAnnotationsToRoleHashes(rbg, expectedRolesRevisionHash)
 
-	return expectedRolesRevisionHash, nil
+	// The template hashes come from this same revision object rather than from a list: the revision
+	// may have just been created, and a list served from the informer cache can still be missing it,
+	// which would read a strategy-only edit as a template change and reset the role's progress.
+	expectedTemplateHashes, err := utils.GetRolesTemplateHash(expectedRevision)
+	if err != nil {
+		logger.Error(err, "Failed to get roles template hash")
+		return nil, nil, err
+	}
+
+	return expectedRolesRevisionHash, expectedTemplateHashes, nil
 }
 
 // recordPreCheckEventf emits a workload-declaration preCheck warning only on
@@ -621,8 +669,8 @@ func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv
 
 	// Validate that group-gang-scheduling and role-instance-gang-scheduling are not both set
 	// on the RBG metadata.annotations, as they are mutually exclusive at the RBG level.
-	if rbg.Annotations[constants.GangSchedulingAnnotationKey] == "true" &&
-		rbg.Annotations[constants.RoleInstanceGangSchedulingAnnotationKey] == "true" {
+	if rbg.Annotations[constants.GangSchedulingAnnotationKey] == annotationEnabled &&
+		rbg.Annotations[constants.RoleInstanceGangSchedulingAnnotationKey] == annotationEnabled {
 		err := fmt.Errorf(
 			"annotations %q and %q cannot be set simultaneously on the same RoleBasedGroup; "+
 				"use %q for group-level gang scheduling, or set %q per role via role.Annotations",
@@ -1330,8 +1378,11 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	expectedRolesRevisionHash map[string]string,
 	entryBlockers *rbgEntryBlockers,
-) ([]workloadsv1alpha2.RoleStatus, error) {
+) ([]workloadsv1alpha2.RoleStatus, map[string]*workloadsv1alpha2.RoleInstanceSet, error) {
 	roleStatuses := make([]workloadsv1alpha2.RoleStatus, 0, len(rbg.Spec.Roles))
+	// children carries the child object read for each role, so the coordination calculation reuses
+	// this observation instead of issuing a second uncached read for the same object.
+	children := make(map[string]*workloadsv1alpha2.RoleInstanceSet, len(rbg.Spec.Roles))
 	rolloutComplete := true
 
 	for _, role := range rbg.Spec.Roles {
@@ -1345,7 +1396,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 				rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
 				"Failed to get workload reconciler for role %s, err: %v", role.Name, err,
 			)
-			return nil, err
+			return nil, nil, err
 		}
 
 		roleStatus, err := reconciler.ConstructRoleStatus(roleCtx, rbg, &role)
@@ -1355,16 +1406,25 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 					rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
 					"Failed to construct role %s status: %v", role.Name, err,
 				)
-				return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
+				return nil, nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
 			}
 		}
 		roleStatuses = append(roleStatuses, roleStatus)
 
 		// Capacity status can deliberately retain old counts. Never use those counts
 		// to release rollout budget before Step 7 has applied the target workload.
-		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
+		reader := r.apiReader
+		if reader == nil {
+			reader = r.client
+		}
+		child, err := r.roleInstanceSetFor(roleCtx, reader, rbg, &role)
 		if err != nil {
-			return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
+			return nil, nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
+		}
+		children[role.Name] = child
+		complete, err := r.roleWorkloadRolloutCompleteWithChild(roleCtx, rbg, &role, child, expectedRolesRevisionHash[role.Name])
+		if err != nil {
+			return nil, nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
 		}
 		rolloutComplete = rolloutComplete && complete
 	}
@@ -1377,10 +1437,10 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 				"Failed to update status for %s: %v", rbg.Name, err,
 			)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 
-	return roleStatuses, nil
+	return roleStatuses, children, nil
 }
 
 func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
@@ -1873,9 +1933,8 @@ func (r *RoleBasedGroupReconciler) SetupWithManager(mgr ctrl.Manager, options co
 			// in-memory bindings using the UID (which is only available
 			// from the delete event, not from a subsequent Get).
 			DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-				if e.Object != nil && r.NodeBindings != nil {
-					uid := string(e.Object.GetUID())
-					r.NodeBindings.EvictByUID(uid)
+				if e.Object != nil {
+					r.forgetDeletedRBG(e.Object)
 				}
 			},
 		}).
@@ -1960,22 +2019,110 @@ func raiseScalingTargetsToGangMinimum(
 	return raised
 }
 
+type coordinationWarningSignature struct {
+	uid    types.UID
+	detail string
+}
+
+// clearCoordinationWarning removes only the signature of the supplied object. A
+// delete notification must not clear the signature of a same-name replacement.
+func (r *RoleBasedGroupReconciler) clearCoordinationWarning(obj client.Object) {
+	key := client.ObjectKeyFromObject(obj)
+	if last, ok := r.coordinationWarnings.Load(key); ok && last.(coordinationWarningSignature).uid == obj.GetUID() {
+		r.coordinationWarnings.CompareAndDelete(key, last)
+	}
+}
+
+// forgetDeletedRBG drops the warning and node bindings scoped to the deleted UID.
+func (r *RoleBasedGroupReconciler) forgetDeletedRBG(obj client.Object) {
+	r.clearCoordinationWarning(obj)
+	if r.NodeBindings != nil {
+		r.NodeBindings.EvictByUID(string(obj.GetUID()))
+	}
+}
+
+// recordCoordinationWarning emits the FailedCalculateRollingUpdate warning once per distinct
+// failure, not once per reconcile. The error is swallowed so the reconcile can continue with
+// the per-rule hold, which means any watch-driven reconcile repeats it, and an event stream
+// that repeats the same message crowds out the events that carry new information. The
+// signature is the policy, its generation and the error, so a spec change or a different
+// failure warns again; repeats are logged at V(1). A nil error clears the entry.
+func (r *RoleBasedGroupReconciler) recordCoordinationWarning(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policy *workloadsv1alpha2.CoordinatedPolicy,
+	coordinationErr error,
+) {
+	key := types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}
+	if coordinationErr == nil {
+		r.clearCoordinationWarning(rbg)
+		return
+	}
+
+	// A late reconcile of a deleted object can still store a signature; its
+	// UID prevents that signature from suppressing a same-name replacement.
+	// The policy UID is part of the signature, not just its name and generation: a policy that is
+	// deleted and recreated between two reconciles starts again at generation 1, and a signature
+	// keyed on the name alone would suppress the recreated policy's first warning.
+	signature := coordinationWarningSignature{
+		uid: rbg.UID, detail: fmt.Sprintf("%s/%s/%d/%v", policy.Name, policy.UID, policy.Generation, coordinationErr),
+	}
+	if last, seen := r.coordinationWarnings.Load(key); seen && last == signature {
+		ctrl.LoggerFrom(ctx).V(1).Info("Coordinated rolling update still failing with the same error",
+			"policy", policy.Name, "error", coordinationErr)
+		return
+	}
+	r.recorder.Eventf(
+		rbg, corev1.EventTypeWarning, FailedCalculateRollingUpdate,
+		"Failed to apply coordinated rolling update for %s: %v", rbg.Name, coordinationErr,
+	)
+	r.coordinationWarnings.Store(key, signature)
+}
+
+// clearCoordinationState drops the warning de-duplication entry a deleted CoordinatedPolicy
+// leaves behind. Without it a recreated policy that reaches the same failure would match the
+// stale signature and lose its first warning event.
+func (r *RoleBasedGroupReconciler) clearCoordinationState(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+) error {
+	r.clearCoordinationWarning(rbg)
+	return nil
+}
+
 // handleCoordinationStrategies calculates coordination scaling targets and rolling update strategies.
 // It fetches CoordinatedPolicy CR with the same name and namespace as the RBG.
+
+// coordinationPlan is what evaluating the CoordinatedPolicy hands the rest of the reconcile: the
+// per-role scaling targets and rolling update strategies to render with.
+type coordinationPlan struct {
+	scalingTargets map[string]int32
+	strategies     map[string]workloadsv1alpha2.RollingUpdate
+}
+
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
-) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, error) {
+	children map[string]*workloadsv1alpha2.RoleInstanceSet,
+	gangStrategy *gangcommon.GangStrategy,
+	expectedHashes map[string]string,
+	expectedTemplateHashes map[string]string,
+) (coordinationPlan, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
 	err := r.client.Get(ctx, types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}, coordinatedPolicy)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			// No CoordinatedPolicy found, return empty maps
-			return nil, nil, nil
+			// No CoordinatedPolicy found, return empty maps. A policy that was deleted leaves
+			// its warning entry behind, so clear it here: a recreated policy reaching the same
+			// failure would otherwise match the stale signature and lose its first warning.
+			if clearErr := r.clearCoordinationState(ctx, rbg); clearErr != nil {
+				return coordinationPlan{}, clearErr
+			}
+			return coordinationPlan{}, nil
 		}
-		return nil, nil, err
+		return coordinationPlan{}, err
 	}
 
 	// Calculate target replicas for coordination scaling
@@ -1985,20 +2132,30 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			rbg, corev1.EventTypeWarning, FailedCalculateScaling,
 			"Failed to calculate scaling targets for %s: %v", rbg.Name, err,
 		)
-		return nil, nil, err
+		return coordinationPlan{}, err
 	}
 
-	// Calculate the rolling update strategy for all coordination specifications.
-	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
-	if err != nil {
-		r.recorder.Eventf(
-			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
-			"Failed to update status for %s: %v", rbg.Name, err,
-		)
-		return nil, nil, err
+	// Raise the scaling targets to the gang minimum before the rolling update strategies
+	// are computed: reconcileRoles renders each role with its scaling target, so a held
+	// partition has to be derived from that count, not from the spec replicas.
+	if raised := raiseScalingTargetsToGangMinimum(scalingTargets, rbg, gangStrategy); len(raised) > 0 {
+		ctrl.LoggerFrom(ctx).V(1).Info("Raised coordinated scaling targets to the gang minimum", "roles", raised)
 	}
 
-	return scalingTargets, rollingUpdateStrategies, nil
+	// Calculate the rolling update strategy for all coordination specifications. A rule
+	// whose maxSkew cannot be read comes back with its own roles pinned, so the strategies
+	// are still usable: emit a warning naming the policy and keep reconciling rather than
+	// aborting the whole RBG, which would also stop role rendering, gang scheduling and
+	// cleanup for roles the policy does not cover.
+	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(
+		ctx, rbg, coordinatedPolicy, roleStatuses, children, scalingTargets, expectedHashes, expectedTemplateHashes,
+	)
+	r.recordCoordinationWarning(ctx, rbg, coordinatedPolicy, err)
+
+	return coordinationPlan{
+		scalingTargets: scalingTargets,
+		strategies:     rollingUpdateStrategies,
+	}, nil
 }
 
 // CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
@@ -2136,31 +2293,1172 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policy *workloadsv1alpha2.CoordinatedPolicy,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
+	children map[string]*workloadsv1alpha2.RoleInstanceSet,
+	scalingTargets map[string]int32,
+	expectedHashes map[string]string,
+	expectedTemplateHashes map[string]string,
 ) (map[string]workloadsv1alpha2.RollingUpdate, error) {
 	if policy == nil {
 		return nil, nil
 	}
 
-	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
-	for _, policyRule := range policy.Spec.Policies {
-		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, roleStatuses)
-		if err != nil {
-			return nil, err
+	// A policy that configures only scaling or gang scheduling has no rolling rule that consumes
+	// progress. Collecting it anyway costs an uncached child read per role and a scan of the
+	// revision history on every reconcile, so the calculation returns before doing any of it.
+	if !hasMultiRoleRollingRule(policy) {
+		return nil, nil
+	}
+
+	// A hold freezes a role at the progress it has made toward the revision about to be
+	// rendered. The status counts updated replicas for whatever revision the child last
+	// rolled, so it is read against the target revision before it is used as progress: a
+	// completed rollout from the previous revision is not progress here.
+	progress := r.progressAtTargetRevision(ctx, rbg, roleStatuses, children, expectedHashes, expectedTemplateHashes)
+	targetUpdated := make(map[string]int32, len(progress))
+	// A count that is not confirmed for the revision being rendered must not reach the skew
+	// calculation. A role still reporting its previous generation's updated replicas otherwise
+	// becomes the fastest reference and drives its peers' targets to full, which releases the very
+	// holds this round exists to compute. Unconfirmed progress counts as zero here, and every rule
+	// that touches such a role is held below until its progress can be observed.
+	unobservable := sets.New[string]()
+	for roleName, entry := range progress {
+		if !entry.known {
+			unobservable.Insert(roleName)
+			continue
 		}
-		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, strategyByCoord, strategyRollingUpdate)
+		targetUpdated[roleName] = entry.updated
+	}
+
+	// Every rule's partition can pin a role, and mergeStrategyRollingUpdate keeps the
+	// larger of two partitions, so the release decision inside one rule has to see the
+	// ceiling the other rules impose. Without this, a rule can plan an advance that the
+	// merge then takes away, and the state repeats for ever.
+	effectivePartitions, unreadableRoles, parseErr := effectiveRolePartitions(rbg, policy.Spec.Policies, scalingTargets)
+
+	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
+	var ruleErrors []error
+	if parseErr != nil {
+		ruleErrors = append(ruleErrors, parseErr)
+	}
+	// A partition we cannot read must hold the coordinated roles where it is applied, not
+	// drop their partitions: the caller keeps the strategies and emits a warning, so
+	// returning nothing would render every role with no coordination partition and let the
+	// rollout run unbounded on each role's own limiter. The hold covers the rules that
+	// reference the unreadable roles only, because those are the rules whose merged
+	// partition is unknown; freezing a rule that shares no role with them would stop a
+	// rollout this error does not affect.
+	heldRules := ruleIndicesTouchingRoles(policy.Spec.Policies, unreadableRoles)
+	// Unconfirmed progress holds the rules that consume it, which are the ones with a skew bound.
+	// A rule that only carries a budget paces each role independently by design, and holding it
+	// because a peer's status lags would pin that peer at its observed count for as long as the
+	// lag lasts, including while a paused stateful role keeps a surge instance alive.
+	unobservableRules := ruleIndicesTouchingRolesWithSkew(policy.Spec.Policies, unobservable)
+	heldRules = heldRules.Union(unobservableRules)
+	if heldRules.Len() > 0 {
+		heldStrategies, holdErr := heldStrategiesForRules(rbg, policy.Spec.Policies, heldRules, targetUpdated, effectivePartitions, scalingTargets)
+		if holdErr != nil {
+			// A role the hold cannot freeze is reported like any other rule failure, and the
+			// strategies it did produce still apply.
+			ruleErrors = append(ruleErrors, holdErr)
+		}
+		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, heldStrategies, strategyRollingUpdate, scalingTargets)
+		// The hold is computed from the rendered count, which on a scale-up leaves room for the new
+		// ordinals to be created at the target revision on top of the instances the role already
+		// updated. A stateful peer of a held rule has to be frozen the same way the unobservable
+		// role is, or the hold releases exactly what it exists to protect.
+		// Every held rule gets the freeze as well, not only the ones held for unobservable progress: a
+		// rule held for an unreadable partition renders the count-based hold too, and on a scale-up a
+		// stateful child creates its new ordinals at the target revision on top of the instances the
+		// role already updated. The previous controller aborted before rendering such a rule. This
+		// path only widens the hold when the render count is ahead of what the child was observed
+		// at; a role that is not being resized keeps the observed mix its rule computed.
+		freezeStatefulResizes(rbg, policy.Spec.Policies, unobservableRules, scalingTargets, strategyRollingUpdate, progress)
+		// A rule held for an unreadable partition has known progress, so it gets the same treatment a
+		// failed band does: the hold is widened to the render count on a scale-up, and the partition
+		// the child already renders with is kept once it has caught up. Without it a stateful child
+		// creates its new ordinals at the target revision on top of the instances the role already
+		// updated, and the hold increases the progress it exists to protect.
+		keepFailedBandHolds(rbg, policy.Spec.Policies, heldRules, scalingTargets, strategyRollingUpdate, progress)
+	}
+	failedRules := sets.New[int]()
+	for i := range policy.Spec.Policies {
+		if heldRules.Has(i) {
+			continue
+		}
+		policyRule := &policy.Spec.Policies[i]
+		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(
+			rbg, policyRule, roleStatuses, targetUpdated, effectivePartitions, scalingTargets, progress,
+		)
+		if err != nil {
+			// The failing rule's roles come back pinned, so the rollout for that rule
+			// holds while the rest of the RBG keeps reconciling.
+			ruleErrors = append(ruleErrors, err)
+			var bandErr *unreachableBandError
+			if stderrors.As(err, &bandErr) {
+				failedRules.Insert(i)
+			}
+		}
+		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, strategyByCoord, strategyRollingUpdate, scalingTargets)
+	}
+	if failedRules.Len() > 0 {
+		keepFailedBandHolds(rbg, policy.Spec.Policies, failedRules, scalingTargets, strategyRollingUpdate, progress)
+	}
+	if err := keepUnobservedHolds(rbg, scalingTargets, strategyRollingUpdate, progress, effectivePartitions,
+		rolesCoveredBySkewRules(policy.Spec.Policies)); err != nil {
+		ruleErrors = append(ruleErrors, err)
+	}
+	if len(ruleErrors) > 0 {
+		return strategyRollingUpdate, fmt.Errorf("%d coordinated policy rule(s) could not be applied: %v", len(ruleErrors), ruleErrors)
 	}
 	return strategyRollingUpdate, nil
+}
+
+// hasMultiRoleRollingRule reports whether any rule in the policy coordinates a rolling update
+// across more than one role, which is the only case that needs progress toward the target revision.
+func hasMultiRoleRollingRule(policy *workloadsv1alpha2.CoordinatedPolicy) bool {
+	for i := range policy.Spec.Policies {
+		rule := &policy.Spec.Policies[i]
+		if rule.Strategy.RollingUpdate != nil && len(rule.Roles) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// renderedReplicas returns the replica count a role will actually be rendered with. The
+// reconciler substitutes the coordinated scaling target for the spec replicas, and the gang
+// minimum can raise that target further, so a held partition has to be derived from this
+// count: using the spec replicas while the workload renders at the target lets extra
+// replicas roll, or rolls an updated one back.
+func renderedReplicas(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string, scalingTargets map[string]int32) int32 {
+	if replicas, ok := scalingTargets[roleName]; ok {
+		return replicas
+	}
+	return utils.GetRoleReplicasV2(rbg, roleName)
+}
+
+// templateStableRoleHashes returns, for every role, the role hashes whose generated child template
+// matches the template the RBG is about to render. The role hash covers the rollout strategy as
+// well, so a strategy-only edit during a hold moves the label without changing what the child
+// runs; the hashes collected here are the labels that still describe the same template.
+func (r *RoleBasedGroupReconciler) templateStableRoleHashes(
+	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup,
+	expectedHashes map[string]string, expectedTemplateHashes map[string]string,
+) (stable map[string]map[string]bool, seen map[string]map[string]bool, resolved bool) {
+	stable = make(map[string]map[string]bool, len(expectedHashes))
+	// seen records every label the retained history describes, whether or not its template matches.
+	// A label missing from it was evicted rather than compared and found different.
+	seen = make(map[string]map[string]bool, len(expectedHashes))
+	selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
+		MatchLabels: map[string]string{constants.GroupNameLabelKey: rbg.Name},
+	})
+	if err != nil {
+		return stable, seen, false
+	}
+	revisions, err := utils.ListRevisions(ctx, r.client, rbg, selector)
+	if err != nil {
+		return stable, seen, false
+	}
+
+	type revisionHashes struct {
+		// legacy is the hash the group's annotations are not folded into, which is what releases
+		// before this one wrote on the child.
+		legacy map[string]string
+		// decorated is the hash this controller writes, with the group annotations folded in.
+		decorated map[string]string
+		templates map[string]string
+	}
+	records := make([]revisionHashes, 0, len(revisions))
+	for _, revision := range revisions {
+		legacy, hashErr := utils.GetRolesRevisionHash(revision)
+		if hashErr != nil {
+			continue
+		}
+		templateHashes, templateErr := utils.GetRolesTemplateHash(revision)
+		if templateErr != nil {
+			continue
+		}
+		decorated := make(map[string]string, len(legacy))
+		for roleName, hash := range legacy {
+			decorated[roleName] = hash
+		}
+		utils.AddGroupAnnotationsToRoleHashes(rbg, decorated)
+		records = append(records, revisionHashes{legacy: legacy, decorated: decorated, templates: templateHashes})
+	}
+
+	currentTemplate := expectedTemplateHashes
+	if currentTemplate == nil {
+		// Callers that have not resolved a revision fall back to reading the history, which is what
+		// this function did before the resolved revision was passed in.
+		currentTemplate = make(map[string]string, len(expectedHashes))
+		for _, record := range records {
+			for roleName, hash := range record.decorated {
+				if expectedHashes[roleName] == hash {
+					currentTemplate[roleName] = record.templates[roleName]
+				}
+			}
+		}
+	}
+
+	for _, record := range records {
+		for roleName := range record.templates {
+			if seen[roleName] == nil {
+				seen[roleName] = make(map[string]bool, 2)
+			}
+			seen[roleName][record.legacy[roleName]] = true
+			seen[roleName][record.decorated[roleName]] = true
+		}
+		for roleName, templateHash := range record.templates {
+			current, ok := currentTemplate[roleName]
+			if !ok || templateHash != current {
+				continue
+			}
+			if stable[roleName] == nil {
+				stable[roleName] = make(map[string]bool, 2)
+			}
+			// Both forms describe the same template: the legacy one is what a child rendered by an
+			// earlier release carries, the decorated one is what this controller writes. Accepting
+			// only one of them makes the first upgrade reconcile of an annotated group read a
+			// partially updated role as a template change and reset its progress.
+			stable[roleName][record.legacy[roleName]] = true
+			stable[roleName][record.decorated[roleName]] = true
+		}
+	}
+	return stable, seen, true
+}
+
+// decorationMismatch reports whether the child demonstrably renders different decorations from the
+// ones the group carries now: a gang decoration that is missing, or an exclusive topology key it no
+// longer matches. Unlike decorationsReflected, a child with nothing to inspect is not a mismatch.
+// The history scan decorates every retained hash with the current annotations, so a topology key
+// that changed leaves the child's label in no retained record at all; this is what tells that case
+// apart from a revision cleanup simply evicted, where nothing establishes a change either way.
+func decorationMismatch(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+	ris *workloadsv1alpha2.RoleInstanceSet,
+	gangStrategy *gangcommon.GangStrategy,
+) bool {
+	if ris == nil || len(ris.Spec.RoleInstanceTemplate.Components) == 0 {
+		return false
+	}
+	if gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy) {
+		for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+			if !gangDecorated(component.Template) {
+				return true
+			}
+		}
+	}
+	topologyKey, found := rbg.GetExclusiveKey()
+	if !found {
+		// Removing the annotation is a change too, and it is not directly observable: nothing the
+		// current configuration declares says whether an affinity on the child came from the
+		// annotation that was removed or from the role author's own template. The renderer injects
+		// the group-UID label only on the exclusive path, so that label next to a symmetric affinity
+		// pair is the evidence that this affinity was annotation-derived and the annotation is gone.
+		for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+			if component.Template.Labels[constants.GroupUIDLabelKey] == "" {
+				continue
+			}
+			affinity := component.Template.Spec.Affinity
+			if affinity == nil || affinity.PodAffinity == nil || affinity.PodAntiAffinity == nil {
+				continue
+			}
+			if len(affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) > 0 &&
+				len(affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+		if component.Template.Annotations[constants.DisableExclusiveKeyAnnotationKey] != "" {
+			continue
+		}
+		if !reconciler.ExclusiveAffinityApplied(component.Template, topologyKey) {
+			return true
+		}
+	}
+	return false
+}
+
+// roleProgressAtTargetRevision is what one role has confirmed toward the revision the RBG is
+// about to render.
+type roleProgressAtTargetRevision struct {
+	// updated is the number of replicas the child reports as running the target revision.
+	updated int32
+	// known is false when the child's status does not describe the revision it renders with: the
+	// child could not be read, or its status has not caught up with its own generation. Neither
+	// establishes that the role has made no progress, and reading either as zero releases a hold
+	// that was freezing a partially updated rollout.
+	known bool
+	// heldPartition is the partition the child renders with right now, which is the hold to keep
+	// in place while its progress cannot be observed. It stays an IntOrString: IntValue() parses a
+	// percentage as zero, which would write partition 0 and release the pin.
+	heldPartition *intstr.IntOrString
+	// replicas is the child's own replica count, which a percentage partition resolves against.
+	replicas int32
+}
+
+// progressAtTargetRevision returns each role's progress toward the revision the RBG is about to
+// render, which is what a hold freezes. The child's status describes the revision it last rolled,
+// not the one in the RBG's spec: after a completed 4/4 rollout, changing the template leaves the
+// status at four updated replicas until the child is re-rendered, so reading the count as progress
+// would put the hold at zero and let the new template roll in full with no partition. A child that
+// does not carry the expected revision label has made no progress toward the target revision, so
+// it counts as zero and the role is held at its whole replica count. A child whose status predates
+// its own generation, or that cannot be read at all, reports nothing either way: that progress is
+// unknown, and the caller keeps the child's current partition rather than recomputing one.
+// annotationEnabled is the only value the gang annotations are honoured for. Absent and any other
+// value build the same Pods, so the comparison is against this one string rather than a literal.
+const annotationEnabled = "true"
+
+func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	roleStatuses []workloadsv1alpha2.RoleStatus,
+	children map[string]*workloadsv1alpha2.RoleInstanceSet,
+	expectedHashes map[string]string,
+	expectedTemplateHashes map[string]string,
+) map[string]roleProgressAtTargetRevision {
+	progress := make(map[string]roleProgressAtTargetRevision, len(roleStatuses))
+	if expectedHashes == nil {
+		// No revision information was supplied, which only a caller that has not resolved
+		// revisions does: the reported counts are all there is to go on.
+		for _, status := range roleStatuses {
+			progress[status.Name] = roleProgressAtTargetRevision{updated: status.UpdatedReplicas, known: true}
+		}
+		return progress
+	}
+	// The history scan is only needed for a child whose label does not match what this controller
+	// writes, so it is deferred: a reconcile where every child already carries its expected hash
+	// does no listing and no hashing at all. Whether the scan succeeded is reported separately: a
+	// history that could not be read is not evidence that the child's template differs, and reading
+	// it that way releases a hold that is protecting an in-flight rollout.
+	var templateStable map[string]map[string]bool
+	var templateSeen map[string]map[string]bool
+	var templateStableResolved bool
+	// stableHashes reports, for every role, the labels whose template matches the one about to be
+	// rendered, every label the retained history records at all, and whether the history could be
+	// read. The two label sets answer different questions: a label the history records with a
+	// different template is a confirmed template difference, while a label it does not record at
+	// all may only mean cleanup evicted the revision the child references.
+	stableHashes := func() (map[string]map[string]bool, map[string]map[string]bool, bool) {
+		if templateStable == nil && !templateStableResolved {
+			templateStable, templateSeen, templateStableResolved = r.templateStableRoleHashes(ctx, rbg, expectedHashes, expectedTemplateHashes)
+		}
+		return templateStable, templateSeen, templateStableResolved
+	}
+	// The gang strategy decides what a gang-enabled role's template carries, so it is resolved once
+	// for the whole calculation rather than per role.
+	gangStrategy, gangErr := gangcommon.GetGangStrategy(ctx, func() client.Reader {
+		if r.apiReader != nil {
+			return r.apiReader
+		}
+		return r.client
+	}(), rbg)
+	for _, status := range roleStatuses {
+		role, err := rbg.GetRole(status.Name)
+		if err != nil {
+			continue
+		}
+		reader := r.apiReader
+		if reader == nil {
+			reader = r.client
+		}
+		// The caller has usually read this child already while building the role statuses; reusing
+		// that observation keeps one reconcile from issuing a second uncached read per role and
+		// makes both decisions from the same snapshot of the object.
+		ris, observed := children[status.Name]
+		if !observed {
+			var err error
+			ris, err = r.roleInstanceSetFor(ctx, reader, rbg, role)
+			if err != nil {
+				// The read failed, so nothing is known about this role's progress and there is no
+				// rendered partition to preserve either.
+				progress[status.Name] = roleProgressAtTargetRevision{}
+				continue
+			}
+		}
+		if ris == nil {
+			// No child to read: the role has not started the new revision.
+			progress[status.Name] = roleProgressAtTargetRevision{known: true}
+			continue
+		}
+		// A child whose label matches neither the role hash nor a hash of the same template is
+		// still on the previous template, so it has made no progress toward this one. A child
+		// whose template is unchanged but whose role hash moved had only its strategy edited, and
+		// its counts are still progress.
+		label := ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)]
+		if label == expectedHashes[status.Name] && decorationMismatch(rbg, role, ris, gangStrategy) {
+			// A matching label is not evidence that the decorations are unchanged: enabling gang
+			// scheduling through the policy alone leaves the role hash untouched while the scheduler
+			// injects new pod-group markers into the child template. Crediting the previous
+			// template's progress to the new one lets a follower advance before either role has
+			// updated to the newly decorated template.
+			progress[status.Name] = roleProgressAtTargetRevision{known: true}
+			continue
+		}
+		if label != expectedHashes[status.Name] {
+			stable, seen, historyResolved := stableHashes()
+			if historyResolved && decorationMismatch(rbg, role, ris, gangStrategy) {
+				// The child demonstrably lacks the decorations the group carries now: an exclusive
+				// topology key changed, or a gang decoration moved. That is a confirmed change to
+				// what the child renders rather than a missing revision, and reading it as unknown
+				// progress would restore the partition the child already had and open the new
+				// template in full behind it.
+				progress[status.Name] = roleProgressAtTargetRevision{known: true}
+				continue
+			}
+			if !historyResolved || !seen[status.Name][label] {
+				// Nothing establishes that this child's template differs: the history could not be
+				// read, or it was read and no longer records this child's label at all. Cleanup
+				// keeps only five revisions and runs even while a dependency blocks rendering, so a
+				// run of strategy-only edits can evict the revision a partially updated child
+				// references. A successful listing is not proof that the source revision survived,
+				// and reading its absence as zero progress reverses a rollout that was in flight.
+				// The progress is unknown and the hold the child renders with is kept.
+				entry := roleProgressAtTargetRevision{replicas: ptr.Deref(ris.Spec.Replicas, ris.Status.Replicas)}
+				if partition := ris.Spec.UpdateStrategy.Partition; partition != nil {
+					entry.heldPartition = ptr.To(*partition)
+				}
+				progress[status.Name] = entry
+				continue
+			}
+			if !stable[status.Name][label] || !decorationsReflected(rbg, role, ris, gangStrategy, gangErr) {
+				progress[status.Name] = roleProgressAtTargetRevision{known: true}
+				continue
+			}
+		}
+		// The child's own replica count, from its spec, falling back to its own status when the spec
+		// does not carry one. The RBG's cached role status is deliberately not used: it can retain
+		// the previous capacity while a generation catches up.
+		entry := roleProgressAtTargetRevision{replicas: ptr.Deref(ris.Spec.Replicas, ris.Status.Replicas)}
+		entry.updated = min(ris.Status.UpdatedReplicas, max(entry.replicas, 0))
+		if partition := ris.Spec.UpdateStrategy.Partition; partition != nil {
+			entry.heldPartition = ptr.To(*partition)
+		}
+		if ris.Spec.Replicas != nil && ris.Status.Replicas > *ris.Spec.Replicas {
+			// A stateful child counts a surge instance in both Replicas and UpdatedReplicas, while
+			// the partition only controls base ordinals. With a surge instance running, the
+			// aggregate no longer says how many base members are updated, and deriving a hold from
+			// it lets the child replace a base ordinal the hold was meant to protect. The partition
+			// the child renders with is kept until the surge is gone.
+			progress[status.Name] = entry
+			continue
+		}
+		if ris.Status.ObservedGeneration < ris.Generation {
+			// The status still describes the previous generation of this child, so its counts say
+			// nothing about the mix the child is moving through.
+			progress[status.Name] = entry
+			continue
+		}
+		entry.known = true
+		// The clamp uses the live child's own replica count. status.Replicas comes from a separate
+		// cached observation that can deliberately retain the previous capacity while a generation
+		// catches up, and pairing it with a live updated count derives a looser hold.
+		entry.updated = min(ris.Status.UpdatedReplicas, max(entry.replicas, 0))
+		progress[status.Name] = entry
+	}
+	return progress
+}
+
+// decorationsReflected reports whether the child's rendered template already carries the effects of
+// the group annotations that this controller folds into the role hash. A child rendered by an earlier
+// release carries the undecorated hash, and that hash describes the same template only when the
+// annotations in effect now were also in effect when the child was rendered. The child's own template
+// is the only record of that: an unannotated group that gains the exclusive topology annotation has
+// children whose template carries no exclusive affinity, so their counts are not progress toward the
+// template the group renders now, and treating them as progress released the hold and rolled the
+// whole role at once.
+func decorationsReflected(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+	ris *workloadsv1alpha2.RoleInstanceSet,
+	gangStrategy *gangcommon.GangStrategy,
+	gangErr error,
+) bool {
+	if ris == nil {
+		return false
+	}
+	// A gang-enabled group changes the scheduler the child renders with and the pod-group marker it
+	// carries. A nonempty scheduler name is not evidence on its own: the scheduler-plugins
+	// implementation leaves the name untouched when its profile is unset and injects pod-group
+	// labels instead, and an explicit name from an unrelated scheduler says nothing about the gang.
+	if gangErr != nil {
+		return false
+	}
+	if gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy) {
+		for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+			if !gangDecorated(component.Template) {
+				return false
+			}
+		}
+	}
+	topologyKey, found := rbg.GetExclusiveKey()
+	if !found {
+		return true
+	}
+	if len(ris.Spec.RoleInstanceTemplate.Components) == 0 {
+		// Nothing rendered to inspect: the template is the only evidence, so its absence is not
+		// evidence that the annotation was in effect.
+		return false
+	}
+	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+		// A component can opt out of the exclusive topology affinity, and the renderer honours
+		// that, so its absence there is not evidence that the annotation was missing when the
+		// child was rendered.
+		if component.Template.Annotations[constants.DisableExclusiveKeyAnnotationKey] != "" {
+			continue
+		}
+		if !reconciler.ExclusiveAffinityApplied(component.Template, topologyKey) {
+			return false
+		}
+	}
+	return true
+}
+
+// gangDecorated reports whether a rendered template carries the pod-group marker the gang scheduler
+// injects. Volcano writes it as an annotation, the scheduler-plugins implementations as labels, and
+// which one applies depends on the plugin the controller runs with, so either is accepted.
+func gangDecorated(template corev1.PodTemplateSpec) bool {
+	if template.Annotations[scheduler.VolcanoPodGroupAnnotationKey] != "" {
+		return true
+	}
+	if template.Labels[scheduler.KubePodGroupLabelKey] != "" {
+		return true
+	}
+	return template.Labels[scheduler.KubePodGroupUpstreamLabelKey] != ""
+}
+
+// resolvedPartition resolves a partition that may be a percentage into the replica count it pins,
+// taking the larger of the two when both are known. A percentage cannot be read with IntValue: it
+// parses as zero, which would release the pin the child is holding.
+func resolvedPartition(held *intstr.IntOrString, replicas int32) (int32, error) {
+	// Both RoleInstanceSet implementations resolve a partition through CalculatePartitionReplicas,
+	// which rounds a percentage up but leaves room for one update. Resolving it here with the plain
+	// scaled-value helper returns four for "90%" of four where the child renders three, so restoring
+	// the hold as a count could roll back the instance the child had already updated.
+	parsed, err := utils.CalculatePartitionReplicas(held, ptr.To(max(replicas, 0)))
+	if err != nil {
+		return 0, err
+	}
+	return int32(parsed), nil
+}
+
+// partitionInput is everything the count-to-partition arithmetic depends on. It exists so the rule
+// lives in one place: the serial path, the parallel path, the held paths and the failed-band path
+// describe their situation here instead of each computing rendered-minus-target themselves, which is
+// how the same defect kept reappearing in a branch that had not been corrected yet.
+type partitionInput struct {
+	// rendered is the replica count the role will render with.
+	rendered int32
+	// target is the updated count a skew band allows, when the rule derived one.
+	target    int32
+	hasTarget bool
+	// pin is the partition the role or a rule decided, when there is one.
+	pin    int32
+	hasPin bool
+	// observed is the child's own state; known is false when it could not be read.
+	observed roleProgressAtTargetRevision
+	// stateful is whether the child keeps ordinals across a resize.
+	stateful bool
+}
+
+// partitionFor derives the partition a role renders with. The rules it enforces:
+//   - the partition stays within [0, rendered];
+//   - a target the band derived becomes rendered-minus-target, and a pin is a floor on the result;
+//   - a stateful child keeps the ordinals it has already updated even when the new partition moves
+//     past them, so those count against the progress the target grants;
+//   - a partition a pin decided is left alone, because that is a decision about the role rather than
+//     a target derived from a band.
+func partitionFor(in partitionInput) int32 {
+	partition := int32(0)
+	if in.hasTarget {
+		partition = max(in.rendered-in.target, 0)
+	}
+	if in.hasPin {
+		partition = max(partition, in.pin)
+	}
+	partition = min(max(partition, 0), in.rendered)
+	if !in.stateful || !in.observed.known || in.observed.heldPartition == nil || in.observed.replicas <= 0 {
+		return partition
+	}
+	// A child that is fully updated at the count it was observed at has no mix to carry.
+	if in.observed.updated >= in.observed.replicas {
+		return partition
+	}
+	if in.hasPin && partition <= in.pin {
+		return partition
+	}
+	previous, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas)
+	if err != nil {
+		return partition
+	}
+	var carried int32
+	if partition >= in.observed.replicas {
+		// The new partition sits at or above the count the child was observed at, so every ordinal
+		// it has already updated is below the partition and stays updated.
+		carried = in.observed.updated
+	} else {
+		// Below that, only the ordinals the child updated outside what its previous partition
+		// controlled are still below the new one.
+		carried = max(in.observed.updated-max(in.observed.replicas-previous, 0), 0)
+	}
+	if carried <= 0 {
+		return partition
+	}
+	return min(partition+carried, in.rendered)
+}
+
+// keepUnobservedHolds puts back the partition a role's child renders with when the role's progress
+// toward the target revision could not be observed. Recomputing a hold from unknown progress
+// releases it: a child that is one instance into a four-replica rollout, held at partition three,
+// reads as zero progress while its status catches up, and the recomputed hold at partition four
+// rolls that instance back. A role whose child could not be read at all has no partition to
+// preserve, so it is reported instead and the reconcile retries.
+func keepUnobservedHolds(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	scalingTargets map[string]int32,
+	strategies map[string]workloadsv1alpha2.RollingUpdate,
+	progress map[string]roleProgressAtTargetRevision,
+	configuredPins map[string]int32,
+	skewRoles sets.Set[string],
+) error {
+	var unknown []string
+	for roleName, entry := range progress {
+		if entry.known {
+			continue
+		}
+		// A role no skew-bounded rule covers paces on its own budget: its unconfirmed progress
+		// changes nothing about the strategy it renders, so there is no hold to restore.
+		if !skewRoles.Has(roleName) {
+			continue
+		}
+		strategy, coordinated := strategies[roleName]
+		if !coordinated {
+			continue
+		}
+		if entry.heldPartition == nil {
+			// The child could not be read, so neither its progress nor the partition it renders with
+			// is known. Rendering the computed strategy would write a guessed partition, so the role
+			// is left without a coordination strategy until the retry can read it.
+			delete(strategies, roleName)
+			unknown = append(unknown, roleName)
+			continue
+		}
+		held, err := resolvedPartition(entry.heldPartition, entry.replicas)
+		if err != nil {
+			unknown = append(unknown, roleName)
+			continue
+		}
+		// The child's partition is an absolute ordinal, so it only freezes the same mix at the same
+		// replica count. When the role now renders a different count, the same allowance is carried
+		// over: restoring the old ordinal would let the scale-up create every new instance at the
+		// target revision, which is a release of the hold rather than a freeze.
+		if rendered := renderedReplicas(rbg, roleName, scalingTargets); rendered > 0 && rendered != entry.replicas {
+			// A stateful child pins ordinals below the partition at the old revision and creates
+			// every ordinal at or above it at the target one, so carrying the count over as
+			// rendered-minus-updated adds one updated instance per new ordinal: a four-replica role
+			// held at partition three that scaled to eight came back with two updated instances
+			// where the hold allows one. Freezing the new ordinals keeps the count the hold permits.
+			//
+			// A stateless child has no ordinals to pin: its calculation selects instances by count,
+			// so a full freeze on a scale-down would delete the one updated instance it has. It
+			// keeps the allowed updated count instead.
+			role, roleErr := rbg.GetRole(roleName)
+			if roleErr != nil || workloadsv1alpha2.IsStatefulRole(role) {
+				held = rendered
+			} else {
+				// The allowance the child was granted comes from the partition it renders with, not
+				// from its status count: that count is unconfirmed here, which is the whole reason
+				// this hold exists. A child held at three of four allows one update, and carrying
+				// that allowance to eight replicas allows one there too.
+				allowed := max(entry.replicas-held, 0)
+				held = max(rendered-allowed, 0)
+			}
+		}
+		// A policy that tightens its pin during a rollout must not be loosened back to the hold the
+		// child happens to be at. Only the configured pin counts here: the partition the rule
+		// computed for this round is a band target, not an operator instruction.
+		if pinned, ok := configuredPins[roleName]; ok && pinned > held {
+			held = pinned
+		}
+		strategy.Partition = ptr.To(intstr.FromInt32(held))
+		strategies[roleName] = strategy
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	sort.Strings(unknown)
+	return fmt.Errorf("progress toward the target revision is unknown for role(s) %s and no rendered partition could be read; the reconcile retries", strings.Join(unknown, ", "))
+}
+
+// withMergedPin raises a strategy's partition to the merged pin the role and the rules impose.
+// A rule partition can be looser than the merged one -- a rule that sets none leaves the role's
+// own pin out of it entirely -- so a path that freezes the role has to apply the pin before it
+// computes the hold, which keeps the larger of the two. A pin of zero changes nothing.
+func withMergedPin(strategy workloadsv1alpha2.RollingUpdate, pin int32) workloadsv1alpha2.RollingUpdate {
+	if pin <= 0 {
+		return strategy
+	}
+	current := int32(0)
+	if strategy.Partition != nil {
+		current = int32(strategy.Partition.IntValue())
+	}
+	if pin > current {
+		strategy.Partition = ptr.To(intstr.FromInt32(pin))
+	}
+	return strategy
+}
+
+// holdPartition returns the partition that freezes a role where it is. Pinning a role at
+// its full replica count does not pause a partially updated rollout, it reverses it: the
+// stateless RoleInstanceSet sync compares the old and new revision counts against
+// partition and replicas-partition, so 4 replicas with 3 old and 1 updated at partition 4
+// gives an update diff of -1 and targets the current revision, replacing the instance that
+// was already updated. Partitioning at replicas minus the observed updated count leaves
+// both diffs at zero, so nothing moves.
+func holdPartition(replicas, updatedReplicas int32) int32 {
+	return max(replicas-updatedReplicas, 0)
+}
+
+// holdStrategy keeps a role's strategy and forces the partition that freezes it at its
+// observed mix. Both paths that cannot read a coordinated configuration hold their roles this
+// way, so they share one helper rather than each writing the partition themselves.
+//
+// A role whose observed updated count is above the count it now renders with cannot be held:
+// the partition that freezes it would have to be negative, and holdPartition's clamp to zero
+// would let the child update every remaining old instance instead of freezing the rule. That
+// case is reported by the caller, which leaves the role out of the strategies: the role then
+// falls back to its own rolling update strategy and the rule reports why, rather than rendering
+// as if it had been pinned.
+func holdStrategy(
+	roleName string,
+	strategy workloadsv1alpha2.RollingUpdate,
+	replicas, updatedReplicas int32,
+) (workloadsv1alpha2.RollingUpdate, error) {
+	if replicas <= 0 {
+		return strategy, nil
+	}
+	if updatedReplicas > replicas {
+		return strategy, fmt.Errorf(
+			"role %q reports %d updated replicas but renders %d, so it cannot be held",
+			roleName, updatedReplicas, replicas,
+		)
+	}
+	// A larger partition allows fewer updates, so the tighter of the user's pin and the hold wins.
+	// Replacing a pin that is what stopped the round with a looser hold would let the role roll
+	// instances the user pinned, which is the opposite of holding it.
+	hold := holdPartition(replicas, updatedReplicas)
+	if strategy.Partition != nil {
+		if pinned, err := intstr.GetScaledValueFromIntOrPercent(strategy.Partition, int(replicas), true); err == nil &&
+			int32(pinned) > hold {
+			return strategy, nil
+		}
+	}
+	strategy.Partition = ptr.To(intstr.FromInt32(hold))
+	return strategy, nil
+}
+
+// heldStrategiesForRules freezes every coordinated role at its observed mix, so a rule
+// whose configuration cannot be read holds its rollout instead of rendering an unpartitioned
+// one. The role's own rolling update settings are kept, with two fields replaced: the
+// partition is forced to the observed mix, and maxUnavailable is taken from the rule when the
+// rule sets one, matching the success path, so the held path's disruption budget is the same
+// budget the rule asked for.
+func heldStrategiesForRules(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	only sets.Set[int],
+	targetUpdated map[string]int32,
+	partitions map[string]int32,
+	scalingTargets map[string]int32,
+) (map[string]workloadsv1alpha2.RollingUpdate, error) {
+	var holdErrs []error
+	held := make(map[string]workloadsv1alpha2.RollingUpdate)
+	for i := range policies {
+		if only != nil && !only.Has(i) {
+			continue
+		}
+		rule := &policies[i]
+		if rule.Strategy.RollingUpdate == nil {
+			continue
+		}
+		// A rule that lists one role returns no strategy on the success path, so it must not
+		// pin one here either: freezing an independent solo rule because another rule's
+		// configuration cannot be read would stop a rollout this coordination does not control.
+		if len(rule.Roles) <= 1 {
+			continue
+		}
+		heldForRule := make(map[string]workloadsv1alpha2.RollingUpdate, len(rule.Roles))
+		for _, roleName := range rule.Roles {
+			replicas := renderedReplicas(rbg, roleName, scalingTargets)
+			if replicas <= 0 {
+				continue
+			}
+			strategy := roleRollingUpdate(rbg, roleName)
+			// The hold starts from the resolved pin, not from the role's own partition: a rule that
+			// names a partition overrides the role's, and a held rule that restored the role's own
+			// value would roll a role past the policy the operator wrote.
+			if pin, ok := partitions[roleName]; ok {
+				strategy.Partition = ptr.To(intstr.FromInt32(min(pin, replicas)))
+			}
+			if rule.Strategy.RollingUpdate != nil && rule.Strategy.RollingUpdate.MaxUnavailable != nil {
+				// The held path renders the same budget the success path would, so it carries the
+				// canonical form too. A value the child cannot parse must not be forwarded: a
+				// stateful child fails its own topology computation before it updates its observed
+				// generation, and the generation lag then sends the rule straight back through this
+				// held path with the coordination warning cleared. The role keeps its own valid
+				// budget and the parse error is reported with the hold.
+				canonical, err := canonicalCountOrPercent(*rule.Strategy.RollingUpdate.MaxUnavailable, "maxUnavailable")
+				if err != nil {
+					holdErrs = append(holdErrs, fmt.Errorf("role %q: %w", roleName, err))
+				} else {
+					strategy.MaxUnavailable = ptr.To(canonical)
+				}
+			}
+			heldStrategy, holdErr := holdStrategy(roleName, strategy, replicas, targetUpdated[roleName])
+			if holdErr != nil {
+				holdErrs = append(holdErrs, holdErr)
+				continue
+			}
+			heldForRule[roleName] = heldStrategy
+		}
+		held = mergeStrategyRollingUpdate(rbg, heldForRule, held, scalingTargets)
+	}
+	return held, stderrors.Join(holdErrs...)
+}
+
+// rejectNegativePartition reports a stored partition the admission check would refuse. The
+// shared parser clamps a negative value to zero, which would roll the covered roles in full
+// with no hold and no warning, so a negative value written while the webhooks were off is
+// treated like any other unreadable partition: the caller holds the rule instead.
+func rejectNegativePartition(partition *intstr.IntOrString) error {
+	if partition == nil {
+		return nil
+	}
+	value := partition.IntVal
+	if partition.Type == intstr.String {
+		parsed, err := strconv.Atoi(strings.TrimSuffix(partition.StrVal, "%"))
+		if err != nil {
+			// The grammar is the parser's business; it reports unreadable strings itself.
+			return nil
+		}
+		value = int32(parsed)
+	}
+	if value < 0 {
+		return fmt.Errorf("%q must not be negative", partition.String())
+	}
+	return nil
+}
+
+// effectiveRolePartitions returns the partition that applies to each coordinated role once
+// every rule is merged, which is the largest partition any rule sets for that role. A
+// percentage resolves against the replica count the role will render with, so the partition
+// and the ceiling the release decision derives from it share one replica basis.
+func effectiveRolePartitions(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	scalingTargets map[string]int32,
+) (map[string]int32, sets.Set[string], error) {
+	// unreadable collects the roles whose partition could not be resolved. The caller holds
+	// the rules that reference them, so the parse error stays scoped to those rules instead
+	// of freezing every coordinated role in the RBG.
+	unreadable := sets.New[string]()
+	var parseErrs []error
+	rollingRoles := sets.New[string]()
+	for i := range policies {
+		// A rule with one role returns no strategy from calculateRollingUpdateForPolicyRule,
+		// so the merge never sees it and it renders nothing. Counting its partition here would
+		// pin the role through a rule that does not apply, which is not what the rule asks for.
+		if policies[i].Strategy.RollingUpdate != nil && len(policies[i].Roles) > 1 {
+			rollingRoles.Insert(policies[i].Roles...)
+		}
+	}
+
+	// rolePins is each role's own partition, resolved once. It is only a fallback: a rule that
+	// names a partition overrides it for the roles that rule lists.
+	rolePins := make(map[string]int32)
+	for _, role := range rbg.Spec.Roles {
+		if !rollingRoles.Has(role.Name) {
+			continue
+		}
+		// The count comes from renderedReplicas rather than role.Replicas so a role that omits
+		// spec.replicas (default 1) keeps the pin it sets: skipping it here left no entry, and
+		// the step partition then overwrote the user's partition for that role.
+		rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+		if rendered <= 0 {
+			continue
+		}
+		if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil ||
+			role.RolloutStrategy.RollingUpdate.Partition == nil {
+			continue
+		}
+		if err := rejectNegativePartition(role.RolloutStrategy.RollingUpdate.Partition); err != nil {
+			unreadable.Insert(role.Name)
+			parseErrs = append(parseErrs, fmt.Errorf("role %q: %w", role.Name, err))
+			continue
+		}
+		partition, err := utils.CalculatePartitionReplicas(role.RolloutStrategy.RollingUpdate.Partition, &rendered)
+		if err != nil {
+			unreadable.Insert(role.Name)
+			parseErrs = append(parseErrs, fmt.Errorf("role %q: %w", role.Name, err))
+			continue
+		}
+		rolePins[role.Name] = int32(partition)
+	}
+
+	// The fallback is resolved per rule, not once for the role: a rule that omits its partition
+	// inherits the role's own, while a rule that names one overrides it. Resolving it once and
+	// then taking the maximum loses the inheritance for a role covered by two rules, where one
+	// rule omits the partition and the other sets a smaller one: the omitting rule used to keep
+	// the role's pin and the merge kept it. Presence is tracked separately from the value, because
+	// an explicit zero is a pin too and a missing map entry would read as one.
+	partitions := make(map[string]int32)
+	pinned := sets.New[string]()
+	for i := range policies {
+		rule := &policies[i]
+		if rule.Strategy.RollingUpdate == nil {
+			continue
+		}
+		if len(rule.Roles) <= 1 {
+			continue
+		}
+		for _, roleName := range rule.Roles {
+			replicas := renderedReplicas(rbg, roleName, scalingTargets)
+			if replicas <= 0 {
+				continue
+			}
+			pin := int32(0)
+			if rule.Strategy.RollingUpdate.Partition != nil {
+				partition, err := utils.CalculatePartitionReplicas(rule.Strategy.RollingUpdate.Partition, &replicas)
+				if err != nil {
+					// The rule's partition applies to every role it lists, so all of them are
+					// unknown, and every rule sharing one of them with this rule is affected.
+					unreadable.Insert(rule.Roles...)
+					parseErrs = append(parseErrs, fmt.Errorf("coordinated policy %q: %w", rule.Name, err))
+					break
+				}
+				pin = int32(partition)
+			} else if own, ok := rolePins[roleName]; ok {
+				pin = own
+			}
+			if !pinned.Has(roleName) || pin > partitions[roleName] {
+				partitions[roleName] = pin
+				pinned.Insert(roleName)
+			}
+		}
+	}
+	return partitions, unreadable, stderrors.Join(parseErrs...)
+}
+
+// ruleIndicesTouchingRoles returns the rules that reference any of the given roles. A rule
+// whose merged partition depends on an unreadable one has to be held, and so does every
+// rule that shares a role with it, because the merge keeps the larger partition.
+func ruleIndicesTouchingRoles(
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	roles sets.Set[string],
+) sets.Set[int] {
+	touching := sets.New[int]()
+	if roles.Len() == 0 {
+		return touching
+	}
+	for i := range policies {
+		for _, roleName := range policies[i].Roles {
+			if roles.Has(roleName) {
+				touching.Insert(i)
+				break
+			}
+		}
+	}
+	return touching
+}
+
+// freezeStatefulResizes pins the observed peers of a held rule at the count they render with. A
+// stateful child creates its new ordinals at the target revision, so a hold derived from the count
+// allows those on top of the instances the role already updated. The freeze has to last for as long
+// as the rule is held, not only for the reconcile that first sees the new count: once the child's
+// spec reflects it, the ordinary hold computes the count-based value and doubles the progress the
+// freeze was protecting. Stateless children keep the count-based hold, which is what their
+// calculation selects on.
+func freezeStatefulResizes(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	heldRules sets.Set[int],
+	scalingTargets map[string]int32,
+	strategies map[string]workloadsv1alpha2.RollingUpdate,
+	progress map[string]roleProgressAtTargetRevision,
+) {
+	for i := range policies {
+		if !heldRules.Has(i) {
+			continue
+		}
+		for _, roleName := range policies[i].Roles {
+			entry, ok := progress[roleName]
+			// Unknown progress is keepUnobservedHolds' case, and it already restores the carry.
+			if !ok || !entry.known {
+				continue
+			}
+			rendered := renderedReplicas(rbg, roleName, scalingTargets)
+			if rendered <= 0 {
+				continue
+			}
+			role, err := rbg.GetRole(roleName)
+			if err != nil || !workloadsv1alpha2.IsStatefulRole(role) {
+				continue
+			}
+			strategy, ok := strategies[roleName]
+			if !ok {
+				continue
+			}
+			strategy.Partition = ptr.To(intstr.FromInt32(rendered))
+			strategies[roleName] = strategy
+		}
+	}
+}
+
+// keepFailedBandHolds stops a rule whose skew band cannot be satisfied from releasing its stateful
+// peers. The hold such a rule renders is derived from the count, and a stateful child creates its
+// new ordinals at the target revision, so a scale-up lets the hold itself increase the progress it
+// exists to protect: a four-replica role with ordinals two and three updated, scaled to eight, came
+// back held at six, which creates ordinals six and seven at the target and moves progress to four
+// while the rule reports itself held. Two things follow. While the render count is ahead of the
+// count the child was observed at, the role is pinned at the count it renders with. Once the child
+// has caught up, the partition it already renders with is kept when it is the tighter of the two,
+// so the freeze survives the reconcile that first sees the new count.
+func keepFailedBandHolds(
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	failedRules sets.Set[int],
+	scalingTargets map[string]int32,
+	strategies map[string]workloadsv1alpha2.RollingUpdate,
+	progress map[string]roleProgressAtTargetRevision,
+) {
+	for i := range policies {
+		if !failedRules.Has(i) {
+			continue
+		}
+		for _, roleName := range policies[i].Roles {
+			entry, ok := progress[roleName]
+			// Unknown progress is keepUnobservedHolds' case, and a role whose child was never read
+			// has no observed count to compare the render count against.
+			if !ok || !entry.known || entry.replicas <= 0 {
+				continue
+			}
+			rendered := renderedReplicas(rbg, roleName, scalingTargets)
+			if rendered <= 0 {
+				continue
+			}
+			role, err := rbg.GetRole(roleName)
+			if err != nil || !workloadsv1alpha2.IsStatefulRole(role) {
+				continue
+			}
+			strategy, ok := strategies[roleName]
+			if !ok {
+				continue
+			}
+			held := rendered
+			if rendered <= entry.replicas {
+				// No new ordinal is created by this reconcile, so the count-based hold stands
+				// unless the child already renders a tighter partition than the rule computed.
+				if entry.heldPartition == nil {
+					continue
+				}
+				computed, err := resolvedPartition(strategy.Partition, rendered)
+				if err != nil {
+					continue
+				}
+				childPartition, err := resolvedPartition(entry.heldPartition, entry.replicas)
+				if err != nil || childPartition <= computed {
+					continue
+				}
+				held = childPartition
+			}
+			strategy.Partition = ptr.To(intstr.FromInt32(held))
+			strategies[roleName] = strategy
+		}
+	}
+}
+
+// rolesCoveredBySkewRules returns the roles a rule with a skew bound coordinates. Those are the only
+// roles whose progress feeds a decision, so they are the only ones a hold has to protect. A skew rule
+// covering a single role is skipped: the strategy calculation ignores it because a band needs a peer
+// to compare against, so a hold restored for it would freeze a role no rule paces and keep a
+// released partition from taking effect.
+func rolesCoveredBySkewRules(policies []workloadsv1alpha2.CoordinatedPolicyRule) sets.Set[string] {
+	roles := sets.New[string]()
+	for i := range policies {
+		rule := &policies[i]
+		if rule.Strategy.RollingUpdate == nil || rule.Strategy.RollingUpdate.MaxSkew == nil {
+			continue
+		}
+		if len(rule.Roles) < 2 {
+			continue
+		}
+		roles.Insert(rule.Roles...)
+	}
+	return roles
+}
+
+// ruleIndicesTouchingRolesWithSkew returns the rules that reference any of the roles and that bound
+// their progress with a skew, which is the only kind of rule whose result depends on confirmed
+// progress across roles.
+func ruleIndicesTouchingRolesWithSkew(
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	roles sets.Set[string],
+) sets.Set[int] {
+	touching := sets.New[int]()
+	if roles.Len() == 0 {
+		return touching
+	}
+	for i := range policies {
+		rule := &policies[i]
+		if rule.Strategy.RollingUpdate == nil || rule.Strategy.RollingUpdate.MaxSkew == nil {
+			continue
+		}
+		for _, roleName := range rule.Roles {
+			if roles.Has(roleName) {
+				touching.Insert(i)
+				break
+			}
+		}
+	}
+	return touching
 }
 
 func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
+	targetUpdated map[string]int32,
+	effectivePartitions map[string]int32,
+	scalingTargets map[string]int32,
+	progress map[string]roleProgressAtTargetRevision,
 ) (map[string]workloadsv1alpha2.RollingUpdate, error) {
 	if policyRule == nil ||
 		policyRule.Strategy.RollingUpdate == nil ||
 		len(policyRule.Roles) <= 1 {
 		return nil, nil
+	}
+
+	// A rule's maxUnavailable is the budget every role in it rolls with. An unreadable or negative
+	// value has to fail the rule and hold its roles: the stateless child resolves an unreadable
+	// value to 0 and rolls with no budget at all, and the stateful child fails its reconcile, so
+	// without the hold the rollout would freeze or stall with no warning.
+	// The canonical form is what gets rendered: a quoted count such as "1" is a count, but the
+	// child's parser rejects a non-percentage string, so copying the raw value would roll the role
+	// with a budget of 0.
+	var ruleMaxUnavailable *intstr.IntOrString
+	if maxUnavailable := policyRule.Strategy.RollingUpdate.MaxUnavailable; maxUnavailable != nil {
+		canonical, err := canonicalCountOrPercent(*maxUnavailable, "maxUnavailable")
+		if err != nil {
+			heldStrategies, holdErr := heldStrategiesForRules(
+				rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, nil, targetUpdated, effectivePartitions, scalingTargets,
+			)
+			return heldStrategies, fmt.Errorf("coordinated policy %q: %w", policyRule.Name, stderrors.Join(err, holdErr))
+		}
+		ruleMaxUnavailable = ptr.To(canonical)
 	}
 
 	// The roles that are under controlled by this coordination.
@@ -2169,6 +3467,34 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		if replicas := utils.GetRoleReplicasV2(rbg, role); replicas > 0 {
 			coordinationRoles.Insert(role)
 		}
+	}
+
+	// finalPartitions holds the user-set partition per role, and maxUpdatedFromPartition
+	// how far that partition lets each role be updated. The release decision inside
+	// calculateNextRollingTarget needs the second map: a follower pinned by a partition
+	// keeps a planned target above its observed count without ever reaching it.
+	finalPartitions := make(map[string]int32, len(coordinationRoles))
+	maxUpdatedFromPartition := make(map[string]int32, len(coordinationRoles))
+
+	if effectivePartitions == nil {
+		partitions, _, err := effectiveRolePartitions(rbg, []workloadsv1alpha2.CoordinatedPolicyRule{*policyRule}, scalingTargets)
+		if err != nil {
+			// The rule's own roles are the ones the error scopes to, so the whole rule holds.
+			return nil, err
+		}
+		effectivePartitions = partitions
+	}
+	for roleName := range coordinationRoles {
+		// The role renders at the coordinated scaling target, so the ceiling the release
+		// decision uses is derived from that count: spec replicas minus the partition lets
+		// the release wait for progress the rendered workload cannot make.
+		rendered := renderedReplicas(rbg, roleName, scalingTargets)
+		partition := effectivePartitions[roleName]
+		if rendered > 0 {
+			partition = min(partition, rendered)
+			maxUpdatedFromPartition[roleName] = max(rendered-partition, 0)
+		}
+		finalPartitions[roleName] = partition
 	}
 
 	// Initialize the maxUnavailable and partition.
@@ -2181,11 +3507,15 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		if role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
 			strategy = *(role.RolloutStrategy.RollingUpdate.DeepCopy())
 		}
-		if policyRule.Strategy.RollingUpdate.MaxUnavailable != nil {
-			strategy.MaxUnavailable = policyRule.Strategy.RollingUpdate.MaxUnavailable
+		if ruleMaxUnavailable != nil {
+			strategy.MaxUnavailable = ruleMaxUnavailable
 		}
 		if policyRule.Strategy.RollingUpdate.Partition != nil {
-			partition, err := utils.CalculatePartitionReplicas(policyRule.Strategy.RollingUpdate.Partition, role.Replicas)
+			if err := rejectNegativePartition(policyRule.Strategy.RollingUpdate.Partition); err != nil {
+				return nil, err
+			}
+			rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+			partition, err := utils.CalculatePartitionReplicas(policyRule.Strategy.RollingUpdate.Partition, &rendered)
 			if err != nil {
 				return nil, err
 			}
@@ -2195,55 +3525,111 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	}
 
 	// Calculate the next rolling target based on maxSkew.
-	nextRollingTarget := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, coordinationRoles)
+	nextRollingTarget, err := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, targetUpdated, coordinationRoles, maxUpdatedFromPartition, scalingTargets)
+	if err != nil {
+		// Hold this rule's roles where they are rather than letting them render with no
+		// partition, which would roll them in parallel with no skew bound at all. The
+		// other rules and the rest of the reconcile carry on.
+		heldStrategies := make(map[string]workloadsv1alpha2.RollingUpdate, len(coordinationRoles))
+		var holdErrs []error
+		// Iterate in sorted order: the joined error becomes the warning signature, and a set's
+		// iteration order would make the text differ between reconciles and defeat the dedup.
+		roleNames := coordinationRoles.UnsortedList()
+		sort.Strings(roleNames)
+		for _, roleName := range roleNames {
+			rendered := renderedReplicas(rbg, roleName, scalingTargets)
+			heldStrategy, holdErr := holdStrategy(
+				roleName,
+				withMergedPin(strategyRollingUpdate[roleName], min(finalPartitions[roleName], rendered)),
+				rendered,
+				targetUpdated[roleName],
+			)
+			if holdErr != nil {
+				holdErrs = append(holdErrs, holdErr)
+				continue
+			}
+			heldStrategies[roleName] = heldStrategy
+		}
+		return heldStrategies, fmt.Errorf("coordinated policy %q: %w", policyRule.Name, stderrors.Join(append([]error{err}, holdErrs...)...))
+	}
 
 	// Calculate the partition based one the next rolling target.
 	for _, role := range rbg.Spec.Roles {
 		if !coordinationRoles.Has(role.Name) {
 			continue
 		}
-		updatedTarget, ok := nextRollingTarget[role.Name]
-		if !ok {
-			continue
-		}
 		strategy := strategyRollingUpdate[role.Name]
 
 		// finalPartition is the user-settings target partition that should be respected by any coordination.
-		finalPartition := int32(0)
-		if strategy.Partition != nil && role.Replicas != nil {
-			finalPartitionInt, err := intstr.GetScaledValueFromIntOrPercent(strategy.Partition, int(*role.Replicas), true)
-			if err != nil {
-				return nil, err
-			}
-			finalPartition = int32(finalPartitionInt)
-		}
-
-		// stepPartition is the calculated partition based on the maxSkew.
-		if role.Replicas == nil {
+		// It is the merged pin: the tightest of the role's own partition and every rule partition
+		// covering it, capped at the rendered count.
+		rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+		if rendered <= 0 {
 			continue
 		}
-		stepPartition := max(*role.Replicas-updatedTarget, 0)
+		finalPartition := min(finalPartitions[role.Name], rendered)
 
-		if stepPartition > finalPartition {
-			strategy.Partition = ptr.To(intstr.FromInt32(stepPartition))
-		} else {
+		updatedTarget, ok := nextRollingTarget[role.Name]
+		if !ok {
+			// No skew-derived target for this role: the rule sets a partition without a
+			// maxSkew, or its band has no targets because fewer than two roles render. The
+			// init loop above rendered the raw rule partition, so the merged pin has to be
+			// applied here too -- otherwise a role pinned tighter than the rule renders the
+			// looser value and rolls past its own pin.
+			// The resolved count is written unconditionally. Keeping a raw percentage here because
+			// it reads as the same number is wrong: IntValue() reports zero for "25%", while the
+			// child resolves that percentage against its own count, and a merge with a rule holding
+			// the role compares the two forms as equal and can keep the percentage, which then
+			// releases the hold.
 			strategy.Partition = ptr.To(intstr.FromInt32(finalPartition))
+			strategyRollingUpdate[role.Name] = strategy
+			continue
 		}
+
+		// stepPartition is the calculated partition based on the maxSkew. It is measured
+		// against the replica count the role will render with, so a scaling target below the
+		// spec count does not pin the whole role: a partition at or above the rendered count
+		// reverses a partially updated rollout instead of pausing it.
+		roleSpec, roleErr := rbg.GetRole(role.Name)
+		strategy.Partition = ptr.To(intstr.FromInt32(partitionFor(partitionInput{
+			rendered:  rendered,
+			target:    updatedTarget,
+			hasTarget: true,
+			pin:       finalPartition,
+			hasPin:    finalPartition > 0,
+			observed:  progress[role.Name],
+			stateful:  roleErr == nil && workloadsv1alpha2.IsStatefulRole(roleSpec),
+		})))
 		strategyRollingUpdate[role.Name] = strategy
 	}
 	return strategyRollingUpdate, nil
 }
 
+// unreachableBandError reports a skew bound that no coordinated role can advance inside from the
+// progress it has observed. It is distinguished from the other ways a rule fails because it is the
+// one where the hold has to protect a stateful child from creating new ordinals at the target
+// revision, while a malformed or unreadable rule holds at the observed mix.
+type unreachableBandError struct {
+	detail string
+}
+
+func (e *unreachableBandError) Error() string {
+	return e.detail
+}
+
 func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
+	progress map[string]int32,
 	coordinationRoles sets.Set[string],
-) map[string]int32 {
+	maxUpdated map[string]int32,
+	scalingTargets map[string]int32,
+) (map[string]int32, error) {
 	// single role no need coordination for skew, just return
 	if policyRule.Strategy.RollingUpdate == nil ||
 		policyRule.Strategy.RollingUpdate.MaxSkew == nil ||
 		len(policyRule.Roles) <= 1 {
-		return nil
+		return nil, nil
 	}
 
 	var (
@@ -2257,30 +3643,61 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 		if !coordinationRoles.Has(role.Name) {
 			continue
 		}
-		desiredReplicas[role.Name] = *role.Replicas
+		// The band is a share of what the role renders with, so the desired count has to be
+		// the rendered count: against spec replicas a scaling target below spec resolves the
+		// follower bound to more replicas than the role runs and lets it roll in full.
+		rendered := renderedReplicas(rbg, role.Name, scalingTargets)
+		if rendered <= 0 {
+			// Coordinated scaling can hold a role at zero. A zero desired count divides to NaN
+			// in getFastestAndSlowestRole, which makes the slowest-role pick depend on map
+			// iteration order, so such a role takes no part in the band at all.
+			continue
+		}
+		desiredReplicas[role.Name] = rendered
 	}
 	for _, status := range roleStatuses {
 		if !coordinationRoles.Has(status.Name) {
 			continue
 		}
 		readyReplicas[status.Name] = status.ReadyReplicas
-		updatedReplicas[status.Name] = status.UpdatedReplicas
+	}
+	// The band measures progress toward the revision the RBG is about to render, not the count the
+	// child last reported for whatever revision it rolled. A completed rollout from the previous
+	// revision reads as full progress otherwise, so the skew calculation lets a follower run past a
+	// role that has made no progress at all on the new template.
+	for roleName := range coordinationRoles {
+		updatedReplicas[roleName] = progress[roleName]
 	}
 
-	maxSkewStr := policyRule.Strategy.RollingUpdate.MaxSkew.String()
-	return calculateNextRollingTarget(&maxSkewStr, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas)
+	// The band runs over the roles that actually render. Leaving a zero-rendered role in the
+	// set is not enough to skip its desired count: the ratio loop would still divide by the
+	// missing count, and the tie-break would make it the fastest reference, so the bound would
+	// collapse and drop the skew band for every other role in the rule.
+	//
+	// A rule left with one rendered role gets no skew-derived target, which is what a one-role
+	// rule gets: there is no second progress to measure a band against, so nothing bounds the
+	// surviving role's step. It still renders with the rule's canonical maxUnavailable, so
+	// dropping the band does not change the role's own disruption budget. Coordination is
+	// therefore suspended for a two-role rule while the other role is held at zero.
+	bandRoles := sets.New[string]()
+	for roleName := range desiredReplicas {
+		bandRoles.Insert(roleName)
+	}
+
+	return calculateNextRollingTarget(policyRule.Strategy.RollingUpdate.MaxSkew, bandRoles, desiredReplicas, updatedReplicas, readyReplicas, maxUpdated, policyRule.Strategy.RollingUpdate.IsParallelAdvanceEnabled())
 }
 
 func calculateNextRollingTarget(
-	maxSkewPercent *string,
+	maxSkew *intstr.IntOrString,
 	coordinationRoles sets.Set[string],
-	desiredReplicas, updatedReplicas, readyReplicas map[string]int32,
-) map[string]int32 {
+	desiredReplicas, updatedReplicas, readyReplicas, maxUpdated map[string]int32,
+	parallelAdvance bool,
+) (map[string]int32, error) {
 
 	// Get the fastest and slowest role in this coordination roles, to ensure the skew between them is not larger than maxSkew.
 	fastestRole, slowestRole := getFastestAndSlowestRole(coordinationRoles, desiredReplicas, updatedReplicas)
 	if fastestRole == "" || slowestRole == "" {
-		return nil
+		return nil, nil
 	}
 
 	// Initialize the rolling target for each role.
@@ -2289,18 +3706,33 @@ func calculateNextRollingTarget(
 		rollingTarget[role] = updatedReplicas[role]
 	}
 
+	// maxSkew arrives as the API type, so the helpers below take it as it is: an
+	// absolute value stays a replica count and a percentage stays a percentage. A quoted
+	// number is a replica count too, and anything unparseable stops the round rather than
+	// resolving to zero.
+	maxSkewValue, err := canonicalMaxSkew(*maxSkew)
+	if err != nil {
+		return nil, err
+	}
+
 	// Get the max skew with absolute value, we assume the maxSkew must >= 1 so that cannot block the entire upgrade.
-	maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(*maxSkewPercent), desiredReplicas[slowestRole])
+	maxSkewReplicas, err := utils.ParseIntStrAsNonZero(maxSkewValue, desiredReplicas[slowestRole])
+	if err != nil {
+		return nil, err
+	}
 
 	// The following codes calculate the next rolling target step for the slowest role under the constraint of maxSkew condition.
 	// We choose the fastest role as the reference, so we can get the balance threshold between the fastest and the slowest.
-	lowerBound, upperBound := calculateCoordinationUpdatedReplicasBound(intstr.FromString(*maxSkewPercent), updatedReplicas[fastestRole], desiredReplicas[fastestRole], desiredReplicas[slowestRole])
+	lowerBound, upperBound, err := calculateCoordinationUpdatedReplicasBound(maxSkewValue, updatedReplicas[fastestRole], desiredReplicas[fastestRole], desiredReplicas[slowestRole])
+	if err != nil {
+		return nil, err
+	}
 	balanceThreshold := (lowerBound + upperBound + 1) >> 1
 	distance2Balance := max(balanceThreshold-updatedReplicas[slowestRole], 0)
 
 	// Due to the synchronization between rbg and workloads, the rbg may not get the least updatedReplicas correctly here.
 	// We add maxSkew/2 to the next rolling step to make sure the skew is not too large.
-	nextRollingStep := max(distance2Balance, maxSkew>>1)
+	nextRollingStep := max(distance2Balance, maxSkewReplicas>>1)
 	if nextRollingStep == 0 && updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
 		nextRollingStep = 1
 	}
@@ -2311,9 +3743,101 @@ func calculateNextRollingTarget(
 	}
 
 	// The next rolling target = current rolling target + next rolling step.
-	// `upperBound + 1` is used for limiting the maximum rolling steps in some corner cases.
-	rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, upperBound+1)
-	return rollingTarget
+	// `upperBound + 1` is used for limiting the maximum rolling steps in some corner cases,
+	// and covers the rounding the percentage form does to whole replicas. An integer
+	// maxSkew is an exact replica count, so it gets no extra replica.
+	upperLimit := upperBound + 1
+	if maxSkewValue.Type == intstr.Int {
+		upperLimit = upperBound
+	}
+	// The slowest role is the one behind by progress ratio, which can still be ahead by
+	// count: with 1000 and 10 desired replicas, 100 updated is 10% and 9 updated is 90%.
+	// The bound is measured from the fastest role, so it can sit below what the slowest
+	// role already reached, and a target below that would roll the role backwards and
+	// then hold every other role at its current count. The skew bound never moves a target
+	// backwards; a partition the user raises mid-rollout still can, because capByPartition
+	// applies the new pin below the observed count and the role then rolls updated instances
+	// back to honor it.
+	// The skew target is computed before the role's own partition caps it, and the unreachable-band
+	// check below reads this value rather than the capped one: a user partition that pins the role
+	// at or below its observed count is a pin, not an unsatisfiable band, and reporting it as one
+	// would blame maxSkew for a hold the operator asked for.
+	uncappedSlowestTarget := max(min(updatedReplicas[slowestRole]+nextRollingStep, upperLimit), updatedReplicas[slowestRole])
+	rollingTarget[slowestRole] = capByPartition(uncappedSlowestTarget, maxUpdated, slowestRole)
+
+	// Advance every other role to the highest replica count the skew still allows
+	// against the slowest role's observed progress. Advancing only the slowest
+	// role costs up to one reconcile per replica in the coordination, since a
+	// round can move it by a single replica; the roles ahead of it can move in the
+	// same round as long as the progress difference stays inside maxSkew.
+	//
+	// The bound uses the slowest role's updatedReplicas, not its target for this
+	// round, so a slowest role whose workload has not progressed still holds the
+	// others back: maxSkew has to constrain observed progress, not the plan.
+	//
+	// Because every coordinated role advances in the same round, each role's own
+	// maxUnavailable applies concurrently: the aggregate that can be unavailable at
+	// once is the sum of each role's resolved maxUnavailable, not a single budget for
+	// the coordination. doc/features/coordinated-policy.md states that for operators.
+	// The loop runs even when the slowest role itself cannot move: its bound is measured
+	// from that role's observed count, so a role that is behind by count can catch up
+	// without taking the others past the skew.
+	//
+	// It runs only when the rule opts into parallelAdvance. Without the opt-in a round hands the
+	// slowest role and nothing else a new target, which is the pacing every earlier release had.
+	// That paces the advance, not the disruption: a replica counts as updated before it is ready,
+	// so the next round can hand the next role a target while the previous role's replica is
+	// still unavailable, and two roles can each have a replica unavailable at the same time.
+	// How far that one role moves is
+	// resolved differently for a numeric maxSkew and for the rendered replica basis, and the
+	// upgrade notes in doc/features/coordinated-policy.md list those changes.
+	if parallelAdvance {
+		for role := range coordinationRoles {
+			if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
+				continue
+			}
+			_, roleUpper, err := calculateCoordinationUpdatedReplicasBound(
+				maxSkewValue, updatedReplicas[slowestRole],
+				desiredReplicas[slowestRole], desiredReplicas[role])
+			if err != nil {
+				return nil, err
+			}
+			roleUpper = capByPartition(roleUpper, maxUpdated, role)
+			if roleUpper > rollingTarget[role] {
+				rollingTarget[role] = min(roleUpper, desiredReplicas[role])
+			}
+		}
+	}
+
+	// A count band can be unreachable from the current state: with maxSkew 50, a 1000 replica
+	// role at 100 updated and a 10 replica role at 9 cannot get any closer, because the trailing
+	// role can only reach 10 and the bound is measured from the leader's observed count. The
+	// bound is a guarantee, so the rollout holds here rather than being released past it: the
+	// rule fails with the numbers below, its roles are pinned at their observed mix, and the
+	// warning names the policy so the operator can widen maxSkew or change the replica counts.
+	//
+	// Holding is the behaviour for an integer maxSkew. A percentage keeps the pre-existing
+	// reading of the field, which never had a release either; whether percentages should gain
+	// one is a separate discussion, so this branch covers both forms.
+	anyOtherRoleAdvanced := false
+	for role := range coordinationRoles {
+		if role != slowestRole && rollingTarget[role] > updatedReplicas[role] {
+			anyOtherRoleAdvanced = true
+			break
+		}
+	}
+	if !anyOtherRoleAdvanced &&
+		uncappedSlowestTarget <= updatedReplicas[slowestRole] &&
+		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
+		return nil, &unreachableBandError{detail: fmt.Sprintf(
+			"maxSkew %s cannot be satisfied: %s has %d of %d replicas updated and %s has %d of %d, "+
+				"so no coordinated role can advance inside the bound; raise maxSkew or adjust the replica counts",
+			maxSkewValue.String(),
+			slowestRole, updatedReplicas[slowestRole], desiredReplicas[slowestRole],
+			fastestRole, updatedReplicas[fastestRole], desiredReplicas[fastestRole],
+		)}
+	}
+	return rollingTarget, nil
 }
 
 func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplicas, updatedReplicas map[string]int32) (string, string) {
@@ -2330,17 +3854,39 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 		if utils.ABSFloat64(rollingRatio[roles[i]]-rollingRatio[roles[j]]) > 1e-6 {
 			return rollingRatio[roles[i]] < rollingRatio[roles[j]]
 		}
-		return desiredReplicas[roles[i]] > desiredReplicas[roles[j]]
+		if desiredReplicas[roles[i]] != desiredReplicas[roles[j]] {
+			return desiredReplicas[roles[i]] > desiredReplicas[roles[j]]
+		}
+		// Equal progress and equal size would otherwise leave the pick to map iteration order,
+		// and the pacing decision with it: two roles that start a rollout together are exactly
+		// this case.
+		return roles[i] < roles[j]
 	})
 	return roles[coordinationRoles.Len()-1], roles[0]
+}
+
+// roleRollingUpdate returns a copy of the role's own rolling update strategy, which is what
+// every rule starts from before it applies its own maxUnavailable.
+func roleRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) workloadsv1alpha2.RollingUpdate {
+	strategy := workloadsv1alpha2.RollingUpdate{}
+	for _, role := range rbg.Spec.Roles {
+		if role.Name == roleName && role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
+			strategy = *(role.RolloutStrategy.RollingUpdate.DeepCopy())
+			break
+		}
+	}
+	return strategy
 }
 
 // mergeStrategyRollingUpdate merges the strategies of two coordination rules,
 // keeping the smaller maxUnavailable and the larger partition for a role both
 // rules control. Values are scaled against the role's replicas, so an integer
-// and a percentage compare by the number of replicas they stand for.
+// and a percentage compare by the number of replicas they stand for. An unset
+// maxUnavailable is not "no limit": it compares as the RoleInstanceSet default
+// the child falls back to, so a rule that asks for less still wins the merge.
 func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
-	strategiesA, strategiesB map[string]workloadsv1alpha2.RollingUpdate) map[string]workloadsv1alpha2.RollingUpdate {
+	strategiesA, strategiesB map[string]workloadsv1alpha2.RollingUpdate,
+	scalingTargets map[string]int32) map[string]workloadsv1alpha2.RollingUpdate {
 	merged := make(map[string]workloadsv1alpha2.RollingUpdate, len(strategiesA))
 	for role, strategyA := range strategiesA {
 		merged[role] = strategyA
@@ -2351,9 +3897,24 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 			merged[role] = strategyB
 			continue
 		}
-		replicas := int(utils.GetRoleReplicasV2(rbg, role))
-		maxUnavailableA, _ := intstr.GetScaledValueFromIntOrPercent(strategyA.MaxUnavailable, replicas, true)
-		maxUnavailableB, _ := intstr.GetScaledValueFromIntOrPercent(strategyB.MaxUnavailable, replicas, true)
+		// The rules resolved their partitions against the count the role renders with, so the
+		// comparison between two of them has to use that same basis: against spec replicas a
+		// scaling target below spec can keep a partition the rendered count would not.
+		replicas := int(renderedReplicas(rbg, role, scalingTargets))
+		// Both sides carry the role's own maxSurge, since no rule sets one, and the child
+		// rounds the winning percentage against it. Resolve the surge here so the comparison
+		// uses the child's rounding rather than rounding every percentage up.
+		roleStrategy := roleRollingUpdate(rbg, role)
+		surgeReplicas, _ := intstr.GetScaledValueFromIntOrPercent(roleStrategy.MaxSurge, replicas, true)
+		// GetScaledValueFromIntOrPercent reads nil as zero, so comparing the raw fields would
+		// let an unset side win and keep the default while a rule asked for less. Resolve both
+		// sides to the value the child rolls with before comparing.
+		maxUnavailableA := effectiveMaxUnavailable(
+			strategyA.MaxUnavailable, roleStrategy.MaxUnavailable, replicas, surgeReplicas,
+		)
+		maxUnavailableB := effectiveMaxUnavailable(
+			strategyB.MaxUnavailable, roleStrategy.MaxUnavailable, replicas, surgeReplicas,
+		)
 		if maxUnavailableA > maxUnavailableB {
 			strategyA.MaxUnavailable = strategyB.MaxUnavailable
 		}
@@ -2373,7 +3934,117 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 	return merged
 }
 
+// capByPartition limits a target to what the role's user-set partition actually lets it
+// reach. The caller keeps the larger of the computed step partition and the user's
+// partition, so a role pinned by the user never gets past desired minus that partition;
+// planning past it would keep the release decision waiting on progress that can never
+// happen. A nil map means no partition is set for any role.
+func capByPartition(target int32, maxUpdated map[string]int32, role string) int32 {
+	ceiling, ok := maxUpdated[role]
+	if !ok {
+		return target
+	}
+	return min(target, ceiling)
+}
+
+// effectiveMaxUnavailable returns how many replicas a budget actually allows unavailable,
+// resolved the way the child resolves it, so two rules are compared by what they cost rather
+// than by how they are written.
+//
+// An unset budget is neither "no limit" nor the CRD's 10% fallback. validateRolloutStrategy
+// supplies one replica when the role has no rolling update settings of its own, and that runs
+// before the coordination override, so one replica is what such a role rolls with; comparing
+// against 10% would let a rule asking for five replicas win the merge and raise the effective
+// budget from one to five.
+//
+// A percentage rounds up only when the role cannot surge. Both RoleInstanceSet implementations
+// round maxUnavailable down when maxSurge is positive, so on four replicas with a surge of one
+// a 10% budget is zero unavailable while a count of one is one: comparing both with roundUp
+// would read them as a tie and let rule order decide which one the role rolls with.
+//
+// An unreadable value is compared as that same one-replica default. A rule's unreadable budget
+// holds the rule before its strategy merges, so only a role-level value can arrive here, and the
+// child fails its reconcile on it; the merge must not hand the role a looser budget because the
+// tighter side could not be parsed.
+// effectiveMaxUnavailable returns the Pod budget the child resolves for one side of the merge.
+// The comparison stays in int: a percentage large enough to overflow int32 is still a larger
+// budget than an explicit count, and narrowing it made the overflowing side negative and win the
+// stricter-budget merge.
+func effectiveMaxUnavailable(
+	budget *intstr.IntOrString, roleBudget *intstr.IntOrString, replicas, surgeReplicas int,
+) int {
+	resolved := budget
+	if resolved == nil {
+		resolved = roleBudget
+	}
+	if resolved == nil {
+		return 1
+	}
+	canonical, err := canonicalCountOrPercent(*resolved, "maxUnavailable")
+	if err != nil {
+		return 1
+	}
+	scaled, err := intstr.GetScaledValueFromIntOrPercent(&canonical, replicas, surgeReplicas == 0)
+	if err != nil {
+		return 1
+	}
+	return scaled
+}
+
+// canonicalMaxSkew turns the quoted numeric form of maxSkew into the count form the
+// helpers below understand.
+func canonicalMaxSkew(maxSkew intstr.IntOrString) (intstr.IntOrString, error) {
+	// A band below one replica is rejected at admission, but a policy stored before that check
+	// can still carry one, and refusing it here would freeze a rollout that progressed before
+	// the upgrade: a stored "0%" keeps the reading it has always had, where the percentage form
+	// gets the whole replica of rounding that lets the slowest role move. A stored count of zero
+	// has no such allowance and reports the band as unreachable, which names the value instead of
+	// holding silently.
+	return canonicalCountOrPercent(maxSkew, "maxSkew")
+}
+
+// canonicalCountOrPercent turns the quoted numeric form of a coordination value into the form
+// the helpers below understand. The CRD accepts a count as an IntOrString string, and the
+// percentage path rejects a string without a percent sign, so without this the value silently
+// resolved to zero. A quoted percentage stays a percentage, and anything else, including a
+// negative count, is an error rather than a silent zero.
+//
+// The value is parsed exactly as written, with no trimming. The raw string is what gets
+// rendered into the child, and the child does not trim either: the stateless child drops the
+// parse error and rolls with a budget of 0, and the stateful child fails its reconcile. A
+// padded value such as " 5" therefore has to fail here, where the rule is held and the warning
+// names it, rather than pass a lenient check and freeze the rollout silently.
+func canonicalCountOrPercent(value intstr.IntOrString, field string) (intstr.IntOrString, error) {
+	if value.Type != intstr.String {
+		if value.Type == intstr.Int && value.IntVal < 0 {
+			return value, fmt.Errorf("%s %q must not be negative", field, value.String())
+		}
+		return value, nil
+	}
+	raw := value.StrVal
+	if parsed, err := strconv.ParseInt(raw, 10, 32); err == nil {
+		if parsed < 0 {
+			return value, fmt.Errorf("%s %q must not be negative", field, value.StrVal)
+		}
+		return intstr.FromInt32(int32(parsed)), nil
+	}
+	if strings.HasSuffix(raw, "%") {
+		percent, err := strconv.ParseInt(strings.TrimSuffix(raw, "%"), 10, 32)
+		if err != nil {
+			return value, fmt.Errorf("%s %q is not a percentage", field, value.StrVal)
+		}
+		if percent < 0 {
+			return value, fmt.Errorf("%s %q must not be negative", field, value.StrVal)
+		}
+		return intstr.FromString(raw), nil
+	}
+	return value, fmt.Errorf("%s %q is neither a replica count nor a percentage", field, value.StrVal)
+}
+
 // calculateCoordinationUpdatedReplicasBound calculate the updated replicas bound for the request role based on the reference role.
+// An absolute maxSkew is a replica count, so it bounds the difference in updated replicas
+// directly. A percentage is relative to each role's own desired replicas, and for that
+// form the bound is derived as follows:
 // Explanation:
 // a = updated replicas of the given reference role
 // x = updated replicas of the role we want to calculate
@@ -2385,12 +4056,28 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 // a/b - x/d <= s/100
 // x/d - a/b <= s/100
 // => (100*a*d - s*b*d) / (100*b) <= x <= (100*a*d + s*b*d) / (100*b)
-func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUpdated, refDesired, requestDesired int32) (int32, int32) {
+func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUpdated, refDesired, requestDesired int32) (int32, int32, error) {
 	if refDesired == 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
+
+	// An absolute maxSkew is a count of updated replicas, not a share of the desired replicas: the
+	// request role may sit at most that many updated replicas ahead of or behind the
+	// reference role, whatever the two roles' desired counts are.
+	if maxSkew.Type == intstr.Int {
+		skew := int64(max(maxSkew.IntVal, 0))
+		lower := max(int64(refUpdated)-skew, 0)
+		// Clamp before the cast: a maxSkew near math.MaxInt32 would wrap to a negative
+		// int32 and silently stop followers advancing on a band that should be unbounded.
+		upper := min(int64(refUpdated)+skew, math.MaxInt32)
+		return int32(lower), int32(upper), nil
+	}
+
 	// We present maxSkew as a percentage using fraction, e.g., 10/100 for 10%.
-	maxSkewPercent, _ := intstr.GetScaledValueFromIntOrPercent(&maxSkew, 100, true)
+	maxSkewPercent, err := intstr.GetScaledValueFromIntOrPercent(&maxSkew, 100, true)
+	if err != nil {
+		return 0, 0, fmt.Errorf("resolve maxSkew %q: %w", maxSkew.String(), err)
+	}
 
 	// using int64 to avoid overflow and to maintain precision
 	a := int64(refUpdated)
@@ -2401,7 +4088,11 @@ func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUp
 	// handle the case where `A % B != 0`, we use rounding to the nearest integer to get the result.
 	lower := math.Round(float64(max(100*a*d-s*b*d, 0)) / float64(100*b))
 	upper := math.Round(float64(max(s*b*d+100*a*d, 0)) / float64(100*b))
-	return int32(lower), int32(upper)
+	// Admission accepts an arbitrarily large percentage, and with a large role the upper bound can
+	// pass MaxInt32, where the conversion to int32 is implementation-defined and can come back
+	// negative: a negative bound would look like a band that cannot be reached. Clamp both bounds
+	// the way the integer branch does before converting.
+	return int32(min(lower, math.MaxInt32)), int32(min(upper, math.MaxInt32)), nil
 }
 
 // DiscoveryConfigMapPredicate enqueues only ConfigMap deletion. Creation and

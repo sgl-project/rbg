@@ -169,7 +169,7 @@ In PD-disaggregated architecture, Prefill and Decode are two independent roles, 
 
 ### Configuring CoordinatedPolicy
 
-`CoordinatedPolicy` is an independent CRD used to define cross-role coordination policies. It controls the update progress difference between roles via the `maxSkew` parameter.
+`CoordinatedPolicy` is an independent CRD used to define cross-role coordination policies. It bounds each follower role's next step against the slowest role's observed progress via the `maxSkew` parameter. That is a per-role bound, not a cap on the spread between roles; see the [coordinated policy](../../features/coordinated-policy.md) feature doc for the exact reading.
 
 > **Important**: The binding between a `CoordinatedPolicy` and a `RoleBasedGroup` is based on **same-name matching within the same namespace** — that is, a `CoordinatedPolicy` only takes effect for the RBG that has the **same namespace and the same name**. Therefore, the `CoordinatedPolicy`'s `metadata.name` and `metadata.namespace` must exactly match those of the target RBG. Each RBG can be bound to at most one CoordinatedPolicy.
 
@@ -234,23 +234,23 @@ spec:
 | --- | --- | --- | --- | --- |
 | `spec.policies[].name` | string | Yes | - | Policy name, unique within the CoordinatedPolicy |
 | `spec.policies[].roles` | []string | Yes | - | List of role names that need coordination |
-| `spec.policies[].strategy.rollingUpdate.maxSkew` | string | No | `"100%"` | Maximum allowed progress deviation (percentage). Lower values mean tighter coordination |
-| `spec.policies[].strategy.rollingUpdate.maxUnavailable` | string | No | - | Maximum proportion of unavailable instances allowed during coordinated update |
+| `spec.policies[].strategy.rollingUpdate.maxSkew` | intOrString | No | unset | Allowance for a follower role's next step over the slowest role's observed progress. Omitting it skips the skew band entirely: no skew-derived target is computed and the rollout is not coordinated by `maxSkew`. A percentage is relative to the role's rendered replica count; an integer such as `2` or `"2"` is that many replicas. Lower values mean tighter coordination |
+| `spec.policies[].strategy.rollingUpdate.maxUnavailable` | intOrString | No | - | Maximum unavailable instances allowed during a coordinated update. Accepts an absolute count (for example `2`), a quoted count (for example `"2"`), or a percentage (for example `"25%"`); the value is canonicalized before it is rendered |
 
 ### How Coordinated Upgrades Work
 
 Assume Prefill has 7 instances, Decode has 3 instances, `maxSkew: "10%"`:
 
 1. **Calculate update progress**: Each role's update progress = updated instances / total instances
-2. **Control progress difference**: Controller ensures the update progress difference between Prefill and Decode does not exceed 10%
-3. **Coordinate update order**: If Prefill updates too fast, Controller pauses Prefill's update, waiting for Decode to catch up; and vice versa
+2. **Bound each step**: Controller bounds a role's next step against the slowest role's observed progress, within the `maxSkew` allowance plus whole-replica rounding. That is a per-role bound, so the difference between the two can still exceed 10%; it is not a cap on the spread
+3. **Coordinate update order**: By default only the slowest role advances in a round, and a follower can only move up to its allowance over that role. With `parallelAdvance: true` the followers advance in the same round and the spread can exceed `maxSkew`
 
 **Example**:
 
 + Prefill updated 4/7 = 57% of instances
 + Decode updated 1/3 = 33% of instances
 + Progress difference = 57% - 33% = 24% > 10% (exceeds maxSkew)
-+ Controller pauses Prefill's update, prioritizes updating Decode, until progress difference <= 10%
++ The Controller holds Prefill and advances Decode, the slowest role, up to the bound `maxSkew` sets against Prefill's observed progress. Prefill resumes once that bound allows it, so the difference between the two is not capped at 10%
 
 ### Choosing maxSkew
 
@@ -259,7 +259,7 @@ Assume Prefill has 7 instances, Decode has 3 instances, `maxSkew: "10%"`:
 | `"1%"` | Near-synchronous update, minimal progress difference | Scenarios requiring strict version consistency |
 | `"10%"` | Allows small progress difference | Most production environments |
 | `"50%"` | Allows larger progress difference | Higher update speed requirements, lower consistency requirements |
-| `"100%"` | No progress difference limit (default) | No coordination needed, each role updates independently |
+| `"100%"` | No progress difference limit | No coordination needed, each role updates independently |
 
 > **Note**: The lower the `maxSkew`, the slower the update speed, but the higher the version consistency across roles. It is recommended to choose an appropriate value based on business requirements and cluster scale.
 >

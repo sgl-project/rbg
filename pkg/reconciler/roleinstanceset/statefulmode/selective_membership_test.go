@@ -19,6 +19,7 @@ package statefulmode
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -456,4 +457,62 @@ func TestDenseSurgeSurvivesExclusionRemoval(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []int{0, 1, 2, 4}, topo.ordinals, "clearing input must not reinterpret an existing surge identity")
 	}
+}
+
+// TestPartitionCarriedAcrossScaleUpKeepsTheUpdatedCount runs the carried partition through the
+// stateful reconciliation path. A four-replica role held at partition three has one instance at the
+// update revision, and ordinal three is below the partition, so the controller leaves it there:
+// buildUpdateTargets only visits ordinals at or above the partition. Scaling to eight therefore
+// creates every new ordinal at the target revision when the partition is seven, which leaves two
+// updated instances where the hold allows one. The partition the coordination calculation now
+// carries is the rendered count, which creates the new ordinals at the current revision.
+func TestPartitionCarriedAcrossScaleUpKeepsTheUpdatedCount(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		partition int32
+		want      int
+	}{
+		{name: "count carried as rendered minus updated", partition: 7, want: 2},
+		{name: "new ordinals frozen at the current revision", partition: 8, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRollbackTestHarness(t, "scale-carry", 8, tc.partition, 0)
+			// Ordinals zero to two are on the current revision, ordinal three is the one the hold
+			// has already allowed and it sits below the partition.
+			instances := []*workloadsv1alpha2.RoleInstance{
+				h.instance(0, h.current.Name, true),
+				h.instance(1, h.current.Name, true),
+				h.instance(2, h.current.Name, true),
+				h.instance(3, h.intermediate.Name, true),
+			}
+			_, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, h.current, h.intermediate, 0,
+				instances, []*apps.ControllerRevision{h.current, h.intermediate})
+			require.NoError(t, err)
+
+			currentSet, err := ApplyRevision(h.set, h.current)
+			require.NoError(t, err)
+			updateSet, err := ApplyRevision(h.set, h.intermediate)
+			require.NoError(t, err)
+
+			updated := 1 // ordinal three keeps the revision it already has.
+			for _, created := range h.objects.created {
+				ordinal := createdOrdinal(t, h.set.Name, created)
+				revision := getInstanceRevision(newVersionedInstance(
+					currentSet, updateSet, h.current.Name, h.intermediate.Name, ordinal, ordinal))
+				if revision == h.intermediate.Name {
+					updated++
+				}
+			}
+			require.Equal(t, tc.want, updated,
+				"updated instances after scaling four replicas to eight at partition %d", tc.partition)
+		})
+	}
+}
+
+func createdOrdinal(t *testing.T, setName, createdName string) int {
+	t.Helper()
+	suffix := createdName[len(setName)+1:]
+	ordinal, err := strconv.Atoi(suffix)
+	require.NoError(t, err, "created instance %q does not end in an ordinal", createdName)
+	return ordinal
 }

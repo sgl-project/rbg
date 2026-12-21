@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
 )
@@ -107,6 +108,43 @@ var _ = Describe("CoordinatedPolicy admission", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("spec.policies[name=scaling-second].strategy.scaling.maxSkew"))
 		Expect(err.Error()).NotTo(ContainSubstring("spec.policies[name=scaling]"))
+	})
+
+	It("rejects newly written rolling-update violations", func() {
+		for _, tc := range []struct {
+			field   string
+			rolling workloadsv1alpha2.RollingUpdateCoordinationStrategy
+		}{
+			{field: "partition", rolling: workloadsv1alpha2.RollingUpdateCoordinationStrategy{Partition: ptr.To(intstr.FromString("not-a-partition"))}},
+			{field: "maxUnavailable", rolling: workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxUnavailable: ptr.To(intstr.FromInt32(-1))}},
+		} {
+			policy := buildRollingPolicy("bad-rolling", namespace, tc.rolling)
+			err := testutil.K8sClient.Create(testutil.Ctx, policy)
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "%v", err)
+			Expect(err.Error()).To(ContainSubstring("spec.policies[name=rolling].strategy.rollingUpdate." + tc.field))
+		}
+	})
+
+	It("ratchets a stored rolling-update violation without admitting a new one", func() {
+		seedStoredPolicy(buildRollingPolicy("stored-rolling", namespace, workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+			Partition: ptr.To(intstr.FromString("not-a-partition")),
+		}))
+
+		labelled := getCoordinatedPolicy("stored-rolling", namespace)
+		labelled.Labels = map[string]string{"team": "inference"}
+		Expect(testutil.K8sClient.Update(testutil.Ctx, labelled)).To(Succeed())
+
+		changed := getCoordinatedPolicy("stored-rolling", namespace)
+		strategy := changed.Spec.Policies[0].Strategy.RollingUpdate
+		strategy.MaxUnavailable = ptr.To(intstr.FromInt32(-1))
+		err := testutil.K8sClient.Update(testutil.Ctx, changed)
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("spec.policies[name=rolling].strategy.rollingUpdate.maxUnavailable"))
+		Expect(err.Error()).NotTo(ContainSubstring(".rollingUpdate.partition"))
+
+		strategy.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+		strategy.Partition = ptr.To(intstr.FromString("50%"))
+		Expect(testutil.K8sClient.Update(testutil.Ctx, changed)).To(Succeed())
 	})
 
 	It("admits a stored gang violation on a label-only update and rejects a new one", func() {
@@ -277,6 +315,16 @@ func buildCoordinatedPolicy(
 				},
 			},
 		},
+	}
+}
+
+func buildRollingPolicy(name, namespace string, rolling workloadsv1alpha2.RollingUpdateCoordinationStrategy) *workloadsv1alpha2.CoordinatedPolicy {
+	return &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+			Name: "rolling", Roles: []string{"prefill", "decode"},
+			Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{RollingUpdate: &rolling},
+		}}},
 	}
 }
 

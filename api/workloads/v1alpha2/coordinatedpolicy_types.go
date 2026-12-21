@@ -134,8 +134,23 @@ type GangSchedulingStrategy struct {
 
 // RollingUpdateCoordinationStrategy defines the coordination parameters for rolling updates.
 type RollingUpdateCoordinationStrategy struct {
-	// MaxSkew is the maximum allowed skew between the update progress of different roles.
-	// Can be an absolute number (e.g., 5) or a percentage (e.g., "10%").
+	// MaxSkew bounds a follower's progress against the slowest role's observed count. A number
+	// is a replica count, a percentage a share of a role's replicas; the bound is per role, not
+	// a cap on the spread.
+	//
+	// The pacing below only applies when this field is set: a rule without a maxSkew has no band
+	// to pace against, so every role advances on its own budget in either mode.
+	//
+	// By default only the slowest role advances in a round, which is the pacing every earlier
+	// release had. With ParallelAdvance set, followers advance in the same round as the slowest
+	// role, so the spread between two roles can exceed maxSkew. A replica is a RoleInstance, so
+	// an absolute value equals a pod count only when each replica owns one Pod.
+	//
+	// The bound is a guarantee: a rollout whose remaining skew cannot be reached from the current
+	// state holds instead of being released past it. The rule reports that maxSkew cannot be
+	// satisfied together with the counts it compared, and the coordinated roles stay at their
+	// observed mix until maxSkew or the replica counts change. A value below 1 is rejected at
+	// admission, because a zero-width band can never advance.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
 	MaxSkew *intstr.IntOrString `json:"maxSkew,omitempty"`
@@ -151,6 +166,26 @@ type RollingUpdateCoordinationStrategy struct {
 	// +optional
 	// +kubebuilder:validation:XIntOrString
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+
+	// ParallelAdvance lets roles advance together within maxSkew, and only changes pacing when
+	// maxSkew is set; without a band every role already advances on its own budget. Off by
+	// default.
+	//
+	// Off keeps the pacing every earlier release had: only the slowest role advances in a
+	// round. A rule without maxSkew accepts the flag and is unchanged by it, rather than
+	// rejecting the combination.
+	//
+	// Roles that advance together each apply their own maxUnavailable in the same round, so
+	// the aggregate a coordination can take down at once is the sum of the per-role budgets
+	// rather than one role's. doc/features/coordinated-policy.md states how they add up.
+	// +optional
+	ParallelAdvance *bool `json:"parallelAdvance,omitempty"`
+}
+
+// IsParallelAdvanceEnabled reports whether the rule advances roles together. An unset field is the
+// off case, and an explicit false survives a typed round trip because the field is a pointer.
+func (in *RollingUpdateCoordinationStrategy) IsParallelAdvanceEnabled() bool {
+	return in != nil && in.ParallelAdvance != nil && *in.ParallelAdvance
 }
 
 // ScalingCoordinationStrategy defines the coordination parameters for scaling.

@@ -1418,7 +1418,7 @@ func Test_setExclusiveAffinities(t *testing.T) {
 	}
 }
 
-func Test_exclusiveAffinityApplied(t *testing.T) {
+func TestExclusiveAffinityApplied(t *testing.T) {
 	tests := []struct {
 		name string // description of this test case
 		// Named input parameters for target function.
@@ -1520,7 +1520,7 @@ func Test_exclusiveAffinityApplied(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := exclusiveAffinityApplied(tt.podTemplateSpec, tt.topologyKey)
+			got := ExclusiveAffinityApplied(tt.podTemplateSpec, tt.topologyKey)
 			if got != tt.want {
 				t.Errorf("exclusiveAffinityApplied() = %v, want %v", got, tt.want)
 			}

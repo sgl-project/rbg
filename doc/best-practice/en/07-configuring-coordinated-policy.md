@@ -51,7 +51,7 @@ Problems:
 - New-version Prefill and old-version Decode may have protocol incompatibilities
 - Prefill has many unavailable instances while Decode is still serving normally
 
-`CoordinatedPolicy` uses the `maxSkew` parameter to control the progress difference between roles, ensuring they advance in lockstep.
+`CoordinatedPolicy` uses the `maxSkew` parameter to bound each role's next step against the slowest role's observed progress, so roles advance together. The bound is per role; it does not cap the difference between roles.
 
 ---
 
@@ -167,7 +167,7 @@ spec:
 
 ### How maxSkew Works
 
-`maxSkew` controls the creation progress difference between roles. The Controller calculates each role's deployment progress (created replicas / target replicas) and ensures the progress difference between any two roles does not exceed `maxSkew`.
+`maxSkew` accepts only percentages for coordinated scaling. The controller calculates progress as created replicas divided by target replicas. For an unfinished role, it uses the slowest unfinished role's observed progress plus `maxSkew` as the progress ceiling for the next target, rounded up to a whole replica and capped at the role's desired count. A role already at or above that progress is held at its current count while the slower roles catch up. If no role advances, the slowest unfinished roles each advance by one replica so the rollout can continue, including at zero skew.
 
 Assume Prefill has a target replica count of 5 and Decode has a target replica count of 10, with `maxSkew: "10%"`:
 
@@ -263,8 +263,9 @@ spec:
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `strategy.rollingUpdate.maxSkew` | intOrString | No | `"100%"` | Allowed update progress deviation between roles |
+| `strategy.rollingUpdate.maxSkew` | intOrString | No | unset | Bound on each role's next step, measured against the slowest role's observed progress. It is a per-role bound, not a cap on the difference between roles. Omitting it skips the skew band entirely, and a value below 1 is rejected at admission because a zero-width band can never advance |
 | `strategy.rollingUpdate.maxUnavailable` | intOrString | No | - | Maximum unavailable instances allowed per role during coordinated update. Percentages are scaled against each role's own replica count. This value overrides the role's own `rolloutStrategy.rollingUpdate.maxUnavailable` |
+| `strategy.rollingUpdate.parallelAdvance` | bool | No | `false` | Let the followers advance in the same round as the slowest role instead of one role per round. Only meaningful for a rule that lists two or more roles, and only changes pacing when `maxSkew` is set: without a band every role already advances on its own budget and the flag is a no-op |
 | `strategy.rollingUpdate.partition` | intOrString | No | - | Partition value for coordinated updates. Percentages are scaled against each role's own replica count (e.g., `"50%"` becomes 4 on a 7-replica role and 2 on a 3-replica one). It acts as a floor only: if `maxSkew` derives a larger partition, the latter wins |
 
 ### How Coordinated Upgrade Works
@@ -272,7 +273,7 @@ spec:
 Assume Prefill has 7 instances and Decode has 3 instances, with `maxSkew: "10%"`:
 
 1. **Calculate update progress**: Each role's update progress = updated instances / total instances
-2. **Control progress difference**: The Controller ensures the update progress difference between Prefill and Decode does not exceed 10%
+2. **Bound each role's step**: every follower role's target is bounded against the slowest role's observed progress, and the slowest role's own step against the fastest. The bound applies per role, not to the spread between roles. By default only the slowest role advances in a round, which is the pacing every release before `parallelAdvance` had; with `parallelAdvance: true` the followers advance in the same round, so the spread can exceed `maxSkew`. The flag only changes pacing when `maxSkew` is set: a rule with no band already lets every role advance on its own budget, and `parallelAdvance: true` there is accepted and changes nothing. The bound is a guarantee: a band that cannot be reached from the current state holds the rule and reports that `maxSkew` cannot be satisfied, rather than being released past the bound. See [Coordinated Policy](../../features/coordinated-policy.md) for the exact guarantee
 3. **Coordinate update order**: If Prefill updates too fast, the Controller temporarily holds Prefill's update and waits for Decode to catch up
 
 #### Coordinated Upgrade Process (maxSkew: 10%)
@@ -291,7 +292,7 @@ Progress difference: `57% - 33% = 24%`, exceeds `10%`. The Controller temporaril
 | `"1%"` | Nearly synchronous update, minimal progress difference | Scenarios requiring extremely high version consistency |
 | `"10%"` | Allows small progress differences | Most production environments |
 | `"50%"` | Allows larger progress differences | Prioritizes update speed over consistency |
-| `"100%"` | No progress difference restriction (default) | No coordination needed, roles update independently |
+| `"100%"` | No progress difference restriction | No coordination needed, roles update independently |
 
 > **Note**: The smaller the `maxSkew`, the slower the update, but the higher the version consistency across roles. Choose an appropriate value based on business requirements and cluster size.
 >
