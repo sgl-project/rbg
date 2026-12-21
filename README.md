@@ -313,6 +313,19 @@ those addresses need `sharedServiceSelection: All`, which replaces the worker Po
 planned for a window that tolerates a worker rollout. See the
 [KEP-260 upgrade considerations](keps/260-leaderonly-service/README.md#upgrade-considerations).
 
+That rollout also reaches a role that already sets `sharedServiceSelection: All`: v0.7.0 renders no
+`serviceName` on the worker component even under `All`, while v0.9.0 and later render one, so the
+template changes and the upgrade itself replaces the worker Pods without any edit to the RBG. On a
+staged upgrade it happens on the first hop, from v0.7.0 to v0.9.0, not on the last one.
+
+The v0.7.0 and v0.8.0 hops also migrate the generated exclusive-topology selector from
+`group-unique-hash` to `group-uid`, which changes the RoleInstanceSet template and replaces the Pods
+of a role that uses exclusive topology, running Pods included. Before upgrading, check that the
+replacement Pods can be placed: a group that shares its topology domain with another RBG can leave a
+replacement Pending and a single-replica role unavailable. See
+[exclusive topology for existing workloads](doc/features/exclusive-topology.md#existing-workloads).
+The v0.9.0 hop writes the current selector and migrates nothing.
+
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
 from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
 rewrites: the KEP-260 shared Service selector default and group-unique-hash to group-uid. The

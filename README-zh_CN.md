@@ -307,6 +307,17 @@ Kubernetes 直接升级前仍需先升级控制面：上表中的版本是各发
 `sharedServiceSelection: All`，这会重建 worker Pod，应安排在允许 worker 滚动的窗口内。参见
 [KEP-260 升级注意事项](keps/260-leaderonly-service/README.md#upgrade-considerations)。
 
+这一滚动也会影响已经设置 `sharedServiceSelection: All` 的角色：v0.7.0 即使在 `All` 下也不会为
+worker 组件渲染 `serviceName`，而 v0.9.0 及之后会渲染，因此模板发生变化，升级本身就会重建 worker
+Pod，无需修改 RBG。分步升级时，这一步发生在第一跳（v0.7.0 到 v0.9.0），而不是最后一跳。
+
+v0.7.0 和 v0.8.0 这两跳还会把生成的独占拓扑选择器从 `group-unique-hash` 迁移为 `group-uid`，
+这会改变 RoleInstanceSet 模板并重建使用独占拓扑的角色的 Pod，包括正在运行的 Pod。升级前请确认
+替换的 Pod 能够被调度：如果某个组与同一命名空间中的另一个 RBG 共用拓扑域，替换的 Pod 可能一直处于
+Pending，单副本角色会因此不可用。参见
+[独占拓扑对既有工作负载的说明](doc/features/exclusive-topology.md#existing-workloads)。
+v0.9.0 这一跳写入的是当前选择器，不做任何迁移。
+
 升级测试套件（`make test-e2e-upgrade`）可以选择 v0.7.0、v0.8.0 或 v0.9.0 作为来源版本，
 通过 `RBGS_FROM_GIT_TAG` 指定。v0.7.0 这一跳会触发两项多跳改写：KEP-260 共享 Service
 选择器默认值、group-unique-hash 改为 group-uid。v0.8.0 这一跳只触发后一项，因为 v0.8.0 已经
