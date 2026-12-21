@@ -632,7 +632,9 @@ func TestNewInstanceProtectedBeforeFirstReconcile(t *testing.T) {
 	build := func() *workloadsv1alpha2.RoleInstance { return newVersionedInstance(set, set, "a", "b", 0, 0) }
 	require.Empty(t, build().Finalizers)
 	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}}}
+	set.Labels = map[string]string{constants.RoleInstanceLifecycleConfiguredLabelKey: "true"}
 	instance := build()
+	require.NotContains(t, instance.Labels, constants.RoleInstanceLifecycleConfiguredLabelKey)
 	require.Contains(t, instance.Finalizers, constants.RoleInstancePreDeleteFinalizer)
 	require.Equal(t, "true", instance.Labels[constants.RoleInstancePreDeleteGuardLabelKey])
 	require.NotContains(t, instance.Labels, constants.RoleInstanceLifecycleHookStateKey)

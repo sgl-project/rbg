@@ -476,8 +476,11 @@ until released. Pods mirror only the signals. Do not acknowledge a hook on a Pod
 
 Use background deletion for protected instances. When enabling `preDelete` on existing instances,
 verify the `rbg.workloads.x-k8s.io/role-instance-pre-delete` finalizer before allowing deletions.
-If a pending deletion must proceed without the executor, removing `preDelete` from the owning
-configuration releases protection once the snapshot reaches the instance.
+If an executor is permanently unavailable, stop new operations and verify that it cannot
+run again and its action is no longer required. Record the decision, then conditionally
+remove only the blocking signal on the affected RoleInstance. Leave the phase, finalizers
+and Pods intact. Disabling `preDelete` affects the entire set and may not propagate once
+the set itself is deleting.
 
 Before a downgrade, disable hooks while the compatible controller still runs. Wait for the
 hook-state labels, signal labels and their Pod copies, signal-key records, routing labels and

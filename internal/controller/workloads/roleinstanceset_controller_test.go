@@ -629,7 +629,7 @@ func TestCleanupStaleInstancesWaitsForPreDeleteFinalizer(t *testing.T) {
 			Name:        "gate-set",
 			Namespace:   "default",
 			UID:         setUID,
-			Annotations: map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)},
+			Annotations: map[string]string{constants.RoleInstancePatternKey: string(constants.StatefulPattern)},
 		},
 		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
 			Selector: &metav1.LabelSelector{MatchLabels: matchLabels},
@@ -647,7 +647,7 @@ func TestCleanupStaleInstancesWaitsForPreDeleteFinalizer(t *testing.T) {
 	}
 	stale := &workloadsv1alpha2.RoleInstance{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stale-stateful-0",
+			Name:      "gate-set-random",
 			Namespace: "default",
 			Labels:    matchLabels,
 			OwnerReferences: []metav1.OwnerReference{
@@ -656,15 +656,22 @@ func TestCleanupStaleInstancesWaitsForPreDeleteFinalizer(t *testing.T) {
 		},
 	}
 	ready := stale.DeepCopy()
-	ready.Name = "stale-stateful-1"
-	ready.UID = types.UID("stale-stateful-1-uid")
+	ready.Name = "gate-set-other"
+	ready.UID = types.UID("gate-set-other-uid")
 	ready.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
 
 	scheme := newTestScheme()
-	c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(set, stale, ready).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(set, stale).Build()
 	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
 
 	requeue, err := r.cleanupStaleInstances(context.Background(), set)
+	if err != nil || !requeue {
+		t.Fatalf("must wait for the guard before dispatch, got requeue=%v, err=%v", requeue, err)
+	}
+	if err := c.Create(context.Background(), ready); err != nil {
+		t.Fatal(err)
+	}
+	requeue, err = r.cleanupStaleInstances(context.Background(), set)
 	if err != nil {
 		t.Fatalf("cleanupStaleInstances() error = %v", err)
 	}

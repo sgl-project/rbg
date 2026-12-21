@@ -165,8 +165,11 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 	instance.Name = getInstanceName(currentSet, ordinal)
 	instance.Namespace = currentSet.Namespace
 
-	// Copy all labels from InstanceSet to Instance (consistent with statelessmode)
+	// The RIS admission routing label is not part of the RI identity.
 	for k, v := range currentSet.Labels {
+		if k == constants.RoleInstanceLifecycleConfiguredLabelKey {
+			continue
+		}
 		instance.Labels[k] = v
 	}
 	// Also copy Selector.MatchLabels for backward compatibility

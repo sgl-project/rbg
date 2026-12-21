@@ -279,8 +279,20 @@ func (c *HookControl) mirrorSignalLabels(
 		if err != nil {
 			return err
 		}
-		if err := c.Patch(ctx, pod, client.RawPatch(types.MergePatchType, data)); err != nil {
+		// Patch decodes a fresh object. Keep the status and revision snapshot
+		// used for the hook decision intact until Scale and Update finish.
+		if err := c.Patch(ctx, pod.DeepCopy(), client.RawPatch(types.MergePatchType, data)); err != nil {
 			return err
+		}
+		for key := range labels {
+			if value, exists := instance.Labels[key]; exists {
+				if pod.Labels == nil {
+					pod.Labels = make(map[string]string)
+				}
+				pod.Labels[key] = value
+			} else {
+				delete(pod.Labels, key)
+			}
 		}
 	}
 

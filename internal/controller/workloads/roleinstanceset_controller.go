@@ -167,10 +167,8 @@ func (r *RoleInstanceSetReconciler) syncRoleInstanceLifecycleSnapshots(ctx conte
 		if equality.Semantic.DeepEqual(instance.Spec.Lifecycle, desired) {
 			continue
 		}
-		// Deleting instances are still synced: removing the preDelete hook is
-		// the documented way to let a stuck deletion continue, and that
-		// configuration change must reach instances already held by the
-		// reserved finalizer.
+		// A set-wide change also applies to instances already held by
+		// the reserved finalizer while the set is still active.
 		if err := r.patchLifecycleSnapshot(ctx, instance, desired); err != nil {
 			return err
 		}
@@ -313,9 +311,6 @@ func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause err
 	return progressing && degraded && set.Status.ObservedGeneration == set.Generation
 }
 
-// cleanupStaleInstances lists all RoleInstances owned by the set and deletes those
-// that don't belong to the current pattern. Returns true if any instance was deleted
-// (caller should requeue to wait for deletion and let the new reconciler create fresh instances).
 // drainPreDeleteInstances starts deletion for every owned RoleInstance that
 // holds the reserved preDelete finalizer but is not deleting yet. It runs only
 // for a Foreground cascade of the set (the foregroundDeletion finalizer), the
@@ -363,6 +358,8 @@ func (r *RoleInstanceSetReconciler) drainPreDeleteInstances(ctx context.Context,
 	return nil
 }
 
+// cleanupStaleInstances keeps pattern dispatch paused while old instances
+// wait for a preDelete guard or for deletion to complete.
 func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) (bool, error) {
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
@@ -378,13 +375,17 @@ func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, s
 	}
 
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
-	var deleted bool
+	var pending bool
 	for i := range instanceList.Items {
 		instance := &instanceList.Items[i]
 		if !metav1.IsControlledBy(instance, set) {
 			continue
 		}
 		if instanceBelongsToPattern(instance, set, pattern) {
+			continue
+		}
+		pending = true
+		if instance.DeletionTimestamp != nil {
 			continue
 		}
 		if set.Spec.RoleInstanceTemplate.Lifecycle != nil &&
@@ -411,9 +412,8 @@ func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, s
 		if err := r.client.Delete(ctx, instance, deleteOptions...); err != nil && !apierrors.IsNotFound(err) {
 			return false, err
 		}
-		deleted = true
 	}
-	return deleted, nil
+	return pending, nil
 }
 
 // statefulInstanceNameRegex extracts the parent name and ordinal from a stateful instance name.
