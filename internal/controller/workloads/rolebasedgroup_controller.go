@@ -4304,6 +4304,12 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 		// uses the child's rounding rather than rounding every percentage up.
 		roleStrategy := roleRollingUpdate(rbg, role)
 		surgeReplicas, _ := intstr.GetScaledValueFromIntOrPercent(roleStrategy.MaxSurge, replicas, true)
+		// A stateful child clamps a negative maxSurge to zero before it resolves its budgets, so a
+		// negative value here would compare the two rules under the other rounding rule and let a
+		// percentage round down to a tie the child then rounds up past the stricter rule.
+		if surgeReplicas < 0 {
+			surgeReplicas = 0
+		}
 		// GetScaledValueFromIntOrPercent reads nil as zero, so comparing the raw fields would
 		// let an unset side win and keep the default while a rule asked for less. Resolve both
 		// sides to the value the child rolls with before comparing.

@@ -10077,3 +10077,45 @@ func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionRuleKeepsI
 	assert.Equal(t, int32(3), strategies["a"].Partition.IntVal,
 		"a rule held for its unreadable partition keeps the partition its child renders with while its progress is unconfirmed")
 }
+
+// A stored negative maxSurge is clamped to zero by the stateful child, so the merge has to compare
+// the two rules' budgets under that same reading. Comparing with the negative value rounds a
+// percentage down, which ties with the stricter rule's count and can let the percentage through; the
+// child then rounds it up and rolls more than the stricter rule allows. Both orders have to agree.
+func TestMergeStrategyRollingUpdate_NegativeSurgeComparesLikeTheChild(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	negativeSurge := intstr.FromInt32(-1)
+	count := intstr.FromInt32(1)
+	percent := intstr.FromString("30%")
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{{
+			Name:     "a",
+			Replicas: replicas(4),
+			RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+				Type:          workloadsv1alpha2.RollingUpdateStrategyType,
+				RollingUpdate: &workloadsv1alpha2.RollingUpdate{MaxSurge: &negativeSurge},
+			},
+		}}},
+	}
+	withBudget := func(budget intstr.IntOrString) map[string]workloadsv1alpha2.RollingUpdate {
+		return map[string]workloadsv1alpha2.RollingUpdate{
+			"a": {MaxUnavailable: &budget},
+		}
+	}
+
+	for _, order := range []struct {
+		name     string
+		a, b     map[string]workloadsv1alpha2.RollingUpdate
+		stricter intstr.IntOrString
+	}{
+		{"count first", withBudget(count), withBudget(percent), count},
+		{"percentage first", withBudget(percent), withBudget(count), count},
+	} {
+		merged := mergeStrategyRollingUpdate(rbg, order.a, order.b, nil)
+		require.NotNil(t, merged["a"].MaxUnavailable, "%s: the merged rule carries a budget", order.name)
+		assert.Equal(t, order.stricter.String(), merged["a"].MaxUnavailable.String(),
+			"%s: the child clamps a negative surge to zero, so 30%% of four rounds up to two and the count of one wins",
+			order.name)
+	}
+}
