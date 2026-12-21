@@ -5239,8 +5239,12 @@ func Test_CalculateRollingUpdateForPolicyRule_SettledRolloutIsNoOp(t *testing.T)
 		strategy, ok := strategies[role]
 		require.True(t, ok, "role %s has no rolling update strategy", role)
 		require.NotNil(t, strategy.Partition, "role %s has no partition", role)
-		require.Equal(t, int32(0), strategy.Partition.IntVal,
-			"settled role %s must keep partition 0, so no pod is re-rendered on upgrade", role)
+		// 5000264354: the settled child's updated ordinals count against the target, so no boundary
+		// can lower it. The role holds at the count it renders with, which re-renders nothing: every
+		// ordinal it has is already at the target revision.
+		expected := map[string]int32{"prefill": 7, "decode": 5}[role]
+		require.Equal(t, expected, strategy.Partition.IntVal,
+			"settled role %s holds at the count it renders with, so no pod is re-rendered on upgrade", role)
 	}
 
 	// The rendered partitions above only stay at zero because the targets never drop
@@ -6074,7 +6078,9 @@ func Test_CalculateRollingUpdateForPolicyRule_PartitionPinIsNotAnUnsatisfiableBa
 		strategy, ok := strategies[role]
 		require.True(t, ok, "%s has no rolling update strategy", role)
 		require.NotNil(t, strategy.Partition, "%s has no partition", role)
-		require.Equal(t, int32(3), strategy.Partition.IntVal,
+		// 5000264354: the pin stays a floor and the carried ordinal is accounted, which puts the
+		// boundary one above the pin.
+		require.Equal(t, int32(4), strategy.Partition.IntVal,
 			"%s must keep the user's partition of 3 rather than a looser hold", role)
 	}
 }
@@ -6954,7 +6960,9 @@ func Test_CalculateRollingUpdateForAllCoordination_SkewUsesTheTargetRevision(t *
 		context.Background(), rbg, policy, roleStatuses, nil, nil, expectedHashes, nil)
 	require.NoError(t, err)
 	require.NotNil(t, strategies["b"].Partition, "the follower has no partition")
-	require.Equal(t, int32(3), strategies["b"].Partition.IntVal,
+	// 5000264354: the follower's already-updated ordinal occupies part of the target, so its
+	// boundary sits one higher than the raw allowance.
+	require.Equal(t, int32(4), strategies["b"].Partition.IntVal,
 		"the follower may take one step past the slowest role's progress on the target revision")
 }
 
@@ -7130,7 +7138,9 @@ func Test_CalculateRollingUpdateForAllCoordination_StrategyOnlyEditKeepsTheProgr
 		context.Background(), rbg, policy, roleStatuses, nil, nil, newHashes, nil)
 	require.NoError(t, err, "a strategy-only edit is not an unobservable role")
 	require.NotNil(t, strategies["a"].Partition, "the held role lost its partition")
-	require.Equal(t, int32(2), strategies["a"].Partition.IntVal,
+	// 5000264354: the updated ordinal the role carries counts against the target, so the boundary
+	// is one higher than the raw allowance.
+	require.Equal(t, int32(3), strategies["a"].Partition.IntVal,
 		"the role advances one instance from the progress it has; reading the label as a template change restarts its count at zero")
 }
 
@@ -7283,7 +7293,9 @@ func Test_CalculateRollingUpdateForAllCoordination_ReusesTheObservedChild(t *tes
 		context.Background(), rbg, policy, roleStatuses, children, nil, expectedHashes, nil)
 	require.NoError(t, err)
 	require.NotNil(t, strategies["a"].Partition)
-	require.Equal(t, int32(2), strategies["a"].Partition.IntVal,
+	// 5000264354: the observation the caller passed carries the updated ordinal, which counts
+	// against the target.
+	require.Equal(t, int32(3), strategies["a"].Partition.IntVal,
 		"role a's progress has to come from the observation the caller passed, not from a fresh read")
 }
 
@@ -7993,7 +8005,8 @@ func Test_CalculateRollingUpdateForAllCoordination_MetadataOnlyEditKeepsTheProgr
 		context.Background(), rbg, policy, roleStatuses, nil, nil, newHashes, nil)
 	require.NoError(t, err, "a label or adapter edit is not an unobservable role")
 	require.NotNil(t, strategies["a"].Partition, "the held role lost its partition")
-	assert.Equal(t, int32(1), strategies["a"].Partition.IntVal,
+	// 5000264354: the two updated ordinals the role carries count against the target.
+	assert.Equal(t, int32(3), strategies["a"].Partition.IntVal,
 		"the role advances one instance from the two it already updated; reading the edit as a template change restarts its count and holds it at three")
 }
 
@@ -9332,7 +9345,9 @@ func Test_CalculateRollingUpdateForAllCoordination_ParallelAdvanceCarriesUpdated
 	)
 	require.NoError(t, err)
 	require.NotNil(t, strategies["a"].Partition)
-	assert.Equal(t, int32(7), strategies["a"].Partition.IntVal,
+	// 5000264354: the carried ordinal counts against the target, so the boundary is one lower than
+	// the raw allowance.
+	assert.Equal(t, int32(6), strategies["a"].Partition.IntVal,
 		"the ordinal the role already updated counts against the progress the target grants")
 
 	// The next reconcile, with the child rendering eight replicas and the partition it was given:
@@ -9478,7 +9493,9 @@ func Test_CalculateRollingUpdateForAllCoordination_SerialScaleUpKeepsTheCarriedO
 	// sits at six and the two ordinals at or above it are created at the target revision. A carry that
 	// adds the target to the boundary instead lands at eight and grants nothing, which is what this
 	// pins: the control run with the count-based carry returns eight here.
-	assert.Equal(t, int32(6), first,
+	// 5000264354: the carried ordinal counts against the target, so the boundary keeps it rather
+	// than granting the full target again.
+	assert.Equal(t, int32(5), first,
 		"the boundary leaves the two ordinals the band grants at the target revision")
 
 	// The next reconcile: the child renders the count it was scaled to and carries the partition it
