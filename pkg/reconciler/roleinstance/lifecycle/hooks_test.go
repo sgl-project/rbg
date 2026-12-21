@@ -226,6 +226,18 @@ func TestHookControlFinalizerManagesGuardLabel(t *testing.T) {
 		t.Fatalf("guard label = %q, want true", got)
 	}
 
+	// A later metadata write can remove the guard without touching finalizers.
+	delete(live.Labels, constants.RoleInstancePreDeleteGuardLabelKey)
+	if err := c.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.EnsurePreDeleteFinalizer(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Labels[constants.RoleInstancePreDeleteGuardLabelKey] != "true" || len(live.Finalizers) != 1 {
+		t.Fatal("expected the guard to be restored without duplicating the finalizer")
+	}
+
 	if _, err := control.RemovePreDeleteFinalizer(ctx, live); err != nil {
 		t.Fatalf("RemovePreDeleteFinalizer() error = %v", err)
 	}

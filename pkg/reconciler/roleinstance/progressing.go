@@ -42,6 +42,9 @@ type roleInstancePhaseFacts struct {
 	// podsPresent reports that all Pods required by the current target exist.
 	podsPresent bool
 
+	// A restart can require rebuilding a group whose Pods are all still Ready.
+	restartPending bool
+
 	// readySatisfied reports controller-observed readiness per readyPolicy.
 	readySatisfied bool
 
@@ -55,6 +58,10 @@ type roleInstancePhaseFacts struct {
 	// new instance. Only such objects start at Creating; an existing object with
 	// an absent phase and incomplete observations keeps the phase absent.
 	newInstance bool
+}
+
+func (facts roleInstancePhaseFacts) needsRecovery() bool {
+	return !facts.podsPresent || facts.restartPending
 }
 
 // instanceBlockerReasons are the RI operation-failure reasons that report a
@@ -128,13 +135,13 @@ func nextRoleInstancePhase(current workloadsv1alpha2.RoleInstancePhase, facts ro
 			// update is therefore an existing object initialized mid-update.
 			return workloadsv1alpha2.RoleInstancePhaseUpdating
 		case facts.previouslyEstablished:
-			if !facts.podsPresent {
+			if facts.needsRecovery() {
 				return workloadsv1alpha2.RoleInstancePhaseRecovering
 			}
 			// The instance confirmed completion of an earlier target; a readiness
 			// drop alone does not demote it back to Creating.
 			return workloadsv1alpha2.RoleInstancePhaseRunning
-		case facts.podsPresent && facts.readySatisfied:
+		case !facts.needsRecovery() && facts.readySatisfied:
 			return workloadsv1alpha2.RoleInstancePhaseRunning
 		default:
 			// Uncertainty on an existing object leaves the phase absent per
@@ -151,7 +158,7 @@ func nextRoleInstancePhase(current workloadsv1alpha2.RoleInstancePhase, facts ro
 		// pods left over from a superseded target do not prove the new target is
 		// established, so a target change during Create convergence folds into
 		// Creating instead of passing through Running.
-		if !facts.updateActive && facts.podsPresent && facts.readySatisfied {
+		if !facts.updateActive && !facts.needsRecovery() && facts.readySatisfied {
 			return workloadsv1alpha2.RoleInstancePhaseRunning
 		}
 		return workloadsv1alpha2.RoleInstancePhaseCreating
@@ -159,12 +166,12 @@ func nextRoleInstancePhase(current workloadsv1alpha2.RoleInstancePhase, facts ro
 		if facts.updateActive {
 			return workloadsv1alpha2.RoleInstancePhaseUpdating
 		}
-		if !facts.podsPresent {
+		if facts.needsRecovery() {
 			return workloadsv1alpha2.RoleInstancePhaseRecovering
 		}
 		return workloadsv1alpha2.RoleInstancePhaseRunning
 	case workloadsv1alpha2.RoleInstancePhaseUpdating:
-		if !facts.updateActive && facts.podsPresent && facts.readySatisfied {
+		if !facts.updateActive && !facts.needsRecovery() && facts.readySatisfied {
 			return workloadsv1alpha2.RoleInstancePhaseRunning
 		}
 		return workloadsv1alpha2.RoleInstancePhaseUpdating
@@ -172,14 +179,14 @@ func nextRoleInstancePhase(current workloadsv1alpha2.RoleInstancePhase, facts ro
 		if facts.updateActive {
 			return workloadsv1alpha2.RoleInstancePhaseUpdating
 		}
-		if facts.podsPresent && facts.readySatisfied {
+		if !facts.needsRecovery() && facts.readySatisfied {
 			return workloadsv1alpha2.RoleInstancePhaseRunning
 		}
 		return workloadsv1alpha2.RoleInstancePhaseRecovering
 	default:
 		// Unknown persisted values are treated conservatively: never fabricate
 		// initial creation, and let completion re-establish the phase.
-		if facts.podsPresent && facts.readySatisfied {
+		if !facts.needsRecovery() && facts.readySatisfied {
 			return workloadsv1alpha2.RoleInstancePhaseRunning
 		}
 		return current

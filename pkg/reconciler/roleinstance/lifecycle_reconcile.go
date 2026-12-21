@@ -199,8 +199,12 @@ func (r *reconciler) prepareLifecycleOperation(
 	if err := r.hookControl.SyncRuntimeLabels(ctx, instance, lifecycleConfig, pods); err != nil {
 		return lifecycleOperationResult{}, err
 	}
-	if err := r.hookControl.CleanupPostReady(ctx, instance, lifecycleConfig, pods); err != nil {
-		return lifecycleOperationResult{}, err
+	// Acknowledge postReady cleanup only once the phase write succeeded.
+	// Until then its state proves that the transition was already published.
+	if instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRunning {
+		if err := r.hookControl.CleanupPostReady(ctx, instance, lifecycleConfig, pods); err != nil {
+			return lifecycleOperationResult{}, err
+		}
 	}
 	if lifecycleConfig.PreDelete == nil {
 		if _, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance); err != nil {
@@ -212,69 +216,72 @@ func (r *reconciler) prepareLifecycleOperation(
 		}
 	}
 
-	update := facts.updateActive && instance.Status.Phase != workloadsv1alpha2.RoleInstancePhaseCreating
-	// A genuinely new instance starts at Creating, not Recovering: entering
-	// preRecover before the first Pod exists would emit a spurious recovery
-	// signal that the next reconcile bypasses once the phase latches.
-	recovery := !update && !facts.podsPresent && !facts.newInstance &&
-		instance.Status.Phase != workloadsv1alpha2.RoleInstancePhaseCreating
-	if !update && !recovery {
-		return lifecycleOperationResult{}, nil
+	// Initial target changes and missing members converge as part of Create.
+	if facts.newInstance || instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseCreating {
+		return lifecycleOperationResult{operation: true}, nil
+	}
+
+	state := lifecycle.HookState(instance)
+	// RIS publishes the target under its rollout budget. Only RI may start
+	// the Pod work. A policy-only change or a revert to the serving revision
+	// needs no drain, even when the generation has advanced. During rollback
+	// the status calculator may temporarily leave newStatus.CurrentRevision empty.
+	update := facts.updateActive && newStatus.UpdateRevision != newStatus.CurrentRevision &&
+		newStatus.UpdateRevision != instance.Status.CurrentRevision
+	if state == constants.RoleInstanceHookStatePreUpdate && !update {
+		if err := r.hookControl.SetHookState(ctx, instance, "", pods); err != nil {
+			return lifecycleOperationResult{}, err
+		}
+	} else if state == constants.RoleInstanceHookStateUpdating ||
+		(instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseUpdating && state == "" &&
+			lastConfirmedPhaseGeneration(instance) < instance.Status.ObservedGeneration) {
+		// Acknowledgement survives retries. Subsequent targets and missing
+		// members belong to this update until it reaches workload readiness.
+		return lifecycleOperationResult{operation: true}, nil
 	}
 
 	if update {
-		newStatus.Phase = workloadsv1alpha2.RoleInstancePhaseUpdating
-		// preUpdate is gated by the owning RoleInstanceSet controller before it
-		// mutates workload Pods. The RoleInstance controller must not re-enter
-		// the hook after that controller has already applied the update.
-		return lifecycleOperationResult{operation: true}, nil
+		return r.preparePodOperation(ctx, instance, pods, lifecycleConfig.PreUpdate,
+			constants.RoleInstanceHookStatePreUpdate, constants.RoleInstanceHookStateUpdating)
 	}
+	if facts.needsRecovery() {
+		return r.preparePodOperation(ctx, instance, pods, lifecycleConfig.PreRecover,
+			constants.RoleInstanceHookStatePreRecover, constants.RoleInstanceHookStateRecovering)
+	}
+	return lifecycleOperationResult{operation: instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering}, nil
+}
 
-	newStatus.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
-	if lifecycleConfig.PreRecover == nil {
-		if lifecycle.HookState(instance) == constants.RoleInstanceHookStatePreRecover {
-			if err := r.hookControl.SetHookState(ctx, instance, constants.RoleInstanceHookStateRecovering, pods); err != nil {
-				return lifecycleOperationResult{}, err
-			}
-		}
-		return lifecycleOperationResult{operation: true}, nil
-	}
-	hookState := lifecycle.HookState(instance)
-	if hookState == constants.RoleInstanceHookStatePreUpdate {
-		// Mirror of the set-side arbitration: an armed preUpdate gates the
-		// next workload change, and entering preRecover would overwrite it
-		// while the two writers flip-flop. Updating is deliberately not
-		// blocking: the update mutation already applied, so recovery may
-		// proceed (preRecover gates it) instead of deadlocking until a Pod
-		// that may never come back becomes Ready.
-		return lifecycleOperationResult{blocked: true, operation: true}, nil
-	}
-	// Recovering is durable authorization: preRecover has already been
-	// acknowledged, so a retry after partial Pod creation resumes recovery
-	// instead of replaying the hook and asking for a second acknowledgement.
-	if hookState != constants.RoleInstanceHookStatePreRecover &&
-		hookState != constants.RoleInstanceHookStateRecovering {
-		if err := r.hookControl.EnterHook(
-			ctx, instance, constants.RoleInstanceHookStatePreRecover, lifecycleConfig.PreRecover, pods); err != nil {
+// preparePodOperation runs before both Scale (including Pod replacement) and
+// Update. Persist the grant before either path can mutate the workload.
+func (r *reconciler) preparePodOperation(
+	ctx context.Context,
+	instance *workloadsv1alpha2.RoleInstance,
+	pods []*v1.Pod,
+	hook *workloadsv1alpha2.RoleInstanceLifecycleHook,
+	pending, granted constants.RoleInstanceLifecycleHookStateType,
+) (lifecycleOperationResult, error) {
+	result := lifecycleOperationResult{operation: true}
+	state := lifecycle.HookState(instance)
+	switch {
+	case state == granted:
+		return result, nil
+	case hook == nil:
+		// An operation without a hook can still interrupt preRecover or
+		// background postReady. Retire the superseded signals immediately.
+		return result, r.hookControl.SetHookState(ctx, instance, "", pods)
+	case state != pending:
+		if err := r.hookControl.EnterHook(ctx, instance, pending, hook, pods); err != nil {
 			return lifecycleOperationResult{}, err
 		}
 		r.recorder.Eventf(instance, v1.EventTypeNormal, "LifecycleHookEntered",
-			"preRecover lifecycle hook entered; waiting for signal labels to be removed")
-		return lifecycleOperationResult{blocked: true, operation: true}, nil
+			"Entered %s lifecycle hook, waiting for signal labels to be removed", pending)
+		result.blocked = true
+	case !lifecycle.HookReleased(instance, hook):
+		result.blocked = true
+	default:
+		return result, r.hookControl.SetHookState(ctx, instance, granted, pods)
 	}
-	if hookState == constants.RoleInstanceHookStatePreRecover &&
-		!lifecycle.HookReleased(instance, lifecycleConfig.PreRecover) {
-		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, lifecycleConfig, pods); err != nil {
-			return lifecycleOperationResult{}, err
-		}
-		return lifecycleOperationResult{blocked: true, operation: true}, nil
-	}
-	if hookState != constants.RoleInstanceHookStateRecovering {
-		if err := r.hookControl.SetHookState(ctx, instance, constants.RoleInstanceHookStateRecovering, pods); err != nil {
-			return lifecycleOperationResult{}, err
-		}
-	}
-	return lifecycleOperationResult{operation: true}, nil
+	return result, nil
 }
 
 // cleanupStaleLifecycle removes protocol state that the current
@@ -313,38 +320,24 @@ func (r *reconciler) finishLifecycleOperation(
 	if !r.lifecycleEnabled(instance) || !phaseCompletionSatisfied(facts, newStatus) {
 		return nil
 	}
+	state := lifecycle.HookState(instance)
 	if instance.Spec.Lifecycle.PostReady != nil {
-		hookState := lifecycle.HookState(instance)
-		if hookState == constants.RoleInstanceHookStatePreUpdate ||
-			hookState == constants.RoleInstanceHookStatePreDelete {
-			// A pre-operation barrier owned by another writer is armed on the
-			// shared hook-state label; entering postReady would overwrite it.
-			// Retry once that operation resolves.
+		switch state {
+		case constants.RoleInstanceHookStatePreUpdate, constants.RoleInstanceHookStatePreRecover,
+			constants.RoleInstanceHookStatePreDelete, constants.RoleInstanceHookStateTerminating,
+			constants.RoleInstanceHookStatePostReady:
+			// Never overwrite a pending barrier or replay a published postReady.
 			return nil
+		case constants.RoleInstanceHookStateUpdating, constants.RoleInstanceHookStateRecovering:
+			operation = true
 		}
-		controlledOperation := operation || facts.newInstance ||
-			// A recorded Updating or Recovering state proves a controlled
-			// operation even when the phase machine did not observe one, for
-			// example a cancelled preUpdate grant or a stale state left by an
-			// update that never applied. Resolving it on readiness is the
-			// backstop that keeps grants from lingering forever.
-			hookState == constants.RoleInstanceHookStateUpdating ||
-			hookState == constants.RoleInstanceHookStateRecovering ||
-			// The phase must be this pass's verdict, not the persisted one:
-			// a stale Updating/Recovering status (the status write after
-			// arming postReady failed, or a controller restart) would
-			// re-enter postReady right after CleanupPostReady released it.
-			newStatus.Phase == workloadsv1alpha2.RoleInstancePhaseCreating ||
-			newStatus.Phase == workloadsv1alpha2.RoleInstancePhaseUpdating ||
-			newStatus.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering
-		if !controlledOperation {
+		if !operation {
 			return nil
 		}
 		return r.hookControl.EnterHook(
 			ctx, instance, constants.RoleInstanceHookStatePostReady, instance.Spec.Lifecycle.PostReady, pods)
 	}
 
-	state := lifecycle.HookState(instance)
 	if state == constants.RoleInstanceHookStateUpdating ||
 		state == constants.RoleInstanceHookStateRecovering ||
 		state == constants.RoleInstanceHookStatePostReady {

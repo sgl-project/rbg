@@ -43,7 +43,6 @@ import (
 	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	instancelifecycle "sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
-	roleinstancelifecycle "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
 	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/utils"
@@ -200,7 +199,6 @@ func NewDefaultStatefulInstanceSetControl(
 	instanceControl *StatefulInstanceControl,
 	inplaceControl instanceinplace.Interface,
 	lifecycleControl instancelifecycle.Interface,
-	hookControl *roleinstancelifecycle.HookControl,
 	statusUpdater StatusUpdaterInterface,
 	controllerHistory history.Interface,
 	recorder record.EventRecorder) StatefulInstanceSetControlInterface {
@@ -211,8 +209,6 @@ func NewDefaultStatefulInstanceSetControl(
 		recorder:              recorder,
 		inplaceControl:        inplaceControl,
 		lifecycleControl:      lifecycleControl,
-		hookControl:           hookControl,
-		client:                hookControl.Client,
 		revisionEqualityCache: lru.New(utils.MaxRevisionEqualityCacheEntries),
 	}
 }
@@ -227,8 +223,6 @@ type defaultStatefulInstanceSetControl struct {
 	recorder          record.EventRecorder
 	inplaceControl    instanceinplace.Interface
 	lifecycleControl  instancelifecycle.Interface
-	hookControl       *roleinstancelifecycle.HookControl
-	client            sigsclient.Client
 	// revisionEqualityCache caches semantic revision equality results to avoid
 	// expensive ApplyRevision + getPatch reconstruction on every reconcile.
 	revisionEqualityCache *lru.Cache
@@ -446,26 +440,6 @@ func (ssc *defaultStatefulInstanceSetControl) getInstanceSetRevisions(
 	return currentRevision, updateRevision, collisionCount, nil
 }
 
-// refreshInstancesReadiness refreshes the in-place readiness condition for
-// every created instance and collects the resulting retry durations.
-func (ssc *defaultStatefulInstanceSetControl) refreshInstancesReadiness(
-	set *workloadsv1alpha2.RoleInstanceSet,
-	replicas []*workloadsv1alpha2.RoleInstance,
-	updateRevision string,
-) error {
-	for i := range replicas {
-		if replicas[i] == nil || !isCreated(replicas[i]) {
-			continue
-		}
-		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision); err != nil {
-			return err
-		} else if duration > 0 {
-			durationStore.Push(getInstanceSetKey(set), duration)
-		}
-	}
-	return nil
-}
-
 // updateStatefulInstanceSet drives a single reconcile pass over the
 // RoleInstanceSet, in four ordered phases that each have a clear contract:
 //
@@ -572,18 +546,15 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 	// this, freshly created instances would carry InPlaceUpdateReady=False
 	// from the instance controller and could deadlock processReplica in
 	// OrderedReady mode (which gates on isHealthy).
-	if err := ssc.refreshInstancesReadiness(set, replicas, updateRevision.Name); err != nil {
-		return &status, err
-	}
-
-	// End preUpdate for armed instances that are no longer update targets even
-	// when no rollout is in progress: after a full revert the sweep inside
-	// progressUpdate never runs and the armed state would linger forever. The
-	// sweep is a no-op when no hook is armed, and an instance that is still a
-	// target — including one paused by a raised partition — is not cancelled.
-	if err := ssc.cancelUntargetedPreUpdateHooks(ctx, set, replicas,
-		buildUpdateTargets(replicas, topo, updateRevision.Name)); err != nil {
-		return &status, err
+	for i := range replicas {
+		if replicas[i] == nil || !isCreated(replicas[i]) {
+			continue
+		}
+		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision.Name); err != nil {
+			return &status, err
+		} else if duration > 0 {
+			durationStore.Push(getInstanceSetKey(set), duration)
+		}
 	}
 
 	scaleMaxUnavailable, err := getScaleMaxUnavailable(set)
@@ -828,14 +799,6 @@ func (ssc *defaultStatefulInstanceSetControl) progressUpdate(
 			continue
 		}
 		if isTerminating(target) {
-			continue
-		}
-		if blocked, err := ssc.prepareLifecycleUpdate(ctx, set, target); err != nil {
-			return status, err
-		} else if blocked {
-			if !isFree && !baseUnavail.Has(target.Name) {
-				newlyUnavail++
-			}
 			continue
 		}
 		if set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType && set.Spec.Lifecycle != nil && set.Spec.Lifecycle.PreDelete != nil {
@@ -1295,7 +1258,7 @@ func (ssc *defaultStatefulInstanceSetControl) processReplica(
 
 // processCondemned processes a condemned instance for deletion
 func (ssc *defaultStatefulInstanceSetControl) processCondemned(
-	ctx context.Context,
+	_ context.Context,
 	set *workloadsv1alpha2.RoleInstanceSet,
 	firstUnhealthyInstance *workloadsv1alpha2.RoleInstance,
 	monotonic bool,
@@ -1450,14 +1413,6 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	}
 
 	// Perform in-place update
-	if set.Spec.RoleInstanceTemplate.Lifecycle != nil &&
-		set.Spec.RoleInstanceTemplate.Lifecycle.PreUpdate != nil {
-		// Consume the released preUpdate grant atomically: the Updating
-		// hook-state lands in the same metadata write as the mutation, so a
-		// failed mutation leaves the grant available for the retry.
-		opts.AdditionalFuncs = append(opts.AdditionalFuncs,
-			roleinstancelifecycle.SetHookStateLabel(constants.RoleInstanceHookStateUpdating))
-	}
 	result := ssc.inplaceControl.Update(instance, currentRevision, updateRevision, opts)
 	if result.UpdateErr != nil {
 		return false, result.UpdateErr
@@ -1526,188 +1481,6 @@ func (ssc *defaultStatefulInstanceSetControl) deleteInstance(
 	}
 
 	return true, true, nil
-}
-
-func (ssc *defaultStatefulInstanceSetControl) prepareLifecycleUpdate(
-	ctx context.Context,
-	set *workloadsv1alpha2.RoleInstanceSet,
-	instance *workloadsv1alpha2.RoleInstance,
-) (bool, error) {
-	hookState := roleinstancelifecycle.HookState(instance)
-	if hookState == constants.RoleInstanceHookStateUpdating {
-		// Updating is durable authorization: preUpdate was already released,
-		// so a mutation retry proceeds without a second acknowledgement.
-		return false, nil
-	}
-	if hookState == constants.RoleInstanceHookStatePreDelete ||
-		hookState == constants.RoleInstanceHookStateTerminating {
-		// preDelete owns the instance until its drain finishes; an update
-		// target in this state is deleting, so wait instead of racing it.
-		return true, nil
-	}
-	var hook *workloadsv1alpha2.RoleInstanceLifecycleHook
-	if set.Spec.RoleInstanceTemplate.Lifecycle != nil {
-		hook = set.Spec.RoleInstanceTemplate.Lifecycle.PreUpdate
-	}
-	if hook == nil {
-		// Without a preUpdate hook this controller writes no hook-state, so
-		// there is nothing to arbitrate: per the KEP an update interrupts
-		// recovery and never waits on the asynchronous postReady.
-		return false, nil
-	}
-	if hookState == constants.RoleInstanceHookStatePreRecover ||
-		hookState == constants.RoleInstanceHookStateRecovering ||
-		hookState == constants.RoleInstanceHookStatePostReady {
-		// An armed preUpdate supersedes the RoleInstance-owned state: the
-		// update that follows is the operation that fixes the workload, and
-		// waiting would stall the rollout on an executor that may never
-		// acknowledge. Signal labels the preUpdate hook does not share are
-		// cleared so the superseded executor stops watching them.
-		if ssc.hookControl == nil {
-			return false, nil
-		}
-		pods, err := ssc.lifecyclePods(ctx, instance)
-		if err != nil {
-			return true, err
-		}
-		// The superseded hooks come from the instance's effective snapshot:
-		// its executor arms preRecover/postReady from spec.lifecycle, which
-		// the snapshot sync keeps aligned with the set template.
-		superseded := instance.Spec.Lifecycle
-		if superseded == nil {
-			superseded = set.Spec.RoleInstanceTemplate.Lifecycle
-		}
-		if err := ssc.hookControl.SupersedeHook(ctx, instance,
-			constants.RoleInstanceHookStatePreUpdate, hook,
-			[]*workloadsv1alpha2.RoleInstanceLifecycleHook{superseded.PreRecover, superseded.PostReady},
-			pods); err != nil {
-			return true, err
-		}
-		if ssc.recorder != nil {
-			ssc.recorder.Eventf(set, corev1.EventTypeNormal, "LifecycleHookEntered",
-				"preUpdate lifecycle hook entered for instance %s; it supersedes the %s state and waits for signal labels to be removed",
-				instance.Name, hookState)
-		}
-		return true, nil
-	}
-	return ssc.prepareLifecycleHook(ctx, set, instance, hook, constants.RoleInstanceHookStatePreUpdate)
-}
-
-// cancelUntargetedPreUpdateHooks ends preUpdate for armed instances that are
-// no longer update targets (a reverted or re-partitioned rollout). The signals
-// are removed and the state is cleared: a cancelled hook must leave no
-// authorization behind, or a later unrelated update would consume it without
-// a fresh acknowledgement from the executor. Without this, a reverted update
-// leaves the instance drained and holding a stale grant.
-func (ssc *defaultStatefulInstanceSetControl) cancelUntargetedPreUpdateHooks(
-	ctx context.Context,
-	set *workloadsv1alpha2.RoleInstanceSet,
-	replicas []*workloadsv1alpha2.RoleInstance,
-	targets []int,
-) error {
-	if ssc.hookControl == nil {
-		return nil
-	}
-	var hook *workloadsv1alpha2.RoleInstanceLifecycleHook
-	if set.Spec.RoleInstanceTemplate.Lifecycle != nil {
-		hook = set.Spec.RoleInstanceTemplate.Lifecycle.PreUpdate
-	}
-	if hook == nil {
-		return nil
-	}
-	targetSet := make(map[int]bool, len(targets))
-	for _, idx := range targets {
-		targetSet[idx] = true
-	}
-	for i := range replicas {
-		instance := replicas[i]
-		if instance == nil || targetSet[i] || isTerminating(instance) {
-			continue
-		}
-		if roleinstancelifecycle.HookState(instance) != constants.RoleInstanceHookStatePreUpdate {
-			continue
-		}
-		pods, err := ssc.lifecyclePods(ctx, instance)
-		if err != nil {
-			return err
-		}
-		if err := ssc.hookControl.CancelHook(ctx, instance, "", hook, pods); err != nil {
-			return err
-		}
-		if ssc.recorder != nil {
-			ssc.recorder.Eventf(set, corev1.EventTypeNormal, "LifecycleHookCancelled",
-				"preUpdate lifecycle hook cancelled for instance %s; it is no longer an update target",
-				instance.Name)
-		}
-	}
-	return nil
-}
-
-func (ssc *defaultStatefulInstanceSetControl) prepareLifecycleHook(
-	ctx context.Context,
-	set *workloadsv1alpha2.RoleInstanceSet,
-	instance *workloadsv1alpha2.RoleInstance,
-	hook *workloadsv1alpha2.RoleInstanceLifecycleHook,
-	state constants.RoleInstanceLifecycleHookStateType,
-) (bool, error) {
-	if ssc.hookControl == nil || hook == nil {
-		return false, nil
-	}
-	pods, err := ssc.lifecyclePods(ctx, instance)
-	if err != nil {
-		return true, err
-	}
-	if roleinstancelifecycle.HookState(instance) != state {
-		if err := ssc.hookControl.EnterHook(ctx, instance, state, hook, pods); err != nil {
-			return true, err
-		}
-		if ssc.recorder != nil {
-			ssc.recorder.Eventf(set, corev1.EventTypeNormal, "LifecycleHookEntered",
-				"%s lifecycle hook entered for instance %s; waiting for signal labels to be removed",
-				state, instance.Name)
-		}
-		return true, nil
-	}
-	if !roleinstancelifecycle.HookReleased(instance, hook) {
-		if err := ssc.hookControl.SyncRuntimeLabels(ctx, instance, set.Spec.RoleInstanceTemplate.Lifecycle, pods); err != nil {
-			return true, err
-		}
-		return true, nil
-	}
-	if err := ssc.hookControl.SyncRuntimeLabels(ctx, instance, set.Spec.RoleInstanceTemplate.Lifecycle, pods); err != nil {
-		return true, err
-	}
-	// The released hook is the grant. The mutation that consumes it writes
-	// the Updating state atomically (see inPlaceUpdateInstance); Recreate
-	// deletes the instance, so the grant dies with the object. A grant that
-	// is never consumed is cancelled by cancelUntargetedPreUpdateHooks.
-	return false, nil
-}
-
-func (ssc *defaultStatefulInstanceSetControl) lifecyclePods(
-	ctx context.Context,
-	instance *workloadsv1alpha2.RoleInstance,
-) ([]*corev1.Pod, error) {
-	if ssc.client == nil {
-		return nil, nil
-	}
-	podList := &corev1.PodList{}
-	if err := ssc.client.List(ctx, podList,
-		sigsclient.InNamespace(instance.Namespace),
-		sigsclient.MatchingLabels{constants.RoleInstanceNameLabelKey: instance.Name},
-	); err != nil {
-		return nil, err
-	}
-	pods := make([]*corev1.Pod, 0, len(podList.Items))
-	for i := range podList.Items {
-		if !metav1.IsControlledBy(&podList.Items[i], instance) {
-			// The name label alone can match foreign or leftover Pods; only
-			// controller-owned members participate in the protocol.
-			continue
-		}
-		pods = append(pods, &podList.Items[i])
-	}
-	return pods, nil
 }
 
 func (ssc *defaultStatefulInstanceSetControl) prepareDelete(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) (bool, error) {
