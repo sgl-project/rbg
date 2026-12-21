@@ -54,7 +54,7 @@ func ValidateRollingUpdate(rbg *RoleBasedGroup) error {
 		if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil || role.Replicas == nil || *role.Replicas == 0 {
 			continue
 		}
-		if err := validateRoleRollingUpdate(i, role.RolloutStrategy.RollingUpdate, *role.Replicas); err != nil {
+		if err := validateRoleRollingUpdate(i, role.Name, role.RolloutStrategy.RollingUpdate, *role.Replicas); err != nil {
 			allErrs = append(allErrs, err...)
 		}
 	}
@@ -169,7 +169,7 @@ func appendCycle(path []string, roleName string) []string {
 	return append(append([]string{}, path...), roleName)
 }
 
-func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []error {
+func validateRoleRollingUpdate(index int, roleName string, ru *RollingUpdate, replicas int32) []error {
 	var errs []error
 
 	maxSurge, surgeErr := scaledIntOrPercent(ru.MaxSurge, replicas, true, 0)
@@ -206,9 +206,12 @@ func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []e
 		}
 		partition, err := intstr.GetScaledValueFromIntOrPercent(ru.Partition, int(replicas), true)
 		if negative {
+			// Keyed by role name rather than by index: the update ratchet compares violation text
+			// across updates, so an index key would reject a role whose position moved and let a
+			// different role inherit the exemption at the same position.
 			errs = append(errs, fmt.Errorf(
-				"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: must not be negative, got %q",
-				index, ru.Partition.String(),
+				"spec.roles[name=%q].rolloutStrategy.rollingUpdate.partition: must not be negative, got %q",
+				roleName, ru.Partition.String(),
 			))
 		} else if err != nil {
 			errs = append(errs, fmt.Errorf(

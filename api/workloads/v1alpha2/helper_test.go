@@ -680,13 +680,13 @@ func TestValidateRollingUpdate_PartitionBelowReplicas(t *testing.T) {
 			name:      "negative_absolute_partition",
 			replicas:  4,
 			partition: intstr.FromInt32(-1),
-			wantErr:   `spec.roles[0].rolloutStrategy.rollingUpdate.partition: must not be negative, got "-1"`,
+			wantErr:   `spec.roles[name="worker"].rolloutStrategy.rollingUpdate.partition: must not be negative, got "-1"`,
 		},
 		{
 			name:      "negative_percentage_partition",
 			replicas:  4,
 			partition: intstr.FromString("-10%"),
-			wantErr:   `spec.roles[0].rolloutStrategy.rollingUpdate.partition: must not be negative, got "-10%"`,
+			wantErr:   `spec.roles[name="worker"].rolloutStrategy.rollingUpdate.partition: must not be negative, got "-10%"`,
 		},
 	}
 
