@@ -48,12 +48,12 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 	}
 	logger := log.FromContext(ctx)
 	requeueDuration := requeueduration.Duration{}
+	coreControl := instancecore.NewForUpdate(instance, updateRevision.Name)
+
 	if gangWaitingForSlot(instance, inactivePods) {
 		logger.V(2).Info("Waiting for gang slots while refreshing active members")
 		requeueDuration.Update(DeletionGateRequeueAfter)
 	}
-	coreControl := instancecore.NewForUpdate(instance, updateRevision.Name)
-
 	var outdated []*v1.Pod
 	for _, pod := range pods {
 		if res := c.inplaceControl.Refresh(ctx, pod, coreControl.GetUpdateOptions()); res.RefreshErr != nil {
@@ -78,6 +78,12 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 	var occupied sets.Set[string]
 	if len(gates) != 0 {
 		occupied = outdatedComponents(instance, updateRevision, pods, inactivePods)
+		for _, p := range inactivePods {
+			if failedReplacementBlocked(instance, updateRevision, p, gates, occupied) {
+				requeueDuration.Update(DeletionGateRequeueAfter)
+				break
+			}
+		}
 	}
 	for _, pod := range outdated {
 		blocked := slices.ContainsFunc(gates[instanceutil.GetPodComponentName(pod)], occupied.Has)

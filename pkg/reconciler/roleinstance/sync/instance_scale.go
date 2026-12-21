@@ -289,9 +289,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// reconcile. Same-name foreign pods are handled separately by createPods.
 	for _, p := range inactivePods {
 		if p.Status.Phase == v1.PodFailed && p.DeletionTimestamp == nil {
-			if len(occupied) != 0 && IsDesiredMember(updateInstance, p) &&
-				!instanceutil.EqualToRevisionHash("", p, updateRevision.Name) &&
-				slices.ContainsFunc(gates[instanceutil.GetPodComponentName(p)], occupied.Has) {
+			if failedReplacementBlocked(updateInstance, updateRevision, p, gates, occupied) {
 				// Update can still advance the dependent in this reconcile.
 				continue
 			}
@@ -349,6 +347,13 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		toScaleRoleIDS: toScaleRoleIDS,
 		toDeletePod:    toDeletePods,
 	}, nil
+}
+
+func failedReplacementBlocked(instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision,
+	p *v1.Pod, gates map[string][]string, occupied sets.Set[string]) bool {
+	return len(occupied) != 0 && p.Status.Phase == v1.PodFailed && p.DeletionTimestamp == nil &&
+		IsDesiredMember(instance, p) && !instanceutil.EqualToRevisionHash("", p, target.Name) &&
+		slices.ContainsFunc(gates[instanceutil.GetPodComponentName(p)], occupied.Has)
 }
 
 func gangWaitingForSlot(instance *workloadsv1alpha2.RoleInstance, inactive []*v1.Pod) bool {
@@ -689,24 +694,28 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 	// DoItSlowly runs the create closure concurrently, so the shared status map
 	// must not be touched from inside it: collect the created names and drop
 	// their stale baselines on this goroutine after the batches complete.
-	createdNames := make(chan string, toCreatePodNum)
+	var createdNames chan string
+	if newStatus != nil && len(newStatus.GetRestartContainerBaselines()) != 0 {
+		createdNames = make(chan string, toCreatePodNum)
+	}
 	_, err := instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
 		pod := <-podsCreationChan
 		if createErr := c.createOnePod(ctx, updateInstance, pod); createErr != nil {
 			return createErr
 		}
 		atomic.AddInt64(&created, 1)
-		createdNames <- pod.Name
+		if createdNames != nil {
+			createdNames <- pod.Name
+		}
 		return nil
 	})
-	close(createdNames)
-	// A newly created Pod incarnation must not inherit an in-place update
-	// baseline recorded for the same name's previous incarnation. The creation
-	// success is authoritative observation, so this also repairs a baseline
-	// whose deletion was lost to a failed status write or a controller restart
-	// after the old Pod's DELETE was accepted.
-	for podName := range createdNames {
-		dropInPlaceUpdateBaseline(newStatus, podName)
+	// Legacy baselines are keyed by name. Repair a missed status write
+	// only for Pods whose creation actually succeeded.
+	if createdNames != nil {
+		close(createdNames)
+		for podName := range createdNames {
+			dropInPlaceUpdateBaseline(newStatus, podName)
+		}
 	}
 	if len(foreignPodErrs) > 0 {
 		errs := append([]error{}, foreignPodErrs...)
