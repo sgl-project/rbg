@@ -3417,6 +3417,14 @@ func ruleIndicesTouchingRoles(
 // spec reflects it, the ordinary hold computes the count-based value and doubles the progress the
 // freeze was protecting. Stateless children keep the count-based hold, which is what their
 // calculation selects on.
+//
+// Two mechanisms, and the split is deliberate. partitionFor owns the boundary: it derives the
+// smallest partition that satisfies a target, reading the child's own counts as evidence. This
+// function and keepFailedBandHolds own a different statement - "this rule cannot run" - and their
+// contract is blunt on purpose: no new ordinal is created, whatever the child says. Deriving their
+// partition instead gives a boundary one or two lower whenever the child's status credits an
+// ordinal the derivation can see, which is precision against exactly the evidence these paths
+// exist because it cannot be trusted. So the pin stays a pin, and it is not leftover arithmetic.
 func freezeStatefulResizes(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
@@ -3462,6 +3470,11 @@ func freezeStatefulResizes(
 // count the child was observed at, the role is pinned at the count it renders with. Once the child
 // has caught up, the partition it already renders with is kept when it is the tighter of the two,
 // so the freeze survives the reconcile that first sees the new count.
+//
+// This is the pinned half of the split described on freezeStatefulResizes: the derivation owns the
+// boundary, this owns "the band cannot be satisfied", and the pin does not read the child's counts
+// beyond the count it was observed at, because those counts are what the hold exists to stop
+// trusting.
 func keepFailedBandHolds(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policies []workloadsv1alpha2.CoordinatedPolicyRule,
