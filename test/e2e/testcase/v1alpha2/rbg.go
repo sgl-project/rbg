@@ -235,6 +235,17 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 
 					gomega.Expect(f.Client.Create(f.Ctx, policy)).Should(gomega.Succeed())
 					gomega.Expect(f.Client.Create(f.Ctx, rbg)).Should(gomega.Succeed())
+
+					// The partitions below are written by the controller once it has observed the new
+					// template on the children. Sampling before that reads the partitions the children
+					// were created with, where every role holds its whole replica count back, so the
+					// check reports no progress on a rollout that has simply not been planned yet.
+					previousRevisions := make(map[string]string, len(rbg.Spec.Roles))
+					for i := range rbg.Spec.Roles {
+						name := rbg.Spec.Roles[i].Name
+						previousRevisions[name] = roleInstanceSetUpdateRevision(f, rbg, name)
+					}
+
 					updateRbgV2(
 						f, rbg, func(rbg *workloadsv1alpha2.RoleBasedGroup) {
 							for i := range rbg.Spec.Roles {
@@ -246,6 +257,13 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 							}
 						},
 					)
+					for i := range rbg.Spec.Roles {
+						name := rbg.Spec.Roles[i].Name
+						gomega.Eventually(func() string {
+							return roleInstanceSetUpdateRevision(f, rbg, name)
+						}, utils.Timeout, utils.Interval).ShouldNot(gomega.Equal(previousRevisions[name]),
+							"role %s has to observe the new template before its partition means anything", name)
+					}
 
 					roleInstanceSets := make([]workloadsv1alpha2.RoleInstanceSet, 0, len(rbg.Spec.Roles))
 					gomega.Eventually(
@@ -272,17 +290,33 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 					).Should(gomega.BeTrue())
 
 					coordinatedPartitions := 0
-					progressAllowed := 0
 					for _, ris := range roleInstanceSets {
 						if ris.Spec.UpdateStrategy.Partition != nil {
 							coordinatedPartitions++
 						}
-						if roleInstanceSetAllowsRollingProgress(&ris) {
-							progressAllowed++
-						}
 					}
 					gomega.Expect(coordinatedPartitions).Should(gomega.Equal(len(rbg.Spec.Roles)))
-					gomega.Expect(progressAllowed).Should(gomega.BeNumerically(">", 0))
+
+					// Read the partitions again until the controller has planned the round: the sample
+					// above is taken as soon as the children exist, which can be before the first
+					// coordinated pass writes anything but the whole-count hold.
+					gomega.Eventually(func() int {
+						allowed := 0
+						for i := range rbg.Spec.Roles {
+							ris := &workloadsv1alpha2.RoleInstanceSet{}
+							if err := f.Client.Get(f.Ctx, client.ObjectKey{
+								Name:      rbg.GetWorkloadName(&rbg.Spec.Roles[i]),
+								Namespace: rbg.Namespace,
+							}, ris); err != nil {
+								return 0
+							}
+							if roleInstanceSetAllowsRollingProgress(ris) {
+								allowed++
+							}
+						}
+						return allowed
+					}, utils.Timeout, utils.Interval).Should(gomega.BeNumerically(">", 0),
+						"a coordinated rollout over single-replica roles has to be allowed to start")
 				},
 			)
 
