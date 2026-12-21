@@ -1,0 +1,138 @@
+/*
+Copyright 2026 The RBG Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package sync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	apps "k8s.io/api/apps/v1"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/rbgs/api/workloads/constants"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+)
+
+func TestPlannedGangRecovery(t *testing.T) {
+	for _, failAt := range []int{1, 2} {
+		t.Run(fmt.Sprintf("delete-%d", failAt), func(t *testing.T) {
+			ctx := context.Background()
+			instance, pods := restartScaleFixture()
+			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			instance.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](0)
+			instance.Status.LastReadyGeneration = instance.Generation
+			instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+			target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+			for i, pod := range pods {
+				pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+				pod.Labels[apps.ControllerRevisionHashLabelKey] = fmt.Sprint(i)
+			}
+			injected := errors.New("injected DELETE failure")
+			deletes := 0
+			c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					options := (&client.DeleteOptions{}).ApplyOptions(opts)
+					require.NotNil(t, options.Preconditions)
+					require.Equal(t, obj.GetUID(), *options.Preconditions.UID)
+					if deletes == failAt {
+						return injected
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					obj.SetUID(types.UID("new-" + obj.GetName()))
+					return cl.Create(ctx, obj, opts...)
+				},
+			})
+			// Construct a new controller and reload the RI on every pass.
+			step := func() error {
+				control := New(c, c, record.NewFakeRecorder(32), nil)
+				live := liveBudgetInstance(t, helper, instance)
+				current, err := helper.listBudgetPods(ctx, live)
+				require.NoError(t, err)
+				handled, _, err := control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, current, nil)
+				require.True(t, handled)
+				return err
+			}
+			require.NoError(t, step())
+			require.Zero(t, deletes, "persist intent before issuing DELETE")
+			require.ErrorIs(t, step(), injected)
+			current, err := helper.listBudgetPods(ctx, instance)
+			require.NoError(t, err)
+			require.Len(t, current, 3-failAt)
+			for _, p := range current {
+				// Remove the original trigger before retrying.
+				p.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+				if failAt == 1 && p.Name == pods[0].Name {
+					p.Finalizers = []string{"test.rbg.io/hold"}
+				}
+				require.NoError(t, c.Update(ctx, p))
+			}
+			if failAt == 2 {
+				replacement := pods[0].DeepCopy()
+				if current[0].Name == replacement.Name {
+					replacement = pods[1].DeepCopy()
+				}
+				replacement.ResourceVersion = ""
+				replacement.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+				require.NoError(t, c.Create(ctx, replacement))
+			}
+			require.NoError(t, step())
+			require.Equal(t, 3, deletes)
+			if failAt == 1 {
+				require.NoError(t, step())
+				held, err := helper.listBudgetPods(ctx, instance)
+				require.NoError(t, err)
+				require.Len(t, held, 1, "no replacement until the last old UID disappears")
+				require.NotNil(t, held[0].DeletionTimestamp)
+				held[0].Finalizers = nil
+				require.NoError(t, c.Update(ctx, held[0]))
+			}
+			require.NoError(t, step())
+			if failAt == 2 {
+				require.NoError(t, step())
+			}
+			require.NoError(t, step())
+			current, err = helper.listBudgetPods(ctx, instance)
+			require.NoError(t, err)
+			require.Len(t, current, 2)
+			for _, p := range current {
+				require.Equal(t, types.UID("new-"+p.Name), p.UID)
+			}
+			live := liveBudgetInstance(t, helper, instance)
+			require.Equal(t, instance.Annotations, live.Annotations)
+			require.Zero(t, live.Status.RestartCount)
+			require.Zero(t, live.Status.GroupRestartCount)
+			require.False(t, live.Status.RestartBudgetExhausted)
+			require.Equal(t, 3, deletes)
+			current[0].Status.Phase = v1.PodFailed
+			require.NoError(t, c.Status().Update(ctx, current[0]))
+			require.NoError(t, step())
+			require.True(t, liveBudgetInstance(t, helper, instance).Status.RestartBudgetExhausted)
+		})
+	}
+}

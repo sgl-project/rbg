@@ -1,0 +1,156 @@
+/*
+Copyright 2026 The RBG Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package sync
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+
+	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
+)
+
+// Keep planned replacements separate from Restarting and its budget/backoff.
+// Only the RI carries this intent. No Pod template or revision data changes.
+const gangReplacementKey = "rbg.workloads.x-k8s.io/gang-replacement"
+
+func gangReplacementMembers(instance *workloadsv1alpha2.RoleInstance) (map[string]types.UID, error) {
+	raw := instance.Annotations[gangReplacementKey]
+	if raw == "" {
+		return nil, nil
+	}
+	var members map[string]types.UID
+	if err := json.Unmarshal([]byte(raw), &members); err != nil {
+		return nil, fmt.Errorf("invalid gang replacement: %w", err)
+	}
+	return members, nil
+}
+
+func (c *realControl) writeGangReplacement(ctx context.Context, fresh *workloadsv1alpha2.RoleInstance, members map[string]types.UID) error {
+	base := fresh.DeepCopy()
+	if len(members) == 0 {
+		delete(fresh.Annotations, gangReplacementKey)
+	} else {
+		data, err := json.Marshal(members)
+		if err != nil {
+			return err
+		}
+		fresh.Annotations[gangReplacementKey] = string(data)
+	}
+	return c.Patch(ctx, fresh, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+func (c *realControl) startGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) error {
+	fresh, err := c.readBudgetInstance(ctx, instance)
+	if err != nil {
+		return err
+	}
+	if fresh.DeletionTimestamp != nil || !isGangSchedulingEnabled(fresh) || fresh.Annotations[gangReplacementKey] != "" {
+		return nil
+	}
+	members := make(map[string]types.UID, len(pods))
+	for _, pod := range pods {
+		if pod.UID == "" || !metav1.IsControlledBy(pod, fresh) {
+			return fmt.Errorf("cannot establish gang member identity for %s", pod.Name)
+		}
+		members[pod.Name] = pod.UID
+	}
+	// Wait for the RI informer to observe this write before the first DELETE.
+	return c.writeGangReplacement(ctx, fresh, members)
+}
+
+// resumeGangReplacement runs before failure detection. Once the old UIDs
+// drain, ordinary topology scaling fills the gaps. Retire each missing-slot
+// exemption as soon as its replacement is observed.
+func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, active, inactive []*v1.Pod) (bool, error) {
+	fresh, err := c.readBudgetInstance(ctx, instance)
+	if err != nil {
+		return true, err
+	}
+	if fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != instance.Annotations[gangReplacementKey] {
+		return true, nil
+	}
+	members, err := gangReplacementMembers(fresh)
+	if err != nil {
+		return true, err
+	}
+	observed := make(map[string]types.UID, len(active)+len(inactive))
+	for _, p := range slices.Concat(active, inactive) {
+		observed[p.Name] = p.UID
+	}
+	if draining, err := c.drainGangMembers(ctx, fresh, members, observed); draining || err != nil {
+		return true, err
+	}
+	remaining := make(map[string]types.UID)
+	for _, component := range instance.Spec.Components {
+		if component.Size == nil {
+			continue
+		}
+		for i := int32(0); i < *component.Size; i++ {
+			name := instanceutil.FormatComponentPodName(instance.Name, component.Name, i, instance.GetRoleTemplateType())
+			if uid := members[name]; uid != "" && observed[name] == "" {
+				remaining[name] = uid
+			}
+		}
+	}
+	if len(remaining) != len(members) || len(members) == 0 {
+		return true, c.writeGangReplacement(ctx, fresh, remaining)
+	}
+	return false, nil
+}
+
+func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1alpha2.RoleInstance, members, observed map[string]types.UID) (bool, error) {
+	var pending []*v1.Pod
+	draining := false
+	for name, uid := range members {
+		if uid == "" {
+			return true, fmt.Errorf("empty UID for gang member %s", name)
+		}
+		pod := &v1.Pod{}
+		err := c.apiReader.Get(ctx, client.ObjectKey{Namespace: fresh.Namespace, Name: name}, pod)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return true, err
+		}
+		// Wait for stale informer entries too, so neither restart detection
+		// nor a second replacement decision can act on the retired UID.
+		if observed[name] == uid {
+			draining = true
+		}
+		if err != nil || pod.UID != uid {
+			continue
+		}
+		if !metav1.IsControlledBy(pod, fresh) {
+			return true, fmt.Errorf("gang member %s changed owner", name)
+		}
+		draining = true
+		if pod.DeletionTimestamp == nil {
+			pending = append(pending, pod)
+		}
+	}
+	if len(pending) > 0 {
+		_, err := c.deletePods(ctx, fresh, pending)
+		return true, err
+	}
+	return draining, nil
+}

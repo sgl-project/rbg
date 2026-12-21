@@ -94,6 +94,11 @@ func previousIncarnationPod(pod *v1.Pod, instance *workloadsv1alpha2.RoleInstanc
 
 func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
+	if updateInstance.Annotations[gangReplacementKey] != "" {
+		if hold, err := c.resumeGangReplacement(ctx, updateInstance, pods, inactivePods); hold || err != nil {
+			return true, restartWaveDrainRequeueAfter, err
+		}
+	}
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
 		if err != nil {
@@ -112,6 +117,11 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	// Backoff requeue: delay not elapsed, skip all scaling and just requeue.
 	if diffRes.requeueAfter > 0 {
 		return false, diffRes.requeueAfter, nil
+	}
+	if diffRes.gangReplacement {
+		// Always stop here, even on a failed write. Update must never fall
+		// through to individual Pod deletion for this batch.
+		return true, restartWaveDrainRequeueAfter, c.startGangReplacement(ctx, updateInstance, diffRes.toDeletePod)
 	}
 	if diffRes.toDeleteNum > 0 {
 		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
@@ -148,8 +158,9 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 }
 
 type expectationDiff struct {
-	toDeleteNum int
-	toDeletePod []*v1.Pod
+	gangReplacement bool
+	toDeleteNum     int
+	toDeletePod     []*v1.Pod
 
 	toScaleNum     int
 	toScaleRoleIDS map[string]sets.Set[int32]
@@ -235,7 +246,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 				c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't inplace updated, "+
 					"recreate all pods of instance: %v", instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
-				return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
+				return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods, gangReplacement: true}, nil
 			}
 		}
 	}
@@ -1362,6 +1373,7 @@ func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 			return "", false
 		}
 	}
+	planned, _ := gangReplacementMembers(instance)
 	present := make(map[string]sets.Set[int32], len(instance.Spec.Components))
 	for _, p := range pods {
 		name := instanceutil.GetPodComponentName(p)
@@ -1378,7 +1390,10 @@ func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 		}
 		for id := int32(0); id < *component.Size; id++ {
 			if !present[component.Name].Has(id) {
-				return instanceutil.FormatComponentPodName(instance.Name, component.Name, id, instance.GetRoleTemplateType()), true
+				name := instanceutil.FormatComponentPodName(instance.Name, component.Name, id, instance.GetRoleTemplateType())
+				if planned[name] == "" {
+					return name, true
+				}
 			}
 		}
 	}
