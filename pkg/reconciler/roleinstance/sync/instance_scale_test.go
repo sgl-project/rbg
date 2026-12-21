@@ -54,6 +54,15 @@ func TestGangRevisionDecision(t *testing.T) {
 	}
 	old, target := revision("old"), revision("new")
 	history := []*apps.ControllerRevision{old, target}
+	fixture := func(t *testing.T) (*workloadsv1alpha2.RoleInstance, []*corev1.Pod) {
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+		pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "new"
+		pods[1].Labels[apps.ControllerRevisionHashLabelKey] = "old"
+		t.Cleanup(func() { waveDeletesIssued.Delete(instanceKey(instance)) })
+		return instance, pods
+	}
 	for _, tc := range []struct {
 		name        string
 		size        int32
@@ -65,11 +74,8 @@ func TestGangRevisionDecision(t *testing.T) {
 		{"image only", 2, "old", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			instance, pods := restartScaleFixture()
-			instance.Spec.RestartPolicyConfig = nil
+			instance, pods := fixture(t)
 			instance.Spec.Components[0].Size = &tc.size
-			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
-			pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "new"
 			pods[1].Labels[apps.ControllerRevisionHashLabelKey] = tc.hash
 			c, _ := restartScaleClient(t, instance, pods, interceptor.Funcs{})
 			control := New(c, c, record.NewFakeRecorder(10), nil).(*realControl)
@@ -85,6 +91,57 @@ func TestGangRevisionDecision(t *testing.T) {
 			}
 		})
 	}
+	t.Run("declined in-place update preserves the member", func(t *testing.T) {
+		instance, pods := fixture(t)
+		instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+		c, _ := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+		control := New(c, c, record.NewFakeRecorder(10), nil).(*realControl)
+		_, err := control.updatePod(ctx, instance, &instance.Status, target, history, pods[1])
+		require.ErrorContains(t, err, "in-place update declined")
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), &corev1.Pod{}))
+	})
+	t.Run("scale in a removed component", func(t *testing.T) {
+		instance, pods := fixture(t)
+		instance.Spec.Components[0].Size = ptr.To[int32](1)
+		pods[1].Name = "restart-scale-side-0"
+		pods[1].Labels[constants.ComponentNameLabelKey] = "side"
+		pods[1].Labels[constants.ComponentIDLabelKey] = "0"
+		c, _ := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+		control := New(c, c, record.NewFakeRecorder(10), nil)
+		scaled, _, err := control.Scale(ctx, instance, old, target, history, pods, nil)
+		require.NoError(t, err)
+		require.True(t, scaled)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[1]), &corev1.Pod{})))
+		remaining := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), remaining))
+		require.Equal(t, pods[0].UID, remaining.UID)
+	})
+	t.Run("retry sibling deletion before losing the trigger", func(t *testing.T) {
+		instance, pods := fixture(t)
+		pods[1].Labels[apps.ControllerRevisionHashLabelKey] = "missing"
+		failed := false
+		c, _ := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == pods[0].Name && !failed {
+					failed = true
+					return fmt.Errorf("transient sibling failure")
+				}
+				return cc.Delete(ctx, obj, opts...)
+			},
+		})
+		control := New(c, c, record.NewFakeRecorder(10), nil)
+		_, _, err := control.Scale(ctx, instance, old, target, history, []*corev1.Pod{pods[1], pods[0]}, nil)
+		require.ErrorContains(t, err, "transient sibling failure")
+
+		var live corev1.PodList
+		require.NoError(t, c.List(ctx, &live))
+		require.Len(t, live.Items, 2)
+		retry := New(c, c, record.NewFakeRecorder(10), nil)
+		_, _, err = retry.Scale(ctx, instance, old, target, history, []*corev1.Pod{&live.Items[0], &live.Items[1]}, nil)
+		require.NoError(t, err)
+		require.NoError(t, c.List(ctx, &live))
+		require.Empty(t, live.Items)
+	})
 }
 
 // TestShouldRecreateInstance tests the shouldRecreateInstance function
