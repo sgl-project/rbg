@@ -298,14 +298,17 @@ RBG 集成生态组件用于生产级 LLM 推理：
 v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，包括 v0.6.0 及更早版本（其中没有
 `RoleInstanceSet`），请先升级到 v0.9.0，再升级到 v0.10.0。
 
-| 离开的版本 | 离开之前必须满足 | 参考 |
+| 前提条件 | 离开哪些版本时适用 | 参考 |
 |:--|:--|:--|
-| v0.6.0 | 遗留的 Deployment 已经消失：它们带有 `rolebasedgroup.workloads.x-k8s.io/name`，而 v0.9.0 的清单和 `CleanupOrphanedWorkloads` 不会按该标签选择，因此请逐个检查工作负载的标签和 owner reference。使用独占拓扑的 Pod 预期会被重建，v1alpha1 的 InstanceSet 角色需要手工交接，因为 v0.9.0 没有对应的控制器。 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)、[独占拓扑](doc/features/exclusive-topology.md#existing-workloads) |
-| v0.7.0 | 每个依赖 worker 地址的 `RoleInstanceSet` `leaderWorkerPattern` 角色都已设置 `sharedServiceSelection: All`，因为从 v0.8.0 起未设置会解析为 `LeaderOnly`，端点在这一跳消失。窗口要容纳随之而来的 Pod 重建：这些角色的 worker Pod，以及 `RecreatePod` 角色或旧写法 `Recreate` 角色的 leader。仍在使用扁平 values 结构（v0.8.0-alpha.2 或更早）的文件已经迁移。 | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations)、[chart values](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080) |
-| v0.8.0 | 使用独占拓扑的角色，其替换 Pod 能够被调度：这一跳仍会把选择器从 `group-unique-hash` 迁移为 `group-uid` 并重建这些 Pod，与同一命名空间中的另一个 RBG 共用拓扑域时替换 Pod 可能一直处于 Pending。worker 端点此时已经消失。 | [独占拓扑](doc/features/exclusive-topology.md#existing-workloads) |
-| v0.9.0 | 迁移指南已经完成，包括删除两个只提供 v1alpha1 的 CRD，这一步必须在当前这一跳完成：指南要求 v0.9.0 已经在运行，而提前删除这些 CRD 会一并删除交接仍需读取的 `InstanceSet` 对象。仍在传递 `--enable-deprecated-workload-types` 的控制器命令行已经更新。这一跳没有其他变化。 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)、[已弃用的 workload 类型](#已弃用的-workload-类型) |
+| 盘点遗留工作负载。来自 v0.6.0 的 Deployment 和 StatefulSet 带有 `rolebasedgroup.workloads.x-k8s.io/name`，而 v0.9.0 的清单和 `CleanupOrphanedWorkloads` 不会按该标签选择，因此请记录每个工作负载的标签和 owner reference。此时删除不会生效：v0.6.0 控制器拥有它们，只要角色仍在声明中就会重建被删除的对象。 | v0.6.0 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md#1-inventory-the-affected-roles) |
+| 确认遗留工作负载已经消失：在按角色交接把这些角色迁移为 RoleInstanceSet 之后、升级到 v0.10.0 之前。 | v0.6.0，在 v0.9.0 检查 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md#deployment-statefulset-and-leaderworkerset-roles) |
+| 对每个依赖 worker 地址的 `RoleInstanceSet` `leaderWorkerPattern` 角色设置 `sharedServiceSelection: All`。从 v0.8.0 起未设置会解析为 `LeaderOnly`，worker Pod 的 IP 将从共享 Service 中移除；显式设置 `All` 的角色会保留这些地址。 | v0.7.0，适用于任何到达 v0.8.0 或更高版本的路径 | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
+| 把 values 文件迁出扁平结构。Helm 会忽略它不认识的键，而正式发布的 v0.8.0 chart 读取 `controller.*` 和 `global.imagePullSecrets`，因此扁平文件（v0.8.0-alpha.2 或更早）会按 chart 默认值运行。 | v0.7.0 及更早，只要路径跨过 chart v0.8.0 | [chart values](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080) |
+| 为随之而来的 Pod 重建安排窗口。这些角色的 worker Pod 会被重建，而设置了 `RecreatePod` 或旧写法 `Recreate` 的角色还会重建 leader，只运行一个实例且没有 surge 的角色在此期间没有 leader。控制器升级本身不会触发滚动：真正触发的是渲染出的模板变化，在升级后的第一次 reconcile。 | v0.7.0，适用于任何到达 v0.8.0 或更高版本的路径 | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
+| 对使用独占拓扑的角色确认替换 Pod 的调度。v0.9.0 之前的每个版本都用 `group-unique-hash` 生成选择器，因此从 v0.6.0、v0.7.0 或 v0.8.0 出发的路径都会重建这些 Pod，而与同一命名空间中的另一个 RBG 共用拓扑域时，替换 Pod 可能一直处于 Pending。 | v0.6.0、v0.7.0、v0.8.0 | [独占拓扑](doc/features/exclusive-topology.md#existing-workloads) |
+| 完成迁移指南，包括删除两个只提供 v1alpha1 的 CRD，并从控制器命令行中去掉 `--enable-deprecated-workload-types`。删除 CRD 必须等到这一跳：指南要求 v0.9.0 已经在运行，提前删除会连同交接仍需读取的 `InstanceSet` 对象一起删除。 | v0.9.0 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)、[已弃用的 workload 类型](#已弃用的-workload-类型) |
 
-有两件事与具体某一跳无关。目标版本需要 Kubernetes 1.28 或更高版本（见 `doc/install.md`），控制面更低时请先升级；上表中的版本是各发行版本自身的最低要求，不是本版本的要求。另外，直接升级到 v0.10.0 所保留的身份比看上去更弱：在 v0.9.0 控制器上，`RecreatePod` 更新会删除并重建整个 RoleInstance，而直接升级会保留它并重建成员 Pod，除非该角色保留了旧的 `spec.lifecycle`，或改变了组件名、组件数量、角色类型或端口配置；`maxSurge` 大于零的无状态角色在滚动期间的缩容中仍可能失去原有的 RoleInstance。
+有两件事与具体某一跳无关。目标版本需要 Kubernetes 1.28 或更高版本（见 `doc/install.md`），控制面更低时请先升级；上表中的版本是各发行版本自身的最低要求，不是本版本的要求。另外，直接升级到 v0.10.0 保留什么取决于改动类型：Pod 模板变化（例如上面的 worker `serviceName`）会重建成员 Pod，而 RoleInstance 保留身份，除非该角色保留了旧的 `spec.lifecycle`，或改变了组件名、组件数量、角色类型或端口配置；只涉及策略的修订（例如 `readinessGates` 或 `restartPolicyConfig`）不会重建 Pod，也不需要 surge；而在 v0.9.0 控制器上，这两种情况都会删除并重建整个 RoleInstance。`maxSurge` 大于零的无状态角色在滚动期间的缩容中仍可能失去原有的 RoleInstance。
 
 升级测试套件（`make test-e2e-upgrade`）可以选择 v0.7.0、v0.8.0 或 v0.9.0 作为来源版本，
 通过 `RBGS_FROM_GIT_TAG` 指定。v0.7.0 这一跳会触发两项多跳改写：KEP-260 共享 Service
