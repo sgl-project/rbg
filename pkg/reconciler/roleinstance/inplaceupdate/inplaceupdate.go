@@ -46,7 +46,6 @@ var ErrNilControllerRevision = errors.New("cannot split nil ControllerRevision")
 // Interface for managing pods in-place update.
 type Interface interface {
 	CanUpdateInPlace(ctx context.Context, oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) bool
-	CanUpdateComponentInPlace(ctx context.Context, name string, oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) bool
 	Refresh(ctx context.Context, pod *v1.Pod, opts *podinplaceupdate.UpdateOptions) podinplaceupdate.RefreshResult
 	Update(ctx context.Context, pod *v1.Pod, oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) podinplaceupdate.UpdateResult
 	// GetUpdatedContainerNames returns the names of containers that will have their
@@ -77,7 +76,7 @@ func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevi
 	}
 	for componentName := range componentRevisions {
 		rvHistory := componentRevisions[componentName]
-		if rvHistory.oldRevision == nil || isComponentExtensionSpecChanged(rvHistory) {
+		if isComponentExtensionSpecChanged(rvHistory) {
 			return false
 		}
 		if !c.componentCanUpdateInPlace(
@@ -86,19 +85,6 @@ func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevi
 		}
 	}
 	return true
-}
-
-// CanUpdateComponentInPlace mirrors Update for one startAfter prerequisite.
-// Other components may be new or need replacement without affecting this one.
-func (c *realControl) CanUpdateComponentInPlace(ctx context.Context, name string, oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) bool {
-	histories, err := c.groupComponentControllerRevision(ctx, oldRevision, newRevision)
-	h, ok := histories[name]
-	if err != nil || !ok || h.oldRevision == nil || isComponentExtensionSpecChanged(h) {
-		return false
-	}
-	oldTemplate, newTemplate := h.GetOldPodTemplateRevision(), h.GetNewPodTemplateRevision()
-	changed, err := c.isPodTemplateChanged(oldTemplate, newTemplate)
-	return err == nil && (!changed || c.componentCanUpdateInPlace(oldTemplate, newTemplate, opts))
 }
 
 func (c *realControl) Refresh(ctx context.Context, pod *v1.Pod, opts *podinplaceupdate.UpdateOptions) podinplaceupdate.RefreshResult {
@@ -124,7 +110,7 @@ func (c *realControl) Update(ctx context.Context, pod *v1.Pod, oldRevision, newR
 	if !ok {
 		return podinplaceupdate.UpdateResult{UpdateErr: fmt.Errorf("find new type component %s pod", componentName)}
 	}
-	if rvHistory.oldRevision == nil || isComponentExtensionSpecChanged(rvHistory) {
+	if isComponentExtensionSpecChanged(rvHistory) {
 		return podinplaceupdate.UpdateResult{}
 	}
 	oldPodTemplateRevision, newPodTemplateRevision := rvHistory.GetOldPodTemplateRevision(), rvHistory.GetNewPodTemplateRevision()

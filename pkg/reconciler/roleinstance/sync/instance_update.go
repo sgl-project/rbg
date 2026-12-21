@@ -19,7 +19,7 @@ package sync
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/openkruise/kruise/pkg/util/requeueduration"
@@ -40,7 +40,6 @@ import (
 
 func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, _, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (time.Duration, error) {
 	// Guard direct Update calls as well as the normal Scale -> Update path.
-	ctx = WithStatusUnderConstruction(ctx, newStatus)
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, instance, selectedControllerRevision(updateRevision)); blocked || err != nil {
 		if err != nil {
 			return 0, err
@@ -55,22 +54,8 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 	}
 	coreControl := instancecore.NewForUpdate(instance, updateRevision.Name)
 
-	waitUpdateComponentPods := make(map[string][]*v1.Pod)
-	componentNames := sets.New[string]()
-	for _, component := range instance.Spec.Components {
-		componentNames.Insert(component.Name)
-	}
-	// Excess and removed slots hold deletion gates even at the target
-	// revision: changing component size does not change the revision hash.
-	gateUpdateComponentPods := make(map[string][]*v1.Pod)
-	for i := range pods {
-		pod := pods[i]
-		componentName := instanceutil.GetPodComponentName(pod)
-		if componentName != "" && !componentNames.Has(componentName) {
-			// Scale owns orphan deletion. Keep the slot visible to deleteAfter.
-			gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], pod)
-			continue
-		}
+	var outdated []*v1.Pod
+	for _, pod := range pods {
 		if res := c.inplaceControl.Refresh(ctx, pod, coreControl.GetUpdateOptions()); res.RefreshErr != nil {
 			logger.Error(res.RefreshErr, "Instance failed to update pod condition for inplace", "pod", pod.Name)
 			return requeueDuration.Get(), res.RefreshErr
@@ -78,46 +63,30 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 			requeueDuration.Update(res.DelayDuration)
 		}
 		if !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
-			waitUpdateComponentPods[componentName] = append(waitUpdateComponentPods[componentName], pod)
-		} else if !IsDesiredMember(instance, pod) {
-			gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], pod)
+			outdated = append(outdated, pod)
 		}
 	}
-	for componentName, componentPods := range waitUpdateComponentPods {
-		gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], componentPods...)
-	}
-	for i := range inactivePods {
-		pod := inactivePods[i]
-		if !holdsDeletionGate(instance, pod, updateRevision) {
-			continue
-		}
-		// Baseline cleanup from observation: an accepted update-path delete is
-		// persisted only through the status under construction. If that write
-		// fails or the controller restarts, a still-terminating old
-		// incarnation must nevertheless lose its baseline here, or a
-		// same-name replacement would inherit a spurious expected-restart
-		// allowance once the Pod disappears.
-		if pod.DeletionTimestamp != nil {
+	for _, pod := range inactivePods {
+		if pod.DeletionTimestamp != nil && !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
 			dropInPlaceUpdateBaseline(newStatus, pod.Name)
 		}
-		componentName := instanceutil.GetPodComponentName(pod)
-		if componentName == "" {
-			continue
-		}
-		gateUpdateComponentPods[componentName] = append(gateUpdateComponentPods[componentName], pod)
 	}
-	ordered, gates, err := orderedUpdateComponents(instance, waitUpdateComponentPods, gateUpdateComponentPods)
+	gates, err := replacementGates(instance)
 	if err != nil {
-		return requeueDuration.Get(), err
+		return 0, err
 	}
-	for _, componentName := range ordered {
-		componentPods := waitUpdateComponentPods[componentName]
-		for i := range componentPods {
-			if duration, err := c.updatePod(ctx, instance, newStatus, updateRevision, revisions, gates, gateUpdateComponentPods, componentPods[i]); err != nil {
-				return requeueDuration.Get(), err
-			} else if duration > 0 {
-				requeueDuration.Update(duration)
-			}
+	var occupied sets.Set[string]
+	if len(gates) != 0 {
+		occupied = outdatedComponents(instance, updateRevision, pods, inactivePods)
+	}
+	for _, pod := range outdated {
+		blocked := slices.ContainsFunc(gates[instanceutil.GetPodComponentName(pod)], occupied.Has)
+		duration, err := c.updatePod(ctx, instance, newStatus, updateRevision, revisions, blocked, pod)
+		if err != nil {
+			return requeueDuration.Get(), err
+		}
+		if duration > 0 {
+			requeueDuration.Update(duration)
 		}
 	}
 	return requeueDuration.Get(), nil
@@ -126,7 +95,7 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
-	gates map[string][]string, gatePods map[string][]*v1.Pod, pod *v1.Pod) (time.Duration, error) {
+	blocked bool, pod *v1.Pod) (time.Duration, error) {
 	var oldRevision *apps.ControllerRevision
 	for _, r := range revisions {
 		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
@@ -135,7 +104,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		}
 	}
 	if oldRevision == nil {
-		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods, true)
+		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, blocked, true)
 	}
 	coreControl := instancecore.New(instance)
 	opts := coreControl.GetUpdateOptions()
@@ -157,15 +126,15 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodInPlace", "failed to update pod %s in-place: %v", pod.Name, res.UpdateErr)
 		return res.DelayDuration, res.UpdateErr
 	}
-	return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, gates, gatePods, false)
+	return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, blocked, false)
 }
 
 // deletePodForUpdateWhenGatesReleased defers fallback deletion until dependents disappear.
 func (c *realControl) deletePodForUpdateWhenGatesReleased(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod,
-	gates map[string][]string, gatePods map[string][]*v1.Pod, missingRevision bool) (time.Duration, error) {
+	blocked, missingRevision bool) (time.Duration, error) {
 	componentName := instanceutil.GetPodComponentName(pod)
-	if !updateDeletionGatesReleased(gates[componentName], gatePods) {
+	if blocked {
 		log.FromContext(ctx).V(2).Info("Deferring Pod recreation until its component deletion gates are released",
 			"pod", klog.KObj(pod), "component", componentName)
 		// The gate Pod's own deletion event normally re-triggers the reconcile,
@@ -230,92 +199,39 @@ func dropInPlaceUpdateBaseline(newStatus *workloadsv1alpha2.RoleInstanceStatus, 
 	delete(newStatus.InPlaceUpdateContainerBaselines, podName)
 }
 
-// orderedUpdateComponents returns the components holding outdated active Pods
-// in the component-depends-on deletion order together with the deletion gates.
-// A component is only handed to the update path after the components that gate
-// its deletion — its dependents — have been emitted. gatePods extends the
-// update wave with terminating (inactive) outdated Pods: they cannot be acted
-// on, but they still hold ordering slots and deletion gates open until they
-// actually disappear. An unparsable component-depends-on annotation fails
-// closed, matching the scale path; dependency cycles fall back to parallel
-// deletion after logging.
-func orderedUpdateComponents(instance *workloadsv1alpha2.RoleInstance, updatePods, gatePods map[string][]*v1.Pod) ([]string, map[string][]string, error) {
-	names := make([]string, 0, len(updatePods))
-	for name := range updatePods {
-		names = append(names, name)
-	}
-	if len(names) == 0 {
-		return nil, nil, nil
-	}
-	sort.Strings(names)
-	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(instance.Spec.Components)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to parse component dependencies for update: %w", err)
-	}
-	if !componentdiscovery.HasAnyDependency(instance.Spec.Components) {
-		return names, nil, nil
-	}
-	gates := componentdiscovery.BuildDeletionGates(startDeps, deleteDeps)
-	if componentdiscovery.DetectCycle(startDeps) || componentdiscovery.DetectCycle(gates) {
-		klog.ErrorS(nil, "component-depends-on graph has a cycle; falling back to parallel update", "instance", klog.KObj(instance))
-		return names, nil, nil
-	}
-	remaining := sets.New[string]()
-	for name := range gatePods {
-		remaining.Insert(name)
-	}
-	emitted := sets.New[string]()
-	ordered := make([]string, 0, len(names))
-	for len(ordered) < len(names) {
-		progressed := false
-		for _, name := range names {
-			if emitted.Has(name) {
-				continue
-			}
-			blocked := false
-			for _, dependent := range gates[name] {
-				if remaining.Has(dependent) && !emitted.Has(dependent) {
-					blocked = true
-					break
-				}
-			}
-			if blocked {
-				continue
-			}
-			emitted.Insert(name)
-			ordered = append(ordered, name)
-			progressed = true
-		}
-		if !progressed {
-			// This branch is reachable: a gate component can hold only
-			// non-updatable evidence — terminating, Failed, or orphan Pods sit
-			// in gatePods but never in the update wave — so it is never
-			// emitted by this loop while it still blocks a wave component.
-			// Emit the remaining components instead of wedging the update path.
-			for _, name := range names {
-				if !emitted.Has(name) {
-					ordered = append(ordered, name)
-					emitted.Insert(name)
-				}
-			}
+// A deletion is gated by the observed wave, not by the order in which
+// DELETEs were issued. Terminating members hold their slots until gone.
+func outdatedComponents(instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision, pods, inactive []*v1.Pod) sets.Set[string] {
+	occupied := sets.New[string]()
+	add := func(p *v1.Pod) {
+		if IsDesiredMember(instance, p) && !instanceutil.EqualToRevisionHash("", p, target.Name) {
+			occupied.Insert(instanceutil.GetPodComponentName(p))
 		}
 	}
-
-	return ordered, gates, nil
+	for _, p := range pods {
+		add(p)
+	}
+	for _, p := range inactive {
+		if p.DeletionTimestamp != nil || p.Status.Phase == v1.PodFailed {
+			add(p)
+		}
+	}
+	return occupied
 }
 
-// updateDeletionGatesReleased reports whether every component gating the
-// deletion of the named component has no remaining Pods in the update wave,
-// including terminating ones. Deletion alone is not enough: the gate stays
-// closed until the gating member Pods have actually disappeared. Only retained
-// members at the target revision are exempt.
-func updateDeletionGatesReleased(gateComponents []string, gatePods map[string][]*v1.Pod) bool {
-	for _, gate := range gateComponents {
-		if len(gatePods[gate]) > 0 {
-			return false
-		}
+func replacementGates(instance *workloadsv1alpha2.RoleInstance) (map[string][]string, error) {
+	start, deletion, err := componentdiscovery.ParseAllComponentDependencies(instance.Spec.Components)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse component dependencies for update: %w", err)
 	}
-	return true
+	if !componentdiscovery.HasAnyDependency(instance.Spec.Components) {
+		return nil, nil
+	}
+	gates := componentdiscovery.BuildDeletionGates(start, deletion)
+	if isGangSchedulingEnabled(instance) || componentdiscovery.DetectCycle(start) || componentdiscovery.DetectCycle(gates) {
+		return nil, nil
+	}
+	return gates, nil
 }
 
 // recordInPlaceUpdateBaselines records the pre-update RestartCount and ImageID

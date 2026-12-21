@@ -51,7 +51,7 @@ const (
 
 	// DeletionGateRequeueAfter backs up deferrals whose own state has no watch
 	// event: update-path Pod deletions waiting on component-depends-on gates,
-	// scale-path gated deletions, and a gang batch still draining
+	// and a gang batch still draining
 	// terminating members. A stuck terminating Pod (finalizer, unreachable
 	// node) can otherwise park a rollout silently, so a periodic re-check is
 	// the only backstop.
@@ -566,7 +566,7 @@ func (c *realControl) resumeBudgetRestartWave(ctx context.Context, instance, fre
 		if len(pending) == 0 {
 			return nil
 		}
-		_, err := c.deletePods(ctx, fresh, pending, statusUnderConstructionFrom(ctx))
+		_, err := c.deletePods(ctx, fresh, pending, nil)
 		return err
 	}
 	base := fresh.DeepCopy()

@@ -38,7 +38,6 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	api "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	discovery "sigs.k8s.io/rbgs/pkg/component-discovery"
-	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/inplaceupdate"
 )
 
 func TestReplacementOrdering(t *testing.T) {
@@ -70,7 +69,6 @@ func TestReplacementOrdering(t *testing.T) {
 		leader, router := member("ordered-leader-0", "new"), member("ordered-router-0", "missing")
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ri, leader, router).Build()
 		ctrl := &realControl{Client: c, apiReader: c, recorder: record.NewFakeRecorder(30), inplaceControl: &fakeInplaceControl{canUpdateInPlace: true}}
-		t.Cleanup(func() { ctrl.ClearGangBatchEvents(ri) })
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
 		return ri, leader, router, ctrl
 	}
@@ -83,51 +81,20 @@ func TestReplacementOrdering(t *testing.T) {
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(p), &v1.Pod{}))
 		}
 	})
-	t.Run("ordered gang survives controller restart", func(t *testing.T) {
-		ri, a, b, c := fixture(t, ordered, true)
-		b.Finalizers = []string{"example.com/hold"}
-		require.NoError(t, c.Client.Update(ctx, b))
-		for i := 0; i < 2; i++ {
-			_, _, err := c.Scale(ctx, ri, old, target, revisions, []*v1.Pod{a, b}, nil, nil)
-			require.NoError(t, err)
-			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
-			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(b), b))
-			if b.DeletionTimestamp != nil {
-				break
-			}
+	t.Run("excess failed member cannot trigger a gang replacement", func(t *testing.T) {
+		ri, a, b, c := fixture(t, "", true)
+		b.Labels[apps.ControllerRevisionHashLabelKey] = target.Name
+		extra := b.DeepCopy()
+		extra.Name, extra.UID, extra.ResourceVersion = "ordered-router-1", "extra", ""
+		extra.Labels[apps.ControllerRevisionHashLabelKey] = "missing"
+		extra.Status.Phase = v1.PodFailed
+		require.NoError(t, c.Create(ctx, extra))
+		_, _, err := c.Scale(ctx, ri, old, target, revisions, []*v1.Pod{a, b}, []*v1.Pod{extra}, nil)
+		require.NoError(t, err)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(extra), &v1.Pod{})))
+		for _, p := range []*v1.Pod{a, b} {
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(p), &v1.Pod{}))
 		}
-		require.NotNil(t, b.DeletionTimestamp)
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{}))
-		c.ClearGangBatchEvents(ri)
-		restarted := &realControl{Client: c.Client, apiReader: c.apiReader, recorder: record.NewFakeRecorder(10), inplaceControl: &fakeInplaceControl{}}
-		_, wait, err := restarted.Scale(ctx, ri, old, target, revisions, []*v1.Pod{a}, []*v1.Pod{b}, nil)
-		require.NoError(t, err)
-		require.Equal(t, DeletionGateRequeueAfter, wait)
-		b.Finalizers = nil
-		require.NoError(t, c.Client.Update(ctx, b))
-		_, _, err = restarted.Scale(ctx, ri, old, target, revisions, []*v1.Pod{a}, nil, nil)
-		require.NoError(t, err)
-		list := &v1.PodList{}
-		require.NoError(t, c.List(ctx, list))
-		require.Empty(t, list.Items)
-	})
-	t.Run("ordered drain excludes a replacement with a new UID", func(t *testing.T) {
-		ri, a, b, c := fixture(t, ordered, true)
-		_, _, err := c.Scale(ctx, ri, old, target, revisions, []*v1.Pod{a, b}, nil, nil)
-		require.NoError(t, err)
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
-		require.NotEmpty(t, ri.Annotations[gangDrainAnnotation])
-		require.NoError(t, c.Delete(ctx, a))
-		a.UID, a.ResourceVersion = "replacement", ""
-		require.NoError(t, c.Create(ctx, a))
-		_, _, err = c.Scale(ctx, ri, old, target, revisions, []*v1.Pod{a, b}, nil, nil)
-		require.NoError(t, err)
-		_, _, err = c.Scale(ctx, ri, old, target, revisions, []*v1.Pod{a}, nil, nil)
-		require.NoError(t, err)
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{}))
-		live := &api.RoleInstance{}
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), live))
-		require.NotContains(t, live.Annotations, gangDrainAnnotation)
 	})
 	t.Run("failed trigger after partial deletion", func(t *testing.T) {
 		ri, a, b, c := fixture(t, "", true)
@@ -152,31 +119,21 @@ func TestReplacementOrdering(t *testing.T) {
 		require.NoError(t, c.List(ctx, list))
 		require.Empty(t, list.Items)
 	})
-	t.Run("terminating excess blocks deletion but not unrelated gang updates", func(t *testing.T) {
+	t.Run("failed prerequisite waits for the old dependent", func(t *testing.T) {
 		ri, a, b, c := fixture(t, ordered, false)
-		a.Labels[apps.ControllerRevisionHashLabelKey] = "old"
-		b.Labels[apps.ControllerRevisionHashLabelKey] = "new"
-		excess := b.DeepCopy()
-		excess.Name, excess.UID = "ordered-router-1", "excess"
-		excess.Finalizers = []string{"example.com/hold"}
-		excess.DeletionTimestamp = ptr.To(metav1.Now())
-		active, inactive := []*v1.Pod{a, b}, []*v1.Pod{excess}
-		ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
-		handled, wait, err := c.Scale(ctx, ri, old, target, revisions, active, inactive, nil)
+		a.Labels[apps.ControllerRevisionHashLabelKey] = old.Name
+		a.Status.Phase = v1.PodFailed
+		scaled, _, err := c.Scale(ctx, ri, old, target, revisions, []*v1.Pod{b}, []*v1.Pod{a}, nil)
 		require.NoError(t, err)
-		require.False(t, handled)
-		require.Zero(t, wait)
-		ri.Annotations = nil
-		wait, err = c.Update(ctx, ri, &ri.Status, old, target, revisions, active, inactive)
-		require.NoError(t, err)
-		require.Equal(t, DeletionGateRequeueAfter, wait)
+		require.False(t, scaled)
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{}))
-		ri.Spec.Components[0].Size = ptr.To[int32](0)
-		a.Labels[apps.ControllerRevisionHashLabelKey] = "new"
-		_, wait, err = c.Scale(ctx, ri, old, target, revisions, active, inactive, nil)
+		_, err = c.Update(ctx, ri, &ri.Status, old, target, revisions, []*v1.Pod{b}, []*v1.Pod{a})
 		require.NoError(t, err)
-		require.Equal(t, DeletionGateRequeueAfter, wait)
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{}))
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(b), &v1.Pod{})))
+		scaled, _, err = c.Scale(ctx, ri, old, target, revisions, nil, []*v1.Pod{a}, nil)
+		require.NoError(t, err)
+		require.True(t, scaled)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{})))
 	})
 	t.Run("completed router does not block fallback", func(t *testing.T) {
 		ri, a, b, c := fixture(t, ordered, false)
@@ -186,29 +143,6 @@ func TestReplacementOrdering(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, wait)
 		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{})))
-	})
-	t.Run("missing prerequisite ordinal overrides stale readiness", func(t *testing.T) {
-		ri, a, b, c := fixture(t, "", false)
-		ri.Spec.Components[0].Size = ptr.To[int32](2)
-		ri.Spec.Components[1].Annotations = map[string]string{discovery.ComponentDependsOnAnnotationKey: `{"startAfter":["leader"]}`}
-		ri.Status.ComponentStatuses = []api.RoleInstanceComponentStatus{{Name: "leader", Size: 2, ReadyReplicas: 2}}
-		a.Status.Phase = v1.PodRunning
-		a.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
-		require.NoError(t, c.Delete(ctx, b))
-		_, _, err := c.Scale(ctx, ri, old, target, revisions, []*v1.Pod{a}, nil, nil)
-		require.NoError(t, err)
-		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(b), &v1.Pod{})))
-		require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: "ordered-leader-1"}, &v1.Pod{}))
-	})
-	t.Run("new component does not invalidate its unchanged prerequisite", func(t *testing.T) {
-		_, _, _, c := fixture(t, "", false)
-		control := inplaceupdate.New(c.Client)
-		prev, next := old.DeepCopy(), target.DeepCopy()
-		prev.Data.Raw = []byte(`{"spec":{"components":[{"name":"leader","template":{}}]}}`)
-		next.Data.Raw = []byte(`{"spec":{"components":[{"name":"leader","template":{}},{"name":"router","template":{}}]}}`)
-		require.True(t, control.CanUpdateComponentInPlace(ctx, "leader", prev, next, nil))
-		require.False(t, control.CanUpdateComponentInPlace(ctx, "router", prev, next, nil))
-		require.False(t, control.CanUpdateInPlace(ctx, prev, next, nil))
 	})
 	t.Run("no successful event for denied deletes", func(t *testing.T) {
 		ri, a, _, c := fixture(t, "", false)

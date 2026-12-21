@@ -93,7 +93,7 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 		Expect(live.DeletionTimestamp).To(BeNil())
 	})
 
-	It("drains an ordered gang before replacing its members", func() {
+	It("drains the entire gang before replacing its members", func() {
 		ctx, cli := testutil.Ctx, testutil.K8sClient
 		component := func(name string) workloadsv1alpha2.RoleInstanceComponent {
 			return workloadsv1alpha2.RoleInstanceComponent{
@@ -139,18 +139,18 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 		Eventually(func(g Gomega) {
 			g.Expect(get(g, "router").DeletionTimestamp).NotTo(BeNil())
 		}, timeout, interval).Should(Succeed())
-		Consistently(func(g Gomega) {
-			p := get(g, "leader")
-			g.Expect(p.UID).To(Equal(leaderUID))
-			g.Expect(p.DeletionTimestamp).To(BeNil())
-		}, 2*time.Second, interval).Should(Succeed())
+		// Gang deletion bypasses component gates, but replacements wait for
+		// the entire old group, including the finalizer-held router.
+		leaderGone := func() bool {
+			err := cli.Get(ctx, client.ObjectKey{Namespace: testNs, Name: "ordered-leader-0"}, &corev1.Pod{})
+			return apierrors.IsNotFound(err)
+		}
+		Eventually(leaderGone, timeout, interval).Should(BeTrue())
+		Consistently(leaderGone, 2*time.Second, interval).Should(BeTrue())
 		patchRouter(false)
 		Eventually(func(g Gomega) {
 			g.Expect(get(g, "leader").UID).NotTo(Equal(leaderUID))
 			g.Expect(get(g, "router").UID).NotTo(Equal(routerUID))
-			live := &workloadsv1alpha2.RoleInstance{}
-			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(ri), live)).To(Succeed())
-			g.Expect(live.Annotations).NotTo(HaveKey(constants.RBGPrefix + "gang-drain-uids"))
 		}, timeout, interval).Should(Succeed())
 	})
 
