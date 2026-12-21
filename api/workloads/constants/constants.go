@@ -126,11 +126,11 @@ const (
 const (
 	// RoleInstanceHookStatePreUpdate blocks the first workload change of an update.
 	RoleInstanceHookStatePreUpdate RoleInstanceLifecycleHookStateType = "PreUpdate"
-	// RoleInstanceHookStateUpdating records that preUpdate was released.
+	// RoleInstanceHookStateUpdating records an authorized update, with or without preUpdate.
 	RoleInstanceHookStateUpdating RoleInstanceLifecycleHookStateType = "Updating"
 	// RoleInstanceHookStatePreRecover blocks workload recovery.
 	RoleInstanceHookStatePreRecover RoleInstanceLifecycleHookStateType = "PreRecover"
-	// RoleInstanceHookStateRecovering records that preRecover was released.
+	// RoleInstanceHookStateRecovering records an authorized recovery, with or without preRecover.
 	RoleInstanceHookStateRecovering RoleInstanceLifecycleHookStateType = "Recovering"
 	// RoleInstanceHookStatePostReady runs asynchronously after workload readiness.
 	RoleInstanceHookStatePostReady RoleInstanceLifecycleHookStateType = "PostReady"

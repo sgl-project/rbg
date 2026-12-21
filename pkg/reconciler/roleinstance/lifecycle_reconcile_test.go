@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -34,6 +35,7 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	roleinstancelifecycle "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
+	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	"sigs.k8s.io/rbgs/pkg/utils/fieldindex"
 )
 
@@ -296,9 +298,23 @@ func TestPreRecoverGatesRestartWithAllPodsPresent(t *testing.T) {
 		pods = append(pods, pod)
 	}
 	pods[0].Status.ContainerStatuses = []v1.ContainerStatus{{Name: "worker", RestartCount: 1}}
+	// A postReady acknowledgement can race a kubelet restart. A signal
+	// patch must not feed Scale newer restart data than the gate inspected.
+	instance.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStatePostReady)}
+	instance.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "example.org/register"}
+	pods[0].Labels["example.org/register"] = "yes"
 	c := newLifecycleTestClient(t, instance, pods[0], pods[1])
 	r := newLifecycleTestReconciler(t, c)
 	status := instance.Status.DeepCopy()
+	cached := []*v1.Pod{pods[0].DeepCopy(), pods[1].DeepCopy()}
+	cached[0].Status.ContainerStatuses[0].RestartCount = 0
+	oldFacts := r.phaseFacts(instance, status, cached)
+	require.False(t, oldFacts.needsRecovery())
+	permit, err := r.prepareLifecycleOperation(ctx, instance, status, oldFacts, cached)
+	require.NoError(t, err)
+	require.False(t, permit.blocked)
+	require.False(t, r.phaseFacts(instance, status, cached).needsRecovery(), "gate and Scale must consume the same restart evidence")
+	require.NotContains(t, cached[0].Labels, "example.org/register")
 	facts := r.phaseFacts(instance, status, pods)
 	require.True(t, facts.podsPresent && facts.readySatisfied)
 	require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRecovering, nextRoleInstancePhase(instance.Status.Phase, facts))
@@ -463,6 +479,41 @@ func TestPreUpdateCancelledOnRevertBeforePodMutation(t *testing.T) {
 	require.Empty(t, roleinstancelifecycle.HookState(live))
 	require.NotContains(t, live.Labels, "example.org/update")
 	require.NotContains(t, pod.Labels, "example.org/update")
+}
+
+func TestPreUpdateRevertWithMissingPodWaitsForRecovery(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Generation = 3
+	instance.Status = workloadsv1alpha2.RoleInstanceStatus{
+		Phase:           workloadsv1alpha2.RoleInstancePhaseUpdating,
+		CurrentRevision: "v1", UpdateRevision: "v2",
+		LastPhaseCompleteGeneration: 1, ObservedGeneration: 2,
+	}
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate:  &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/update": "yes"}},
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/restore": "yes"}},
+	}
+	c := newLifecycleTestClient(t, instance)
+	r := newLifecycleTestReconciler(t, c)
+	require.NoError(t, r.hookControl.EnterHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, instance.Spec.Lifecycle.PreUpdate, nil))
+
+	// The original revision is still serving when the update is canceled.
+	// Neither the first rollback check nor a later reconcile may re-arm it.
+	for i := 0; i < 2; i++ {
+		status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: "v1", ObservedGeneration: 3, LastPhaseCompleteGeneration: 1}
+		facts := r.phaseFacts(instance, status, nil)
+		result, err := r.prepareLifecycleOperation(ctx, instance, status, facts, nil)
+		require.NoError(t, err)
+		require.True(t, result.blocked)
+		setOperationPhase(instance, status, facts)
+		require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRecovering, status.Phase)
+		require.Equal(t, "v1", status.CurrentRevision)
+		require.Equal(t, constants.RoleInstanceHookStatePreRecover, roleinstancelifecycle.HookState(instance))
+		require.NotContains(t, instance.Labels, "example.org/update")
+		require.Equal(t, "yes", instance.Labels["example.org/restore"])
+		instance.Status = *status
+	}
 }
 
 // A generation created by a lifecycle snapshot sync is not a spec-driven
@@ -940,4 +991,44 @@ func TestRejectUnknownHookStateBeforePodWork(t *testing.T) {
 		require.ErrorContains(t, err, "Unexpected")
 		require.Equal(t, instance.Labels, requireLifecycleInstance(t, c, instance).Labels)
 	}
+}
+
+func TestPreDeleteReleasesRestartBudgetRetentionAfterGrant(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0)}
+	instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer, constants.GroupRestartBudgetCleanupFinalizer, "test.rbg.io/hold"}
+	instance.DeletionTimestamp = ptr.To(metav1.Now())
+	instance.Status.RestartBudgetExhausted = true
+	pod := lifecycleTestPod(instance)
+	pod.Finalizers = []string{constants.GroupRestartBudgetCleanupFinalizer}
+	pod.Labels["example.org/old"] = "yes"
+	instance.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "example.org/old"}
+	pod.DeletionTimestamp = ptr.To(metav1.Now())
+	c := newLifecycleTestClient(t, instance, pod)
+	r := newLifecycleTestReconciler(t, c)
+	r.syncControl = synccontrol.New(c, c, r.recorder, nil)
+	step := func() *workloadsv1alpha2.RoleInstance {
+		t.Helper()
+		_, err := r.reconcileDeletingInstance(ctx, requireLifecycleInstance(t, c, instance))
+		require.NoError(t, err)
+		return requireLifecycleInstance(t, c, instance)
+	}
+	live := step()
+	require.Equal(t, constants.RoleInstanceHookStatePreDelete, roleinstancelifecycle.HookState(live))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	require.Contains(t, pod.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+	require.NotContains(t, pod.Labels, "example.org/old")
+	delete(live.Labels, "example.org/drain")
+	require.NoError(t, c.Update(ctx, live))
+	for i := 0; i < 3; i++ {
+		live = step()
+	}
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pod), pod)))
+	require.NotContains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+	require.NotContains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+	require.True(t, live.Status.RestartBudgetExhausted)
 }

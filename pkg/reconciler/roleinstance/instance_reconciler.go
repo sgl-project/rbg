@@ -238,10 +238,17 @@ func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *wo
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+	// Once preDelete is authorized, retained Pods cannot disappear until
+	// teardown removes their restart-budget finalizers.
+	if !blocked || lifecycle.HookState(instance) == constants.RoleInstanceHookStateTerminating {
+		if err := r.syncControl.CleanupRestartBudget(ctx, instance); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
 	if blocked {
 		return reconcile.Result{RequeueAfter: lifecycleHookRequeue}, nil
 	}
-	return reconcile.Result{}, r.syncControl.CleanupRestartBudget(ctx, instance)
+	return reconcile.Result{}, nil
 }
 
 // A target can return before its last rollout completed (C -> A -> B -> A).

@@ -100,6 +100,12 @@ func (r *reconciler) reconcileLifecycleDeletion(
 		return false, nil
 	}
 
+	// Inactive Pods may still be held by a finalizer and carry old signals.
+	active, inactive, err := r.getOwnedPods(ctx, instance)
+	if err != nil {
+		return true, err
+	}
+	pods := append(active, inactive...)
 	state := lifecycle.HookState(instance)
 	// Terminating is durable authorization: preDelete has already been
 	// acknowledged, so a retry after a partial cleanup failure must resume
@@ -107,10 +113,6 @@ func (r *reconciler) reconcileLifecycleDeletion(
 	// acknowledgement.
 	if state != constants.RoleInstanceHookStatePreDelete &&
 		state != constants.RoleInstanceHookStateTerminating {
-		pods, _, err := r.getOwnedPods(ctx, instance)
-		if err != nil {
-			return true, err
-		}
 		if err := r.hookControl.EnterHook(
 			ctx, instance, constants.RoleInstanceHookStatePreDelete, instance.Spec.Lifecycle.PreDelete, pods); err != nil {
 			return true, err
@@ -123,10 +125,6 @@ func (r *reconciler) reconcileLifecycleDeletion(
 
 	if state == constants.RoleInstanceHookStatePreDelete &&
 		!lifecycle.HookReleased(instance, instance.Spec.Lifecycle.PreDelete) {
-		pods, _, err := r.getOwnedPods(ctx, instance)
-		if err != nil {
-			return true, err
-		}
 		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods); err != nil {
 			return true, err
 		}
@@ -134,18 +132,13 @@ func (r *reconciler) reconcileLifecycleDeletion(
 		return true, nil
 	}
 
-	pods, inactivePods, err := r.getOwnedPods(ctx, instance)
-	if err != nil {
-		return true, err
-	}
-	membersToDelete := append(pods, inactivePods...)
 	if state != constants.RoleInstanceHookStateTerminating || instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
-		if err := r.hookControl.SetHookState(ctx, instance, constants.RoleInstanceHookStateTerminating, membersToDelete); err != nil {
+		if err := r.hookControl.SetHookState(ctx, instance, constants.RoleInstanceHookStateTerminating, pods); err != nil {
 			return true, err
 		}
 	}
 	r.setTerminatingPhase(ctx, instance)
-	for _, pod := range membersToDelete {
+	for _, pod := range pods {
 		if pod == nil || pod.DeletionTimestamp != nil {
 			continue
 		}
@@ -333,8 +326,11 @@ func (r *reconciler) cleanupStaleLifecycle(
 func setOperationPhase(instance *workloadsv1alpha2.RoleInstance, status *workloadsv1alpha2.RoleInstanceStatus, facts roleInstancePhaseFacts) {
 	status.Phase = nextRoleInstancePhase(instance.Status.Phase, facts)
 	// A canceled update can leave a missing Pod. Expose Recovering to
-	// the executor and retain the serving revision while the barrier holds.
-	if lifecycle.HookState(instance) == constants.RoleInstanceHookStatePreRecover {
+	// the executor and retain the serving revision until recovery completes,
+	// even if there is no preRecover barrier or it was already released.
+	state := lifecycle.HookState(instance)
+	if state == constants.RoleInstanceHookStatePreRecover ||
+		(state == constants.RoleInstanceHookStateRecovering && !phaseCompletionSatisfied(facts, status)) {
 		status.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
 		if instance.Status.CurrentRevision == status.UpdateRevision {
 			status.CurrentRevision = instance.Status.CurrentRevision

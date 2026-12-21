@@ -158,11 +158,11 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 			Expect(updated.pod.Labels).NotTo(HaveKey(drain))
 			if strategy == workloadsv1alpha2.RecreatePodUpdateStrategyType {
 				Expect(updated.pod.UID).NotTo(Equal(initial.pod.UID))
-				makeRolloutPodReady(updated)
-				Eventually(registered, timeout, interval).Should(Succeed())
 			} else {
 				Expect(updated.pod.UID).To(Equal(initial.pod.UID))
 			}
+			makeRolloutPodReady(updated)
+			Eventually(registered, timeout, interval).Should(Succeed())
 		},
 		Entry("RecreatePod", workloadsv1alpha2.RecreatePodUpdateStrategyType),
 		Entry("InPlaceIfPossible", workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType),
@@ -286,6 +286,29 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 			g.Expect(pod.UID).To(Equal(high.pod.UID))
 			g.Expect(pod.Labels).NotTo(HaveKey(drain))
 		}, timeout, interval).Should(Succeed())
+		setImage("nginx:2.0")
+		Eventually(waiting, timeout, interval).Should(Succeed())
+
+		// Cancel a second update after the Pod has been lost. Holding the
+		// terminating object forces recovery to span multiple reconciles.
+		release := holdRolloutPod(high.pod)
+		Expect(cli.Delete(ctx, high.pod, client.GracePeriodSeconds(0))).To(Succeed())
+		setImage("nginx:1.0")
+		recovering := func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(high.RoleInstance), &ri)).To(Succeed())
+			g.Expect(ri.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+			g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseRecovering))
+			g.Expect(ri.Status.CurrentRevision).NotTo(BeEmpty())
+			g.Expect(ri.Status.CurrentRevision).To(Equal(ri.Status.UpdateRevision))
+			g.Expect(ri.Labels).NotTo(HaveKey(drain))
+		}
+		Eventually(recovering, timeout, interval).Should(Succeed())
+		Consistently(recovering, time.Second, interval).Should(Succeed())
+		release()
+		restored := awaitRolloutInstance(key, 1, high.UID, "nginx:1.0")
+		Expect(restored.pod.UID).NotTo(Equal(high.pod.UID))
+		makeRolloutPodReady(restored)
 		setImage("nginx:2.0")
 		Eventually(waiting, timeout, interval).Should(Succeed())
 	})
