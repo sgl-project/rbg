@@ -1217,6 +1217,60 @@ func TestGetRolesTemplateHash_ResolvesTheRolePatch(t *testing.T) {
 		"a patch that repeats the shared template renders the same workload, so the projection stays")
 }
 
+// TestGetRolesTemplateHash_InlineAndReferencedTemplatesAgree covers the two ways a role can carry the
+// same template: written into the role, or referenced through the pattern's templateRef. Both render
+// the same child template, so a group switched from one form to the other has not changed what the
+// child runs: the projection has to hash them the same, while the persisted role hash keeps covering
+// the form the role was written in, which is what every earlier release wrote.
+func TestGetRolesTemplateHash_InlineAndReferencedTemplatesAgree(t *testing.T) {
+	shared := map[string]interface{}{
+		"metadata": map[string]interface{}{"labels": map[string]interface{}{"app": "demo"}},
+		"spec": map[string]interface{}{"containers": []interface{}{
+			map[string]interface{}{"name": "c", "image": "nginx:v1"},
+		}},
+	}
+	revisionFor := func(name string, inline bool) *appsv1.ControllerRevision {
+		pattern := map[string]interface{}{}
+		if inline {
+			pattern["template"] = shared
+		} else {
+			pattern["templateRef"] = map[string]interface{}{"name": "shared"}
+		}
+		raw := map[string]interface{}{
+			"spec": map[string]interface{}{
+				"roles": []interface{}{
+					map[string]interface{}{"name": "a", "standalonePattern": pattern},
+				},
+				"roleTemplates": []interface{}{
+					map[string]interface{}{"name": "shared", "template": shared},
+				},
+			},
+		}
+		data, err := json.Marshal(raw)
+		require.NoError(t, err)
+		return &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Data:       runtime.RawExtension{Raw: data},
+		}
+	}
+
+	inline, err := GetRolesTemplateHash(revisionFor("grp-1", true))
+	require.NoError(t, err)
+	referenced, err := GetRolesTemplateHash(revisionFor("grp-2", false))
+	require.NoError(t, err)
+	assert.Equal(t, inline["a"], referenced["a"],
+		"both forms render the same child template, so the projection cannot tell them apart")
+
+	persistedInline, err := GetRolesRevisionHash(revisionFor("grp-1", true))
+	require.NoError(t, err)
+	persistedReferenced, err := GetRolesRevisionHash(revisionFor("grp-2", false))
+	require.NoError(t, err)
+	assert.Equal(t, "69db8f54c5", persistedInline["a"],
+		"the persisted role hash is what earlier releases wrote for an inline template and must not move")
+	assert.Equal(t, "77ff94f79b", persistedReferenced["a"],
+		"the persisted role hash is what earlier releases wrote for a referenced template and must not move")
+}
+
 // TestGetRolesTemplateHash_UnmergeablePatchIsAnError covers a role patch the strategic merge cannot
 // apply. The renderer applies the same patch to the same template and fails the role for the same
 // reason, so the projection must not fall back to the unpatched body: two different unmergeable

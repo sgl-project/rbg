@@ -358,6 +358,7 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 		}
 
 		var patch interface{}
+		var inlineTemplate []byte
 		templateName := ""
 		if withoutStrategy {
 			// Fields that render outside roleInstanceTemplate do not create a child revision, so
@@ -372,11 +373,20 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 			if name, ok := ref["name"].(string); ok {
 				templateName = name
 			}
-			// The reference name is a lookup key, not something the child renders: renaming a shared
+			// The template body leaves the role JSON in both forms, so the projection hashes it once,
+			// below, whichever way the role carries it. An inline template and a reference that
+			// resolves to the same template render the same child, so a group switched from one form
+			// to the other has not changed what the child runs and must not lose the progress its
+			// children already made. The persisted role hash keeps the form itself, which is what
+			// earlier releases wrote.
+			inlineTemplate, err = stripInlineTemplate(roleMap)
+			if err != nil {
+				return nil, err
+			}
+			// The reference is a lookup key, not something the child renders: renaming a shared
 			// roleTemplate and updating its references leaves the resolved template identical, so the
 			// name must not move the projection either. The persisted role hash keeps it.
-			stripTemplateRefPatch(roleMap)
-			stripTemplateRefName(roleMap)
+			stripTemplateRef(roleMap)
 		}
 
 		roleBytes, err := json.Marshal(roleMap)
@@ -392,6 +402,9 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 		templateBytes, err := referencedTemplateBytes(roleMap, templateLookup, patch, templateName, withoutStrategy)
 		if err != nil {
 			return nil, err
+		}
+		if len(templateBytes) == 0 {
+			templateBytes = inlineTemplate
 		}
 		if len(templateBytes) > 0 {
 			hf.Write(templateBytes)
@@ -554,38 +567,39 @@ func referencedTemplateBytes(
 	return templateBytes, nil
 }
 
-// stripTemplateRefPatch removes the raw patch from a role's template reference. The projection
-// hashes the resolved template instead, so the raw patch only adds a difference that the rendered
-// workload does not have.
-func stripTemplateRefPatch(roleMap map[string]interface{}) {
+// stripTemplateRef removes the template reference from the role's pattern. The projection hashes the
+// resolved template instead, so the raw patch and the lookup name only add differences the rendered
+// workload does not have, and leaving an empty reference behind would keep the two forms apart.
+func stripTemplateRef(roleMap map[string]interface{}) {
 	for _, pattern := range []string{"standalonePattern", "leaderWorkerPattern"} {
 		patternMap, ok := roleMap[pattern].(map[string]interface{})
 		if !ok {
 			continue
 		}
-		ref, ok := patternMap["templateRef"].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		delete(ref, "patch")
+		delete(patternMap, "templateRef")
 	}
 }
 
-// stripTemplateRefName removes the lookup name from a role's template reference. The projection
-// hashes the resolved template, so two references with different names and the same resolved
-// template describe the same rendered workload.
-func stripTemplateRefName(roleMap map[string]interface{}) {
+// stripInlineTemplate removes the inline template body from the role's pattern and returns its bytes,
+// so the projection hashes the rendered template once for both ways a role can carry one.
+func stripInlineTemplate(roleMap map[string]interface{}) ([]byte, error) {
 	for _, pattern := range []string{"standalonePattern", "leaderWorkerPattern"} {
 		patternMap, ok := roleMap[pattern].(map[string]interface{})
 		if !ok {
 			continue
 		}
-		ref, ok := patternMap["templateRef"].(map[string]interface{})
-		if !ok {
+		raw, found := patternMap["template"]
+		if !found {
 			continue
 		}
-		delete(ref, "name")
+		delete(patternMap, "template")
+		body, err := json.Marshal(raw)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal inline role template: %w", err)
+		}
+		return body, nil
 	}
+	return nil, nil
 }
 
 // patternTemplateRef returns the templateRef of whichever inline pattern the role uses.
