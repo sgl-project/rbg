@@ -1,5 +1,3 @@
-# RBG/RBGSet/CoordinatedPolicy content validation. RoleInstanceSet registers a
-# defaulter only, so it has no validating webhook, and there are no identity checks.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
@@ -65,3 +63,37 @@ webhooks:
     - UPDATE
     resources:
     - coordinatedpolicies
+- name: vroleinstance.kb.io
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  failurePolicy: Fail
+  objectSelector:
+    matchLabels:
+      rbg.workloads.x-k8s.io/role-instance-pre-delete-armed: "true"
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-workloads-x-k8s-io-v1alpha2-roleinstance
+  rules:
+  - apiGroups: [workloads.x-k8s.io]
+    apiVersions: [v1alpha2]
+    operations: [DELETE]
+    resources: [roleinstances]
+- name: vroleinstanceset.kb.io
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  failurePolicy: Fail
+  objectSelector:
+    matchLabels:
+      rbg.workloads.x-k8s.io/role-instance-lifecycle-configured: "true"
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-workloads-x-k8s-io-v1alpha2-roleinstanceset
+  rules:
+  - apiGroups: [workloads.x-k8s.io]
+    apiVersions: [v1alpha2]
+    operations: [CREATE, UPDATE]
+    resources: [roleinstancesets]

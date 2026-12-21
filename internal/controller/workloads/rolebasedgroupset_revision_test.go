@@ -119,6 +119,34 @@ func TestGroupSetScalingAdapterLabelRevisionIdentity(t *testing.T) {
 	}
 }
 
+func TestLifecycleThenWorkloadBeforeObservation(t *testing.T) {
+	ctx := context.Background()
+	set := revisionTestRollingSet(2, &groupSetRevision{template: revisionTestTemplate(nil)})
+	r, updates := revisionTestRollingReconciler(t, set)
+	current, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, r.client.Create(ctx, revisionTestReadyChild(set, i, current)))
+	}
+	role := &set.Spec.GroupTemplate.Spec.Roles[0]
+	role.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	revisionTestSync(t, r, set, current, current)
+	require.Len(t, *updates, 2)
+	*updates = nil
+	role.Replicas = ptr.To(int32(2))
+	update, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	revisionTestSync(t, r, set, current, update)
+	require.Empty(t, *updates, "unobserved lifecycle writes must not create free rollout slots")
+	for i := 0; i < 2; i++ {
+		revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, i))
+	}
+	revisionTestSync(t, r, set, current, update)
+	require.Equal(t, []string{"test-1"}, *updates, "maxUnavailable=1")
+}
+
 func TestSyncRollingGroupSetScalingAdapterLabelNoRollout(t *testing.T) {
 	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
 	for _, strategy := range []workloadsv1alpha2.GroupUpdateStrategyType{

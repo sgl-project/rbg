@@ -88,3 +88,27 @@ func TestRoleInstanceSetValidatorRejectsStatelessPattern(t *testing.T) {
 		t.Fatalf("ValidateCreate() error = %v, want Stateless pattern rejection", err)
 	}
 }
+
+func TestStandaloneLifecycleRoutesFirstWriteToValidation(t *testing.T) {
+	ctx := context.Background()
+	plain := &RoleInstanceSet{}
+	defaulter := &RoleInstanceSetDefaulter{}
+	if err := defaulter.Default(ctx, plain); err != nil || plain.Labels != nil {
+		t.Fatalf("unexpected ordinary set mutation: %v, %v", plain.Labels, err)
+	}
+	set := plain.DeepCopy()
+	set.Spec.RoleInstanceTemplate.Lifecycle = &RoleInstanceLifecycle{PreUpdate: &RoleInstanceLifecycleHook{}}
+	if err := defaulter.Default(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	if set.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey] != "true" {
+		t.Fatal("first hook write must select the validating webhook")
+	}
+	v := &RoleInstanceSetValidator{}
+	if _, err := v.ValidateCreate(ctx, set); err == nil {
+		t.Fatal("invalid standalone create accepted")
+	}
+	if _, err := v.ValidateUpdate(ctx, plain, set); err == nil {
+		t.Fatal("invalid standalone update accepted")
+	}
+}

@@ -534,6 +534,8 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 			initial := downstreamOf(Default, original)
 			hashKey := fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)
 			Expect(initial.set.Labels[hashKey]).NotTo(BeEmpty())
+			Expect(initial.set.Status.CurrentRevision).NotTo(BeEmpty())
+			Expect(initial.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(BeEmpty())
 
 			for _, signal := range []string{"drain", "drain-v2", ""} {
 				var desired *workloadsv1alpha2.RoleInstanceLifecycle
@@ -562,6 +564,9 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 					live := downstreamOf(g, child)
 					g.Expect(live.set.UID).To(Equal(initial.set.UID))
 					g.Expect(live.set.Labels[hashKey]).To(Equal(initial.set.Labels[hashKey]))
+					g.Expect(live.set.Status.CurrentRevision).To(Equal(initial.set.Status.CurrentRevision))
+					g.Expect(live.set.Status.UpdateRevision).To(Equal(initial.set.Status.UpdateRevision))
+					g.Expect(live.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(Equal(initial.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
 					g.Expect(live.set.Spec.RoleInstanceTemplate.Lifecycle).To(Equal(desired))
 					g.Expect(live.set.Spec.Lifecycle).To(BeNil())
 					g.Expect(live.instance.UID).To(Equal(initial.instance.UID))

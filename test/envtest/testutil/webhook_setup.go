@@ -70,9 +70,7 @@ func (r *GateWarningRecorder) All() []string {
 	return append([]string(nil), r.warnings...)
 }
 
-// SetupWebhookTestEnv serves the three defaulters and the RBG, RBGSet and
-// CoordinatedPolicy validators without starting workload controllers. RoleInstanceSet
-// registers a defaulter only, so it has no validating webhook here.
+// SetupWebhookTestEnv serves admission webhooks without workload controllers.
 func SetupWebhookTestEnv() {
 	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
 
@@ -130,6 +128,9 @@ func SetupWebhookTestEnv() {
 	}
 	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleBasedGroupSet admission webhook: " + err.Error())
+	}
+	if err = (&workloadsv1alpha2.RoleInstance{}).SetupWebhookWithManager(TestMgr); err != nil {
+		Fail("unable to create RoleInstance admission webhook: " + err.Error())
 	}
 	if err = (&workloadsv1alpha2.RoleInstanceSet{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleInstanceSet admission webhook: " + err.Error())

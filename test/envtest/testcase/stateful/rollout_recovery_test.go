@@ -56,6 +56,51 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
+	It("requires preUpdate after a policy-only edit on an unready Pod", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		const drain = "example.org/drain"
+		set := newRolloutRecoverySet("policy", testNs)
+		set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{drain: "yes"}},
+		}
+		set.Spec.RoleInstanceTemplate.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		key := client.ObjectKeyFromObject(set)
+		initial := awaitRolloutInstance(key, 0, "", "nginx:1.0")
+		makeRolloutPodReady(initial)
+		riKey := client.ObjectKeyFromObject(initial.RoleInstance)
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
+		})
+		Eventually(func() error { return setPodReady(initial.pod, false) }, timeout, interval).Should(Succeed())
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ReadyReplicas == 0
+		})
+		updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+			s.Spec.RoleInstanceTemplate.RestartPolicyConfig.ActivateAfter = workloadsv1alpha2.RestartPolicyActivateAfterCreated
+		})
+		Eventually(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+			g.Expect(ri.Spec.RestartPolicyConfig.ActivateAfter).To(Equal(workloadsv1alpha2.RestartPolicyActivateAfterCreated))
+			g.Expect(ri.Status.ObservedGeneration).To(Equal(ri.Generation))
+			g.Expect(ri.Labels).NotTo(HaveKey(drain))
+		}, timeout, interval).Should(Succeed())
+		updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+			s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+		})
+		Eventually(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+			g.Expect(ri.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:2.0"))
+			var pod corev1.Pod
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(initial.pod), &pod)).To(Succeed())
+			g.Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+			g.Expect(pod.UID).To(Equal(initial.pod.UID))
+			g.Expect(ri.Labels).To(HaveKeyWithValue(drain, "yes"))
+		}, timeout, interval).Should(Succeed())
+	})
+
 	DescribeTable("gates Pod updates on the RoleInstance after the set publishes the target",
 		func(strategy workloadsv1alpha2.UpdateStrategyType) {
 			ctx, cli := testutil.Ctx, testutil.K8sClient

@@ -22,8 +22,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
-
-	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
 
 // RoleInstanceSetValidator implements admission.CustomValidator for
@@ -44,45 +42,16 @@ func (v *RoleInstanceSetValidator) ValidateCreate(_ context.Context, obj runtime
 	if !ok {
 		return nil, fmt.Errorf("expected *RoleInstanceSet but got %T", obj)
 	}
-	return nil, v.validate(nil, set)
+	return nil, ValidateRoleInstanceSetLifecycle(set)
 }
 
 // ValidateUpdate validates a RoleInstanceSet update.
-func (v *RoleInstanceSetValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldSet, ok := oldObj.(*RoleInstanceSet)
-	if !ok {
-		return nil, fmt.Errorf("expected *RoleInstanceSet but got %T", oldObj)
-	}
-	set, ok := newObj.(*RoleInstanceSet)
-	if !ok {
-		return nil, fmt.Errorf("expected *RoleInstanceSet but got %T", newObj)
-	}
-	return nil, v.validate(oldSet, set)
+func (v *RoleInstanceSetValidator) ValidateUpdate(ctx context.Context, _ runtime.Object, newObj runtime.Object) (admission.Warnings, error) {
+	return v.ValidateCreate(ctx, newObj)
 }
 
 // ValidateDelete just implements admission.CustomValidator. Deletion is not
 // rejected here; foreground-deletion options are not visible in the object.
 func (v *RoleInstanceSetValidator) ValidateDelete(_ context.Context, _ runtime.Object) (admission.Warnings, error) {
 	return nil, nil
-}
-
-func (v *RoleInstanceSetValidator) validate(oldSet, set *RoleInstanceSet) error {
-	newLifecycle := set.Spec.RoleInstanceTemplate.Lifecycle
-	oldLifecycle := (*RoleInstanceLifecycle)(nil)
-	if oldSet != nil {
-		oldLifecycle = oldSet.Spec.RoleInstanceTemplate.Lifecycle
-	}
-	newHasHooks := HasRoleInstanceLifecycleHooks(newLifecycle)
-	if !newHasHooks && !HasRoleInstanceLifecycleHooks(oldLifecycle) {
-		return nil
-	}
-	if pattern := set.Annotations[constants.RoleInstancePatternKey]; pattern != "" &&
-		pattern != string(constants.StatefulPattern) {
-		return fmt.Errorf(
-			"spec.roleInstanceTemplate.lifecycle requires the native Stateful RoleInstanceSet pattern")
-	}
-	if newHasHooks {
-		return ValidateRoleInstanceSetLifecycle(set)
-	}
-	return nil
 }

@@ -70,6 +70,22 @@ func TestValidateRoleInstanceLifecycle(t *testing.T) {
 			wantErr: "uses reserved prefix",
 		},
 		{
+			name:      "revision is controller owned",
+			lifecycle: &RoleInstanceLifecycle{PostReady: &RoleInstanceLifecycleHook{SignalLabels: map[string]string{"controller-revision-hash": "wait"}}},
+			wantErr:   "controller-owned label",
+		},
+		{
+			name:      "ordinal identity is controller owned",
+			lifecycle: &RoleInstanceLifecycle{PreUpdate: &RoleInstanceLifecycleHook{SignalLabels: map[string]string{"statefulset.kubernetes.io/pod-name": "wait"}}},
+			wantErr:   "controller-owned label",
+		},
+		{
+			name:      "deletion guard changes membership",
+			lifecycle: valid,
+			selector:  &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: constants.RoleInstancePreDeleteGuardLabelKey, Operator: metav1.LabelSelectorOpDoesNotExist}}},
+			wantErr:   "reserved",
+		},
+		{
 			name: "selector collision",
 			lifecycle: &RoleInstanceLifecycle{
 				PreUpdate: &RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.com/signal": "true"}},
