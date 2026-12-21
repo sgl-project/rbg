@@ -10012,3 +10012,68 @@ func Test_partitionFor_FullyUpdatedChildKeepsTheTargetOnScaleUp(t *testing.T) {
 	assert.Equal(t, int32(8), partitionFor(in),
 		"a child already past its target holds at the rendered count instead of being granted more")
 }
+
+// A rule held while its partition was parsed is not a failed rule, but its roles are in the same
+// position: the rollout cannot advance, and a role whose progress is unknown has to keep the
+// partition its child renders with. The count-based hold a stateless child reads as "roll the rest"
+// would otherwise replace it, and the instance that already updated would be rolled back.
+func Test_CalculateRollingUpdateForAllCoordination_UnreadablePartitionRuleKeepsItsHold(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	badPartition := intstr.FromString("half")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+				Name:  "bad-partition",
+				Roles: []string{"a", "b"},
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+						// No maxSkew: this rule paces nothing, it only carries the unreadable partition.
+						Partition: &badPartition,
+					},
+				},
+			}},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+	}
+	hash := "target"
+	expectedHashes := map[string]string{"a": hash, "b": hash}
+	// Both children render partition three, and neither has observed the generation that wrote it.
+	childA := heldRoleInstanceSet(rbg, "a", hash, 1)
+	childA.Spec.Replicas = replicas(4)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childA.Generation = 4
+	childA.Status.ObservedGeneration = 3
+	childB := heldRoleInstanceSet(rbg, "b", hash, 1)
+	childB.Spec.Replicas = replicas(4)
+	childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childB.Generation = 4
+	childB.Status.ObservedGeneration = 3
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(childA, childB).Build()
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, nil, expectedHashes, nil,
+	)
+	require.Error(t, err, "the unreadable partition is still reported")
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Equal(t, int32(3), strategies["a"].Partition.IntVal,
+		"a rule held for its unreadable partition keeps the partition its child renders with while its progress is unconfirmed")
+}

@@ -2355,7 +2355,8 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	// reference the unreadable roles only, because those are the rules whose merged
 	// partition is unknown; freezing a rule that shares no role with them would stop a
 	// rollout this error does not affect.
-	heldRules := ruleIndicesTouchingRoles(policy.Spec.Policies, unreadableRoles)
+	heldForUnreadablePartition := ruleIndicesTouchingRoles(policy.Spec.Policies, unreadableRoles)
+	heldRules := heldForUnreadablePartition.Clone()
 	// Unconfirmed progress holds the rules that consume it, which are the ones with a skew bound.
 	// A rule that only carries a budget paces each role independently by design, and holding it
 	// because a peer's status lags would pin that peer at its observed count for as long as the
@@ -2414,8 +2415,12 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	if failedRules.Len() > 0 {
 		keepFailedBandHolds(rbg, policy.Spec.Policies, failedRules, scalingTargets, strategyRollingUpdate, progress)
 	}
+	// A rule held while its partition was parsed is not a failed rule, but its roles are in the same
+	// position as one: their rollout cannot advance, so a role whose progress is unknown has to keep
+	// the partition its child renders with rather than the count-based hold, which a stateless child
+	// reads as a licence to roll the instance it already updated back.
 	if err := keepUnobservedHolds(rbg, scalingTargets, strategyRollingUpdate, progress, effectivePartitions,
-		rolesNeedingHoldRestored(policy.Spec.Policies, failedRules)); err != nil {
+		rolesNeedingHoldRestored(policy.Spec.Policies, failedRules, heldForUnreadablePartition)); err != nil {
 		ruleErrors = append(ruleErrors, err)
 	}
 	if len(ruleErrors) > 0 {
