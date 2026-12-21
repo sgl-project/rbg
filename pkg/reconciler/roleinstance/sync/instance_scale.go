@@ -245,13 +245,26 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	}
 
 	coreControl := instancecore.New(updateInstance)
+	// Validate before any gang fallback can remove running members.
+	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(updateInstance.Spec.Components)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse component dependencies: %w", err)
+	}
+	var gates map[string][]string
+	if componentdiscovery.HasAnyDependency(updateInstance.Spec.Components) {
+		gates = componentdiscovery.BuildDeletionGates(startDeps, deleteDeps)
+		if componentdiscovery.DetectCycle(startDeps) || componentdiscovery.DetectCycle(gates) {
+			klog.ErrorS(nil, "component dependency cycle; using parallel scale", "instance", klog.KObj(updateInstance))
+			gates = nil
+		}
+	}
 
 	// While a restart wave drains, skip the gang recreate decision: the wave is
 	// already deleting the whole pre-restart generation, and a delete-all diff
 	// here would bypass the issued/terminating filter and the drain requeue
 	// below. The decision is re-evaluated once the wave releases.
 	if holdCreations == 0 {
-		gangDiff, err := c.gangBatchRecreateDiff(ctx, updateInstance, coreControl, currentRevision, updateRevision, revisions, pods, inactivePods)
+		gangDiff, err := c.gangBatchRecreateDiff(ctx, updateInstance, updateRevision, revisions, pods, inactivePods, gates)
 		if err != nil {
 			return nil, err
 		}
@@ -274,10 +287,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	}
 
 	orphanComponentPods := collectOrphanComponentDeletions(prt.Components, pods, inactivePods)
-	scaleDiff, err := topologyScaleDiff(updateInstance, prt, orphanComponentPods, updateRevision, pods, inactivePods)
-	if err != nil {
-		return nil, err
-	}
+	scaleDiff := c.topologyScaleDiff(ctx, updateInstance, prt, orphanComponentPods, updateRevision, revisions, pods, inactivePods, startDeps, gates)
 	toScaleNum += scaleDiff.toScaleNum
 	for name, ids := range scaleDiff.toScaleRoleIDS {
 		toScaleRoleIDS[name] = ids
@@ -303,6 +313,16 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			return &expectationDiff{requeueAfter: holdCreations}, nil
 		}
 		return &expectationDiff{toDeletePod: actionable}, nil
+	}
+
+	// A terminating desired slot may be the last survivor of a mixed
+	// batch. Hold creation only; cleanup and in-place refresh can proceed.
+	if gangWaitingForSlot(updateInstance, inactivePods) {
+		toScaleNum = 0
+		if len(pods) == 0 && len(toDeletePods) == 0 {
+			klog.V(2).InfoS("Waiting for gang slots to drain", "instance", klog.KObj(updateInstance))
+			return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
+		}
 	}
 
 	return &expectationDiff{
@@ -333,100 +353,81 @@ type componentScaleDiff struct {
 // the observed topology: dependency-gated when the components declare
 // startAfter/deleteAfter ordering (and the graphs are acyclic), otherwise all
 // components in parallel.
-func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instancecore.ComponentsTopology, orphanComponentPods map[string][]*v1.Pod,
-	updateRevision *apps.ControllerRevision, pods, inactivePods []*v1.Pod) (*componentScaleDiff, error) {
+func (c *realControl) topologyScaleDiff(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	prt *instancecore.ComponentsTopology, orphanComponentPods map[string][]*v1.Pod,
+	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods, inactivePods []*v1.Pod,
+	startDeps, deletionGates map[string][]string) *componentScaleDiff {
 	diff := &componentScaleDiff{
 		toScaleRoleIDS:           make(map[string]sets.Set[int32]),
 		updateWaveActiveOutdated: sets.New[string](),
 	}
-	// Build the per-component dependency graphs from template annotations.
-	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(instance.Spec.Components)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse component dependencies: %w", err)
-	}
-
-	hasDeps := componentdiscovery.HasAnyDependency(instance.Spec.Components)
-	if hasDeps {
-		// Build the final deletion-gate graph (union of reverse-of-start and explicit deleteAfter).
-		deletionGates := componentdiscovery.BuildDeletionGates(startDeps, deleteDeps)
-
-		// Cycle detection: a cycle in either graph causes a deadlock — fall back to parallel.
-		if componentdiscovery.DetectCycle(startDeps) || componentdiscovery.DetectCycle(deletionGates) {
-			klog.ErrorS(nil, "component-depends-on graph has a cycle; falling back to parallel (no ordering)",
-				"instance", klog.KObj(instance))
-			hasDeps = false
+	if deletionGates != nil {
+		// The member-Pod update wave is a deletion producer too: the update
+		// path gates a dependent's Pod deletion on every still-present
+		// outdated member Pod, so the scale side must use the same
+		// evidence. Otherwise a dependency could be scaled in or
+		// orphan-deleted while its dependent's old generation still runs.
+		updateWaveDeletes := deletionGateComponents(instance, updateRevision, pods, inactivePods)
+		for i := range pods {
+			if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
+				continue
+			}
+			if componentName := instanceutil.GetPodComponentName(pods[i]); componentName != "" && prt.Components.Has(componentName) {
+				diff.updateWaveActiveOutdated.Insert(componentName)
+			}
+		}
+		// Build a name→group index for O(1) lookups (used by deletion gate check).
+		topoMap := make(map[string]*instancecore.ComponentPodGroup, len(prt.Topologies))
+		for i := range prt.Topologies {
+			topoMap[prt.Topologies[i].Name] = &prt.Topologies[i]
 		}
 
-		if hasDeps {
-			// The member-Pod update wave is a deletion producer too: the update
-			// path gates a dependent's Pod deletion on every still-present
-			// outdated member Pod, so the scale side must use the same
-			// evidence. Otherwise a dependency could be scaled in or
-			// orphan-deleted while its dependent's old generation still runs.
-			updateWaveDeletes := updateWaveOutdatedComponents(updateRevision, pods, inactivePods)
-			for i := range pods {
-				if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
-					continue
-				}
-				if componentName := instanceutil.GetPodComponentName(pods[i]); componentName != "" && prt.Components.Has(componentName) {
-					diff.updateWaveActiveOutdated.Insert(componentName)
+		// Scale out: create pods for a component only when all its startAfter dependencies
+		// have ReadyReplicas == Size in the instance's componentStatuses.
+		for _, rg := range prt.Topologies {
+			if rg.ToScaleIDs.Len() > 0 {
+				if allNamedComponentsReady(startDeps[rg.Name], instance.Status.ComponentStatuses) &&
+					c.prerequisitesStable(ctx, instance, startDeps[rg.Name], updateRevision, revisions, topoMap, pods) {
+					diff.toScaleNum += rg.ToScaleIDs.Len()
+					diff.toScaleRoleIDS[rg.Name] = rg.ToScaleIDs
 				}
 			}
-			// Build a name→group index for O(1) lookups (used by deletion gate check).
-			topoMap := make(map[string]*instancecore.ComponentPodGroup, len(prt.Topologies))
-			for i := range prt.Topologies {
-				topoMap[prt.Topologies[i].Name] = &prt.Topologies[i]
-			}
-
-			// Scale out: create pods for a component only when all its startAfter dependencies
-			// have ReadyReplicas == Size in the instance's componentStatuses.
-			for _, rg := range prt.Topologies {
-				if rg.ToScaleIDs.Len() > 0 {
-					if allNamedComponentsReady(startDeps[rg.Name], instance.Status.ComponentStatuses) {
-						diff.toScaleNum += rg.ToScaleIDs.Len()
-						diff.toScaleRoleIDS[rg.Name] = rg.ToScaleIDs
-					}
-				}
-			}
-
-			// Scale in: delete pods for a component only when every component in its deletion
-			// gates (reverse-of-start ∪ explicit deleteAfter) has no remaining excess pods
-			// and no orphan Pods left — a deleteAfter reference to a component that was
-			// removed from the spec must still hold the gate until its Pods are gone.
-			for _, rg := range prt.Topologies {
-				if rg.ToDeleteIDs.Len() > 0 {
-					if allDependentsDeleted(deletionGates[rg.Name], topoMap, orphanComponentPods, updateWaveDeletes) {
-						diff.toDeletePods = append(diff.toDeletePods, rg.ToDeletePod...)
-					} else {
-						diff.gatedDeletionBlocked = true
-					}
-				}
-			}
-
-			// Pods of removed components go through the same deletion-gate
-			// decision: a removed dependency is deleted only after its
-			// dependents are torn down, so a startAfter ordering cannot be
-			// inverted by removing the component from the spec.
-			orphanPods, orphanDeletionBlocked := gatedOrphanComponentDeletions(
-				orphanComponentPods, deletionGates, topoMap, updateWaveDeletes)
-			diff.toDeletePods = append(diff.toDeletePods, orphanPods...)
-			diff.gatedDeletionBlocked = diff.gatedDeletionBlocked || orphanDeletionBlocked
-
-			// Inactive (Failed) members are replacements-in-waiting: a target
-			// revision member is a crash replacement and is cleaned immediately,
-			// while an outdated member goes through the same deletion-gate
-			// decision, so a gated dependency's Failed Pod is not removed while
-			// a dependent's old generation still runs. A deferred member marks
-			// the diff blocked so the requeue backstop still applies when a
-			// gate Pod gets stuck terminating.
-			failedDeletions, failedDeletionBlocked := gatedFailedPodDeletions(
-				inactivePods, updateRevision, deletionGates, topoMap, orphanComponentPods, updateWaveDeletes)
-			diff.toDeletePods = append(diff.toDeletePods, failedDeletions...)
-			diff.gatedDeletionBlocked = diff.gatedDeletionBlocked || failedDeletionBlocked
 		}
-	}
 
-	if !hasDeps {
+		// Scale in: delete pods for a component only when every component in its deletion
+		// gates (reverse-of-start ∪ explicit deleteAfter) has no remaining excess pods
+		// and no orphan Pods left — a deleteAfter reference to a component that was
+		// removed from the spec must still hold the gate until its Pods are gone.
+		for _, rg := range prt.Topologies {
+			if rg.ToDeleteIDs.Len() > 0 {
+				if allDependentsDeleted(deletionGates[rg.Name], topoMap, orphanComponentPods, updateWaveDeletes) {
+					diff.toDeletePods = append(diff.toDeletePods, rg.ToDeletePod...)
+				} else {
+					diff.gatedDeletionBlocked = true
+				}
+			}
+		}
+
+		// Pods of removed components go through the same deletion-gate
+		// decision: a removed dependency is deleted only after its
+		// dependents are torn down, so a startAfter ordering cannot be
+		// inverted by removing the component from the spec.
+		orphanPods, orphanDeletionBlocked := gatedOrphanComponentDeletions(
+			orphanComponentPods, deletionGates, topoMap, updateWaveDeletes)
+		diff.toDeletePods = append(diff.toDeletePods, orphanPods...)
+		diff.gatedDeletionBlocked = diff.gatedDeletionBlocked || orphanDeletionBlocked
+
+		// A retained Failed member at the target revision is cleaned immediately,
+		// while an outdated member goes through the same deletion-gate
+		// decision, so a gated dependency's Failed Pod is not removed while
+		// a dependent's old generation still runs. A deferred member marks
+		// the diff blocked so the requeue backstop still applies when a
+		// gate Pod gets stuck terminating.
+		failedDeletions, failedDeletionBlocked := gatedFailedPodDeletions(
+			instance, inactivePods, updateRevision, deletionGates, topoMap, orphanComponentPods, updateWaveDeletes)
+		diff.toDeletePods = append(diff.toDeletePods, failedDeletions...)
+		diff.gatedDeletionBlocked = diff.gatedDeletionBlocked || failedDeletionBlocked
+	} else {
 		// Default parallel mode: process all components concurrently. No
 		// deletion gates are declared, so inactive (Failed) members are
 		// cleaned up immediately so their replacements can be created on a
@@ -435,7 +436,7 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 		diff.toDeletePods = append(diff.toDeletePods, collectFailedPodDeletions(inactivePods)...)
 	}
 
-	return diff, nil
+	return diff
 }
 
 // collectOrphanComponentDeletions returns the Pods of components that no
@@ -509,12 +510,12 @@ func gatedOrphanComponentDeletions(
 }
 
 // gatedFailedPodDeletions selects the non-terminating Failed Pods that can be
-// cleaned up now. A target-revision Failed member is a crash replacement and
+// cleaned up now. A retained target-revision member is a crash replacement and
 // is cleaned immediately; an outdated Failed member uses the same
 // deletion-gate decision as scale-in and orphan deletions, so the Failed Pod
 // of a gated component waits until its dependents no longer hold old
 // generation Pods.
-func gatedFailedPodDeletions(inactivePods []*v1.Pod, updateRevision *apps.ControllerRevision,
+func gatedFailedPodDeletions(instance *workloadsv1alpha2.RoleInstance, inactivePods []*v1.Pod, updateRevision *apps.ControllerRevision,
 	deletionGates map[string][]string, topoMap map[string]*instancecore.ComponentPodGroup,
 	orphaned map[string][]*v1.Pod, updateWaveDeletes sets.Set[string]) ([]*v1.Pod, bool) {
 	var toDeletePods []*v1.Pod
@@ -523,7 +524,7 @@ func gatedFailedPodDeletions(inactivePods []*v1.Pod, updateRevision *apps.Contro
 		if p.Status.Phase != v1.PodFailed || p.DeletionTimestamp != nil {
 			continue
 		}
-		if instanceutil.EqualToRevisionHash("", p, updateRevision.Name) {
+		if !holdsDeletionGate(instance, p, updateRevision) {
 			toDeletePods = append(toDeletePods, p)
 			continue
 		}
@@ -576,107 +577,51 @@ func parallelScaleDiff(prt *instancecore.ComponentsTopology, orphanComponentPods
 	return toScaleNum, toScaleRoleIDS, toDeletePods
 }
 
-// updateWaveOutdatedComponents returns the components that still have
-// old-generation member Pods in the update wave: every active outdated Pod,
-// plus terminating or Failed outdated Pods, exactly the evidence the
-// member-Pod update path records in gateUpdateComponentPods. The wave either
-// patches those Pods to the target revision or deletes and recreates them, so
-// a dependency's scale-in or orphan deletion must wait until they are gone,
-// mirroring updateDeletionGatesReleased. Pods already at the target revision
-// are the new generation and never hold the gate.
-func updateWaveOutdatedComponents(updateRevision *apps.ControllerRevision, pods, inactivePods []*v1.Pod) sets.Set[string] {
-	components := sets.New[string]()
-	for i := range pods {
-		pod := pods[i]
-		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
-			continue
-		}
-		if componentName := instanceutil.GetPodComponentName(pod); componentName != "" {
-			components.Insert(componentName)
-		}
+// Revision equality alone cannot identify retained slots during scale-in.
+func holdsDeletionGate(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod, target *apps.ControllerRevision) bool {
+	// Completed Pods have no pending cleanup and may remain indefinitely.
+	if pod.DeletionTimestamp == nil && pod.Status.Phase == v1.PodSucceeded {
+		return false
 	}
-	for i := range inactivePods {
-		pod := inactivePods[i]
-		if pod.DeletionTimestamp == nil && pod.Status.Phase != v1.PodFailed {
-			continue
-		}
-		if instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
-			continue
-		}
-		if componentName := instanceutil.GetPodComponentName(pod); componentName != "" {
-			components.Insert(componentName)
+	return !IsDesiredMember(instance, pod) || !instanceutil.EqualToRevisionHash("", pod, target.Name)
+}
+
+func deletionGateComponents(instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision, pods, inactive []*v1.Pod) sets.Set[string] {
+	components := sets.New[string]()
+	for _, pod := range slices.Concat(pods, inactive) {
+		if holdsDeletionGate(instance, pod, target) {
+			components.Insert(instanceutil.GetPodComponentName(pod))
 		}
 	}
 	return components
 }
 
-// gangBatchRecreateDiff returns a delete diff that removes every member Pod
-// of a gang-scheduled instance at once, or nil when the instance's Pods can be
-// updated without breaking the podgroup. A gang-scheduled podgroup must keep
-// its members in one batch: member Pods are deleted and recreated together.
-func (c *realControl) gangBatchRecreateDiff(
-	ctx context.Context,
-	updateInstance *workloadsv1alpha2.RoleInstance,
-	coreControl instancecore.Control,
-	currentRevision, updateRevision *apps.ControllerRevision,
-	revisions []*apps.ControllerRevision,
-	pods []*v1.Pod,
-	inactivePods []*v1.Pod,
-) (*expectationDiff, error) {
-	if !isGangSchedulingEnabled(updateInstance) {
-		// The gang annotation can be removed mid-batch, and a same-name
-		// instance can be recreated before its NotFound cleanup runs. Clearing
-		// the dedup key here bounds it to incarnations that are still gang
-		// scheduled, so a later batch transition cannot stay suppressed.
-		gangBatchEventIssued.Delete(instanceKey(updateInstance))
-		return nil, nil
-	}
-	for i := range pods {
-		if instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
-			continue
+// A Ready snapshot may predate the previous deletion. Keep startAfter's
+// existing readiness rule for in-place updates, but don't create dependents
+// against missing, draining or replacement-bound prerequisites.
+func (c *realControl) prerequisitesStable(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	names []string, target *apps.ControllerRevision, revisions []*apps.ControllerRevision,
+	topology map[string]*instancecore.ComponentPodGroup, pods []*v1.Pod) bool {
+	for _, name := range names {
+		group := topology[name]
+		if group == nil || group.ToScaleIDs.Len() > 0 {
+			return false
 		}
-		oldRevision := currentRevision
-		revisionMatched := false
-		for _, r := range revisions {
-			if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
-				oldRevision = r
-				revisionMatched = true
-				break
+		found := false
+		for _, pod := range pods {
+			if instanceutil.GetPodComponentName(pod) != name || !IsDesiredMember(instance, pod) {
+				continue
+			}
+			found = true
+			if !instancecore.New(instance).IsPodUpdateReady(pod, 0) || c.needsReplacement(ctx, instance, pod, target, revisions) {
+				return false
 			}
 		}
-		if !revisionMatched {
-			// The member's revision hash matches no known revision. The
-			// update path recreates such a Pod through RevisionNotFound, so
-			// the gang batch must own it here: a per-Pod deletion would break
-			// the podgroup invariant.
-			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s is on an unknown revision, "+
-				"gang-scheduled instance recreates all pods at once: %v",
-				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
-			return gangDeletionBatch(pods, i), nil
-		}
-		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
-			c.emitGangBatchEventOnce(updateInstance, updateRevision, "component %s can't be updated "+
-				"in place, gang-scheduled instance recreates all pods at once: %v",
-				instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance))
-			return gangDeletionBatch(pods, i), nil
+		if !found {
+			return false
 		}
 	}
-	// A mixed batch deletes even target-revision siblings. Their revision
-	// cannot distinguish a draining member from a replacement. Wait until
-	// every terminating member releases its name before creating the group.
-	for i := range inactivePods {
-		pod := inactivePods[i]
-		if pod.DeletionTimestamp == nil {
-			continue
-		}
-		klog.V(2).InfoS("Deferring gang batch replacement until the terminating member disappears; requeueing as a backstop",
-			"instance", klog.KObj(updateInstance), "pod", klog.KObj(pod))
-		return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
-	}
-	// No member waits for the target revision any more: the batch state ended,
-	// so a later rollout of the same instance emits its own transition event.
-	gangBatchEventIssued.Delete(instanceKey(updateInstance))
-	return nil, nil
+	return true
 }
 
 // Delete the trigger last. deletePods stops on the first error, so a failed

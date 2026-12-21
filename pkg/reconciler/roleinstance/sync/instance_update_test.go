@@ -51,6 +51,10 @@ func (f *fakeInplaceControl) CanUpdateInPlace(_ context.Context, _, _ *apps.Cont
 	return f.canUpdateInPlace
 }
 
+func (f *fakeInplaceControl) CanUpdateComponentInPlace(_ context.Context, _ string, _, _ *apps.ControllerRevision, _ *podinplaceupdate.UpdateOptions) bool {
+	return f.canUpdateInPlace
+}
+
 func (f *fakeInplaceControl) Refresh(_ context.Context, _ *v1.Pod, _ *podinplaceupdate.UpdateOptions) podinplaceupdate.RefreshResult {
 	return podinplaceupdate.RefreshResult{}
 }
@@ -649,7 +653,7 @@ func TestUpdateFallbackWaitsForOrphanGateComponents(t *testing.T) {
 		t.Fatal("leader pod should be deleted after its orphan gate is released")
 	}
 	if len(recorder.Events) != 2 || !strings.HasPrefix(<-recorder.Events, "Warning RevisionNotFound ") ||
-		!strings.HasPrefix(<-recorder.Events, "Normal ReCreateInstance ") {
+		!strings.HasPrefix(<-recorder.Events, "Normal SuccessfulDeletePodForUpdate ") {
 		t.Fatal("expected one missing revision warning and one recreation event on release")
 	}
 }
@@ -881,6 +885,14 @@ func TestUpdateInPlaceFallbackHonorsDeletionGates(t *testing.T) {
 		t.Fatalf("leader pod must survive while its deletion gate is held by the in-place fallback: %v", getErr)
 	}
 
+	// Scale sees the old Ready leader between the two Update calls.
+	leaderPod.Status.Phase = v1.PodRunning
+	leaderPod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+	instance.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "leader", Size: 1, ReadyReplicas: 1}}
+	scaled, wait, err := ctrl.Scale(context.Background(), instance, revisions[0], updateRevision, revisions, []*v1.Pod{leaderPod}, nil, nil)
+	if err != nil || scaled || wait != 0 {
+		t.Fatalf("Scale must leave the router absent and allow Update: %v %v %v", scaled, wait, err)
+	}
 	_, err = ctrl.Update(context.Background(), instance, &workloadsv1alpha2.RoleInstanceStatus{}, nil, updateRevision, revisions, []*v1.Pod{leaderPod}, nil)
 	if err != nil {
 		t.Fatalf("Update returned error: %v", err)
@@ -990,13 +1002,9 @@ func TestUpdateDropsStaleBaselineForTerminatingOutdatedPod(t *testing.T) {
 		}
 		return pod
 	}
-	activePod := newPod("stale-baseline-0-main-0", false)
 	terminatingPod := newPod("stale-baseline-0-main-0", true)
 
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(activePod).
-		Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 	ctrl := &realControl{
 		Client:           fakeClient,
 		inplaceControl:   &fakeInplaceControl{},
@@ -1015,7 +1023,7 @@ func TestUpdateDropsStaleBaselineForTerminatingOutdatedPod(t *testing.T) {
 			terminatingPod.Name: {"main": {RestartCount: 0, ImageID: "registry/rbg:old"}},
 		},
 	}
-	_, err := ctrl.Update(context.Background(), instance, newStatus, nil, updateRevision, revisions, []*v1.Pod{activePod}, []*v1.Pod{terminatingPod})
+	_, err := ctrl.Update(context.Background(), instance, newStatus, nil, updateRevision, revisions, nil, []*v1.Pod{terminatingPod})
 	if err != nil {
 		t.Fatalf("Update returned error: %v", err)
 	}
