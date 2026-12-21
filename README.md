@@ -81,6 +81,8 @@ helm upgrade --install rbgs https://github.com/sgl-project/rbg/releases/download
 
 For detailed instructions, see [Installation Guide](doc/install.md).
 
+Existing `RecreatePod` users should [upgrade CRDs before the controller](doc/install.md#upgrade-note-for-existing-recreatepod-users). The upgrade alone does not trigger a rollout. Subsequent eligible updates preserve the RoleInstance UID.
+
 #### Deprecated workload types
 
 `v0.10.0` removes the `v1alpha1` API and the deprecated workload types. Only

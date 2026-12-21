@@ -32,6 +32,7 @@ import (
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -54,6 +55,127 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 
 	AfterEach(func() {
 		testutil.DeleteNamespace(testNs)
+	})
+
+	It("does not spend restart budget on a terminating Pod during early rollback", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		set := newRolloutRecoverySet("early-rollback", testNs)
+		set.Annotations[constants.RoleInstancePatternKey] = string(constants.StatelessPattern)
+		set.Spec.RoleInstanceTemplate.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+			Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+			ActivateAfter:    workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+			MaxGroupRestarts: ptr.To[int32](0),
+		}
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		key := client.ObjectKeyFromObject(set)
+		var pod corev1.Pod
+		Eventually(func(g Gomega) {
+			var list corev1.PodList
+			g.Expect(cli.List(ctx, &list, client.InNamespace(testNs))).To(Succeed())
+			g.Expect(list.Items).To(HaveLen(1))
+			pod = list.Items[0]
+		}, timeout, interval).Should(Succeed())
+		owner := metav1.GetControllerOf(&pod)
+		Expect(owner).NotTo(BeNil())
+		instanceKey := client.ObjectKey{Name: owner.Name, Namespace: testNs}
+		Expect(setPodReady(&pod, true)).To(Succeed())
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
+		})
+		const hold = "test.rbg.io/hold-drain"
+		Expect(testutil.UpdatePodOnConflict(ctx, &pod, func(p *corev1.Pod) bool { return !controllerutil.AddFinalizer(p, hold) })).To(Succeed())
+		release := func() error {
+			return testutil.UpdatePodOnConflict(ctx, &pod, func(p *corev1.Pod) bool { return !controllerutil.RemoveFinalizer(p, hold) })
+		}
+		released := false
+		DeferCleanup(func() {
+			if !released {
+				Expect(release()).To(Succeed())
+			}
+		})
+		changeImage := func(image string) {
+			updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+				s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = image
+			})
+		}
+		changeImage("nginx:2.0")
+		Eventually(func(g Gomega) {
+			var old corev1.Pod
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(&pod), &old)).To(Succeed())
+			g.Expect(old.DeletionTimestamp).NotTo(BeNil())
+		}, timeout, interval).Should(Succeed())
+		changeImage("nginx:1.0")
+		Eventually(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
+			g.Expect(ri.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+			g.Expect(ri.Status.ObservedGeneration).To(Equal(ri.Generation))
+		}, timeout, interval).Should(Succeed())
+		Consistently(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
+			g.Expect(ri.Status.RestartBudgetExhausted).To(BeFalse())
+		}, 2*time.Second, interval).Should(Succeed())
+		Expect(release()).To(Succeed())
+		released = true
+		var replacement corev1.Pod
+		Eventually(func(g Gomega) {
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(&pod), &replacement)).To(Succeed())
+			g.Expect(replacement.UID).NotTo(Equal(pod.UID))
+			g.Expect(metav1.GetControllerOf(&replacement).UID).To(Equal(owner.UID))
+			g.Expect(replacement.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+		}, timeout, interval).Should(Succeed())
+
+		By("counting a subsequent loss after the rollback has converged")
+		Expect(setPodReady(&replacement, true)).To(Succeed())
+		Eventually(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
+			g.Expect(ri.Status.LastReadyGeneration).To(Equal(ri.Generation))
+		}, timeout, interval).Should(Succeed())
+		Expect(cli.Delete(ctx, &replacement)).To(Succeed())
+		Eventually(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
+			g.Expect(ri.Status.RestartBudgetExhausted).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("rebuilds unchanged siblings when one component image changes", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		set := newRolloutRecoverySet("siblings", testNs)
+		set.Annotations[constants.RoleInstancePatternKey] = string(constants.StatelessPattern)
+		template := &set.Spec.RoleInstanceTemplate
+		peer := template.Components[0].DeepCopy()
+		peer.Name = "peer"
+		template.Components = append(template.Components, *peer)
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		key := client.ObjectKeyFromObject(set)
+		var before corev1.PodList
+		Eventually(func(g Gomega) {
+			g.Expect(cli.List(ctx, &before, client.InNamespace(testNs))).To(Succeed())
+			g.Expect(before.Items).To(HaveLen(2))
+		}, timeout, interval).Should(Succeed())
+		for i := range before.Items {
+			Expect(setPodReady(&before.Items[i], true)).To(Succeed())
+		}
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
+		})
+		updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+			s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+		})
+		for i := range before.Items {
+			old := &before.Items[i]
+			want := map[string]string{"worker": "nginx:2.0", "peer": "nginx:1.0"}[old.Labels[constants.ComponentNameLabelKey]]
+			Eventually(func(g Gomega) {
+				var pod corev1.Pod
+				g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(old), &pod)).To(Succeed())
+				g.Expect(pod.UID).NotTo(Equal(old.UID))
+				g.Expect(metav1.GetControllerOf(&pod).UID).To(Equal(metav1.GetControllerOf(old).UID))
+				g.Expect(pod.Spec.Containers[0].Image).To(Equal(want))
+			}, timeout, interval).Should(Succeed())
+		}
 	})
 
 	It("keeps RoleInstance identities while rebuilding member Pods", func() {
