@@ -152,16 +152,16 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		LastReadyGeneration:         instance.Status.LastReadyGeneration,
 		LastPhaseCompleteGeneration: lastConfirmedPhaseGeneration(instance),
 	}
-	// On A -> B -> A or an update before the first status write, the
-	// selected current revision can match the target while old Pods drain.
-	// A DELETE may also have succeeded in a generation we never recorded.
-	// Keep the rollout guard until calculateStatus sees every target Pod.
+	// A target can return before its last rollout completed (C -> A -> B -> A).
+	// A skipped generation can also hide a successful Pod delete or in-place update.
 	previous := &instance.Status
 	skippedGeneration := instance.Generation > previous.ObservedGeneration+1
 	if instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
-		newStatus.CurrentRevision == newStatus.UpdateRevision &&
 		(previous.CurrentRevision == "" || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
-		newStatus.CurrentRevision = ""
+		if newStatus.CurrentRevision == newStatus.UpdateRevision {
+			// Let calculateStatus confirm all target members before declaring success.
+			newStatus.CurrentRevision = ""
+		}
 		// The RI watch can overtake a Pod DELETE. Check the snapshot before
 		// it can release startAfter or publish a completed revision.
 		current, err := r.rollbackSnapshotCurrent(ctx, instance, filteredPods, updateRevision.Name)
@@ -169,6 +169,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 			return reconcile.Result{}, err
 		}
 		if !current {
+			logger.V(4).Info("Waiting for the Pod cache to reflect the target revision", "instance", klog.KObj(instance), "revision", updateRevision.Name)
 			return reconcile.Result{RequeueAfter: time.Second}, nil
 		}
 	}
@@ -217,8 +218,8 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	return reconcile.Result{RequeueAfter: res.requeue}, res.err
 }
 
-// A same-name replacement must reach the informer before the controller
-// can rely on the cached member's readiness or revision.
+// A same-name replacement changes the UID, while an in-place update can
+// change the revision without replacing the Pod.
 func (r *reconciler) rollbackSnapshotCurrent(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod, revision string) (bool, error) {
 	complete := podsMatchComponentTopology(instance, pods)
 	if !complete && !componentdiscovery.HasAnyDependency(instance.Spec.Components) {
@@ -233,7 +234,7 @@ func (r *reconciler) rollbackSnapshotCurrent(ctx context.Context, instance *work
 			return false, client.IgnoreNotFound(err)
 		}
 		if live.UID != pod.UID || !metav1.IsControlledBy(live, instance) || !kubecontroller.IsPodActive(live) ||
-			(!complete && !readyForStartAfter(live)) {
+			!instanceutil.EqualToRevisionHash("", live, revision) || (!complete && !readyForStartAfter(live)) {
 			return false, nil
 		}
 	}

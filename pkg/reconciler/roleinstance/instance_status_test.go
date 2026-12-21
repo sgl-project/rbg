@@ -2414,12 +2414,26 @@ func TestRecreateStartAfterCreatesDependentWhileInstanceGateIsHeld(t *testing.T)
 }
 
 func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
-	for _, scenario := range []string{"first update", "rollback during deletion", "rollback with same-name replacement", "rollback before dependent creation", "rollback with active prerequisite"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		ordered            bool
+		checkAfterDeletion bool
+	}{
+		{name: "first update"},
+		{name: "rollback during deletion", checkAfterDeletion: true},
+		{name: "rollback with same-name replacement", checkAfterDeletion: true},
+		{name: "rollback after in-place update"},
+		{name: "rollback before dependent creation", ordered: true, checkAfterDeletion: true},
+		{name: "rollback to unfinished revision", ordered: true},
+		{name: "rollback with unready prerequisite", ordered: true},
+		{name: "rollback with active prerequisite", ordered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			ri := newReadinessTestInstance()
+			scenario := tc.name
 			active := scenario == "rollback with active prerequisite"
-			ordered := active || scenario == "rollback before dependent creation"
+			ordered := tc.ordered
 			if ordered {
 				ri.Spec.Components[1].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["router"]}`}
 			} else {
@@ -2447,21 +2461,38 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 			if scenario == "first update" {
 				instanceutil.WriteRevisionHash(pod, "old")
 			}
+			a.Namespace = ri.Namespace
+			objects := []client.Object{ri, pod, a}
+			if scenario == "rollback to unfinished revision" {
+				// C -> A -> B -> A. A never finished, so C is still current.
+				old := ri.DeepCopy()
+				old.Spec.Components[0].Template.Annotations = map[string]string{"version": "C"}
+				cRev, err := revisions.NewRevision(old, 0, new(int32))
+				require.NoError(t, err)
+				require.NotEqual(t, a.Name, cRev.Name)
+				cRev.Namespace = ri.Namespace
+				objects = append(objects, cRev)
+				ri.Generation, ri.Status.ObservedGeneration = 4, 3
+				ri.Status.CurrentRevision, ri.Status.UpdateRevision = cRev.Name, "B"
+			}
 			scheme := readinessTestScheme(t)
 			require.NoError(t, apps.AddToScheme(scheme))
-			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, pod).WithObjects(ri, pod, a).
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, pod).WithObjects(objects...).
 				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string { return []string{string(metav1.GetControllerOf(obj).UID)} }).Build()
-			// On rollback, the B reconcile issued DELETE but never wrote status.
-			// The RI informer sees A again before the Pod informer sees the DELETE.
-			draining := pod.DeepCopy()
-			draining.DeletionTimestamp = ptr.To(metav1.Now())
-			if active {
-				draining = pod.DeepCopy()
-			} else if scenario == "rollback with same-name replacement" {
-				draining = pod.DeepCopy()
-				draining.UID = "replacement"
+			// The RI watch sees A again before the Pod watch catches up.
+			member := pod.DeepCopy()
+			switch scenario {
+			case "rollback with active prerequisite":
+			case "rollback with unready prerequisite":
+				member.Status.Conditions = nil
+			case "rollback after in-place update":
+				instanceutil.WriteRevisionHash(member, "B")
+			case "rollback with same-name replacement":
+				member.UID = "replacement"
+			default:
+				member.DeletionTimestamp = ptr.To(metav1.Now())
 			}
-			live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ri, draining).Build()
+			live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ri, member).Build()
 			recorder := record.NewFakeRecorder(20)
 			control := synccontrol.New(c, c, recorder, nil)
 			t.Cleanup(func() { control.ClearRestarting(ri) })
@@ -2477,13 +2508,16 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 					require.NoError(t, err, "a confirmed router should release its dependent")
 					return
 				}
-				require.True(t, apierrors.IsNotFound(err), "a terminating router cannot satisfy startAfter: %v", err)
+				require.True(t, apierrors.IsNotFound(err), "a stale router cannot satisfy startAfter: %v", err)
 			}
 			if scenario != "first update" {
 				require.Positive(t, result.RequeueAfter)
 				before := &workloadsv1alpha2.RoleInstance{}
 				require.NoError(t, c.Get(ctx, key, before))
 				require.Equal(t, ri.Status.ObservedGeneration, before.Status.ObservedGeneration)
+				if !tc.checkAfterDeletion {
+					return
+				}
 				// Once the Pod watch reports the deletion, publish an incomplete revision.
 				require.NoError(t, c.Delete(ctx, pod))
 				_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
