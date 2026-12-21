@@ -35,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
+	kubecontroller "k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/history"
 	"k8s.io/utils/lru"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -60,6 +61,7 @@ func NewReconciler(mgr ctrl.Manager, bindings *synccontrol.NodeBindingStore) rec
 	c := utilclient.NewClientWithUserAgent(mgr, "roleinstance")
 	return &reconciler{
 		Client:                c,
+		apiReader:             mgr.GetAPIReader(),
 		scheme:                mgr.GetScheme(),
 		recorder:              recorder,
 		controllerHistory:     historyutil.NewHistory(c),
@@ -72,6 +74,7 @@ func NewReconciler(mgr ctrl.Manager, bindings *synccontrol.NodeBindingStore) rec
 
 type reconciler struct {
 	client.Client
+	apiReader         client.Reader
 	scheme            *runtime.Scheme
 	controllerHistory history.Interface
 	statusUpdater     StatusUpdater
@@ -159,6 +162,15 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		newStatus.CurrentRevision == newStatus.UpdateRevision &&
 		(previous.CurrentRevision == "" || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
 		newStatus.CurrentRevision = ""
+		// The RI watch can overtake a Pod DELETE. Check the snapshot before
+		// it can release startAfter or publish a completed revision.
+		current, err := r.rollbackSnapshotCurrent(ctx, instance, filteredPods, updateRevision.Name)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if !current {
+			return reconcile.Result{RequeueAfter: time.Second}, nil
+		}
 	}
 	newStatus.SetRestartContainerBaselines(instance.Status.GetRestartContainerBaselines())
 	*newStatus.CollisionCount = collisionCount
@@ -203,6 +215,29 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		logger.Error(err, "Failed to truncate history for Instance")
 	}
 	return reconcile.Result{RequeueAfter: res.requeue}, res.err
+}
+
+// A same-name replacement must reach the informer before the controller
+// can rely on the cached member's readiness or revision.
+func (r *reconciler) rollbackSnapshotCurrent(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod, revision string) (bool, error) {
+	complete := podsMatchComponentTopology(instance, pods)
+	if !complete && !componentdiscovery.HasAnyDependency(instance.Spec.Components) {
+		return true, nil
+	}
+	for _, pod := range pods {
+		if !instanceutil.EqualToRevisionHash("", pod, revision) || (!complete && !readyForStartAfter(pod)) {
+			continue
+		}
+		live := &v1.Pod{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(pod), live); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		if live.UID != pod.UID || !metav1.IsControlledBy(live, instance) || !kubecontroller.IsPodActive(live) ||
+			(!complete && !readyForStartAfter(live)) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,

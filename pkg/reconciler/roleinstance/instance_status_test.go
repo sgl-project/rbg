@@ -2414,11 +2414,17 @@ func TestRecreateStartAfterCreatesDependentWhileInstanceGateIsHeld(t *testing.T)
 }
 
 func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
-	for _, scenario := range []string{"first update", "rollback during deletion", "rollback with same-name replacement"} {
+	for _, scenario := range []string{"first update", "rollback during deletion", "rollback with same-name replacement", "rollback before dependent creation", "rollback with active prerequisite"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			ri := newReadinessTestInstance()
-			ri.Spec.Components = ri.Spec.Components[:1]
+			active := scenario == "rollback with active prerequisite"
+			ordered := active || scenario == "rollback before dependent creation"
+			if ordered {
+				ri.Spec.Components[1].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["router"]}`}
+			} else {
+				ri.Spec.Components = ri.Spec.Components[:1]
+			}
 			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
 			ri.Generation = 3
 			ri.Status.ObservedGeneration = 1
@@ -2434,6 +2440,8 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 			}
 			pod := newReadinessTestPod(ri, "router")
 			pod.UID = "original"
+			pod.Finalizers = []string{"test.rbg.io/hold"}
+			pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
 			pod.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: "router", constants.ComponentIDLabelKey: "0"}
 			instanceutil.WriteRevisionHash(pod, a.Name)
 			if scenario == "first update" {
@@ -2447,8 +2455,9 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 			// The RI informer sees A again before the Pod informer sees the DELETE.
 			draining := pod.DeepCopy()
 			draining.DeletionTimestamp = ptr.To(metav1.Now())
-			draining.Finalizers = []string{"test.rbg.io/hold"}
-			if scenario == "rollback with same-name replacement" {
+			if active {
+				draining = pod.DeepCopy()
+			} else if scenario == "rollback with same-name replacement" {
 				draining = pod.DeepCopy()
 				draining.UID = "replacement"
 			}
@@ -2457,10 +2466,29 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 			control := synccontrol.New(c, c, recorder, nil)
 			t.Cleanup(func() { control.ClearRestarting(ri) })
 			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: control, revisionControl: revisions,
-				controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+				apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
 			key := client.ObjectKeyFromObject(ri)
-			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			require.NoError(t, err)
+			if ordered {
+				dependent := newReadinessTestPod(ri, "sidecar")
+				err := c.Get(ctx, client.ObjectKeyFromObject(dependent), &v1.Pod{})
+				if active {
+					require.NoError(t, err, "a confirmed router should release its dependent")
+					return
+				}
+				require.True(t, apierrors.IsNotFound(err), "a terminating router cannot satisfy startAfter: %v", err)
+			}
+			if scenario != "first update" {
+				require.Positive(t, result.RequeueAfter)
+				before := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, c.Get(ctx, key, before))
+				require.Equal(t, ri.Status.ObservedGeneration, before.Status.ObservedGeneration)
+				// Once the Pod watch reports the deletion, publish an incomplete revision.
+				require.NoError(t, c.Delete(ctx, pod))
+				_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+			}
 			got := &workloadsv1alpha2.RoleInstance{}
 			require.NoError(t, c.Get(ctx, key, got))
 			require.Equal(t, a.Name, got.Status.UpdateRevision)
