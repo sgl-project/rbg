@@ -32,7 +32,6 @@ import (
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -90,20 +89,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 				g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseCreating))
 			}, timeout, interval).Should(Succeed())
 		}
-		holdDrain := func(member *corev1.Pod) func() {
-			const hold = "test.rbg.io/hold-drain"
-			Expect(testutil.UpdatePodOnConflict(ctx, member, func(p *corev1.Pod) bool { return !controllerutil.AddFinalizer(p, hold) })).To(Succeed())
-			released := false
-			release := func() {
-				if !released {
-					Expect(testutil.UpdatePodOnConflict(ctx, member, func(p *corev1.Pod) bool { return !controllerutil.RemoveFinalizer(p, hold) })).To(Succeed())
-					released = true
-				}
-			}
-			DeferCleanup(release)
-			return release
-		}
-		release := holdDrain(&pod)
+		release := holdRolloutPod(&pod)
 		changeImage := func(image string) {
 			updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
 				s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = image
@@ -146,7 +132,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			g.Expect(ri.Status.CurrentRevision).To(Equal(ri.Status.UpdateRevision))
 			g.Expect(ri.Status.LastReadyGeneration).To(BeNumerically("<", ri.Generation))
 		}, timeout, interval).Should(Succeed())
-		holdDrain(&replacement)
+		holdRolloutPod(&replacement)
 		Expect(cli.Delete(ctx, &replacement)).To(Succeed())
 		Eventually(func(g Gomega) {
 			var ri workloadsv1alpha2.RoleInstance

@@ -99,10 +99,13 @@ Upgrade the RoleInstance CRD before the controller. Running a new controller
 with an outdated schema is unsupported. Existing instances without a policy
 retain the default behavior. Installing the new CRD alone does not start a rollout.
 
-Under gang scheduling, a `RecreatePod` rollout selects all member Pods of an
-instance for replacement in the same rollout step instead of deleting them one
-by one, so the controller never leaves a partially rebuilt podgroup behind and
-the gang scheduler dispatches the replacement subGroup as a whole.
+With gang scheduling and `RecreatePod`, the RoleInstance controller waits
+to create Pods while any member in the desired topology is terminating.
+This prevents a replacement worker from starting while an old sibling is
+still draining. The same wait applies during same-revision recovery. A
+finalizer can therefore delay the whole group. Pods removed by scale-in
+do not block creation. Once the wait ends, normal startup dependencies
+and scheduler constraints still apply.
 
 For a stateless rollout, `maxSurge` limits how many extra instances may run
 at once. The number of original identities retained depends on the rollout.

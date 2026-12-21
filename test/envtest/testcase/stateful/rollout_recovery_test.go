@@ -31,6 +31,7 @@ import (
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instancelifecycle "sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
@@ -53,6 +54,72 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 
 	AfterEach(func() {
 		testutil.DeleteNamespace(testNs)
+	})
+
+	It("waits for terminating gang members before creating any RecreatePod replacement", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		set := newRolloutRecoverySet("gang-drain", testNs)
+		set.Annotations[constants.RoleInstanceGangSchedulingAnnotationKey] = "true"
+		set.Spec.RoleInstanceTemplate.Components[0].Size = ptr.To[int32](2)
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		key := client.ObjectKeyFromObject(set)
+		workers := func(g Gomega) []corev1.Pod {
+			var list corev1.PodList
+			g.Expect(cli.List(ctx, &list, client.InNamespace(testNs))).To(Succeed())
+			return list.Items
+		}
+		var old []corev1.Pod
+		Eventually(func(g Gomega) {
+			old = workers(g)
+			g.Expect(old).To(HaveLen(2))
+		}, timeout, interval).Should(Succeed())
+		owner := metav1.GetControllerOf(&old[0])
+		Expect(owner).NotTo(BeNil())
+		for i := range old {
+			Expect(setPodReady(&old[i], true)).To(Succeed())
+		}
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
+		})
+
+		release := holdRolloutPod(&old[0])
+		updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+			s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+		})
+		Eventually(func(g Gomega) {
+			var held corev1.Pod
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(&old[0]), &held)).To(Succeed())
+			g.Expect(held.DeletionTimestamp).NotTo(BeNil())
+			for _, pod := range workers(g) {
+				g.Expect(pod.UID).NotTo(Equal(old[1].UID))
+			}
+		}, timeout, interval).Should(Succeed())
+		Consistently(func(g Gomega) {
+			pods := workers(g)
+			g.Expect(pods).To(HaveLen(1), "new workers must not overlap the draining gang")
+			g.Expect(pods[0].UID).To(Equal(old[0].UID))
+		}, 2*time.Second, interval).Should(Succeed())
+
+		release()
+		var replacements []corev1.Pod
+		Eventually(func(g Gomega) {
+			replacements = workers(g)
+			g.Expect(replacements).To(HaveLen(2))
+			for i := range replacements {
+				pod := &replacements[i]
+				g.Expect(metav1.GetControllerOf(pod)).NotTo(BeNil())
+				g.Expect(metav1.GetControllerOf(pod).UID).To(Equal(owner.UID))
+				g.Expect(pod.UID).NotTo(BeElementOf(old[0].UID, old[1].UID))
+				g.Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:2.0"))
+				g.Expect(pod.DeletionTimestamp).To(BeNil())
+			}
+		}, timeout, interval).Should(Succeed())
+		for i := range replacements {
+			Expect(setPodReady(&replacements[i], true)).To(Succeed())
+		}
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ObservedGeneration == s.Generation && s.Status.UpdatedReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
+		})
 	})
 
 	It("replaces a stably unhealthy rollout target through the controller requeue path", func() {
@@ -567,6 +634,20 @@ func deleteOrphanedRolloutPod(pod *corev1.Pod) error {
 		return fmt.Errorf("pod %s still has a live owner", pod.Name)
 	}
 	return client.IgnoreNotFound(testutil.K8sClient.Delete(testutil.Ctx, pod, client.GracePeriodSeconds(0), client.Preconditions{UID: &pod.UID}))
+}
+
+func holdRolloutPod(member *corev1.Pod) func() {
+	const hold = "test.rbg.io/hold-drain"
+	Expect(testutil.UpdatePodOnConflict(testutil.Ctx, member, func(p *corev1.Pod) bool { return !controllerutil.AddFinalizer(p, hold) })).To(Succeed())
+	released := false
+	release := func() {
+		if !released {
+			Expect(testutil.UpdatePodOnConflict(testutil.Ctx, member, func(p *corev1.Pod) bool { return !controllerutil.RemoveFinalizer(p, hold) })).To(Succeed())
+			released = true
+		}
+	}
+	DeferCleanup(release)
+	return release
 }
 
 func setPodReady(snapshot *corev1.Pod, ready bool) error {

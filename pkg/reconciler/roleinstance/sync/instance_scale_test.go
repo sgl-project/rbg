@@ -3591,6 +3591,51 @@ func restartScaleClient(t *testing.T, instance *workloadsv1alpha2.RoleInstance, 
 	return c, &realControl{Client: c, apiReader: c, recorder: record.NewFakeRecorder(10)}
 }
 
+func TestScaleWaitsForRecreatePodGang(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		gang, recreate bool
+		size           int32
+		wait           bool
+	}{
+		{name: "terminating member at target revision", gang: true, recreate: true, size: 2, wait: true},
+		{name: "terminating excess member", gang: true, recreate: true, size: 1},
+		{name: "non-gang", recreate: true, size: 2},
+		{name: "in-place policy", gang: true, size: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			instance, pods := restartScaleFixture()
+			instance.Spec.RestartPolicyConfig = nil
+			instance.Spec.Components[0].Size = &tc.size
+			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: strconv.FormatBool(tc.gang)}
+			if tc.recreate {
+				instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			}
+			// On rollback the terminating member can already carry the target revision.
+			rev := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+			held := pods[1]
+			held.Labels[apps.ControllerRevisionHashLabelKey] = "1" // short hash of revision-1
+			held.DeletionTimestamp = ptr.To(metav1.Now())
+			held.Finalizers = []string{"test.rbg.io/hold"}
+			inactive := []*corev1.Pod{held}
+			c, control := restartScaleClient(t, instance, inactive, interceptor.Funcs{})
+			scaled, delay, err := control.Scale(ctx, instance, rev, rev, nil, nil, inactive)
+			require.NoError(t, err)
+			err = c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})
+			if tc.wait {
+				require.True(t, apierrors.IsNotFound(err), "the missing worker must wait for its sibling")
+				require.False(t, scaled)
+				require.Positive(t, delay)
+			} else {
+				require.NoError(t, err)
+				require.True(t, scaled)
+				require.Zero(t, delay)
+			}
+		})
+	}
+}
+
 func TestScaleDoesNotRecreateForTerminatingScaleInPod(t *testing.T) {
 	for _, phase := range []corev1.PodPhase{corev1.PodRunning, corev1.PodFailed} {
 		t.Run(string(phase), func(t *testing.T) {

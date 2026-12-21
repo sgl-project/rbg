@@ -129,6 +129,18 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return true, 0, nil
 	}
 	if diffRes.toScaleNum > 0 {
+		// A reused RI still owns the draining Pods, so the foreign-owner
+		// check in createPods cannot prevent a partial gang replacement.
+		// On rollback even a Pod at the target revision may be draining.
+		if isGangSchedulingEnabled(updateInstance) && updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
+			for _, pod := range inactivePods {
+				if pod.DeletionTimestamp != nil && IsDesiredMember(updateInstance, pod) {
+					klog.V(4).InfoS("Waiting for terminating gang member before creating Pods",
+						"roleInstance", klog.KObj(updateInstance), "pod", klog.KObj(pod), "requeueAfter", restartWaveDrainRequeueAfter)
+					return false, restartWaveDrainRequeueAfter, nil
+				}
+			}
+		}
 		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name)
 		return scaled, 0, scaleErr
 	}
