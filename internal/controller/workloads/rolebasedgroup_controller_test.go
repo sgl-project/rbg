@@ -9355,6 +9355,68 @@ func Test_CalculateRollingUpdateForAllCoordination_ParallelAdvanceCarriesUpdated
 		"the carried ordinal is not granted again on the next reconcile")
 }
 
+// Test_CalculateRollingUpdateForAllCoordination_SmallScaleUpStaysInsideTheBound covers the same rule
+// at a scale-up that stays inside the previous replica range: A at two of four updated with partition
+// two, B stalled at zero of eight, maxSkew two, A scaled to five. A boundary of three keeps ordinals
+// two and three updated below it and creates ordinal four at the target, which is a third update while
+// B has not moved. The boundary has to account for the updated ordinals below it, which puts it at
+// five: ordinal four is then the only one created, and the two the role already had stay within the
+// target.
+func Test_CalculateRollingUpdateForAllCoordination_SmallScaleUpStaysInsideTheBound(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(2)
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(8)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+				Name:  "rule",
+				Roles: []string{"a", "b"},
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+						MaxSkew:         &skew,
+						ParallelAdvance: ptr.To(true),
+					},
+				},
+			}},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 2, ReadyReplicas: 2},
+		{Name: "b", Replicas: 8, UpdatedReplicas: 0, ReadyReplicas: 0},
+	}
+	hash := "target"
+	expectedHashes := map[string]string{"a": hash, "b": hash}
+	childA := heldRoleInstanceSet(rbg, "a", hash, 2)
+	childA.Spec.Replicas = replicas(4)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(2))
+	childB := heldRoleInstanceSet(rbg, "b", hash, 0)
+	childB.Spec.Replicas = replicas(8)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(childA, childB).Build()
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, map[string]int32{"a": 5}, expectedHashes, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Equal(t, int32(5), strategies["a"].Partition.IntVal,
+		"the two ordinals the role already updated count against the target, so only one new ordinal may be created")
+}
+
 // Test_CalculateRollingUpdateForAllCoordination_UnreachableBandFreezesAStatefulRole covers the hold
 // a rule takes when its band cannot be reached. The hold is derived from the count, and a stateful
 // child creates its new ordinals at the target revision, so on a scale-up the hold itself increases

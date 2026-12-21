@@ -358,6 +358,7 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 		}
 
 		var patch interface{}
+		templateName := ""
 		if withoutStrategy {
 			// Fields that render outside roleInstanceTemplate do not create a child revision, so
 			// they must not move the template hash either.
@@ -366,8 +367,16 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 			// the role JSON: a patch that repeats what the shared template already renders must not
 			// move the projection. The persisted role hash keeps it, which is what the child's
 			// revision label was built from in every earlier release.
-			patch = patternTemplateRef(roleMap)["patch"]
+			ref := patternTemplateRef(roleMap)
+			patch = ref["patch"]
+			if name, ok := ref["name"].(string); ok {
+				templateName = name
+			}
+			// The reference name is a lookup key, not something the child renders: renaming a shared
+			// roleTemplate and updating its references leaves the resolved template identical, so the
+			// name must not move the projection either. The persisted role hash keeps it.
 			stripTemplateRefPatch(roleMap)
+			stripTemplateRefName(roleMap)
 		}
 
 		roleBytes, err := json.Marshal(roleMap)
@@ -380,7 +389,7 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 			hf.Write(roleBytes)
 		}
 
-		templateBytes, err := referencedTemplateBytes(roleMap, templateLookup, patch, withoutStrategy)
+		templateBytes, err := referencedTemplateBytes(roleMap, templateLookup, patch, templateName, withoutStrategy)
 		if err != nil {
 			return nil, err
 		}
@@ -491,15 +500,18 @@ func referencedTemplateBytes(
 	roleMap map[string]interface{},
 	templateLookup map[string]map[string]interface{},
 	patch interface{},
+	name string,
 	resolvePatch bool,
 ) ([]byte, error) {
-	templateRef := patternTemplateRef(roleMap)
-	if templateRef == nil {
-		return nil, nil
+	templateName := name
+	if templateName == "" {
+		ref := patternTemplateRef(roleMap)
+		if ref == nil {
+			return nil, nil
+		}
+		templateName, _ = ref["name"].(string)
 	}
-
-	templateName, ok := templateRef["name"].(string)
-	if !ok || templateName == "" {
+	if templateName == "" {
 		return nil, nil
 	}
 
@@ -554,6 +566,23 @@ func stripTemplateRefPatch(roleMap map[string]interface{}) {
 			continue
 		}
 		delete(ref, "patch")
+	}
+}
+
+// stripTemplateRefName removes the lookup name from a role's template reference. The projection
+// hashes the resolved template, so two references with different names and the same resolved
+// template describe the same rendered workload.
+func stripTemplateRefName(roleMap map[string]interface{}) {
+	for _, pattern := range []string{"standalonePattern", "leaderWorkerPattern"} {
+		patternMap, ok := roleMap[pattern].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		ref, ok := patternMap["templateRef"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		delete(ref, "name")
 	}
 }
 

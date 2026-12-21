@@ -117,6 +117,85 @@ func RunCoordinatedPolicyTestCases(f *framework.Framework) {
 				"role-a pods should be stable after coordinated update completes")
 		})
 
+		// A stateful child keeps the ordinals it has already updated when a scale-up moves the new
+		// partition past them, and creates the new ordinals at the target revision on top. A target
+		// that ignores those already-updated ordinals therefore moves the scaled role past the bound
+		// it is supposed to share with its peer: the finding that came back three times in review, and
+		// the reason the partition is now derived in one place.
+		ginkgo.It("parallel advance keeps a scaled stateful role inside the skew bound", func() {
+			template := buildPodTemplateWithStartupDelay(5, 5)
+
+			rbg := wrappersv2.BuildBasicRoleBasedGroup("e2e-parallel-scale", f.Namespace).WithRoles(
+				[]workloadsv1alpha2.RoleSpec{
+					wrappersv2.BuildStandaloneRole("role-a").
+						WithReplicas(8).
+						WithTemplate(&template).
+						WithRollingUpdate(workloadsv1alpha2.RollingUpdate{
+							MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+						}).Obj(),
+					wrappersv2.BuildStandaloneRole("role-b").
+						WithReplicas(4).
+						WithTemplate(&template).
+						WithRollingUpdate(workloadsv1alpha2.RollingUpdate{
+							MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+						}).Obj(),
+				}).Obj()
+
+			cpolicy := &workloadsv1alpha2.CoordinatedPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      rbg.Name,
+					Namespace: f.Namespace,
+				},
+				Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+					Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+						{
+							Name:  "parallel-update",
+							Roles: []string{"role-a", "role-b"},
+							Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+								RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+									MaxSkew:         ptr.To(intstr.FromInt32(1)),
+									ParallelAdvance: ptr.To(true),
+								},
+							},
+						},
+					},
+				},
+			}
+
+			f.RegisterDebugFn(func() { dumpDebugInfo(f, rbg) })
+
+			gomega.Expect(f.Client.Create(f.Ctx, cpolicy)).Should(gomega.Succeed())
+			gomega.Expect(f.Client.Create(f.Ctx, rbg)).Should(gomega.Succeed())
+			f.ExpectRbgV2Equal(rbg)
+
+			time.Sleep(2 * time.Second)
+
+			updateTemplate := buildPodTemplateWithStartupDelay(3, 3)
+			updateRbgV2(f, rbg, func(rbg *workloadsv1alpha2.RoleBasedGroup) {
+				rbg.Spec.Roles[0].StandalonePattern.Template = &updateTemplate
+				rbg.Spec.Roles[1].StandalonePattern.Template = &updateTemplate
+			})
+
+			withinSkew := func() bool {
+				roleAUpdated := countUpdatedRoleInstances(f, rbg, "role-a")
+				roleBUpdated := countUpdatedRoleInstances(f, rbg, "role-b")
+				return int(math.Abs(float64(roleAUpdated-roleBUpdated))) <= 1
+			}
+			gomega.Consistently(withinSkew, 20, 2).Should(gomega.BeTrue(),
+				"update progress skew between role-a and role-b should not exceed maxSkew=1")
+
+			// Scale the role that has already updated an ordinal. Its partition moves past that
+			// ordinal, which stays updated while the new ordinals are created at the target, so a
+			// target that ignores it would put this role ahead of its peer by more than the bound.
+			updateRbgV2(f, rbg, func(rbg *workloadsv1alpha2.RoleBasedGroup) {
+				rbg.Spec.Roles[1].Replicas = ptr.To(int32(8))
+			})
+			gomega.Consistently(withinSkew, 30, 2).Should(gomega.BeTrue(),
+				"a scale-up must not move the scaled role past the skew bound it shares with its peer")
+
+			f.ExpectRbgV2Equal(rbg)
+		})
+
 		ginkgo.It("partition constrains update boundary across coordinated roles", func() {
 			rbg := wrappersv2.BuildBasicRoleBasedGroup("e2e-test", f.Namespace).WithRoles(
 				[]workloadsv1alpha2.RoleSpec{

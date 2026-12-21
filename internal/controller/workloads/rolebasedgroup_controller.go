@@ -438,7 +438,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// Step 8: Cleanup orphaned resources.
 	operationErr := stderrors.Join(roleErr, r.cleanup(ctx, rbg), discoveryConfigErr)
 	result, finishErr := r.finishReconcile(ctx, rbg, expectedRolesRevisionHash, operationErr, statusErr)
-	if finishErr == nil && result.RequeueAfter == 0 && revisionLabelsPending(children, expectedRolesRevisionHash) {
+	if finishErr == nil && result.IsZero() && revisionLabelsPending(children, expectedRolesRevisionHash) {
 		// This pass re-rendered a child whose role-revision label was not the one it now writes. That
 		// rewrite is a label-only change, and WorkloadPredicate filters those, so nothing would run
 		// the pass that can read the repaired label: a role held because the retained history no
@@ -2542,33 +2542,25 @@ func decorationMismatch(
 	if ris == nil || len(ris.Spec.RoleInstanceTemplate.Components) == 0 {
 		return false
 	}
-	if gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy) {
-		for _, component := range ris.Spec.RoleInstanceTemplate.Components {
-			if !gangDecorated(component.Template) {
-				return true
-			}
+	inGang := gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy)
+	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+		// Both directions: a gang the strategy now requires and the child lacks, and gang fields the
+		// renderer injected earlier and the strategy no longer asks for. Removing scheduling.gang from
+		// the policy leaves the role hash untouched and makes gangStrategy nil, so without the second
+		// direction both roles would be credited with the previous template's progress and released
+		// together even in serial mode.
+		if inGang != gangDecorated(component.Template) {
+			return true
 		}
 	}
 	topologyKey, found := rbg.GetExclusiveKey()
 	if !found {
-		// Removing the annotation is a change too, and it is not directly observable: nothing the
-		// current configuration declares says whether an affinity on the child came from the
-		// annotation that was removed or from the role author's own template. The renderer injects
-		// the group-UID label only on the exclusive path, so that label next to a symmetric affinity
-		// pair is the evidence that this affinity was annotation-derived and the annotation is gone.
-		for _, component := range ris.Spec.RoleInstanceTemplate.Components {
-			if component.Template.Labels[constants.GroupUIDLabelKey] == "" {
-				continue
-			}
-			affinity := component.Template.Spec.Affinity
-			if affinity == nil || affinity.PodAffinity == nil || affinity.PodAntiAffinity == nil {
-				continue
-			}
-			if len(affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) > 0 &&
-				len(affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) > 0 {
-				return true
-			}
-		}
+		// Removing the annotation is not observable from the child. The group-UID label does not
+		// distinguish it: GetCommonLabelsFromRole supplies that label for every role and the Pod
+		// renderer propagates it, so a role whose own template carries required pod affinity and
+		// anti-affinity looks identical to one whose affinity the exclusive path injected. Treating
+		// that as removal would report such a role as changed on every reconcile. The removal case is
+		// therefore left to the revision comparison, which is the only evidence available.
 		return false
 	}
 	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
@@ -2576,6 +2568,29 @@ func decorationMismatch(
 			continue
 		}
 		if !reconciler.ExclusiveAffinityApplied(component.Template, topologyKey) {
+			return true
+		}
+	}
+	return false
+}
+
+// gangDecorationMismatch reports whether the child's gang decoration differs from what the strategy
+// asks for, in either direction. It is the check that has to run even when the revision label
+// matches: the gang decoration is injected by the scheduler and does not move the role hash, so
+// enabling or removing scheduling.gang through the policy leaves the label untouched while what the
+// child renders changes. The exclusive topology decoration is deliberately not part of this: it is
+// folded into the revision label, so a label match already covers it.
+func gangDecorationMismatch(
+	role *workloadsv1alpha2.RoleSpec,
+	ris *workloadsv1alpha2.RoleInstanceSet,
+	gangStrategy *gangcommon.GangStrategy,
+) bool {
+	if ris == nil || len(ris.Spec.RoleInstanceTemplate.Components) == 0 {
+		return false
+	}
+	inGang := gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy)
+	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+		if inGang != gangDecorated(component.Template) {
 			return true
 		}
 	}
@@ -2690,7 +2705,7 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 		// whose template is unchanged but whose role hash moved had only its strategy edited, and
 		// its counts are still progress.
 		label := ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)]
-		if label == expectedHashes[status.Name] && decorationMismatch(rbg, role, ris, gangStrategy) {
+		if label == expectedHashes[status.Name] && gangDecorationMismatch(role, ris, gangStrategy) {
 			// A matching label is not evidence that the decorations are unchanged: enabling gang
 			// scheduling through the policy alone leaves the role hash untouched while the scheduler
 			// injects new pod-group markers into the child template. Crediting the previous
@@ -2711,6 +2726,14 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 				continue
 			}
 			if !historyResolved || !seen[status.Name][label] {
+				if historyResolved && status.UpdatedReplicas >= status.Replicas && status.Replicas > 0 {
+					// A settled child whose revision cannot be found has finished the rollout it was
+					// rendered for, so there is no partial mix to protect: reading it as unknown would
+					// restore its old partition and release the new template in full on the same
+					// reconcile, with no coordination. It is held at the whole count instead.
+					progress[status.Name] = roleProgressAtTargetRevision{known: true}
+					continue
+				}
 				// Nothing establishes that this child's template differs: the history could not be
 				// read, or it was read and no longer records this child's label at all. Cleanup
 				// keeps only five revisions and runs even while a dependency blocks rendering, so a
@@ -2891,24 +2914,40 @@ func partitionFor(in partitionInput) int32 {
 	if in.hasPin && partition <= in.pin {
 		return partition
 	}
-	previous, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas)
+	current, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas)
 	if err != nil {
 		return partition
 	}
-	var carried int32
-	if partition >= in.observed.replicas {
-		// The new partition sits at or above the count the child was observed at, so every ordinal
-		// it has already updated is below the partition and stays updated.
-		carried = in.observed.updated
-	} else {
-		// Below that, only the ordinals the child updated outside what its previous partition
-		// controlled are still below the new one.
-		carried = max(in.observed.updated-max(in.observed.replicas-previous, 0), 0)
+	// A stateful role mid-rollout never has its partition lowered: the ordinals below the boundary
+	// it already renders with stay updated, and a lower boundary would create new ones at the target
+	// on top of them. This is what keeps a mixed state - updated ordinals both below and above the
+	// boundary - from being read as a release.
+	if current > partition {
+		partition = min(current, in.rendered)
 	}
-	if carried <= 0 {
-		return partition
+	// The updated ordinals sit at the top of the range the child was rendered with, from its previous
+	// partition up. Count how many of them fall below a candidate boundary: those stay updated while
+	// every ordinal at or above the boundary is created at the target revision, so a boundary that
+	// ignores them grants more progress than the target allows. The fixpoint moves the boundary up
+	// until the two together fit the target.
+	// A stateful child updates from the top of its range downward, so the ordinals it has already
+	// updated are the last `updated` ordinals of the count it was rendered with. Count how many of
+	// them fall below a candidate boundary: those stay updated while every ordinal at or above the
+	// boundary is created at the target revision, so a boundary that ignores them grants more
+	// progress than the target allows.
+	updatedFrom := max(in.observed.replicas-in.observed.updated, 0)
+	updatedBelow := func(boundary int32) int32 {
+		return max(0, min(in.observed.replicas, boundary)-updatedFrom)
 	}
-	return min(partition+carried, in.rendered)
+	for i := 0; i < 8; i++ {
+		need := max(in.target-updatedBelow(partition), 0)
+		next := min(max(in.rendered-need, 0), in.rendered)
+		if next <= partition {
+			break
+		}
+		partition = next
+	}
+	return partition
 }
 
 // keepUnobservedHolds puts back the partition a role's child renders with when the role's progress
