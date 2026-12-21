@@ -66,10 +66,19 @@ func (c *realControl) startGangReplacement(ctx context.Context, instance *worklo
 	if err != nil {
 		return err
 	}
-	if fresh.DeletionTimestamp != nil || !isGangSchedulingEnabled(fresh) || fresh.Annotations[gangReplacementKey] != "" {
+	if fresh.DeletionTimestamp != nil || !isGangSchedulingEnabled(fresh) ||
+		fresh.Annotations[gangReplacementKey] != instance.Annotations[gangReplacementKey] {
 		return nil
 	}
-	members := make(map[string]types.UID, len(pods))
+	// A new target can supersede a partial refill. resumeGangReplacement
+	// already drained the previous UIDs, so preserve only its planned gaps.
+	members, err := gangReplacementMembers(fresh)
+	if err != nil {
+		return err
+	}
+	if members == nil {
+		members = make(map[string]types.UID, len(pods))
+	}
 	for _, pod := range pods {
 		if pod.UID == "" || !metav1.IsControlledBy(pod, fresh) {
 			return fmt.Errorf("cannot establish gang member identity for %s", pod.Name)
@@ -109,7 +118,7 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 		}
 		for i := int32(0); i < *component.Size; i++ {
 			name := instanceutil.FormatComponentPodName(instance.Name, component.Name, i, instance.GetRoleTemplateType())
-			if uid := members[name]; uid != "" && observed[name] == "" {
+			if uid := members[name]; uid != "" {
 				remaining[name] = uid
 			}
 		}
@@ -123,6 +132,7 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1alpha2.RoleInstance, members, observed map[string]types.UID) (bool, error) {
 	var pending []*v1.Pod
 	draining := false
+	originalSize := len(members)
 	for name, uid := range members {
 		if uid == "" {
 			return true, fmt.Errorf("empty UID for gang member %s", name)
@@ -138,6 +148,11 @@ func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1al
 			draining = true
 		}
 		if err != nil || pod.UID != uid {
+			// Once the informer has seen a replacement, a later loss is
+			// unexpected even if another old member is still terminating.
+			if seen := observed[name]; seen != "" && seen != uid {
+				delete(members, name)
+			}
 			continue
 		}
 		if !metav1.IsControlledBy(pod, fresh) {
@@ -148,7 +163,17 @@ func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1al
 			pending = append(pending, pod)
 		}
 	}
+	if len(members) != originalSize {
+		// Persist before DELETE so a failed sibling deletion cannot lose
+		// the observation. Wait for the RI cache before failure detection.
+		if err := c.writeGangReplacement(ctx, fresh, members); err != nil {
+			return true, err
+		}
+		draining = true
+	}
 	if len(pending) > 0 {
+		// Rebuild the in-memory bindings from live members after a restart.
+		RecordNodeBindings(c.bindings, fresh, pending)
 		_, err := c.deletePods(ctx, fresh, pending)
 		return true, err
 	}
