@@ -19,6 +19,7 @@ package workloads
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -574,4 +575,110 @@ func TestInvariant_UnmergeableRolePatchDoesNotAbortTheGroup(t *testing.T) {
 	// failing role. Only the projection leaves it out, which withholds its progress credit.
 	require.NotEmpty(t, hashes["broken"], "the persisted role hash does not resolve patches and keeps the role")
 	require.NotContains(t, templates, "broken", "the failing role has no projected hash")
+}
+
+// I8 - the boundary indexes the child's committed membership, not its ordinals. A stateful child
+// keeps the instances it updated before the partition moved, and the updated count does not say
+// where they sit: the same count reads as "the instances this partition created" or as "instances
+// that updated earlier and sit below it". Reading it the first way grants the boundary one step too
+// far and lets the next round update more instances than the band allows.
+func TestInvariant_PartitionDoesNotOverGrantFromTheCountAlone(t *testing.T) {
+	// A paused stateful role scaled from 4 to 8 with ordinal 3 already updated, held at partition 8.
+	// The band widens to two, the child adopts partition 7, and its updated count is still one.
+	base := partitionInput{
+		rendered:  8,
+		stateful:  true,
+		target:    2,
+		hasTarget: true,
+		observed: roleProgressAtTargetRevision{
+			known:         true,
+			updated:       1,
+			heldPartition: ptr.To(intstr.FromInt32(7)),
+			replicas:      8,
+		},
+	}
+
+	countOnly := partitionFor(base)
+	require.Equal(t, int32(6), countOnly,
+		"the count alone credits the updated instance to the instance the partition created, which grants partition 6")
+
+	// The instances say where the updated one actually is: ordinal 3, which is below the partition
+	// the child renders with. It counts against the allowance instead of being credited to it.
+	exact := base
+	exact.observed.updatedPositions = map[int32]bool{3: true}
+	require.Equal(t, int32(7), partitionFor(exact),
+		"the updated instance sits below the boundary, so the boundary must not advance past it")
+}
+
+// TestInvariant_PartitionUsesPositionsNotOrdinals covers the layout where the two differ. With a
+// skipped ordinal the child selects instances by membership position, so an instance at ordinal 2
+// sits at position 1 and is below a partition of 2 even though its ordinal is not. Reading ordinals
+// would put it above the boundary and grant the step the positions forbid.
+func TestInvariant_PartitionUsesPositionsNotOrdinals(t *testing.T) {
+	// Membership {0,2,3,4}: ordinal 2 is position 1.
+	base := partitionInput{
+		rendered:  4,
+		stateful:  true,
+		target:    2,
+		hasTarget: true,
+		observed: roleProgressAtTargetRevision{
+			known:         true,
+			updated:       1,
+			heldPartition: ptr.To(intstr.FromInt32(2)),
+			replicas:      4,
+		},
+	}
+
+	countOnly := partitionFor(base)
+	require.Equal(t, int32(2), countOnly,
+		"counting treats the updated instance as the one at the boundary and keeps partition 2")
+
+	exact := base
+	exact.observed.updatedPositions = map[int32]bool{1: true}
+	require.Equal(t, int32(3), partitionFor(exact),
+		"the updated instance is at position 1, below the boundary, so the boundary has to stay at 3")
+}
+
+// TestUpdatedInstancePositions_ReadsTheChildLayout covers the observation the two invariants above
+// depend on: the positions come from the child's own instances, mapped through the committed
+// membership layout the child resolves its partition against.
+func TestUpdatedInstancePositions_ReadsTheChildLayout(t *testing.T) {
+	const updateRevision = "grp-worker-rev-2"
+	child := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grp-worker",
+			Namespace: "default",
+			// Membership {0,2,3,4}: ordinal 2 is position 1.
+			Annotations: map[string]string{constants.CommittedSkipOrdinalsAnnotationKey: "1"},
+		},
+		Spec:   workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To(int32(4))},
+		Status: workloadsv1alpha2.RoleInstanceSetStatus{UpdateRevision: updateRevision},
+	}
+	instance := func(ordinal int32, revision string) *workloadsv1alpha2.RoleInstance {
+		return &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("grp-worker-%d", ordinal),
+				Namespace: "default",
+				Labels: map[string]string{
+					appsv1.ControllerRevisionHashLabelKey: revision,
+					constants.RoleInstanceIndexLabelKey:   strconv.Itoa(int(ordinal)),
+				},
+			},
+		}
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		instance(0, "grp-worker-rev-1"),
+		instance(2, updateRevision),
+		instance(3, updateRevision),
+		instance(4, "grp-worker-rev-1"),
+	).Build()
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+
+	positions, ok := r.updatedInstancePositions(context.Background(), child)
+	require.True(t, ok, "the instances could be read")
+	require.Equal(t, map[int32]bool{1: true, 2: true}, positions,
+		"ordinals 2 and 3 are positions 1 and 2 in a membership that skips ordinal 1")
 }

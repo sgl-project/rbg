@@ -2709,6 +2709,12 @@ type roleProgressAtTargetRevision struct {
 	heldPartition *intstr.IntOrString
 	// replicas is the child's own replica count, which a percentage partition resolves against.
 	replicas int32
+	// updatedPositions holds the committed-membership positions of the instances the child reports
+	// at the update revision, when they could be read. The partition selects positions rather than
+	// ordinals, and the count alone cannot say which positions the updated instances occupy, so a
+	// partially updated role reads them from the instances themselves. Nil when they were not read,
+	// in which case the derivation falls back to counting.
+	updatedPositions map[int32]bool
 }
 
 // progressAtTargetRevision returns each role's progress toward the revision the RBG is about to
@@ -2878,9 +2884,78 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 		// cached observation that can deliberately retain the previous capacity while a generation
 		// catches up, and pairing it with a live updated count derives a looser hold.
 		entry.updated = min(ris.Status.UpdatedReplicas, max(entry.replicas, 0))
+		if workloadsv1alpha2.IsStatefulRole(role) && entry.updated > 0 && entry.updated < entry.replicas {
+			// A partially updated stateful child has updated instances both above and below the
+			// partition it renders with, and the count alone cannot say which is which: the same
+			// count reads as "the ordinals this partition created" or as "instances that updated
+			// before the partition moved". The instances say it exactly, and the partition selects
+			// committed-membership positions rather than ordinals, so the positions are read here
+			// and used when the derivation would otherwise have to guess. The count is only trusted
+			// when it agrees with what the instances show.
+			if positions, ok := r.updatedInstancePositions(ctx, ris); ok && int32(len(positions)) == entry.updated {
+				entry.updatedPositions = positions
+			}
+		}
 		progress[status.Name] = entry
 	}
 	return progress
+}
+
+// updatedInstancePositions returns the committed-membership positions of the child's instances that
+// carry its update revision. The child's partition selects positions in committed membership rather
+// than ordinals: with a skip in the membership the two diverge, so an ordinal read here would put an
+// instance on the wrong side of the boundary and let the derivation grant more than the band allows.
+//
+// The layout is the child's own: the member list is the replica count with the committed skips
+// removed, which is what the child's topology is built from. An instance outside that layout is a
+// surge instance, which the caller never reaches (a surging child's progress is left unknown), so it
+// is skipped rather than placed.
+func (r *RoleBasedGroupReconciler) updatedInstancePositions(
+	ctx context.Context, ris *workloadsv1alpha2.RoleInstanceSet,
+) (map[int32]bool, bool) {
+	if ris == nil || ris.Status.UpdateRevision == "" {
+		return nil, false
+	}
+	replicas := ptr.Deref(ris.Spec.Replicas, ris.Status.Replicas)
+	if replicas <= 0 {
+		return nil, false
+	}
+	skips, err := ordinals.Parse(ris.Annotations[constants.CommittedSkipOrdinalsAnnotationKey])
+	if err != nil {
+		return nil, false
+	}
+	members, err := skips.Members(int(replicas))
+	if err != nil {
+		return nil, false
+	}
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.client
+	}
+	instances := &workloadsv1alpha2.RoleInstanceList{}
+	if err := reader.List(ctx, instances, client.InNamespace(ris.Namespace)); err != nil {
+		return nil, false
+	}
+	positions := make(map[int32]bool, len(members))
+	for i := range instances.Items {
+		instance := &instances.Items[i]
+		if !strings.HasPrefix(instance.Name, ris.Name+"-") {
+			continue
+		}
+		if instance.Labels[appsv1.ControllerRevisionHashLabelKey] != ris.Status.UpdateRevision {
+			continue
+		}
+		ordinal, err := strconv.Atoi(instance.Labels[constants.RoleInstanceIndexLabelKey])
+		if err != nil {
+			continue
+		}
+		position := sort.SearchInts(members, ordinal)
+		if position >= len(members) || members[position] != ordinal {
+			continue
+		}
+		positions[int32(position)] = true
+	}
+	return positions, true
 }
 
 // decorationsReflected reports whether the child's rendered template already carries the effects of
@@ -3082,6 +3157,25 @@ func partitionFor(in partitionInput) int32 {
 	carried := updated - aboveCount
 	lowestAbove := in.observed.replicas - aboveCount
 
+	// The child's own instances, when they could be read, settle what the count cannot: which
+	// updated instances sit above the boundary the child renders with and which updated before it
+	// moved. They are recorded in committed-membership positions, the space the boundary indexes, and
+	// they are only used when that layout is the one this derivation measures against and they agree
+	// with the count the child reports; otherwise the counting reading below stands.
+	exactPositions := in.observed.updatedPositions
+	if exactPositions != nil && (in.observed.replicas != rendered || int32(len(exactPositions)) != updated) {
+		exactPositions = nil
+	}
+	updatedBelow := func(boundary int32) int32 {
+		count := int32(0)
+		for position := range exactPositions {
+			if position < boundary {
+				count++
+			}
+		}
+		return count
+	}
+
 	// updatedAfter is the count the role would have at the target revision after a round at this
 	// boundary: the ordinals at or above it, plus the updated ones it leaves below it. It never
 	// increases as the boundary rises, because each step down creates one ordinal and can retain at
@@ -3091,6 +3185,9 @@ func partitionFor(in partitionInput) int32 {
 		created := max(rendered-boundary, 0)
 		if !in.stateful || updated == 0 {
 			return created
+		}
+		if exactPositions != nil {
+			return created + updatedBelow(boundary)
 		}
 		below := min(aboveCount, max(0, min(boundary, in.observed.replicas)-lowestAbove))
 		return created + carried + below
