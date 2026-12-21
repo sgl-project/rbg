@@ -64,7 +64,7 @@ type realStatusUpdater struct {
 }
 
 func (r *realStatusUpdater) UpdateInstanceStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) error {
-	// During early rollback, the RI watch can overtake the Pod DELETE.
+	// After a missed status write or rollback, the RI watch can overtake the Pod DELETE.
 	// Only count cached members still active under the same UID. A newer
 	// same-name replacement must first reach the Pod informer as well.
 	if instance.Spec.GetUpdatePolicy().RecreatesPods() && newStatus.CurrentRevision == "" &&

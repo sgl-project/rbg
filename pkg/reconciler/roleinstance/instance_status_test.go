@@ -2413,44 +2413,60 @@ func TestRecreateStartAfterCreatesDependentWhileInstanceGateIsHeld(t *testing.T)
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(router), &v1.Pod{}))
 }
 
-func TestRollbackWaitsForPodCacheAfterMissedGeneration(t *testing.T) {
-	ctx := context.Background()
-	ri := newReadinessTestInstance()
-	ri.Spec.Components = ri.Spec.Components[:1]
-	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
-	ri.Generation = 3
-	ri.Status.ObservedGeneration = 1
-	ri.Status.LastReadyGeneration = 1
-	revisions := revisioncontrol.NewRevisionControl()
-	a, err := revisions.NewRevision(ri, 1, new(int32))
-	require.NoError(t, err)
-	ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
-	pod := newReadinessTestPod(ri, "router")
-	pod.UID = "original"
-	pod.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: "router", constants.ComponentIDLabelKey: "0"}
-	instanceutil.WriteRevisionHash(pod, a.Name)
-	scheme := readinessTestScheme(t)
-	require.NoError(t, apps.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, pod).WithObjects(ri, pod, a).
-		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string { return []string{string(metav1.GetControllerOf(obj).UID)} }).Build()
-	// The B reconcile issued DELETE but never wrote its status. The RI
-	// informer sees the rollback before the Pod informer sees that DELETE.
-	draining := pod.DeepCopy()
-	draining.DeletionTimestamp = ptr.To(metav1.Now())
-	draining.Finalizers = []string{"test.rbg.io/hold"}
-	live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ri, draining).Build()
-	recorder := record.NewFakeRecorder(20)
-	control := synccontrol.New(c, c, recorder, nil)
-	t.Cleanup(func() { control.ClearRestarting(ri) })
-	r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: control, revisionControl: revisions,
-		controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
-	key := client.ObjectKeyFromObject(ri)
-	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-	require.NoError(t, err)
-	got := &workloadsv1alpha2.RoleInstance{}
-	require.NoError(t, c.Get(ctx, key, got))
-	require.Equal(t, a.Name, got.Status.UpdateRevision)
-	require.Empty(t, got.Status.CurrentRevision)
-	require.Zero(t, got.Status.ComponentStatuses[0].UpdatedReplicas)
-	require.EqualValues(t, 1, got.Status.LastReadyGeneration)
+func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
+	for _, scenario := range []string{"first update", "rollback during deletion", "rollback with same-name replacement"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Spec.Components = ri.Spec.Components[:1]
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			ri.Generation = 3
+			ri.Status.ObservedGeneration = 1
+			ri.Status.LastReadyGeneration = 1
+			revisions := revisioncontrol.NewRevisionControl()
+			a, err := revisions.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
+			if scenario == "first update" {
+				// RIS can move an unavailable instance before its first status write.
+				ri.Generation = 2
+				ri.Status = workloadsv1alpha2.RoleInstanceStatus{}
+			}
+			pod := newReadinessTestPod(ri, "router")
+			pod.UID = "original"
+			pod.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: "router", constants.ComponentIDLabelKey: "0"}
+			instanceutil.WriteRevisionHash(pod, a.Name)
+			if scenario == "first update" {
+				instanceutil.WriteRevisionHash(pod, "old")
+			}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, pod).WithObjects(ri, pod, a).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string { return []string{string(metav1.GetControllerOf(obj).UID)} }).Build()
+			// On rollback, the B reconcile issued DELETE but never wrote status.
+			// The RI informer sees A again before the Pod informer sees the DELETE.
+			draining := pod.DeepCopy()
+			draining.DeletionTimestamp = ptr.To(metav1.Now())
+			draining.Finalizers = []string{"test.rbg.io/hold"}
+			if scenario == "rollback with same-name replacement" {
+				draining = pod.DeepCopy()
+				draining.UID = "replacement"
+			}
+			live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ri, draining).Build()
+			recorder := record.NewFakeRecorder(20)
+			control := synccontrol.New(c, c, recorder, nil)
+			t.Cleanup(func() { control.ClearRestarting(ri) })
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: control, revisionControl: revisions,
+				controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			got := &workloadsv1alpha2.RoleInstance{}
+			require.NoError(t, c.Get(ctx, key, got))
+			require.Equal(t, a.Name, got.Status.UpdateRevision)
+			require.Empty(t, got.Status.CurrentRevision)
+			require.Zero(t, got.Status.ComponentStatuses[0].UpdatedReplicas)
+			require.Equal(t, ri.Status.LastReadyGeneration, got.Status.LastReadyGeneration)
+		})
+	}
 }

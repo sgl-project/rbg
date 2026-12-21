@@ -149,13 +149,13 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		LastReadyGeneration:         instance.Status.LastReadyGeneration,
 		LastPhaseCompleteGeneration: lastConfirmedPhaseGeneration(instance),
 	}
-	// On A -> B -> A, the last current revision A no longer proves that
-	// all A members exist. Keep the rollout guard active across reconciles
-	// until calculateStatus observes every target Pod, even before Ready.
+	// On A -> B -> A or an update before the first status write, the
+	// selected current revision can match the target while old Pods drain.
+	// A DELETE may also have succeeded in a generation we never recorded.
+	// Keep the rollout guard until calculateStatus sees every target Pod.
 	previous := &instance.Status
-	// A DELETE can succeed before the intermediate generation's status write.
-	skippedGeneration := previous.ObservedGeneration > 0 && instance.Generation > previous.ObservedGeneration+1
-	if instance.Spec.GetUpdatePolicy().RecreatesPods() && previous.UpdateRevision != "" &&
+	skippedGeneration := instance.Generation > previous.ObservedGeneration+1
+	if instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
 		newStatus.CurrentRevision == newStatus.UpdateRevision &&
 		(previous.CurrentRevision == "" || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
 		newStatus.CurrentRevision = ""
