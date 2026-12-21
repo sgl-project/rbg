@@ -149,6 +149,17 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		LastReadyGeneration:         instance.Status.LastReadyGeneration,
 		LastPhaseCompleteGeneration: lastConfirmedPhaseGeneration(instance),
 	}
+	// On A -> B -> A, the last current revision A no longer proves that
+	// all A members exist. Keep the rollout guard active across reconciles
+	// until calculateStatus observes every target Pod, even before Ready.
+	previous := &instance.Status
+	// A DELETE can succeed before the intermediate generation's status write.
+	skippedGeneration := previous.ObservedGeneration > 0 && instance.Generation > previous.ObservedGeneration+1
+	if instance.Spec.GetUpdatePolicy().RecreatesPods() && previous.UpdateRevision != "" &&
+		newStatus.CurrentRevision == newStatus.UpdateRevision &&
+		(previous.CurrentRevision == "" || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
+		newStatus.CurrentRevision = ""
+	}
 	newStatus.SetRestartContainerBaselines(instance.Status.GetRestartContainerBaselines())
 	*newStatus.CollisionCount = collisionCount
 

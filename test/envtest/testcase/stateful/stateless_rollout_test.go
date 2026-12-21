@@ -57,7 +57,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
-	It("does not spend restart budget on a terminating Pod during early rollback", func() {
+	DescribeTable("does not spend restart budget on a terminating Pod during early rollback", func(initiallyReady bool) {
 		ctx, cli := testutil.Ctx, testutil.K8sClient
 		set := newRolloutRecoverySet("early-rollback", testNs)
 		set.Annotations[constants.RoleInstancePatternKey] = string(constants.StatelessPattern)
@@ -78,21 +78,32 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 		owner := metav1.GetControllerOf(&pod)
 		Expect(owner).NotTo(BeNil())
 		instanceKey := client.ObjectKey{Name: owner.Name, Namespace: testNs}
-		Expect(setPodReady(&pod, true)).To(Succeed())
-		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
-			return s.Status.ReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
-		})
-		const hold = "test.rbg.io/hold-drain"
-		Expect(testutil.UpdatePodOnConflict(ctx, &pod, func(p *corev1.Pod) bool { return !controllerutil.AddFinalizer(p, hold) })).To(Succeed())
-		release := func() error {
-			return testutil.UpdatePodOnConflict(ctx, &pod, func(p *corev1.Pod) bool { return !controllerutil.RemoveFinalizer(p, hold) })
+		if initiallyReady {
+			Expect(setPodReady(&pod, true)).To(Succeed())
+			awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+				return s.Status.ReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
+			})
+		} else {
+			Eventually(func(g Gomega) {
+				var ri workloadsv1alpha2.RoleInstance
+				g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
+				g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseCreating))
+			}, timeout, interval).Should(Succeed())
 		}
-		released := false
-		DeferCleanup(func() {
-			if !released {
-				Expect(release()).To(Succeed())
+		holdDrain := func(member *corev1.Pod) func() {
+			const hold = "test.rbg.io/hold-drain"
+			Expect(testutil.UpdatePodOnConflict(ctx, member, func(p *corev1.Pod) bool { return !controllerutil.AddFinalizer(p, hold) })).To(Succeed())
+			released := false
+			release := func() {
+				if !released {
+					Expect(testutil.UpdatePodOnConflict(ctx, member, func(p *corev1.Pod) bool { return !controllerutil.RemoveFinalizer(p, hold) })).To(Succeed())
+					released = true
+				}
 			}
-		})
+			DeferCleanup(release)
+			return release
+		}
+		release := holdDrain(&pod)
 		changeImage := func(image string) {
 			updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
 				s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = image
@@ -110,14 +121,14 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
 			g.Expect(ri.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
 			g.Expect(ri.Status.ObservedGeneration).To(Equal(ri.Generation))
+			g.Expect(ri.Status.CurrentRevision).NotTo(Equal(ri.Status.UpdateRevision))
 		}, timeout, interval).Should(Succeed())
 		Consistently(func(g Gomega) {
 			var ri workloadsv1alpha2.RoleInstance
 			g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
 			g.Expect(ri.Status.RestartBudgetExhausted).To(BeFalse())
 		}, 2*time.Second, interval).Should(Succeed())
-		Expect(release()).To(Succeed())
-		released = true
+		release()
 		var replacement corev1.Pod
 		Eventually(func(g Gomega) {
 			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(&pod), &replacement)).To(Succeed())
@@ -126,20 +137,23 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			g.Expect(replacement.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
 		}, timeout, interval).Should(Succeed())
 
-		By("counting a subsequent loss after the rollback has converged")
-		Expect(setPodReady(&replacement, true)).To(Succeed())
+		By("counting a real eviction after all replacement Pods exist but before Ready")
 		Eventually(func(g Gomega) {
 			var ri workloadsv1alpha2.RoleInstance
 			g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
-			g.Expect(ri.Status.LastReadyGeneration).To(Equal(ri.Generation))
+			g.Expect(ri.Status.ComponentStatuses).To(HaveLen(1))
+			g.Expect(ri.Status.ComponentStatuses[0].UpdatedReplicas).To(Equal(int32(1)))
+			g.Expect(ri.Status.CurrentRevision).To(Equal(ri.Status.UpdateRevision))
+			g.Expect(ri.Status.LastReadyGeneration).To(BeNumerically("<", ri.Generation))
 		}, timeout, interval).Should(Succeed())
+		holdDrain(&replacement)
 		Expect(cli.Delete(ctx, &replacement)).To(Succeed())
 		Eventually(func(g Gomega) {
 			var ri workloadsv1alpha2.RoleInstance
 			g.Expect(cli.Get(ctx, instanceKey, &ri)).To(Succeed())
 			g.Expect(ri.Status.RestartBudgetExhausted).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
-	})
+	}, Entry("after initial readiness", true), Entry("during creation", false))
 
 	It("rebuilds unchanged siblings when one component image changes", func() {
 		ctx, cli := testutil.Ctx, testutil.K8sClient

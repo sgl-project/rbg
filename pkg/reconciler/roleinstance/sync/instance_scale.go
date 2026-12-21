@@ -1211,18 +1211,6 @@ func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod)
 	return false
 }
 
-func terminatingMemberTriggersRestart(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) bool {
-	// A rollback to the last current revision can make both revisions
-	// equal while Pods deleted by RecreatePod are still draining.
-	// Once the generation completes, member loss is a failure again.
-	if instance.Spec.GetUpdatePolicy().RecreatesPods() &&
-		instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseUpdating &&
-		instance.Status.LastPhaseCompleteGeneration < instance.Generation {
-		return false
-	}
-	return IsDesiredMember(instance, pod)
-}
-
 // recreateTriggerReason names what is about to trigger a recreation, for the
 // ReCreateInstance event. It is only called once the decision has already been made, so
 // it repeats the trigger scan purely to produce a human-readable reason and the Pod it
@@ -1234,7 +1222,7 @@ func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.
 			continue
 		}
 		if p.DeletionTimestamp != nil {
-			if !terminatingMemberTriggersRestart(instance, p) {
+			if !IsDesiredMember(instance, p) {
 				continue
 			}
 			return "MemberTerminating", p.Name
@@ -1300,8 +1288,11 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		if hasTriggerPolicyIgnore(p) {
 			continue
 		}
+		// Failed/deletion cannot be explained by an in-place update. Scale-in
+		// ordinals are not desired members. A member that is already gone is
+		// handled by missingDesiredMember below.
 		if p.DeletionTimestamp != nil {
-			if !terminatingMemberTriggersRestart(instance, p) {
+			if !IsDesiredMember(instance, p) {
 				continue
 			}
 			return true
