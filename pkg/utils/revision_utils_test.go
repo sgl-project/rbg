@@ -484,8 +484,12 @@ func TestGetPatchAndRestore(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "6cb59cd897", hash)
 
+	v2.Spec.Roles[0].Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/delete": "yes"}},
+	}
 	restoreV1, err := ApplyRevision(v2, patchV1ControllerRevision)
 	require.NoError(t, err)
+	v1.Spec.Roles[0].Lifecycle = v2.Spec.Roles[0].Lifecycle.DeepCopy()
 	assert.Equal(t, v2.Spec.Roles[0].Replicas, restoreV1.Spec.Roles[0].Replicas)
 	v1.Spec.Roles[0].Replicas = ptr.To(int32(2))
 	assert.True(t, reflect.DeepEqual(v1.Spec.Roles, restoreV1.Spec.Roles))
