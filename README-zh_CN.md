@@ -298,35 +298,38 @@ RBG 集成生态组件用于生产级 LLM 推理：
 v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，包括 v0.6.0 及更早版本（其中没有
 `RoleInstanceSet`），请先升级到 v0.9.0，再升级到 v0.10.0。
 
-目标版本还要求 Kubernetes 1.28 或更高版本（见 `doc/install.md`），因此从更低版本的
-Kubernetes 直接升级前仍需先升级控制面：上表中的版本是各发行版本自身的最低要求，不是本版本的要求。
+下面每一条升级路径都先满足两个前提。目标版本需要 Kubernetes 1.28 或更高版本（见 `doc/install.md`），
+控制面低于该版本时请先升级：上表中的版本是各发行版本自身的最低要求，不是本版本的要求。另外
+[v1alpha1 到 v1alpha2 迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)必须已经完成，包括删除只提供
+v1alpha1 的 CRD。
 
-离开 v0.7.0 还需要把 values 文件迁移到 chart v0.8.0 的结构。从 chart v0.8.0 起，values 被重新划分为
-`global`、`controller` 和 `crdUpgrade` 三组，而 Helm 会忽略它不认识的键，因此仍在顶层设置
-`portAllocator.enabled`、`replicaCount` 或 `schedulerName` 的 v0.7.0 values 文件会静默地按 chart 默认值
-运行。直接升级和分步升级都需要先迁移这些覆盖项，新旧对照表见
-[chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080)。
+#### 离开 v0.7.0 之前
 
-从 v0.7.0 升级会带来 KEP-260 的 Service 选择器变更，直接升级和分步升级都一样。从 v0.8.0 起，
-`RoleInstanceSet` 的 `leaderWorkerPattern` 角色若未设置 `sharedServiceSelection`，会解析为
-`LeaderOnly`，其 worker Pod 的 IP 将从共享 Service 的 DNS 记录和 EndpointSlice 中移除，而 Pod 仍在
-运行；v0.7.0 仍把所有 Pod 保留在该选择器中。依赖这些地址的工作负载需要在离开 v0.7.0 之前设置
-`sharedServiceSelection: All`，因为端点在第一跳就会消失，无论这一跳是 v0.8.0 还是 v0.9.0。参见
-[KEP-260 升级注意事项](keps/260-leaderonly-service/README.md#upgrade-considerations)。
+- 把 values 文件迁移到 chart v0.8.0 的结构。Helm 会忽略它不认识的键，仍在顶层设置
+  `portAllocator.enabled`、`replicaCount` 或 `schedulerName` 的 v0.7.0 values 文件会静默地按 chart
+  默认值运行，新旧对照表见
+  [chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080)。
+- 对每个依赖 worker 地址的 `RoleInstanceSet` `leaderWorkerPattern` 角色设置
+  `sharedServiceSelection: All`。从 v0.8.0 起，未设置该字段会解析为 `LeaderOnly`，worker Pod 的 IP
+  将从共享 Service 的 DNS 记录和 EndpointSlice 中移除，而 Pod 仍在运行，也就是说端点在这一跳就会
+  消失。参见 [KEP-260 升级注意事项](keps/260-leaderonly-service/README.md#upgrade-considerations)。
+- 为 Pod 重建安排窗口。集群仍在 v0.7.0 时设置 `All` 不会改变 worker 模板，因为该版本即使在 `All`
+  下也不会为 worker 组件渲染 `serviceName`；这些角色的 worker Pod 会在这一跳被重建。设置了
+  `rollingUpdate.type: RecreatePod` 的角色还要更多：该策略跳过原地更新路径，直接删除整个
+  RoleInstance（包括 leader），只运行一个实例且没有 surge 的角色在重建期间没有 leader。
+- 对使用独占拓扑的角色确认替换的 Pod 能够被调度。这一跳会把生成的选择器从 `group-unique-hash`
+  迁移为 `group-uid` 并重建这些 Pod，包括正在运行的 Pod；如果某个组与同一命名空间中的另一个 RBG
+  共用拓扑域，替换的 Pod 可能一直处于 Pending，单副本角色会因此不可用。参见
+  [独占拓扑对既有工作负载的说明](doc/features/exclusive-topology.md#existing-workloads)。
 
-集群仍在 v0.7.0 时设置 `All` 不会改变 worker 模板：该版本即使在 `All` 下也不会为 worker 组件渲染
-`serviceName`，而 v0.8.0 及之后会渲染。因此 worker Pod 会在第一次升级到 v0.8.0 或更高版本时被重建，
-无需再修改 RBG，应把允许 worker 滚动的窗口安排在这一跳。已经设置 `All` 的角色同样如此：滚动来自
-升级本身，而不是来自该字段。设置了 `rollingUpdate.type: RecreatePod` 的角色还要更多：该策略跳过原地
-更新路径，直接删除整个 RoleInstance（包括 leader），只运行一个实例且没有 surge 的角色在重建期间没有
-leader，窗口大小也要把这一点算进去。
+#### 离开 v0.8.0 之前
 
-v0.7.0 和 v0.8.0 这两跳还会把生成的独占拓扑选择器从 `group-unique-hash` 迁移为 `group-uid`，
-这会改变 RoleInstanceSet 模板并重建使用独占拓扑的角色的 Pod，包括正在运行的 Pod。升级前请确认
-替换的 Pod 能够被调度：如果某个组与同一命名空间中的另一个 RBG 共用拓扑域，替换的 Pod 可能一直处于
-Pending，单副本角色会因此不可用。参见
-[独占拓扑对既有工作负载的说明](doc/features/exclusive-topology.md#existing-workloads)。
-v0.9.0 这一跳写入的是当前选择器，不做任何迁移。
+- 对使用独占拓扑的角色确认调度。这一跳仍会迁移 `group-unique-hash` 选择器并重建这些 Pod，风险与上
+  一条相同。共享 Service 的选择器在这里已经是 `LeaderOnly`，worker 端点已在上一跳消失。
+
+#### 离开 v0.9.0 之前
+
+- 除上面两个前提外没有别的。这一跳写入的是当前选择器，不改变任何工作负载模板。
 
 升级测试套件（`make test-e2e-upgrade`）可以选择 v0.7.0、v0.8.0 或 v0.9.0 作为来源版本，
 通过 `RBGS_FROM_GIT_TAG` 指定。v0.7.0 这一跳会触发两项多跳改写：KEP-260 共享 Service

@@ -302,42 +302,44 @@ cluster that installed v0.7.0 or v0.8.0 and has already completed the migration 
 A cluster that has not, including anything from v0.6.0 or earlier, which has no
 `RoleInstanceSet`, upgrades to v0.9.0 first and then to v0.10.0.
 
-The target release also requires Kubernetes 1.28 or later, as `doc/install.md` states, so a direct
-hop from a cluster running an older Kubernetes still needs the control plane upgraded first: the
-compatibility table above lists the minimum for the release it names, not for this one.
+Two prerequisites apply to every path below. The target release needs Kubernetes 1.28 or later, as
+`doc/install.md` states, so a cluster on an older control plane upgrades that first: the
+compatibility table above lists the minimum for the release it names, not for this one. And the
+[v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) has to be complete,
+including the removal of the v1alpha1-only CRDs.
 
-Leaving v0.7.0 also means moving the values file to the chart's v0.8.0 layout. From chart v0.8.0 the
-values were regrouped under `global`, `controller` and `crdUpgrade`, and Helm ignores keys it does
-not know, so a v0.7.0 values file that still sets `portAllocator.enabled`, `replicaCount` or
-`schedulerName` at the top level starts silently with the chart defaults. Migrate those overrides
-before a direct or a staged upgrade alike; the old-to-new table is in
-[the chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080).
+#### Before leaving v0.7.0
 
-A cluster on v0.7.0 carries the KEP-260 service-selector change, on a direct upgrade and on the
-first hop of a staged one alike. From v0.8.0 on, a `RoleInstanceSet` role with a
-`leaderWorkerPattern` that leaves `sharedServiceSelection` unset resolves to `LeaderOnly`, so its
-worker Pod IPs leave the shared Service's DNS record and EndpointSlice while the Pods keep running;
-v0.7.0 kept every Pod in that selector. A workload that resolves those addresses needs
-`sharedServiceSelection: All` set before it leaves v0.7.0, because the endpoints go on that first
-hop, whether it lands on v0.8.0 or on v0.9.0. See the
-[KEP-260 upgrade considerations](keps/260-leaderonly-service/README.md#upgrade-considerations).
+- Move the values file to the chart's v0.8.0 layout. Helm ignores keys it does not know, so a flat
+  v0.7.0 file that still sets `portAllocator.enabled`, `replicaCount` or `schedulerName` runs with
+  the chart defaults; the old-to-new table is in
+  [the chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080).
+- Set `sharedServiceSelection: All` on every `RoleInstanceSet` `leaderWorkerPattern` role whose
+  worker addresses you resolve. From v0.8.0 an unset field resolves to `LeaderOnly`, so the worker
+  Pod IPs leave the shared Service's DNS record and EndpointSlice while the Pods keep running: the
+  endpoints go on this hop. See the
+  [KEP-260 upgrade considerations](keps/260-leaderonly-service/README.md#upgrade-considerations).
+- Plan a window for Pod replacement. Setting `All` changes nothing while the cluster is still on
+  v0.7.0, because that release renders no worker `serviceName` even under `All`; this hop replaces
+  the worker Pods of those roles instead. A role on `rollingUpdate.type: RecreatePod` loses more:
+  that strategy skips the in-place path and deletes the whole RoleInstance, leader included, so a
+  single instance without surge has no leader while it is replaced.
+- Check that replacement Pods can be placed for a role that uses exclusive topology. This hop
+  migrates the generated selector from `group-unique-hash` to `group-uid` and replaces those Pods,
+  running ones included; a group sharing its topology domain with another RBG in the same namespace
+  can leave a replacement Pending and a single-replica role unavailable. See
+  [exclusive topology for existing workloads](doc/features/exclusive-topology.md#existing-workloads).
 
-Setting `All` does not change the worker template while the cluster is still on v0.7.0: that
-release renders no `serviceName` on the worker component even under `All`, and v0.8.0 and later do.
-The worker Pods are therefore replaced on the first upgrade to v0.8.0 or later, with no further
-edit to the RBG, so plan a window that tolerates a worker rollout for that hop. The same applies to
-a role that already sets `All`: the rollout comes from the upgrade, not from the field. A role that
-sets `rollingUpdate.type: RecreatePod` pays more than a worker rollout, because that strategy skips
-the in-place path and deletes the whole RoleInstance, leader included: a role running a single
-instance without surge has no leader while it is replaced, so size the window for that too.
+#### Before leaving v0.8.0
 
-The v0.7.0 and v0.8.0 hops also migrate the generated exclusive-topology selector from
-`group-unique-hash` to `group-uid`, which changes the RoleInstanceSet template and replaces the Pods
-of a role that uses exclusive topology, running Pods included. Before upgrading, check that the
-replacement Pods can be placed: a group that shares its topology domain with another RBG in the same
-namespace can leave a replacement Pending and a single-replica role unavailable. See
-[exclusive topology for existing workloads](doc/features/exclusive-topology.md#existing-workloads).
-The v0.9.0 hop writes the current selector and migrates nothing.
+- Check placement for roles that use exclusive topology. This hop still migrates the selector from
+  `group-unique-hash` and replaces their Pods, with the same Pending risk as above. The shared
+  Service selector is already `LeaderOnly` here, so the worker endpoints went on the previous hop.
+
+#### Before leaving v0.9.0
+
+- Nothing beyond the two prerequisites above. This hop writes the current selector and changes no
+  workload template.
 
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
 from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
