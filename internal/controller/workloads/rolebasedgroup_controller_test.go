@@ -9417,6 +9417,92 @@ func Test_CalculateRollingUpdateForAllCoordination_SmallScaleUpStaysInsideTheBou
 		"the two ordinals the role already updated count against the target, so only one new ordinal may be created")
 }
 
+// Test_CalculateRollingUpdateForAllCoordination_SerialScaleUpKeepsTheCarriedOrdinals covers the
+// serial path across the reconcile that follows a resize, which the parallel cases do not: a
+// stateful role at one of four with ordinal three updated is scaled to eight while its peer has not
+// moved. The first reconcile hands it a target and derives the boundary from the ordinals it already
+// carries. On the next reconcile the child renders eight replicas with the partition it was given and
+// the count it was allowed, and the boundary must not grant the target a second time on top of those
+// ordinals.
+func Test_CalculateRollingUpdateForAllCoordination_SerialScaleUpKeepsTheCarriedOrdinals(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(2)
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+				Name:  "rule",
+				Roles: []string{"a", "b"},
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+				},
+			}},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 3, ReadyReplicas: 3},
+	}
+	hash := "target"
+	expectedHashes := map[string]string{"a": hash, "b": hash}
+	childA := heldRoleInstanceSet(rbg, "a", hash, 1)
+	childA.Spec.Replicas = replicas(4)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childB := heldRoleInstanceSet(rbg, "b", hash, 3)
+	childB.Spec.Replicas = replicas(4)
+	childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(1))
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(childA, childB).Build()
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, map[string]int32{"a": 8}, expectedHashes, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, strategies["a"].Partition)
+	first := strategies["a"].Partition.IntVal
+	// The band grants two updates against the peer's three of four with maxSkew two, so the boundary
+	// sits at six and the two ordinals at or above it are created at the target revision. A carry that
+	// adds the target to the boundary instead lands at eight and grants nothing, which is what this
+	// pins: the control run with the count-based carry returns eight here.
+	assert.Equal(t, int32(6), first,
+		"the boundary leaves the two ordinals the band grants at the target revision")
+
+	// The next reconcile: the child renders the count it was scaled to and carries the partition it
+	// was given, and the ordinals the first round allowed have been updated.
+	childA.Spec.Replicas = replicas(8)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(first))
+	childA.Generation = 3
+	childA.Status.Replicas = 8
+	childA.Status.UpdatedReplicas = 8 - first
+	childA.Status.ObservedGeneration = 3
+	require.NoError(t, cli.Update(context.Background(), childA))
+	roleStatuses[0].Replicas = 8
+	roleStatuses[0].UpdatedReplicas = 8 - first
+
+	strategies, err = r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, map[string]int32{"a": 8}, expectedHashes, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, strategies["a"].Partition)
+	second := strategies["a"].Partition.IntVal
+	assert.Equal(t, first, second,
+		"the second reconcile keeps the boundary the child already renders with instead of granting the target again")
+}
+
 // Test_CalculateRollingUpdateForAllCoordination_UnreachableBandFreezesAStatefulRole covers the hold
 // a rule takes when its band cannot be reached. The hold is derived from the count, and a stateful
 // child creates its new ordinals at the target revision, so on a scale-up the hold itself increases
