@@ -306,6 +306,13 @@ The target release also requires Kubernetes 1.28 or later, as `doc/install.md` s
 hop from a cluster running an older Kubernetes still needs the control plane upgraded first: the
 compatibility table above lists the minimum for the release it names, not for this one.
 
+Leaving v0.7.0 also means moving the values file to the chart's v0.8.0 layout. From chart v0.8.0 the
+values were regrouped under `global`, `controller` and `crdUpgrade`, and Helm ignores keys it does
+not know, so a v0.7.0 values file that still sets `portAllocator.enabled`, `replicaCount` or
+`schedulerName` at the top level starts silently with the chart defaults. Migrate those overrides
+before a direct or a staged upgrade alike; the old-to-new table is in
+[the chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080).
+
 A cluster on v0.7.0 carries the KEP-260 service-selector change, on a direct upgrade and on the
 first hop of a staged one alike. From v0.8.0 on, a `RoleInstanceSet` role with a
 `leaderWorkerPattern` that leaves `sharedServiceSelection` unset resolves to `LeaderOnly`, so its
@@ -319,7 +326,10 @@ Setting `All` does not change the worker template while the cluster is still on 
 release renders no `serviceName` on the worker component even under `All`, and v0.8.0 and later do.
 The worker Pods are therefore replaced on the first upgrade to v0.8.0 or later, with no further
 edit to the RBG, so plan a window that tolerates a worker rollout for that hop. The same applies to
-a role that already sets `All`: the rollout comes from the upgrade, not from the field.
+a role that already sets `All`: the rollout comes from the upgrade, not from the field. A role that
+sets `rollingUpdate.type: RecreatePod` pays more than a worker rollout, because that strategy skips
+the in-place path and deletes the whole RoleInstance, leader included: a role running a single
+instance without surge has no leader while it is replaced, so size the window for that too.
 
 The v0.7.0 and v0.8.0 hops also migrate the generated exclusive-topology selector from
 `group-unique-hash` to `group-uid`, which changes the RoleInstanceSet template and replaces the Pods

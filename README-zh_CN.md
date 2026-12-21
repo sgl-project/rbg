@@ -301,6 +301,12 @@ v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，�
 目标版本还要求 Kubernetes 1.28 或更高版本（见 `doc/install.md`），因此从更低版本的
 Kubernetes 直接升级前仍需先升级控制面：上表中的版本是各发行版本自身的最低要求，不是本版本的要求。
 
+离开 v0.7.0 还需要把 values 文件迁移到 chart v0.8.0 的结构。从 chart v0.8.0 起，values 被重新划分为
+`global`、`controller` 和 `crdUpgrade` 三组，而 Helm 会忽略它不认识的键，因此仍在顶层设置
+`portAllocator.enabled`、`replicaCount` 或 `schedulerName` 的 v0.7.0 values 文件会静默地按 chart 默认值
+运行。直接升级和分步升级都需要先迁移这些覆盖项，新旧对照表见
+[chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080)。
+
 从 v0.7.0 升级会带来 KEP-260 的 Service 选择器变更，直接升级和分步升级都一样。从 v0.8.0 起，
 `RoleInstanceSet` 的 `leaderWorkerPattern` 角色若未设置 `sharedServiceSelection`，会解析为
 `LeaderOnly`，其 worker Pod 的 IP 将从共享 Service 的 DNS 记录和 EndpointSlice 中移除，而 Pod 仍在
@@ -311,7 +317,9 @@ Kubernetes 直接升级前仍需先升级控制面：上表中的版本是各发
 集群仍在 v0.7.0 时设置 `All` 不会改变 worker 模板：该版本即使在 `All` 下也不会为 worker 组件渲染
 `serviceName`，而 v0.8.0 及之后会渲染。因此 worker Pod 会在第一次升级到 v0.8.0 或更高版本时被重建，
 无需再修改 RBG，应把允许 worker 滚动的窗口安排在这一跳。已经设置 `All` 的角色同样如此：滚动来自
-升级本身，而不是来自该字段。
+升级本身，而不是来自该字段。设置了 `rollingUpdate.type: RecreatePod` 的角色还要更多：该策略跳过原地
+更新路径，直接删除整个 RoleInstance（包括 leader），只运行一个实例且没有 surge 的角色在重建期间没有
+leader，窗口大小也要把这一点算进去。
 
 v0.7.0 和 v0.8.0 这两跳还会把生成的独占拓扑选择器从 `group-unique-hash` 迁移为 `group-uid`，
 这会改变 RoleInstanceSet 模板并重建使用独占拓扑的角色的 Pod，包括正在运行的 Pod。升级前请确认
