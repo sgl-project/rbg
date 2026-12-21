@@ -405,7 +405,7 @@ func (c *realControl) restartTrackingObservation(ctx context.Context, instance *
 }
 
 func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance,
-	currentRevision, updateRevision *apps.ControllerRevision,
+	_, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (*expectationDiff, error) {
 
 	// Read fresh restart tracking from API server once, before any restart-policy
@@ -445,14 +445,11 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// below. The decision is re-evaluated once the wave releases.
 	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) {
 		for i := range pods {
-			oldRevision := currentRevision
-			for _, r := range revisions {
-				if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
-					oldRevision = r
-					break
-				}
+			if !IsDesiredMember(updateInstance, pods[i]) || instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
+				continue
 			}
-			if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
+			oldRevision := podRevision(pods[i], revisions)
+			if oldRevision == nil || !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 				c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't inplace updated, "+
 					"recreate all pods of instance: %v", instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
 				return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil

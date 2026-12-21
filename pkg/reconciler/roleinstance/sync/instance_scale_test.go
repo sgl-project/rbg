@@ -46,6 +46,47 @@ import (
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
 
+func TestGangRevisionDecision(t *testing.T) {
+	ctx := context.Background()
+	revision := func(image string) *apps.ControllerRevision {
+		raw := fmt.Sprintf(`{"spec":{"components":[{"name":"worker","template":{"spec":{"containers":[{"name":"main","image":"%s"}]}}}]}}`, image)
+		return &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-" + image}, Data: runtime.RawExtension{Raw: []byte(raw)}}
+	}
+	old, target := revision("old"), revision("new")
+	history := []*apps.ControllerRevision{old, target}
+	for _, tc := range []struct {
+		name        string
+		size        int32
+		hash        string
+		wantDeletes int
+	}{
+		{"unknown desired member", 2, "missing", 2},
+		{"unknown excess member", 1, "missing", 1},
+		{"image only", 2, "old", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance, pods := restartScaleFixture()
+			instance.Spec.RestartPolicyConfig = nil
+			instance.Spec.Components[0].Size = &tc.size
+			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "new"
+			pods[1].Labels[apps.ControllerRevisionHashLabelKey] = tc.hash
+			c, _ := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+			control := New(c, c, record.NewFakeRecorder(10), nil).(*realControl)
+			diff, err := control.calculateDiffsWithExpectation(ctx, instance, old, target, history, pods, nil)
+			require.NoError(t, err)
+			require.Len(t, diff.toDeletePod, tc.wantDeletes)
+			require.ElementsMatch(t, pods[len(pods)-tc.wantDeletes:], diff.toDeletePod)
+			if tc.wantDeletes == 2 {
+				// Even a direct Update call cannot split the group.
+				_, err = control.updatePod(ctx, instance, &instance.Status, target, history, pods[1])
+				require.Error(t, err)
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), &corev1.Pod{}))
+			}
+		})
+	}
+}
+
 // TestShouldRecreateInstance tests the shouldRecreateInstance function
 // which handles Pod Failed → RoleInstance recreation
 func TestShouldRecreateInstance(t *testing.T) {
