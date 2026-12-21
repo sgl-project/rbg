@@ -2582,13 +2582,19 @@ func decorationMismatch(
 		return true
 	}
 	inGang := gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy)
+	supplied := roleSuppliesGangMarker(role)
 	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
 		// Both directions: a gang the strategy now requires and the child lacks, and gang fields the
-		// renderer injected earlier and the strategy no longer asks for. Removing scheduling.gang from
+		// renderer injected earlier and the strategy no longer asks for. A marker the role itself
+		// declares is the operator's, so it cannot be read as one this controller withdrew. Removing scheduling.gang from
 		// the policy leaves the role hash untouched and makes gangStrategy nil, so without the second
 		// direction both roles would be credited with the previous template's progress and released
 		// together even in serial mode.
-		if inGang != gangDecorated(component.Template) {
+		decorated := gangDecorated(component.Template)
+		if supplied && decorated {
+			continue
+		}
+		if inGang != decorated {
 			return true
 		}
 	}
@@ -2607,6 +2613,30 @@ func decorationMismatch(
 			continue
 		}
 		if !reconciler.ExclusiveAffinityApplied(component.Template, topologyKey) {
+			return true
+		}
+	}
+	return false
+}
+
+// roleSuppliesGangMarker reports whether the role's own Pod template declares a pod-group marker.
+// Such a marker is the operator's, for a PodGroup this controller does not manage: the renderer
+// preserves it whether or not a gang strategy exists, so reading it as one this controller injected
+// and then withdrew resets the role's progress on every reconcile and, in a serial rule, lets the
+// same role win the tie while its peer never advances.
+func roleSuppliesGangMarker(role *workloadsv1alpha2.RoleSpec) bool {
+	if role == nil {
+		return false
+	}
+	templates := []*corev1.PodTemplateSpec{}
+	if role.StandalonePattern != nil {
+		templates = append(templates, role.StandalonePattern.Template)
+	}
+	if role.LeaderWorkerPattern != nil {
+		templates = append(templates, role.LeaderWorkerPattern.Template)
+	}
+	for _, template := range templates {
+		if template != nil && gangDecorated(*template) {
 			return true
 		}
 	}
@@ -2633,8 +2663,15 @@ func gangDecorationMismatch(
 		return true
 	}
 	inGang := gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy)
+	// A marker the role supplies itself is not evidence either way: it is not this controller's to
+	// withdraw, so it cannot show that the child renders a decoration the strategy no longer asks for.
+	supplied := roleSuppliesGangMarker(role)
 	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
-		if inGang != gangDecorated(component.Template) {
+		decorated := gangDecorated(component.Template)
+		if supplied && decorated {
+			continue
+		}
+		if inGang != decorated {
 			return true
 		}
 	}

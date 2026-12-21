@@ -474,6 +474,50 @@ func TestInvariant_TemplateFormSwitchKeepsTheCreditedProgress(t *testing.T) {
 	}
 }
 
+// A marker the role declares itself belongs to a PodGroup this controller does not manage. The
+// renderer preserves it whether or not a gang strategy exists, so reading it as a withdrawn
+// injection resets the role's progress on every reconcile and, in a serial rule, lets the same role
+// win the tie while its peer never advances.
+func TestInvariant_UserSuppliedGangMarkerIsNotAWithdrawnInjection(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+	}
+	role := &workloadsv1alpha2.RoleSpec{
+		Name: "a",
+		Pattern: workloadsv1alpha2.Pattern{
+			StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+				TemplateSource: workloadsv1alpha2.TemplateSource{
+					Template: &corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{scheduler.KubePodGroupLabelKey: "external-group"},
+						},
+					},
+				},
+			},
+		},
+	}
+	ris := heldRoleInstanceSet(rbg, "a", "target", 0)
+	ris.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "component0",
+		Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{scheduler.KubePodGroupLabelKey: "external-group"},
+			},
+		},
+	}}
+
+	// No gang strategy, and the marker is the role's own: not a mismatch.
+	assert.False(t, gangDecorationMismatch(role, ris, nil, "", false),
+		"a marker the role declares itself cannot show that a gang decoration was withdrawn")
+
+	// The same child with a role that does not declare it: that marker is this controller's, and with
+	// no strategy in force it is a withdrawal.
+	plainRole := role.DeepCopy()
+	plainRole.StandalonePattern.Template = &corev1.PodTemplateSpec{}
+	assert.True(t, gangDecorationMismatch(plainRole, ris, nil, "", false),
+		"an injected marker on a role that does not declare one is a decoration the strategy withdrew")
+}
+
 func abs32(v int32) int32 {
 	if v < 0 {
 		return -v
