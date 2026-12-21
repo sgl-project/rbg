@@ -2499,6 +2499,17 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: control, revisionControl: revisions,
 				apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
 			key := client.ObjectKeyFromObject(ri)
+			if scenario == "rollback to unfinished revision" {
+				// A queued Ready event can arrive after rollback but before the
+				// DELETE. A NotReady observation must not consume the rollback check.
+				cached := pod.DeepCopy()
+				cached.Status.Conditions = nil
+				require.NoError(t, c.Status().Update(ctx, cached))
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				cached.Status = pod.Status
+				require.NoError(t, c.Status().Update(ctx, cached))
+			}
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			require.NoError(t, err)
 			if ordered {

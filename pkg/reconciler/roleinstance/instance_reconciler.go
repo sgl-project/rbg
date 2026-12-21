@@ -226,7 +226,9 @@ func (r *reconciler) rollbackSnapshotCurrent(ctx context.Context, instance *work
 		return true, nil
 	}
 	for _, pod := range pods {
-		if !instanceutil.EqualToRevisionHash("", pod, revision) || (!complete && !readyForStartAfter(pod)) {
+		// A delayed Ready event can follow this snapshot but precede a
+		// DELETE. Confirm identity even for a currently unready member.
+		if !instanceutil.EqualToRevisionHash("", pod, revision) {
 			continue
 		}
 		live := &v1.Pod{}
@@ -234,7 +236,7 @@ func (r *reconciler) rollbackSnapshotCurrent(ctx context.Context, instance *work
 			return false, client.IgnoreNotFound(err)
 		}
 		if live.UID != pod.UID || !metav1.IsControlledBy(live, instance) || !kubecontroller.IsPodActive(live) ||
-			!instanceutil.EqualToRevisionHash("", live, revision) || (!complete && !readyForStartAfter(live)) {
+			!instanceutil.EqualToRevisionHash("", live, revision) || (!complete && readyForStartAfter(pod) && !readyForStartAfter(live)) {
 			return false, nil
 		}
 	}

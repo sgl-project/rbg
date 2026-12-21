@@ -51,6 +51,7 @@ func newGroupReadinessControl(adp clientdapter.Adapter) readiness.Interface {
 
 // Interface for managing role instances lifecycle.
 type Interface interface {
+	ReleaseHookHold(instance *workloadsv1alpha2.RoleInstance, msg readiness.Message) error
 	UpdateRoleInstanceLifecycle(instance *workloadsv1alpha2.RoleInstance, state constants.RoleInstanceLifecycleStateType, markPodNotReady bool) (bool, *workloadsv1alpha2.RoleInstance, error)
 	UpdateRoleInstanceLifecycleWithHandler(instance *workloadsv1alpha2.RoleInstance, state constants.RoleInstanceLifecycleStateType, inPlaceUpdateHandler *workloadsv1alpha2.RoleInstanceSetLifecycleHook) (bool, *workloadsv1alpha2.RoleInstance, error)
 }
@@ -96,10 +97,21 @@ func HasPreparingUpdateNotReadyKey(instance *workloadsv1alpha2.RoleInstance) boo
 	return ok
 }
 
-// PendingHookHold identifies one lifecycle-owned readiness hold, even if
-// the controller stopped before writing the corresponding lifecycle label.
-func PendingHookHold(instance *workloadsv1alpha2.RoleInstance) (readiness.Message, bool) {
-	return findHookHold(instance, preparingUpdateHookKey, preparingDeleteHookKey)
+// PendingHookHold identifies an interrupted hook after a spec move has
+// removed the lifecycle protocol. Active drains retain their own holds.
+func PendingHookHold(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) (readiness.Message, bool) {
+	if set.Spec.Lifecycle != nil || instance.DeletionTimestamp != nil || !instance.Spec.GetUpdatePolicy().RecreatesPods() || !readiness.ContainsReadinessGate(instance) {
+		return readiness.Message{}, false
+	}
+	switch GetRoleInstanceLifecycleState(instance) {
+	case "", constants.RoleInstanceLifecycleStateNormal:
+		return findHookHold(instance, preparingUpdateHookKey, preparingDeleteHookKey)
+	}
+	return readiness.Message{}, false
+}
+
+func (c *realControl) ReleaseHookHold(instance *workloadsv1alpha2.RoleInstance, msg readiness.Message) error {
+	return c.groupReadinessControl.RemoveNotReadyKey(instance, msg)
 }
 
 func findHookHold(instance *workloadsv1alpha2.RoleInstance, keys ...string) (readiness.Message, bool) {

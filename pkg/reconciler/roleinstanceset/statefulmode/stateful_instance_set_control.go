@@ -1341,6 +1341,11 @@ func (ssc *defaultStatefulInstanceSetControl) refreshInstanceState(
 
 	// if instance is updating and completed, refresh its state
 	if opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
+		if msg, ok := instancelifecycle.PendingHookHold(set, instance); ok {
+			if err := ssc.lifecycleControl.ReleaseHookHold(instance, msg); err != nil {
+				return false, 0, err
+			}
+		}
 		result := ssc.inplaceControl.Refresh(instance, opts)
 		if result.RefreshErr != nil {
 			return false, 0, result.RefreshErr
