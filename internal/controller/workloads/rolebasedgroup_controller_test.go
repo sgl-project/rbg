@@ -9823,6 +9823,66 @@ func Test_CalculateRollingUpdateForAllCoordination_InvalidBudgetKeepsTheRulePin(
 		"the malformed budget must not reach the child")
 }
 
+// Test_CalculateRollingUpdateForAllCoordination_MalformedBudgetFreezesAStatefulScaleUp covers the
+// freeze a rule with a malformed budget needs when a stateful role is scaled in the same round. The
+// rule cannot advance whatever the failure is, so its hold has to freeze the render count like a
+// failed band does: a four-replica role with one instance updated at partition three, scaled to
+// eight, would otherwise come back held at seven and create ordinal seven at the target revision on
+// top of the one it already updated, doubling the progress the hold exists to protect.
+func Test_CalculateRollingUpdateForAllCoordination_MalformedBudgetFreezesAStatefulScaleUp(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	badBudget := intstr.FromString("half")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+				Name:  "bad-budget",
+				Roles: []string{"a", "b"},
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+						MaxUnavailable: &badBudget,
+					},
+				},
+			}},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 1},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+	}
+	hash := "target"
+	expectedHashes := map[string]string{"a": hash, "b": hash}
+	childA := heldRoleInstanceSet(rbg, "a", hash, 1)
+	childA.Spec.Replicas = replicas(4)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childB := heldRoleInstanceSet(rbg, "b", hash, 0)
+	childB.Spec.Replicas = replicas(4)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(childA, childB).Build()
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, map[string]int32{"a": 8}, expectedHashes, nil,
+	)
+	require.Error(t, err, "the malformed budget is still reported")
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Equal(t, int32(8), strategies["a"].Partition.IntVal,
+		"a failed rule has to freeze the stateful role at the count it renders with, so no new ordinal is created at the target revision")
+}
+
 // Test_partitionFor_FullyUpdatedChildKeepsTheTargetOnScaleUp covers the seam in partitionFor: a child
 // that is fully updated at the count it was observed at has no partial mix, so the ordinal-count loop
 // is skipped. With four of four updated at four replicas, a scale to eight and a target of two, the

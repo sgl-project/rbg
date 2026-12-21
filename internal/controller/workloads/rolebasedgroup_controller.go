@@ -2393,10 +2393,13 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 			// The failing rule's roles come back pinned, so the rollout for that rule
 			// holds while the rest of the RBG keeps reconciling.
 			ruleErrors = append(ruleErrors, err)
-			var bandErr *unreachableBandError
-			if stderrors.As(err, &bandErr) {
-				failedRules.Insert(i)
-			}
+			// Every failed rule gets the stateful resize freeze, not only an unreachable band: a
+			// stored malformed maxSkew or maxUnavailable returns held strategies through the same
+			// path, and on a scale-up a stateful child creates its new ordinals at the target
+			// revision on top of the instances the role already updated, doubling the progress the
+			// hold exists to protect. The rule cannot advance whatever the failure is, so the freeze
+			// is the safe reading for all of them.
+			failedRules.Insert(i)
 		}
 		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, strategyByCoord, strategyRollingUpdate, scalingTargets)
 	}
