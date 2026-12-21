@@ -2895,59 +2895,87 @@ type partitionInput struct {
 //     past them, so those count against the progress the target grants;
 //   - a partition a pin decided is left alone, because that is a decision about the role rather than
 //     a target derived from a band.
+//
+// boundarySwitches carries the two readings the maintainer has not settled. Both default to the
+// stricter reading, so his answer moves a constant rather than reopening the derivation.
+type boundarySwitches struct {
+	// scaledRoleInBand measures the band for a role scaled in the same round on the count it renders
+	// with. False leaves such a role outside the band for that round.
+	scaledRoleInBand bool
+	// slowestMustAdvance requires the slowest role to advance when the band allows it, rather than
+	// only requiring that some coordinated role advances.
+	slowestMustAdvance bool
+}
+
+var boundaryReading = boundarySwitches{scaledRoleInBand: true, slowestMustAdvance: true}
+
+// partitionFor derives the boundary a role renders with, in closed form.
+//
+// The invariant it enforces: after the round the role has at most `target` instances at the target
+// revision. A stateful child's already-updated ordinals sit at the top of the count it was observed
+// at, so a boundary below them keeps them updated and they count against the target; the new
+// ordinals are created at the target revision. A stateless child has no ordinals: its updated
+// instances are a count, and the boundary is that count's complement.
+//
+// Nothing is applied afterwards. There is no floor at the boundary the child renders with, because
+// a boundary equal to the rendered count means nothing was updated: preserving it preserves zero
+// progress and freezes the role that has to catch up. There is no iteration, because the two cases
+// above are the whole solution. A role that is already past its target holds at the rendered count
+// instead of granting more.
 func partitionFor(in partitionInput) int32 {
-	partition := int32(0)
-	if in.hasTarget {
-		partition = max(in.rendered-in.target, 0)
-	}
+	rendered := max(in.rendered, 0)
+	floor := int32(0)
 	if in.hasPin {
-		partition = max(partition, in.pin)
+		floor = min(max(in.pin, 0), rendered)
 	}
-	partition = min(max(partition, 0), in.rendered)
-	if !in.stateful || !in.observed.known || in.observed.heldPartition == nil || in.observed.replicas <= 0 {
-		return partition
-	}
-	// A child that is fully updated at the count it was observed at has no mix to carry.
-	if in.observed.updated >= in.observed.replicas {
-		return partition
-	}
-	if in.hasPin && partition <= in.pin {
-		return partition
-	}
-	current, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas)
-	if err != nil {
-		return partition
-	}
-	// A stateful role mid-rollout never has its partition lowered: the ordinals below the boundary
-	// it already renders with stay updated, and a lower boundary would create new ones at the target
-	// on top of them. This is what keeps a mixed state - updated ordinals both below and above the
-	// boundary - from being read as a release.
-	if current > partition {
-		partition = min(current, in.rendered)
-	}
-	// The updated ordinals sit at the top of the range the child was rendered with, from its previous
-	// partition up. Count how many of them fall below a candidate boundary: those stay updated while
-	// every ordinal at or above the boundary is created at the target revision, so a boundary that
-	// ignores them grants more progress than the target allows. The fixpoint moves the boundary up
-	// until the two together fit the target.
-	// A stateful child updates from the top of its range downward, so the ordinals it has already
-	// updated are the last `updated` ordinals of the count it was rendered with. Count how many of
-	// them fall below a candidate boundary: those stay updated while every ordinal at or above the
-	// boundary is created at the target revision, so a boundary that ignores them grants more
-	// progress than the target allows.
-	updatedFrom := max(in.observed.replicas-in.observed.updated, 0)
-	updatedBelow := func(boundary int32) int32 {
-		return max(0, min(in.observed.replicas, boundary)-updatedFrom)
-	}
-	for i := 0; i < 8; i++ {
-		need := max(in.target-updatedBelow(partition), 0)
-		next := min(max(in.rendered-need, 0), in.rendered)
-		if next <= partition {
-			break
+
+	// Unknown progress: the boundary the child renders with is the only evidence there is. Deriving
+	// from a guessed count would release the hold the unknown progress is the reason for.
+	if !in.observed.known || in.observed.heldPartition == nil || in.observed.replicas <= 0 {
+		if in.observed.heldPartition != nil && in.observed.replicas > 0 {
+			if held, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas); err == nil {
+				return min(max(held, floor), rendered)
+			}
 		}
-		partition = next
+		return max(rendered, floor)
 	}
-	return partition
+
+	if !in.hasTarget {
+		// No band target: only the pin and the child's own mix decide.
+		if held, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas); err == nil {
+			return min(max(max(held, floor), 0), rendered)
+		}
+		return floor
+	}
+
+	target := max(in.target, 0)
+	updated := min(max(in.observed.updated, 0), in.observed.replicas)
+
+	if !in.stateful {
+		// A stateless child's updated instances are a count, so the boundary is its complement. It is
+		// never raised above the count that keeps the instances already updated.
+		boundary := max(rendered-target, 0)
+		boundary = max(boundary, floor)
+		boundary = min(boundary, max(rendered-updated, 0))
+		return min(max(boundary, 0), rendered)
+	}
+
+	// A stateful child updates from the top of its range downward, so the ordinals it has already
+	// updated are the last `updated` of the count it was observed at. A boundary below them leaves
+	// them updated and they occupy part of the target; only the remainder is left for new ordinals.
+	boundary := max(rendered-target, 0)
+	lowestUpdated := max(in.observed.replicas-updated, 0)
+	if updated > 0 && boundary > lowestUpdated {
+		remaining := target - updated
+		if remaining < 0 {
+			// Already past the target: hold at the rendered count so no new ordinal is created.
+			boundary = rendered
+		} else {
+			boundary = max(boundary, rendered-remaining)
+		}
+	}
+	boundary = max(boundary, floor)
+	return min(max(boundary, 0), rendered)
 }
 
 // keepUnobservedHolds puts back the partition a role's child renders with when the role's progress
