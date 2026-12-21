@@ -309,17 +309,21 @@ A cluster that has not, including anything from v0.6.0 or earlier, which has no
 | Set `sharedServiceSelection: All` on every `RoleInstanceSet` `leaderWorkerPattern` role whose worker addresses you resolve. From v0.8.0 an unset field resolves to `LeaderOnly`, so the worker Pod IPs leave the shared Service; a role that sets `All` explicitly keeps them. | v0.7.0, on any path that reaches v0.8.0 or later | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
 | Move a values file off the flat layout. Helm ignores keys it does not know, and the released v0.8.0 chart reads `controller.*` and `global.imagePullSecrets`, so a flat file, v0.8.0-alpha.2 or earlier, runs with the chart defaults. | v0.7.0 and earlier, whenever the path crosses chart v0.8.0 | [chart values](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080) |
 | Plan a window for the Pod replacement that follows. The worker Pods of those roles are replaced, and a role on `RecreatePod`, or on the legacy `Recreate` spelling, also rebuilds its leader, so a single instance without surge has no leader meanwhile. The controller upgrade starts no rollout by itself: the rendered template change does, on the first reconcile after it. | v0.7.0, on any path that reaches v0.8.0 or later | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
-| Check placement for a role that uses exclusive topology. Every release before v0.9.0 derives the generated selector from `group-unique-hash`, so a path from v0.6.0, v0.7.0 or v0.8.0 replaces those Pods, and a group sharing its topology domain with another RBG in the same namespace can leave a replacement Pending. | v0.6.0, v0.7.0, v0.8.0 | [exclusive topology](doc/features/exclusive-topology.md#existing-workloads) |
+| Plan for a gang to lose its leader too. When a gang-scheduled role cannot update a Pod in place, the v0.9.0 controller deletes every Pod of that instance, the leader included (`pkg/reconciler/roleinstance/sync/instance_scale.go`), so `InPlaceIfPossible` does not protect it; on a path from v0.7.0 with `sharedServiceSelection: All` the new worker `serviceName` is what makes the update in-place-impossible, so a single-instance role has no leader until the gang returns. | v0.7.0, on any path that reaches v0.8.0 or later | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
+| Check placement for a role that uses exclusive topology. v0.6.0 generates the selector from `group-unique-key` and v0.7.0 and v0.8.0 from `group-unique-hash`, so a path from any of them replaces those Pods, and a group sharing its topology domain with another RBG in the same namespace can leave a replacement Pending. A v0.6.0 `InstanceSet` role has no reconciler in v0.9.0, so its Pods only move through the migration guide's per-role handoff. | v0.6.0, v0.7.0, v0.8.0 | [exclusive topology](doc/features/exclusive-topology.md#existing-workloads) |
 | Complete the migration guide, including removing the two v1alpha1-only CRDs, and drop `--enable-deprecated-workload-types` from any manager command line. The CRD removal has to wait for this hop: the guide needs v0.9.0 running, and deleting them earlier removes the `InstanceSet` objects the handoff still reads. | v0.9.0 | [migration guide](doc/migration-v1alpha1-to-v1alpha2.md), [deprecated workload types](#deprecated-workload-types) |
 
 Two things are not about a single hop. The target release needs Kubernetes 1.28 or later, as
 `doc/install.md` states, so an older control plane is upgraded first; the compatibility table above
 lists the minimum for the release it names, not for this one. And what a direct v0.10.0 hop
-preserves depends on the change: a Pod-template change, such as the worker `serviceName` above,
-rebuilds the member Pods while the RoleInstance keeps its identity, unless the role keeps legacy
-`spec.lifecycle` or changes component names, sizes, role type or port configuration; a policy-only
-revision, such as `readinessGates` or `restartPolicyConfig`, leaves the Pods running with no surge;
-and on the v0.9.0 controller either one deletes and recreates the whole RoleInstance. A stateless
+preserves depends on the strategy the role sets, not on the change alone. Under the default
+`InPlaceIfPossible`, a policy-only revision, such as `readinessGates` or
+`restartPolicyConfig.activateAfter`, updates the RoleInstance in place and leaves its Pods running,
+on v0.9.0 and v0.10.0 alike; a Pod-template change, such as the worker `serviceName` above, rebuilds
+the member Pods while the RoleInstance keeps its identity, unless the role changes component names,
+sizes, role type or port configuration. Under `RecreatePod` the instance is deleted and recreated
+for any revision, policy-only included, with no surge to cover it, and a role whose RoleInstanceSet
+keeps `spec.lifecycle` hooks also runs the pre-delete hook before the replacement is up. A stateless
 role with `maxSurge` above zero can still lose an original RoleInstance to a scale-in during a
 rollout.
 
