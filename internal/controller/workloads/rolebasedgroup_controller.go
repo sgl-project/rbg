@@ -2931,7 +2931,7 @@ func partitionFor(in partitionInput) int32 {
 
 	// Unknown progress: the boundary the child renders with is the only evidence there is. Deriving
 	// from a guessed count would release the hold the unknown progress is the reason for.
-	if !in.observed.known || in.observed.heldPartition == nil || in.observed.replicas <= 0 {
+	if !in.observed.known {
 		if in.observed.heldPartition != nil && in.observed.replicas > 0 {
 			if held, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas); err == nil {
 				return min(max(held, floor), rendered)
@@ -2942,14 +2942,24 @@ func partitionFor(in partitionInput) int32 {
 
 	if !in.hasTarget {
 		// No band target: only the pin and the child's own mix decide.
-		if held, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas); err == nil {
-			return min(max(max(held, floor), 0), rendered)
+		if in.observed.heldPartition != nil && in.observed.replicas > 0 {
+			if held, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas); err == nil {
+				return min(max(max(held, floor), 0), rendered)
+			}
 		}
 		return floor
 	}
 
 	target := max(in.target, 0)
 	updated := min(max(in.observed.updated, 0), in.observed.replicas)
+
+	// A child that is fully updated at the count it was observed at has no partial mix to protect:
+	// its counts describe the revision it finished, not a rollout in flight, so the band's own
+	// boundary is the answer and no retained ordinal occupies part of the target. The same holds
+	// when there is no rendered child to read a boundary from.
+	if in.observed.replicas <= 0 || in.observed.heldPartition == nil || updated >= in.observed.replicas {
+		return min(max(max(rendered-target, 0), floor), rendered)
+	}
 
 	if !in.stateful {
 		// A stateless child's updated instances are a count, so the boundary is its complement. It is
@@ -2968,8 +2978,14 @@ func partitionFor(in partitionInput) int32 {
 	if updated > 0 && boundary > lowestUpdated {
 		remaining := target - updated
 		if remaining < 0 {
-			// Already past the target: hold at the rendered count so no new ordinal is created.
-			boundary = rendered
+			// Already past the target: add nothing. A pin is the operator's own decision about how
+			// far the role may go, so it stands rather than being tightened to a full hold; without
+			// one the role holds at the count it renders with.
+			if in.hasPin {
+				boundary = floor
+			} else {
+				boundary = rendered
+			}
 		} else {
 			boundary = max(boundary, rendered-remaining)
 		}
