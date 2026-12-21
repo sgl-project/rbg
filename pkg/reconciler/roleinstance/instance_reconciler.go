@@ -109,18 +109,8 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, err
 	}
 
-	// Skip reconcile if the instance is being deleted to avoid StorageError
-	// caused by precondition failures when the object's UID becomes empty during foreground deletion.
 	if instance.DeletionTimestamp != nil {
-		r.syncControl.ClearRestarting(instance)
-		blocked, err := r.reconcileLifecycleDeletion(ctx, instance)
-		if err != nil {
-			return reconcile.Result{}, err
-		}
-		if blocked {
-			return reconcile.Result{RequeueAfter: lifecycleHookRequeue}, nil
-		}
-		return reconcile.Result{}, r.syncControl.CleanupRestartBudget(ctx, instance)
+		return r.reconcileDeletingInstance(ctx, instance)
 	}
 
 	// TODO(@yangsoon) add a gc manager to handle inActivePods
@@ -162,12 +152,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		LastReadyGeneration:         instance.Status.LastReadyGeneration,
 		LastPhaseCompleteGeneration: lastConfirmedPhaseGeneration(instance),
 	}
-	// A target can return before its last rollout completed (C -> A -> B -> A).
-	// A skipped generation can also hide a successful Pod delete or in-place update.
-	previous := &instance.Status
-	skippedGeneration := instance.Generation > previous.ObservedGeneration+1
-	if instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
-		(previous.CurrentRevision != newStatus.UpdateRevision || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
+	if needsRollbackSnapshotCheck(instance, newStatus.UpdateRevision) {
 		if newStatus.CurrentRevision == newStatus.UpdateRevision {
 			// Let calculateStatus confirm all target members before declaring success.
 			newStatus.CurrentRevision = ""
@@ -239,6 +224,27 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		logger.Error(err, "Failed to truncate history for Instance")
 	}
 	return reconcile.Result{RequeueAfter: res.requeue}, res.err
+}
+
+func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (reconcile.Result, error) {
+	r.syncControl.ClearRestarting(instance)
+	blocked, err := r.reconcileLifecycleDeletion(ctx, instance)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if blocked {
+		return reconcile.Result{RequeueAfter: lifecycleHookRequeue}, nil
+	}
+	return reconcile.Result{}, r.syncControl.CleanupRestartBudget(ctx, instance)
+}
+
+// A target can return before its last rollout completed (C -> A -> B -> A).
+// A skipped generation can also hide a successful Pod delete or in-place update.
+func needsRollbackSnapshotCheck(instance *workloadsv1alpha2.RoleInstance, target string) bool {
+	previous := &instance.Status
+	skippedGeneration := instance.Generation > previous.ObservedGeneration+1
+	return instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
+		(previous.CurrentRevision != target || previous.UpdateRevision != target || skippedGeneration)
 }
 
 // A same-name replacement changes the UID, while an in-place update can
