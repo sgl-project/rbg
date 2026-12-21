@@ -3591,7 +3591,7 @@ func restartScaleClient(t *testing.T, instance *workloadsv1alpha2.RoleInstance, 
 	return c, &realControl{Client: c, apiReader: c, recorder: record.NewFakeRecorder(10)}
 }
 
-func TestScaleWaitsForRecreatePodGang(t *testing.T) {
+func TestScaleWaitsForDrainingGang(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		gang, recreate bool
@@ -3601,7 +3601,9 @@ func TestScaleWaitsForRecreatePodGang(t *testing.T) {
 		{name: "terminating member at target revision", gang: true, recreate: true, size: 2, wait: true},
 		{name: "terminating excess member", gang: true, recreate: true, size: 1},
 		{name: "non-gang", recreate: true, size: 2},
-		{name: "in-place policy", gang: true, size: 2},
+		{name: "in-place fallback", gang: true, size: 2, wait: true},
+		{name: "in-place excess member", gang: true, size: 1},
+		{name: "non-gang in-place", size: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -3627,6 +3629,15 @@ func TestScaleWaitsForRecreatePodGang(t *testing.T) {
 				require.True(t, apierrors.IsNotFound(err), "the missing worker must wait for its sibling")
 				require.False(t, scaled)
 				require.Positive(t, delay)
+				held.Finalizers = nil
+				require.NoError(t, c.Update(ctx, held))
+				scaled, delay, err = control.Scale(ctx, instance, rev, rev, nil, nil, nil)
+				require.NoError(t, err)
+				require.True(t, scaled)
+				require.Zero(t, delay)
+				for _, pod := range pods {
+					require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}))
+				}
 			} else {
 				require.NoError(t, err)
 				require.True(t, scaled)
