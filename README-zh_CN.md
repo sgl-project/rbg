@@ -301,16 +301,26 @@ v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，�
 下面每一条升级路径都先满足一个前提：目标版本需要 Kubernetes 1.28 或更高版本（见 `doc/install.md`），
 控制面低于该版本时请先升级，因为上表中的版本是各发行版本自身的最低要求，不是本版本的要求。
 
-任何跨过 chart v0.8.0 的路径都需要把 values 文件迁移到新结构，无论起点是 v0.6.0、v0.7.0 还是
-v0.8.0。Helm 会忽略它不认识的键，仍在顶层设置 `image.repository`、`imagePullSecrets`、
-`portAllocator.enabled` 或 `schedulerName` 的 values 文件会静默地按 chart 默认值运行，新旧对照表见
+仍在使用 chart 扁平 values 结构（v0.8.0-alpha.2 及更早版本）的安装，在升级前还需要迁移 values
+文件。Helm 会忽略它不认识的键，仍在顶层设置 `image.repository`、`imagePullSecrets`、
+`portAllocator.enabled` 或 `schedulerName` 的 values 文件会静默地按 chart 默认值运行。正式发布的
+v0.8.0 chart 已经改用 `controller.*` 和 `global.imagePullSecrets`，因此这只会影响从 v0.7.0 或更早
+版本开始的升级路径，新旧对照表见
 [chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080)。
 
 #### 离开 v0.6.0 或 v0.7.0 之前
 
-- 对使用独占拓扑的角色确认替换的 Pod 能够被调度。这两个版本都用 `group-unique-hash` 生成选择器，
-  这一跳会把它迁移为 `group-uid` 并重建这些 Pod，包括正在运行的 Pod；如果某个组与同一命名空间中的
-  另一个 RBG 共用拓扑域，替换的 Pod 可能一直处于 Pending，单副本角色会因此不可用。参见
+- 检查来自 v0.6.0 的集群遗留的工作负载清单。该版本的 Deployment 带有
+  `rolebasedgroup.workloads.x-k8s.io/name` 标签，而 v0.9.0 的 Deployment 缓存和
+  `CleanupOrphanedWorkloads` 按 `rbg.workloads.x-k8s.io/group-name` 选择，迁移指南里的 Pod 选择器
+  也使用较新的标签。请逐个检查工作负载的标签和 owner reference，并在继续升级到 v0.10.0 之前确认旧的
+  底层工作负载已经消失，否则它的角色改为 RoleInstanceSet 之后，旧对象可能逃出清单和清理。
+- 对使用独占拓扑的角色确认替换的 Pod 能够被调度。v0.6.0 用
+  `rolebasedgroup.workloads.x-k8s.io/group-unique-key` 生成选择器，v0.7.0 用
+  `rbg.workloads.x-k8s.io/group-unique-hash`；两者都会在这一跳迁移为 group-uid 键并重建这些 Pod，
+  包括正在运行的 Pod，而如果某个组与同一命名空间中的另一个 RBG 共用拓扑域，替换的 Pod 可能一直处于
+  Pending，单副本角色会因此不可用。这种自动替换只覆盖 RoleInstanceSet 角色：v1alpha1 的 InstanceSet
+  角色在 v0.9.0 中没有对应的控制器，需要按迁移指南手工交接。参见
   [独占拓扑对既有工作负载的说明](doc/features/exclusive-topology.md#existing-workloads)。
 
 #### 离开 v0.7.0 之前
@@ -325,7 +335,8 @@ v0.8.0。Helm 会忽略它不认识的键，仍在顶层设置 `image.repository
   `RecreatePod`）的角色还会失去 leader，只运行一个实例且没有 surge 的角色在 Pod 重建期间没有
   leader。在 v0.9.0 控制器上，这意味着整个 RoleInstance 被删除并重建；直接升级到 v0.10.0 则保留
   RoleInstance，只重建其成员 Pod，除非该角色保留了旧的 `spec.lifecycle`，或改变了组件名、组件数量、
-  角色类型或端口配置。
+  角色类型或端口配置。即使满足这些条件，`maxSurge` 大于零的无状态角色保证也更弱：滚动期间的缩容可能
+  删除原有的 RoleInstance，窗口大小也要把这一点算进去。
 
 #### 离开 v0.8.0 之前
 
@@ -337,6 +348,9 @@ v0.8.0。Helm 会忽略它不认识的键，仍在顶层设置 `image.repository
 - 在这一跳完成 [v1alpha1 到 v1alpha2 迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)，包括删除两个只
   提供 v1alpha1 的 CRD。它必须在这里完成而不是更早：指南要求 v0.9.0 已经在运行，而提前删除这些 CRD
   会连同迁移仍需读取的旧 `InstanceSet` 对象一起删除。
+- 自行管理控制器启动参数的安装，还需要在启动 v0.10.0 之前去掉
+  `--enable-deprecated-workload-types`：新版本会拒绝未知参数，命令行里仍然带着它就无法启动。参见
+  [已弃用的 workload 类型](#已弃用的-workload-类型)。
 - 除此之外没有别的。这一跳写入的是当前选择器，不改变任何工作负载模板。
 
 升级测试套件（`make test-e2e-upgrade`）可以选择 v0.7.0、v0.8.0 或 v0.9.0 作为来源版本，

@@ -306,18 +306,29 @@ One prerequisite applies to every path below: the target release needs Kubernete
 `doc/install.md` states, so a cluster on an older control plane upgrades that first, because the
 compatibility table above lists the minimum for the release it names, not for this one.
 
-Any path that crosses chart v0.8.0 also needs its values file moved to the new layout, whether it
-starts at v0.6.0, v0.7.0 or v0.8.0. Helm ignores keys it does not know, so a flat values file that
-still sets `image.repository`, `imagePullSecrets`, `portAllocator.enabled` or `schedulerName` runs
-with the chart defaults; the old-to-new table is in
+An installation still on the chart's flat values layout, which is v0.8.0-alpha.2 and earlier, also
+needs its values file moved before the upgrade. Helm ignores keys it does not know, so a flat file
+that still sets `image.repository`, `imagePullSecrets`, `portAllocator.enabled` or `schedulerName`
+runs with the chart defaults. The released v0.8.0 chart already uses `controller.*` and
+`global.imagePullSecrets`, so this only affects a path that starts at v0.7.0 or earlier; the
+old-to-new table is in
 [the chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080).
 
 #### Before leaving v0.6.0 or v0.7.0
 
-- Check that replacement Pods can be placed for a role that uses exclusive topology. Both releases
-  derive the generated selector from `group-unique-hash`, so this hop migrates it to `group-uid` and
-  replaces those Pods, running ones included; a group sharing its topology domain with another RBG
-  in the same namespace can leave a replacement Pending and a single-replica role unavailable. See
+- Check the legacy workload inventory of a cluster that comes from v0.6.0. Its Deployments are
+  labelled `rolebasedgroup.workloads.x-k8s.io/name`, while the v0.9.0 Deployment cache and
+  `CleanupOrphanedWorkloads` select `rbg.workloads.x-k8s.io/group-name`, and the migration guide's
+  Pod selector uses the newer labels as well. Check the labels and owner references of each
+  workload and confirm the old backing is gone before going on to v0.10.0, or it can escape
+  inventory and cleanup once its role moves to a RoleInstanceSet.
+- Check that replacement Pods can be placed for a role that uses exclusive topology. v0.6.0 derives
+  the generated selector from `rolebasedgroup.workloads.x-k8s.io/group-unique-key` and v0.7.0 from
+  `rbg.workloads.x-k8s.io/group-unique-hash`; either way this hop migrates it to the group-uid key
+  and replaces those Pods, running ones included, and a group sharing its topology domain with
+  another RBG in the same namespace can leave a replacement Pending and a single-replica role
+  unavailable. The automatic replacement covers RoleInstanceSet roles only: a v1alpha1 InstanceSet
+  role has no reconciler in v0.9.0 and needs the manual handoff the migration guide describes. See
   [exclusive topology for existing workloads](doc/features/exclusive-topology.md#existing-workloads).
 
 #### Before leaving v0.7.0
@@ -334,7 +345,9 @@ with the chart defaults; the old-to-new table is in
   well, so a single instance without surge has no leader while its Pods are rebuilt. On the v0.9.0
   controller that means the whole RoleInstance is deleted and recreated; a direct hop to v0.10.0
   keeps the RoleInstance and rebuilds its member Pods, unless the role keeps legacy
-  `spec.lifecycle` or changes component names, sizes, role type or port configuration.
+  `spec.lifecycle` or changes component names, sizes, role type or port configuration. A stateless
+  role with `maxSurge` above zero keeps a weaker guarantee even then: a scale-in during the rollout
+  can remove an original RoleInstance, so size the window for that as well.
 
 #### Before leaving v0.8.0
 
@@ -348,7 +361,11 @@ with the chart defaults; the old-to-new table is in
   hop, including removing the two v1alpha1-only CRDs. It has to happen here rather than earlier:
   the guide needs v0.9.0 running, and deleting those CRDs before the per-role handoff removes the
   old `InstanceSet` objects the migration still has to read.
-- Nothing else. This hop writes the current selector and changes no workload template.
+- Installations that manage the manager arguments themselves have to drop
+  `--enable-deprecated-workload-types` before starting v0.10.0: the new binary rejects unknown
+  flags, so a command line that still passes it does not start. See
+  [deprecated workload types](#deprecated-workload-types).
+- Otherwise nothing else. This hop writes the current selector and changes no workload template.
 
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
 from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
