@@ -18,8 +18,7 @@ package sync
 
 import (
 	"context"
-	"fmt"
-	"slices"
+	"maps"
 	"time"
 
 	"github.com/openkruise/kruise/pkg/util/requeueduration"
@@ -27,18 +26,16 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
-	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
 
-func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, _, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (time.Duration, error) {
+func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, _, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod) (time.Duration, error) {
 	// Guard direct Update calls as well as the normal Scale -> Update path.
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, instance, selectedControllerRevision(updateRevision)); blocked || err != nil {
 		if err != nil {
@@ -50,49 +47,26 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 	requeueDuration := requeueduration.Duration{}
 	coreControl := instancecore.NewForUpdate(instance, updateRevision.Name)
 
-	if gangWaitingForSlot(instance, inactivePods) {
-		logger.V(2).Info("Waiting for gang slots while refreshing active members")
-		requeueDuration.Update(DeletionGateRequeueAfter)
-	}
-	var outdated []*v1.Pod
-	for _, pod := range pods {
-		if res := c.inplaceControl.Refresh(ctx, pod, coreControl.GetUpdateOptions()); res.RefreshErr != nil {
-			logger.Error(res.RefreshErr, "Instance failed to update pod condition for inplace", "pod", pod.Name)
+	waitUpdateComponentPods := make(map[string][]*v1.Pod)
+	for i := range pods {
+		if res := c.inplaceControl.Refresh(ctx, pods[i], coreControl.GetUpdateOptions()); res.RefreshErr != nil {
+			logger.Error(res.RefreshErr, "Instance failed to update pod condition for inplace", "pod", pods[i].Name)
 			return requeueDuration.Get(), res.RefreshErr
 		} else if res.DelayDuration > 0 {
 			requeueDuration.Update(res.DelayDuration)
 		}
-		if !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
-			outdated = append(outdated, pod)
+		if !instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
+			waitUpdateComponentPods[instanceutil.GetPodComponentName(pods[i])] = append(waitUpdateComponentPods[instanceutil.GetPodComponentName(pods[i])], pods[i])
 		}
 	}
-	for _, pod := range inactivePods {
-		if pod.DeletionTimestamp != nil && !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
-			dropInPlaceUpdateBaseline(newStatus, pod.Name)
-		}
-	}
-	gates, err := replacementGates(instance)
-	if err != nil {
-		return 0, err
-	}
-	var occupied sets.Set[string]
-	if len(gates) != 0 {
-		occupied = outdatedComponents(instance, updateRevision, pods, inactivePods)
-		for _, p := range inactivePods {
-			if failedReplacementBlocked(instance, updateRevision, p, gates, occupied) {
-				requeueDuration.Update(DeletionGateRequeueAfter)
-				break
+	for componentName := range waitUpdateComponentPods {
+		componentPods := waitUpdateComponentPods[componentName]
+		for i := range componentPods {
+			if duration, err := c.updatePod(ctx, instance, newStatus, updateRevision, revisions, componentPods[i]); err != nil {
+				return requeueDuration.Get(), err
+			} else if duration > 0 {
+				requeueDuration.Update(duration)
 			}
-		}
-	}
-	for _, pod := range outdated {
-		blocked := slices.ContainsFunc(gates[instanceutil.GetPodComponentName(pod)], occupied.Has)
-		duration, err := c.updatePod(ctx, instance, newStatus, updateRevision, revisions, blocked, pod)
-		if err != nil {
-			return requeueDuration.Get(), err
-		}
-		if duration > 0 {
-			requeueDuration.Update(duration)
 		}
 	}
 	return requeueDuration.Get(), nil
@@ -100,8 +74,8 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 
 func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus,
-	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
-	blocked bool, pod *v1.Pod) (time.Duration, error) {
+	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pod *v1.Pod) (time.Duration, error) {
+	logger := log.FromContext(ctx)
 	var oldRevision *apps.ControllerRevision
 	for _, r := range revisions {
 		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
@@ -110,7 +84,12 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		}
 	}
 	if oldRevision == nil {
-		return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, blocked, true)
+		logger.Info("No matching ControllerRevision found for pod, falling back to ReCreate",
+			"pod", klog.KObj(pod),
+			"revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
+		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
+			"no matching revision found for pod %s, falling back to recreate", pod.Name)
+		return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
 	}
 	coreControl := instancecore.New(instance)
 	opts := coreControl.GetUpdateOptions()
@@ -132,112 +111,27 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodInPlace", "failed to update pod %s in-place: %v", pod.Name, res.UpdateErr)
 		return res.DelayDuration, res.UpdateErr
 	}
-	return c.deletePodForUpdateWhenGatesReleased(ctx, instance, newStatus, pod, blocked, false)
-}
-
-// deletePodForUpdateWhenGatesReleased defers fallback deletion until dependents disappear.
-func (c *realControl) deletePodForUpdateWhenGatesReleased(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
-	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod,
-	blocked, missingRevision bool) (time.Duration, error) {
-	componentName := instanceutil.GetPodComponentName(pod)
-	if blocked {
-		log.FromContext(ctx).V(2).Info("Deferring Pod recreation until its component deletion gates are released",
-			"pod", klog.KObj(pod), "component", componentName)
-		// The gate Pod's own deletion event normally re-triggers the reconcile,
-		// but a Pod stuck terminating would never fire one; requeue instead.
-		return DeletionGateRequeueAfter, nil
-	}
-	// Emit fallback events only on a deletion attempt, never on gate retries.
-	if missingRevision {
-		log.FromContext(ctx).Info("No matching ControllerRevision found for pod, falling back to ReCreate",
-			"pod", klog.KObj(pod), "revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
-		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
-			"no matching revision found for pod %s, falling back to recreate", pod.Name)
-	} else {
-		log.FromContext(ctx).Info("Cannot update Pod in place, falling back to ReCreate", "pod", klog.KObj(pod))
-	}
+	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))
 	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
 }
 
-// deletePodForUpdate removes one member Pod so it is recreated from the
-// current instance spec. The delete is addressed by the observed Pod UID: a
-// same-name replacement created by a concurrent reconcile must never be
-// removed, and an already-deleted incarnation counts as handled. The baseline
-// of the old incarnation is dropped only once the delete is accepted (or the
-// Pod is already gone): a failed delete must leave the still-running Pod's
-// baseline intact.
-func (c *realControl) deletePodForUpdate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) error {
-	opts := &client.DeleteOptions{}
-	if pod.UID != "" {
-		uid := pod.UID
-		opts.Preconditions = &metav1.Preconditions{UID: &uid}
-	}
-	if err := c.Delete(ctx, pod, opts); err != nil {
-		if apierrors.IsNotFound(err) {
-			// The old incarnation is already gone; a replacement is a new
-			// incarnation and must not inherit the old baseline.
-			dropInPlaceUpdateBaseline(newStatus, pod.Name)
-			return nil
-		}
-		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate",
-			"failed to delete pod %s for update: %v", pod.Name, err)
+// A replacement can reuse the observed Pod's name before DELETE reaches the API server.
+func (c *realControl) deletePodForUpdate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) error {
+	if err := c.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil && !apierrors.IsNotFound(err) {
+		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate", "failed to delete pod %s for update: %v", pod.Name, err)
 		return err
 	}
-	// The delete was accepted, so the Pod is being replaced by a new
-	// incarnation: an old in-place baseline would otherwise grant the new Pod
-	// one spurious "expected" restart allowance.
-	dropInPlaceUpdateBaseline(newStatus, pod.Name)
-	c.recorder.Eventf(instance, v1.EventTypeNormal, "SuccessfulDeletePodForUpdate",
-		"accepted deletion of pod %s for the update revision", pod.Name)
+	clearPodRestartBaselines(newStatus, pod.Name)
 	return nil
 }
 
-// dropInPlaceUpdateBaseline removes the per-pod in-place update baseline from
-// the status under construction. Deleting from a nil map is a no-op.
-func dropInPlaceUpdateBaseline(newStatus *workloadsv1alpha2.RoleInstanceStatus, podName string) {
-	if newStatus == nil {
-		return
-	}
-	// RestartContainerBaselines is authoritative when populated and the legacy
-	// mirror is dual-written alongside it; clear both so a replacement cannot
-	// inherit either form of the old incarnation's baseline.
-	delete(newStatus.RestartContainerBaselines, podName)
-	delete(newStatus.InPlaceUpdateContainerBaselines, podName)
-}
-
-// A deletion is gated by the observed wave, not by the order in which
-// DELETEs were issued. Terminating members hold their slots until gone.
-func outdatedComponents(instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision, pods, inactive []*v1.Pod) sets.Set[string] {
-	occupied := sets.New[string]()
-	add := func(p *v1.Pod) {
-		if IsDesiredMember(instance, p) && !instanceutil.EqualToRevisionHash("", p, target.Name) {
-			occupied.Insert(instanceutil.GetPodComponentName(p))
-		}
-	}
-	for _, p := range pods {
-		add(p)
-	}
-	for _, p := range inactive {
-		if p.DeletionTimestamp != nil || p.Status.Phase == v1.PodFailed {
-			add(p)
-		}
-	}
-	return occupied
-}
-
-func replacementGates(instance *workloadsv1alpha2.RoleInstance) (map[string][]string, error) {
-	start, deletion, err := componentdiscovery.ParseAllComponentDependencies(instance.Spec.Components)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse component dependencies for update: %w", err)
-	}
-	if !componentdiscovery.HasAnyDependency(instance.Spec.Components) {
-		return nil, nil
-	}
-	gates := componentdiscovery.BuildDeletionGates(start, deletion)
-	if isGangSchedulingEnabled(instance) || componentdiscovery.DetectCycle(start) || componentdiscovery.DetectCycle(gates) {
-		return nil, nil
-	}
-	return gates, nil
+// A replacement Pod must not inherit the old Pod's image-change allowance,
+// even when both Pods have a zero restart count.
+func clearPodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, podName string) {
+	baselines := maps.Clone(status.GetRestartContainerBaselines())
+	delete(baselines, podName)
+	status.SetRestartContainerBaselines(baselines)
 }
 
 // recordInPlaceUpdateBaselines records the pre-update RestartCount and ImageID

@@ -33,7 +33,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
-	discovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
@@ -84,74 +83,13 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 		status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
 			old.Name: {"worker": {RestartCount: 1}},
 		})
-		_, err := control.Update(ctx, instance, status, target, target, nil, []*corev1.Pod{old}, nil)
+		_, err := control.Update(ctx, instance, status, target, target, nil, []*corev1.Pod{old})
 		Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected UID conflict, got %v", err)
 		Expect(status.GetRestartContainerBaselines()).To(HaveKey(old.Name))
 		live := &corev1.Pod{}
 		Expect(cli.Get(ctx, client.ObjectKeyFromObject(old), live)).To(Succeed())
 		Expect(live.UID).To(Equal(replacement.UID))
 		Expect(live.DeletionTimestamp).To(BeNil())
-	})
-
-	It("drains the entire gang before replacing its members", func() {
-		ctx, cli := testutil.Ctx, testutil.K8sClient
-		component := func(name string) workloadsv1alpha2.RoleInstanceComponent {
-			return workloadsv1alpha2.RoleInstanceComponent{
-				Name: name, Size: ptr.To[int32](1),
-				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "main", Image: "example:v1"}},
-				}},
-			}
-		}
-		leader := component("leader")
-		leader.Annotations = map[string]string{discovery.ComponentDependsOnAnnotationKey: `{"deleteAfter":["router"]}`}
-		ri := &workloadsv1alpha2.RoleInstance{
-			ObjectMeta: metav1.ObjectMeta{Name: "ordered", Namespace: testNs,
-				Annotations: map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}},
-			Spec: workloadsv1alpha2.RoleInstanceSpec{Components: []workloadsv1alpha2.RoleInstanceComponent{leader, component("router")}},
-		}
-		Expect(cli.Create(ctx, ri)).To(Succeed())
-		get := func(g Gomega, name string) *corev1.Pod {
-			p := &corev1.Pod{}
-			g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: testNs, Name: "ordered-" + name + "-0"}, p)).To(Succeed())
-			return p
-		}
-		var leaderUID, routerUID types.UID
-		Eventually(func(g Gomega) {
-			leaderUID = get(g, "leader").UID
-			routerUID = get(g, "router").UID
-		}, timeout, interval).Should(Succeed())
-		patchRouter := func(hold bool) {
-			Eventually(func(g Gomega) {
-				router := get(g, "router")
-				g.Expect(router.UID).To(Equal(routerUID))
-				base := router.DeepCopy()
-				if hold {
-					router.Labels[appsv1.ControllerRevisionHashLabelKey] = "missing"
-					router.Finalizers = []string{"example.com/hold"}
-				} else {
-					router.Finalizers = nil
-				}
-				g.Expect(cli.Patch(ctx, router, client.MergeFrom(base))).To(Succeed())
-			}, timeout, interval).Should(Succeed())
-		}
-		patchRouter(true)
-		Eventually(func(g Gomega) {
-			g.Expect(get(g, "router").DeletionTimestamp).NotTo(BeNil())
-		}, timeout, interval).Should(Succeed())
-		// Gang deletion bypasses component gates, but replacements wait for
-		// the entire old group, including the finalizer-held router.
-		leaderGone := func() bool {
-			err := cli.Get(ctx, client.ObjectKey{Namespace: testNs, Name: "ordered-leader-0"}, &corev1.Pod{})
-			return apierrors.IsNotFound(err)
-		}
-		Eventually(leaderGone, timeout, interval).Should(BeTrue())
-		Consistently(leaderGone, 2*time.Second, interval).Should(BeTrue())
-		patchRouter(false)
-		Eventually(func(g Gomega) {
-			g.Expect(get(g, "leader").UID).NotTo(Equal(leaderUID))
-			g.Expect(get(g, "router").UID).NotTo(Equal(routerUID))
-		}, timeout, interval).Should(Succeed())
 	})
 
 	// Helper: list pods owned by a specific RBG role

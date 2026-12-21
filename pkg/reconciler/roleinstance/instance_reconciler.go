@@ -276,7 +276,7 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	}
 
 	var scaleRequeue time.Duration
-	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods, newStatus)
+	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
 	// Scale reconciles the budget on the revision copy before status is calculated.
 	instance.Status.RestartBudgetExhausted = updateInstance.Status.RestartBudgetExhausted
 	// Remove a stale Restarting condition from the informer copy when the
@@ -355,7 +355,7 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 		return syncResult{requeue: scaleRequeue}
 	}
 
-	requeueDuration, podsUpdateErr = r.syncControl.Update(ctx, instance, newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
+	requeueDuration, podsUpdateErr = r.syncControl.Update(ctx, instance, newStatus, currentRevision, updateRevision, revisions, filteredPods)
 	if podsUpdateErr != nil {
 		updateReason := classifyPodOperationError("Update", podsUpdateErr)
 		r.emitOperationFailureEvent(instance, updateReason, podsUpdateErr)

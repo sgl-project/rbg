@@ -93,8 +93,7 @@ func previousIncarnationPod(pod *v1.Pod, instance *workloadsv1alpha2.RoleInstanc
 }
 
 func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision,
-	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod,
-	newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, time.Duration, error) {
+	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
 		if err != nil {
@@ -115,13 +114,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return false, diffRes.requeueAfter, nil
 	}
 	if diffRes.toDeleteNum > 0 {
-		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod, newStatus)
-		// A gang-scheduled batch must never fall back to deleting one member
-		// Pod at a time: report the scale as handled so syncInstance skips the
-		// per-Pod update path even when the first batch DELETE fails.
-		if diffRes.batchDeleteStarted {
-			scaled = true
-		}
+		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
 		// A started wave counts as handled even when its first DELETE fails: the
 		// reconciler must propagate the restart tracking (RestartCount /
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
@@ -148,7 +141,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 				}
 			}
 		}
-		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name, newStatus)
+		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name)
 		return scaled, 0, scaleErr
 	}
 	return false, 0, nil
@@ -174,11 +167,6 @@ type expectationDiff struct {
 	// wave: updateRestartTracking ran, so the restart accounting must be
 	// propagated even when the deletion itself fails.
 	waveStarted bool
-
-	// batchDeleteStarted reports that this diff selected all member Pods for
-	// a gang-scheduled batch rebuild. Even when the first DELETE fails, the
-	// per-Pod update path must not run: podgroup integrity requires the batch.
-	batchDeleteStarted bool
 }
 
 func (c *realControl) restartTrackingObservation(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.RoleInstance {
@@ -235,41 +223,20 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// already deleting the whole pre-restart generation, and a delete-all diff
 	// here would bypass the issued/terminating filter and the drain requeue
 	// below. The decision is re-evaluated once the wave releases.
-	gates, err := replacementGates(updateInstance)
-	if err != nil {
-		return nil, err
-	}
 	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) {
-		// Only desired members can start or resume a batch. A failed trigger
-		// still owns its slot after a partially successful deletion.
-		members := slices.Clone(pods)
-		for _, p := range inactivePods {
-			if p.Status.Phase == v1.PodFailed {
-				members = append(members, p)
-			}
-		}
-		members = slices.DeleteFunc(members, func(p *v1.Pod) bool {
-			return p.DeletionTimestamp != nil || !IsDesiredMember(updateInstance, p)
-		})
-		for i, p := range members {
-			if instanceutil.EqualToRevisionHash("", p, updateRevision.Name) {
-				continue
-			}
-			var old *apps.ControllerRevision
+		for i := range pods {
+			oldRevision := currentRevision
 			for _, r := range revisions {
-				if instanceutil.EqualToRevisionHash("", p, r.Name) {
-					old = r
+				if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
+					oldRevision = r
 					break
 				}
 			}
-			if old != nil && c.inplaceControl.CanUpdateInPlace(ctx, old, updateRevision, coreControl.GetUpdateOptions()) {
-				continue
+			if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
+				c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't inplace updated, "+
+					"recreate all pods of instance: %v", instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
+				return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
 			}
-			// Gang replacement takes precedence over per-component deletion
-			// order. Keep the trigger until every sibling DELETE succeeds.
-			copy(members[i:], members[i+1:])
-			members[len(members)-1] = p
-			return &expectationDiff{toDeleteNum: len(members), toDeletePod: members, batchDeleteStarted: true}, nil
 		}
 	}
 
@@ -281,18 +248,10 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		toScaleRoleIDS = make(map[string]sets.Set[int32])
 	)
 
-	var occupied sets.Set[string]
-	if len(gates) != 0 && holdCreations == 0 {
-		occupied = outdatedComponents(updateInstance, updateRevision, pods, inactivePods)
-	}
 	// Delete inactive (Failed) pods so that replacements can be created on a later
 	// reconcile. Same-name foreign pods are handled separately by createPods.
 	for _, p := range inactivePods {
 		if p.Status.Phase == v1.PodFailed && p.DeletionTimestamp == nil {
-			if failedReplacementBlocked(updateInstance, updateRevision, p, gates, occupied) {
-				// Update can still advance the dependent in this reconcile.
-				continue
-			}
 			toDeleteNum++
 			toDeletePods = append(toDeletePods, p)
 		}
@@ -302,7 +261,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	if err != nil {
 		return nil, err
 	}
-	scaleNum, scaleRoleIDs, deleteNum, deletePods, err := topologyScaleDiff(updateInstance, prt, occupied)
+	scaleNum, scaleRoleIDs, deleteNum, deletePods, err := topologyScaleDiff(updateInstance, prt)
 	if err != nil {
 		return nil, err
 	}
@@ -334,13 +293,6 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		return &expectationDiff{toDeleteNum: len(actionable), toDeletePod: actionable}, nil
 	}
 
-	// Hold creation only. Active members may still need Refresh.
-	if gangWaitingForSlot(updateInstance, inactivePods) {
-		toScaleNum = 0
-		if len(pods) == 0 && len(toDeletePods) == 0 {
-			return &expectationDiff{requeueAfter: DeletionGateRequeueAfter}, nil
-		}
-	}
 	return &expectationDiff{
 		toDeleteNum:    toDeleteNum,
 		toScaleNum:     toScaleNum,
@@ -349,24 +301,11 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	}, nil
 }
 
-func failedReplacementBlocked(instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision,
-	p *v1.Pod, gates map[string][]string, occupied sets.Set[string]) bool {
-	return len(occupied) != 0 && p.Status.Phase == v1.PodFailed && p.DeletionTimestamp == nil &&
-		IsDesiredMember(instance, p) && !instanceutil.EqualToRevisionHash("", p, target.Name) &&
-		slices.ContainsFunc(gates[instanceutil.GetPodComponentName(p)], occupied.Has)
-}
-
-func gangWaitingForSlot(instance *workloadsv1alpha2.RoleInstance, inactive []*v1.Pod) bool {
-	return isGangSchedulingEnabled(instance) && slices.ContainsFunc(inactive, func(p *v1.Pod) bool {
-		return p.DeletionTimestamp != nil && IsDesiredMember(instance, p)
-	})
-}
-
 // topologyScaleDiff computes the per-component scale-out and scale-in work for
 // the observed topology: dependency-gated when the components declare
 // startAfter/deleteAfter ordering (and the graphs are acyclic), otherwise all
 // components in parallel.
-func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instancecore.ComponentsTopology, outdated sets.Set[string]) (
+func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instancecore.ComponentsTopology) (
 	toScaleNum int, toScaleRoleIDS map[string]sets.Set[int32], toDeleteNum int, toDeletePods []*v1.Pod, err error) {
 	toScaleRoleIDS = make(map[string]sets.Set[int32])
 	// Build the per-component dependency graphs from template annotations.
@@ -398,12 +337,7 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 			// have ReadyReplicas == Size in the instance's componentStatuses.
 			for _, rg := range prt.Topologies {
 				if rg.ToScaleIDs.Len() > 0 {
-					// The last status may still describe an old or missing
-					// prerequisite. Leave readiness itself to the RI policy.
-					pending := slices.ContainsFunc(startDeps[rg.Name], func(name string) bool {
-						return outdated.Has(name) || topoMap[name] == nil || topoMap[name].ToScaleIDs.Len() > 0
-					})
-					if !pending && allNamedComponentsReady(startDeps[rg.Name], instance.Status.ComponentStatuses) {
+					if allNamedComponentsReady(startDeps[rg.Name], instance.Status.ComponentStatuses) {
 						toScaleNum += rg.ToScaleIDs.Len()
 						toScaleRoleIDS[rg.Name] = rg.ToScaleIDs
 					}
@@ -616,7 +550,7 @@ func drainingWaveMembers(instance, fresh *workloadsv1alpha2.RoleInstance, pods [
 	return members
 }
 
-func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, expectedCreations map[string]sets.Set[int32], updateRevision string, newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, error) {
+func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, expectedCreations map[string]sets.Set[int32], updateRevision string) (bool, error) {
 	coreControl := instancecore.New(updateInstance)
 	var newPods []*v1.Pod
 	componentPortConfigs := make(map[string]*portallocator.PortAllocatorConfig)
@@ -691,32 +625,14 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 		podsCreationChan <- p
 	}
 	var created int64
-	// DoItSlowly runs the create closure concurrently, so the shared status map
-	// must not be touched from inside it: collect the created names and drop
-	// their stale baselines on this goroutine after the batches complete.
-	var createdNames chan string
-	if newStatus != nil && len(newStatus.GetRestartContainerBaselines()) != 0 {
-		createdNames = make(chan string, toCreatePodNum)
-	}
 	_, err := instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
 		pod := <-podsCreationChan
 		if createErr := c.createOnePod(ctx, updateInstance, pod); createErr != nil {
 			return createErr
 		}
 		atomic.AddInt64(&created, 1)
-		if createdNames != nil {
-			createdNames <- pod.Name
-		}
 		return nil
 	})
-	// Legacy baselines are keyed by name. Repair a missed status write
-	// only for Pods whose creation actually succeeded.
-	if createdNames != nil {
-		close(createdNames)
-		for podName := range createdNames {
-			dropInPlaceUpdateBaseline(newStatus, podName)
-		}
-	}
 	if len(foreignPodErrs) > 0 {
 		errs := append([]error{}, foreignPodErrs...)
 		if err != nil {
@@ -729,24 +645,16 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 
 // deletePods removes the given member Pods. Terminating and NotFound members count
 // as handled so the caller persists restart bookkeeping and skips the update path.
-func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod, newStatus *workloadsv1alpha2.RoleInstanceStatus) (bool, error) {
+func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod) (bool, error) {
 	var modified bool
 
-	// handled marks a Pod whose deletion is accepted (or already in progress or
-	// gone): record the issued delete for the wave retry and drop the old
-	// incarnation's name-keyed baseline so a same-name replacement does not
-	// inherit an expected-restart allowance.
-	handled := func(pod *v1.Pod) {
-		markWaveDeleteIssued(instance, pod)
-		dropInPlaceUpdateBaseline(newStatus, pod.Name)
-		modified = true
-	}
 	for _, pod := range podsToDelete {
 		if instance.UID != "" && !metav1.IsControlledBy(pod, instance) {
 			return modified, fmt.Errorf("refusing to delete foreign pod %s", pod.Name)
 		}
 		if pod.DeletionTimestamp != nil {
-			handled(pod)
+			markWaveDeleteIssued(instance, pod)
+			modified = true
 			continue
 		}
 		// Only the UID precondition: it pins the Pod incarnation, which is what the
@@ -762,13 +670,15 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 		}
 		if err := c.Delete(ctx, pod, opts); err != nil {
 			if apierrors.IsNotFound(err) {
-				handled(pod)
+				markWaveDeleteIssued(instance, pod)
+				modified = true
 				continue
 			}
 			c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedDelete", "failed to delete pod %s: %v", pod.Name, err)
 			return modified, err
 		}
-		handled(pod)
+		markWaveDeleteIssued(instance, pod)
+		modified = true
 		c.recorder.Event(instance, v1.EventTypeNormal, "SuccessfulDelete", fmt.Sprintf("succeed to delete pod %s", pod.Name))
 	}
 	return modified, nil

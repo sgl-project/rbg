@@ -49,10 +49,6 @@ const (
 	// RestartBudgetRequeueAfter is a safety backstop; RI/Pod watches drive normal progress.
 	RestartBudgetRequeueAfter = 30 * time.Second
 
-	// DeletionGateRequeueAfter backs up Pod watches while a dependent
-	// or an old gang member is still terminating.
-	DeletionGateRequeueAfter = 30 * time.Second
-
 	recoveryAnnotationValue       = "true"
 	restartPolicyTriggeredReason  = "RestartPolicyTriggered"
 	restartPolicyTriggeredMessage = "Instance is being recreated due to restart policy"
@@ -562,7 +558,7 @@ func (c *realControl) resumeBudgetRestartWave(ctx context.Context, instance, fre
 		if len(pending) == 0 {
 			return nil
 		}
-		_, err := c.deletePods(ctx, fresh, pending, nil)
+		_, err := c.deletePods(ctx, fresh, pending)
 		return err
 	}
 	base := fresh.DeepCopy()

@@ -280,14 +280,14 @@ func TestBudgetDrainPreservesRestartingWithStaleInformer(t *testing.T) {
 				baseClient := c.Client
 				switch drain {
 				case "waiting":
-					_, err = c.deletePods(ctx, instance, members, nil)
+					_, err = c.deletePods(ctx, instance, members)
 					require.NoError(t, err)
 				case "delete-error":
 					c.Client = &budgetFailingDeleteClient{Client: c.Client, fail: true}
 				}
 				// The API has accepted the wave, but the informer still has no
 				// Restarting condition (or the previous completed condition).
-				handled, _, err := c.Scale(ctx, stale, nil, &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: budgetTemplateRevision(t, stale)}}, nil, nil, nil, nil)
+				handled, _, err := c.Scale(ctx, stale, nil, &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: budgetTemplateRevision(t, stale)}}, nil, nil, nil)
 				if drain == "delete-error" {
 					require.ErrorContains(t, err, "injected budget termination failure")
 				} else {
@@ -310,7 +310,7 @@ func TestBudgetDrainPreservesRestartingWithStaleInformer(t *testing.T) {
 					live.Finalizers = nil
 					require.NoError(t, c.Client.Update(ctx, live))
 				}
-				handled, _, err = c.Scale(ctx, stale, nil, &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: budgetTemplateRevision(t, stale)}}, nil, nil, nil, nil)
+				handled, _, err = c.Scale(ctx, stale, nil, &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: budgetTemplateRevision(t, stale)}}, nil, nil, nil)
 				require.NoError(t, err)
 				require.True(t, handled)
 				require.False(t, isInstanceRestarting(stale))
@@ -606,7 +606,7 @@ func TestRestartBudgetRevisionChangePreservesActiveWave(t *testing.T) {
 				members, accepted, err := c.acceptBudgetRestart(ctx, instance, budgetTemplateRevision(t, instance))
 				require.NoError(t, err)
 				require.True(t, accepted)
-				_, err = c.deletePods(ctx, instance, members, nil)
+				_, err = c.deletePods(ctx, instance, members)
 				require.NoError(t, err)
 				instance = liveBudgetInstance(t, c, instance)
 				tracking := instance.Status.DeepCopy()
@@ -1211,11 +1211,11 @@ func TestRestartBudgetWithoutSelectedRevisionFailsClosed(t *testing.T) {
 				instance = liveBudgetInstance(t, c, instance)
 			}
 			before := instance.Status.DeepCopy()
-			handled, delay, err := c.Scale(ctx, instance, nil, nil, nil, pods[1:], pods[:1], nil)
+			handled, delay, err := c.Scale(ctx, instance, nil, nil, nil, pods[1:], pods[:1])
 			require.ErrorContains(t, err, "requires a selected ControllerRevision")
 			require.True(t, handled)
 			require.Zero(t, delay)
-			_, err = c.Update(ctx, instance, &instance.Status, nil, nil, nil, pods, nil)
+			_, err = c.Update(ctx, instance, &instance.Status, nil, nil, nil, pods)
 			require.ErrorContains(t, err, "requires a selected ControllerRevision")
 			live := liveBudgetInstance(t, c, instance)
 			require.Equal(t, before, &live.Status)
@@ -1237,7 +1237,7 @@ func TestRestartBudgetUsesSelectedRevisionBeforeStatusUpdate(t *testing.T) {
 			instance.Status.CurrentRevision = staleStatus
 			require.NoError(t, c.Status().Update(ctx, instance))
 			target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "selected-current-template"}}
-			handled, _, err := c.Scale(ctx, instance, nil, target, nil, pods[1:], pods[:1], nil)
+			handled, _, err := c.Scale(ctx, instance, nil, target, nil, pods[1:], pods[:1])
 			require.NoError(t, err)
 			require.True(t, handled)
 			live := liveBudgetInstance(t, c, instance)
@@ -1314,18 +1314,18 @@ func TestRestartBudgetSharesReconcileReadsAndSkipsHealthyAtLimitList(t *testing.
 			reader := &budgetIOCounter{Client: c.apiReader.(client.Client)}
 			c.apiReader = reader
 			target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: budgetTemplateRevision(t, instance)}}
-			handled, _, err := c.Scale(ctx, instance, nil, target, nil, pods, nil, nil)
+			handled, _, err := c.Scale(ctx, instance, nil, target, nil, pods, nil)
 			require.NoError(t, err)
 			require.False(t, handled)
 			c.inplaceControl = &fakeInplaceControl{}
 			for _, pod := range pods {
 				pod.Labels[apps.ControllerRevisionHashLabelKey] = target.Name
 			}
-			_, err = c.Update(ctx, instance, &instance.Status, nil, target, nil, pods, nil)
+			_, err = c.Update(ctx, instance, &instance.Status, nil, target, nil, pods)
 			require.NoError(t, err)
 			require.Equal(t, 1, reader.gets, "Scale, restart tracking and Update share the fresh RI observation")
 			require.Zero(t, reader.lists, "healthy at-limit instances do not need an uncached Pod list")
-			_, err = c.Update(WithBudgetObservation(context.Background()), instance, &instance.Status, nil, target, nil, pods, nil)
+			_, err = c.Update(WithBudgetObservation(context.Background()), instance, &instance.Status, nil, target, nil, pods)
 			require.NoError(t, err)
 			require.Equal(t, 2, reader.gets, "a new reconcile must perform a new read")
 			if atLimit {
@@ -1530,7 +1530,7 @@ func TestRestartBudgetAddedBeforeInformerRefresh(t *testing.T) {
 					return nil
 				},
 			})
-			handled, delay, err := c.Scale(ctx, stale, nil, &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: budgetTemplateRevision(t, stale)}}, nil, pods[1:], pods[:1], nil)
+			handled, delay, err := c.Scale(ctx, stale, nil, &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: budgetTemplateRevision(t, stale)}}, nil, pods[1:], pods[:1])
 			require.NoError(t, err)
 			require.Positive(t, delay, "wait for the budget generation instead of executing stale intent")
 			require.False(t, handled)
@@ -1559,7 +1559,7 @@ func TestRestartBudgetGenerationLagAndErrorRequeue(t *testing.T) {
 					},
 				})
 			}
-			handled, delay, err := c.Scale(ctx, instance, nil, nil, nil, nil, nil, nil)
+			handled, delay, err := c.Scale(ctx, instance, nil, nil, nil, nil, nil)
 			require.True(t, handled)
 			if change == "generation" {
 				require.NoError(t, err)
@@ -1568,7 +1568,7 @@ func TestRestartBudgetGenerationLagAndErrorRequeue(t *testing.T) {
 				require.Error(t, err)
 				require.Zero(t, delay, "errors use controller-runtime rate limiting")
 			}
-			updateDelay, updateErr := c.Update(ctx, instance, &instance.Status, nil, nil, nil, nil, nil)
+			updateDelay, updateErr := c.Update(ctx, instance, &instance.Status, nil, nil, nil, nil)
 			if change == "generation" {
 				require.NoError(t, updateErr)
 				require.Positive(t, updateDelay)
