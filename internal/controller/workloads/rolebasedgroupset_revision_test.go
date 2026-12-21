@@ -464,6 +464,102 @@ func TestPruneGroupSetRevisionsRejectsChangedDeleteTarget(t *testing.T) {
 	assert.Equal(t, types.UID("foreign"), metav1.GetControllerOf(got).UID)
 }
 
+func TestGroupSetLifecycleIsLiveAcrossRevisions(t *testing.T) {
+	ctx := context.Background()
+	set := revisionTestRollingSet(1, &groupSetRevision{template: revisionTestTemplate(nil)})
+	set.Spec.GroupTemplate.Spec.Roles = append(set.Spec.GroupTemplate.Spec.Roles,
+		workloadsv1alpha2.RoleSpec{Name: "gateway", Replicas: ptr.To(int32(1))})
+	r, updates := revisionTestRollingReconciler(t, set)
+	current, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	child := revisionTestReadyChild(set, 0, current)
+	require.NoError(t, r.client.Create(ctx, child))
+
+	// The stored template is sorted by name, unlike the live one.
+	lifecycle := &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	set.Spec.GroupTemplate.Spec.Roles[0].Lifecycle = lifecycle
+	update, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	require.Equal(t, current.name, update.name)
+	require.Nil(t, update.template.Spec.Roles[1].Lifecycle)
+	require.Same(t, lifecycle, set.Spec.GroupTemplate.Spec.Roles[0].Lifecycle)
+	changed, _ := revisionTestSync(t, r, set, current, update)
+	require.True(t, changed)
+	live := revisionTestGetChild(t, r, set, 0)
+	require.Equal(t, child.UID, live.UID)
+	require.Equal(t, "gateway", live.Spec.Roles[0].Name)
+	require.Nil(t, live.Spec.Roles[0].Lifecycle)
+	require.Equal(t, "worker", live.Spec.Roles[1].Name)
+	require.Equal(t, lifecycle, live.Spec.Roles[1].Lifecycle)
+	require.NotContains(t, live.Annotations, constants.RolloutRequestAnnotationKey)
+	require.True(t, r.groupSetMatchesRevision(live, current))
+	changed, _ = revisionTestSync(t, r, set, current, update)
+	require.False(t, changed)
+	require.Equal(t, []string{child.Name}, *updates)
+
+	// A replacement below the partition gets the old workload and the latest hooks.
+	set.Spec.RolloutStrategy.Partition = ptr.To(intstr.FromInt32(1))
+	set.Spec.GroupTemplate.Spec.Roles[0].Replicas = ptr.To(int32(3))
+	lifecycle.PreUpdate.SignalLabels["example.org/drain"] = "next"
+	next, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	require.NotEqual(t, current.name, next.name)
+	require.NoError(t, r.client.Delete(ctx, live))
+	changed, _ = revisionTestSync(t, r, set, current, next)
+	require.True(t, changed)
+	held := revisionTestGetChild(t, r, set, 0)
+	require.Equal(t, current.name, held.Labels[constants.GroupSetRevisionLabelKey])
+	require.Equal(t, int32(1), *held.Spec.Roles[1].Replicas)
+	require.Equal(t, lifecycle, held.Spec.Roles[1].Lifecycle)
+
+	stateless := &groupSetRevision{name: "stateless", template: current.template.DeepCopy()}
+	stateless.template.Spec.Roles[1].Annotations = map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}
+	older := newRBGForSetRevision(set, 0, stateless)
+	require.Nil(t, older.Spec.Roles[1].Lifecycle, "a held stateless role cannot run the new protocol")
+
+	set.Spec.GroupTemplate.Spec.Roles[0].Lifecycle = nil
+	changed, _ = revisionTestSync(t, r, set, current, next)
+	require.True(t, changed)
+	removed := revisionTestGetChild(t, r, set, 0)
+	require.Equal(t, held.UID, removed.UID)
+	require.Nil(t, removed.Spec.Roles[1].Lifecycle)
+	require.Equal(t, int32(1), *removed.Spec.Roles[1].Replicas)
+	require.NotContains(t, removed.Annotations, constants.RolloutRequestAnnotationKey)
+}
+
+func TestGroupSetLifecycleWithWorkloadUpdateRespectsBudget(t *testing.T) {
+	ctx := context.Background()
+	set := revisionTestRollingSet(2, &groupSetRevision{template: revisionTestTemplate(nil)})
+	r, updates := revisionTestRollingReconciler(t, set)
+	current, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, r.client.Create(ctx, revisionTestReadyChild(set, i, current)))
+	}
+	role := &set.Spec.GroupTemplate.Spec.Roles[0]
+	role.Replicas = ptr.To(int32(2))
+	role.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	update, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	changed, _ := revisionTestSync(t, r, set, current, update)
+	require.True(t, changed)
+	require.Equal(t, []string{"test-1"}, *updates)
+	first := revisionTestGetChild(t, r, set, 1)
+	require.Equal(t, role.Lifecycle, first.Spec.Roles[0].Lifecycle)
+	require.Equal(t, int32(2), *first.Spec.Roles[0].Replicas)
+	changed, _ = revisionTestSync(t, r, set, current, update)
+	require.False(t, changed, "the first generation still consumes maxUnavailable")
+	revisionTestMarkReady(t, r, first)
+	changed, _ = revisionTestSync(t, r, set, current, update)
+	require.True(t, changed)
+	require.Equal(t, []string{"test-1", "test-0"}, *updates)
+	require.Equal(t, role.Lifecycle, revisionTestGetChild(t, r, set, 0).Spec.Roles[0].Lifecycle)
+}
+
 // TestGroupSetMatchesRevision_IgnoresLiveSyncedAnnotations pins the recreate-loop
 // regression: a child carrying a controller-synced annotation must still match a
 // revision whose template has no annotations. This covers the retired
