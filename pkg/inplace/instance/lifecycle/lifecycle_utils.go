@@ -19,6 +19,7 @@ package lifecycle
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,26 +92,31 @@ func IsLifecycleMarkRoleInstanceNotReady(lifecycle *workloadsv1alpha2.RoleInstan
 // the key behind while the label already says Normal (or is empty); callers
 // use it to recover that partial state instead of gating only on the label.
 func HasPreparingUpdateNotReadyKey(instance *workloadsv1alpha2.RoleInstance) bool {
-	if instance == nil {
-		return false
+	_, ok := findHookHold(instance, preparingUpdateHookKey)
+	return ok
+}
+
+// PendingHookHold identifies one lifecycle-owned readiness hold, even if
+// the controller stopped before writing the corresponding lifecycle label.
+func PendingHookHold(instance *workloadsv1alpha2.RoleInstance) (readiness.Message, bool) {
+	return findHookHold(instance, preparingUpdateHookKey, preparingDeleteHookKey)
+}
+
+func findHookHold(instance *workloadsv1alpha2.RoleInstance, keys ...string) (readiness.Message, bool) {
+	condition := readiness.GetReadinessCondition(instance)
+	if condition == nil || condition.Status == v1.ConditionTrue || condition.Message == "" {
+		return readiness.Message{}, false
 	}
-	for i := range instance.Status.Conditions {
-		condition := &instance.Status.Conditions[i]
-		if condition.Type != workloadsv1alpha2.RoleInstanceCustomReady ||
-			condition.Status == v1.ConditionTrue || condition.Message == "" {
-			continue
-		}
-		var messages []readiness.Message
-		if err := json.Unmarshal([]byte(condition.Message), &messages); err != nil {
-			return false
-		}
-		for _, message := range messages {
-			if message.UserAgent == lifecycleReadinessUserAgent && message.Key == preparingUpdateHookKey {
-				return true
-			}
+	var messages []readiness.Message
+	if err := json.Unmarshal([]byte(condition.Message), &messages); err != nil {
+		return readiness.Message{}, false
+	}
+	for _, msg := range messages {
+		if msg.UserAgent == lifecycleReadinessUserAgent && slices.Contains(keys, msg.Key) {
+			return msg, true
 		}
 	}
-	return false
+	return readiness.Message{}, false
 }
 
 func SetRoleInstanceLifecycle(state constants.RoleInstanceLifecycleStateType) func(instance *workloadsv1alpha2.RoleInstance) {

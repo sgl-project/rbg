@@ -1078,3 +1078,56 @@ func TestCanceledDeleteReleasesRecreatePodBudget(t *testing.T) {
 		t.Fatalf("expected next replica to be eligible, got %v", indexes)
 	}
 }
+
+func TestInterruptedDeleteAfterRecreatePodMove(t *testing.T) {
+	for _, external := range []bool{false, true} {
+		scheme := runtime.NewScheme()
+		if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		set := &workloadsv1alpha2.RoleInstanceSet{}
+		set.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+		// The scale-in wrote the hold but failed to patch PreparingDelete.
+		// The next rollout kept the RI and its custom readiness gate.
+		ri := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+			Name: "interrupted", Namespace: "default", UID: "interrupted", Generation: 2,
+			Labels: map[string]string{apps.ControllerRevisionHashLabelKey: "new"},
+		}}
+		lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStateNormal)(ri)
+		ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+		ri.Spec.ReadinessGates = []workloadsv1alpha2.RoleInstanceReadinessGate{{ConditionType: workloadsv1alpha2.RoleInstanceCustomReady}}
+		ri.Status.ObservedGeneration = ri.Generation - 1
+		msg := `[{"userAgent":"Lifecycle","key":"preDeleteHook"}]`
+		if external {
+			msg = `[{"userAgent":"Lifecycle","key":"preDeleteHook"},{"userAgent":"external","key":"preDeleteHook"}]`
+		}
+		ri.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{
+			{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"},
+			{Type: workloadsv1alpha2.RoleInstanceCustomReady, Status: "False", Message: msg},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).WithObjects(ri).Build()
+		rc := &realControl{Client: c, lifecycleControl: lifecycle.New(c), inplaceControl: &fakeStatelessInplaceControl{}}
+		control := core.New(set)
+		if changed, _, err := rc.refreshInstanceState(set, control, ri); err != nil || changed {
+			t.Fatalf("unexpected cleanup before convergence: changed=%t err=%v", changed, err)
+		}
+		ri.Status.ObservedGeneration = ri.Generation
+		if err := c.Status().Update(context.Background(), ri); err != nil {
+			t.Fatal(err)
+		}
+		if changed, _, err := rc.refreshInstanceState(set, control, ri); err != nil || !changed {
+			t.Fatalf("cleanup after convergence: changed=%t err=%v", changed, err)
+		}
+		live := &workloadsv1alpha2.RoleInstance{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(ri), live); err != nil {
+			t.Fatal(err)
+		}
+		if changed, _, err := rc.refreshInstanceState(set, control, live); err != nil || changed {
+			t.Fatalf("unexpected repeated cleanup: changed=%t err=%v", changed, err)
+		}
+		cond := requireCustomReadyCondition(t, live)
+		if strings.Contains(cond.Message, "Lifecycle") || strings.Contains(cond.Message, "external") != external || IsInstanceReady(control, live) == external {
+			t.Fatalf("external=%v: unexpected custom readiness: %+v", external, cond)
+		}
+	}
+}

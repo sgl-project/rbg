@@ -152,14 +152,14 @@ func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSe
 
 	var state constants.RoleInstanceLifecycleStateType
 	switch lifecycle.GetRoleInstanceLifecycleState(instance) {
-	case constants.RoleInstanceLifecycleStateNormal:
-		// A completed spec move can restore a gate that was absent during
-		// pre-move cleanup. Retry the status cleanup even after a restart.
+	case "", constants.RoleInstanceLifecycleStateNormal:
+		// A completed move may restore a gate or retain a hold whose
+		// lifecycle label never reached the API server.
 		if instance.DeletionTimestamp == nil && gs.Spec.Lifecycle == nil && instance.Spec.GetUpdatePolicy().RecreatesPods() &&
-			readiness.ContainsReadinessGate(instance) && lifecycle.HasPreparingUpdateNotReadyKey(instance) &&
-			opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
-			_, _, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, true)
-			return true, 0, err
+			readiness.ContainsReadinessGate(instance) {
+			if msg, ok := lifecycle.PendingHookHold(instance); ok && !isSpecifiedDelete(gs, instance) && opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
+				return true, res.DelayDuration, readiness.New(rc.Client).RemoveNotReadyKey(instance, msg)
+			}
 		}
 	case constants.RoleInstanceLifecycleStateUpdating:
 		if opts.CheckRoleInstanceUpdateCompleted(instance) == nil {

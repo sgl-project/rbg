@@ -237,7 +237,8 @@ By default, a component listed in `startAfter` is considered ready when its entr
 ReadyReplicas >= Size  &&  Size > 0
 ```
 
-During a `RecreatePod` rebuild, the controller counts only Pods at the target
+When a RoleInstance carries the `RecreatePod` policy, including on initial
+creation in stateful mode, the controller counts only Pods at the target
 revision and checks against the desired component size. A runtime-ready Pod
 also counts if the instance controller's `InstanceReady` hold is the only
 reason it is not Ready. This lets dependent components start before the
