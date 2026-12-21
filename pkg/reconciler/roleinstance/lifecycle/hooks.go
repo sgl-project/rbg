@@ -95,16 +95,19 @@ func (c *HookControl) EnterHook(
 		instance.Annotations = make(map[string]string)
 	}
 	instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(state)
+	// A new operation supersedes any outstanding signals. Keep their keys
+	// recorded until the same transition has reached every Pod mirror.
+	recorded := recordedSignalKeys(instance)
+	for key := range recorded {
+		delete(instance.Labels, key)
+	}
 	for key, value := range hook.SignalLabels {
 		instance.Labels[key] = value
 	}
 	instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] =
-		formatSignalKeys(unionSignalKeys(recordedSignalKeys(instance), hook.SignalLabels))
+		formatSignalKeys(unionSignalKeys(recorded, hook.SignalLabels))
 
-	// The optimistic lock makes hook-state transitions compare-and-swap: two
-	// controllers (the RoleInstance reconciler and the set reconciler) write
-	// the same label, and a stale read must not silently overwrite the other
-	// writer's state.
+	// Retry if the executor acknowledged a signal or the target changed.
 	if err := c.Patch(ctx, instance,
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
@@ -112,55 +115,8 @@ func (c *HookControl) EnterHook(
 	return c.mirrorSignalLabels(ctx, instance, pods)
 }
 
-// SupersedeHook arms the given hook over a RoleInstance-owned state. The
-// superseded hooks' signal labels that the new hook does not share are removed
-// in the same optimistic-lock write, so an executor watching them stops
-// instead of acting on an operation that was interrupted. The removed keys
-// stay in the record until mirrorSignalLabels confirms their absence from
-// every member Pod, mirroring the ordinary release path.
-func (c *HookControl) SupersedeHook(
-	ctx context.Context,
-	instance *workloadsv1alpha2.RoleInstance,
-	state constants.RoleInstanceLifecycleHookStateType,
-	hook *workloadsv1alpha2.RoleInstanceLifecycleHook,
-	superseded []*workloadsv1alpha2.RoleInstanceLifecycleHook,
-	pods []*v1.Pod,
-) error {
-	if instance == nil || hook == nil {
-		return nil
-	}
-	base := instance.DeepCopy()
-	if instance.Labels == nil {
-		instance.Labels = make(map[string]string)
-	}
-	if instance.Annotations == nil {
-		instance.Annotations = make(map[string]string)
-	}
-	instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(state)
-	owned := unionSignalKeys(recordedSignalKeys(instance), hook.SignalLabels)
-	for key, value := range hook.SignalLabels {
-		instance.Labels[key] = value
-	}
-	for _, candidate := range superseded {
-		if candidate == nil {
-			continue
-		}
-		for key := range candidate.SignalLabels {
-			if _, shared := hook.SignalLabels[key]; shared {
-				continue
-			}
-			delete(instance.Labels, key)
-		}
-	}
-	instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] = formatSignalKeys(owned)
-	if err := c.Patch(ctx, instance,
-		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-		return err
-	}
-	return c.mirrorSignalLabels(ctx, instance, pods)
-}
-
-// SetHookState writes only the runtime hook state and then syncs Pod mirrors.
+// SetHookState leaves a hook without arming another one. Clear any
+// outstanding signals in the same write, including on cancellation.
 func (c *HookControl) SetHookState(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
@@ -182,56 +138,8 @@ func (c *HookControl) SetHookState(
 		}
 		instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(state)
 	}
-	if err := c.Patch(ctx, instance,
-		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-		return err
-	}
-	return c.mirrorSignalLabels(ctx, instance, pods)
-}
-
-// SetHookStateLabel returns an in-place update option function that stamps
-// the KEP-527 hook-state label. The option runs inside the same metadata
-// write as the mutation that consumes a released preUpdate grant, so Updating
-// always means the mutation was applied.
-func SetHookStateLabel(state constants.RoleInstanceLifecycleHookStateType) func(instance *workloadsv1alpha2.RoleInstance) {
-	return func(instance *workloadsv1alpha2.RoleInstance) {
-		if instance == nil {
-			return
-		}
-		if instance.Labels == nil {
-			instance.Labels = make(map[string]string)
-		}
-		instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(state)
-	}
-}
-
-// CancelHook ends an armed pre-operation hook: it removes the hook's signal
-// labels and transitions to the post-hook state in one metadata write. A
-// cancelled operation leaves neither a stale grant a later update could
-// consume nor a signal the executor keeps honoring.
-func (c *HookControl) CancelHook(
-	ctx context.Context,
-	instance *workloadsv1alpha2.RoleInstance,
-	state constants.RoleInstanceLifecycleHookStateType,
-	hook *workloadsv1alpha2.RoleInstanceLifecycleHook,
-	pods []*v1.Pod,
-) error {
-	if instance == nil {
-		return nil
-	}
-	base := instance.DeepCopy()
-	if instance.Labels == nil {
-		instance.Labels = make(map[string]string)
-	}
-	if state == "" {
-		delete(instance.Labels, constants.RoleInstanceLifecycleHookStateKey)
-	} else {
-		instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(state)
-	}
-	if hook != nil {
-		for key := range hook.SignalLabels {
-			delete(instance.Labels, key)
-		}
+	for key := range recordedSignalKeys(instance) {
+		delete(instance.Labels, key)
 	}
 	if err := c.Patch(ctx, instance,
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -245,7 +153,8 @@ func (c *HookControl) EnsurePreDeleteFinalizer(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
 ) (bool, error) {
-	if instance == nil || controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+	if instance == nil || (controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) &&
+		instance.Labels[constants.RoleInstancePreDeleteGuardLabelKey] == "true") {
 		return false, nil
 	}
 	base := instance.DeepCopy()

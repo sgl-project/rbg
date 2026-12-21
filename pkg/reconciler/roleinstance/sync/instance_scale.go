@@ -740,6 +740,19 @@ func (c *realControl) createOnePod(ctx context.Context, instance *workloadsv1alp
 	return nil
 }
 
+// HasRestartTrigger reports whether the observed Pods require a whole-instance
+// restart. Lifecycle coordination must run before Scale accepts a restart or
+// deletes any Pod. Scale still owns backoff, budget and duplicate suppression.
+func HasRestartTrigger(instance *workloadsv1alpha2.RoleInstance, active, inactive []*v1.Pod) bool {
+	if instance.Spec.GetRestartPolicy() != workloadsv1alpha2.RecreateRoleInstanceOnPodRestart {
+		return false
+	}
+	if len(inactive) != 0 {
+		active = slices.Concat(active, inactive)
+	}
+	return shouldRecreateInstance(instance, active, instance.Status.GetRestartContainerBaselines())
+}
+
 // shouldRecreateInstanceGuarded wraps shouldRecreateInstance with a deferred guard:
 // when the core logic decides to recreate, a final check ensures the deletion of the
 // pre-restart generation hasn't already started one. The guard is scoped to that

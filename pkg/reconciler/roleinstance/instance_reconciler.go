@@ -171,7 +171,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	newStatus.SetRestartContainerBaselines(instance.Status.GetRestartContainerBaselines())
 	*newStatus.CollisionCount = collisionCount
 
-	phaseFacts := r.phaseFacts(instance, &newStatus, filteredPods)
+	phaseFacts := r.phaseFacts(instance, &newStatus, filteredPods, inactivePods...)
 	lifecycleResult, err := r.prepareLifecycleOperation(ctx, instance, &newStatus, phaseFacts, filteredPods)
 	if err != nil {
 		return reconcile.Result{}, err
@@ -182,7 +182,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		res = syncResult{requeue: lifecycleHookRequeue}
 	} else {
 		res = r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
-		phaseFacts = r.phaseFacts(instance, &newStatus, filteredPods)
+		phaseFacts = r.phaseFacts(instance, &newStatus, filteredPods, inactivePods...)
 	}
 	newStatus.Phase = nextRoleInstancePhase(instance.Status.Phase, phaseFacts)
 	if phaseCompletionSatisfied(phaseFacts, &newStatus) {
@@ -536,7 +536,7 @@ func (r *reconciler) truncateHistory(
 // phaseFacts derives the controller-observed facts for the RI phase machine. External
 // readiness gates are intentionally excluded: they gate externally observed readiness
 // and parent availability, not phase completion.
-func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) roleInstancePhaseFacts {
+func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod, inactivePods ...*v1.Pod) roleInstancePhaseFacts {
 	podsPresent := podsMatchComponentTopology(instance, pods)
 
 	// Revision inequality does not cover component size changes: size is excluded
@@ -546,8 +546,14 @@ func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newSta
 	// last confirmed-ready generation and stays recovery.
 	revisionUpdate := newStatus.UpdateRevision != "" && newStatus.UpdateRevision != newStatus.CurrentRevision
 	confirmedGeneration := lastConfirmedPhaseGeneration(instance)
-	specDrivenUpdate := confirmedGeneration != 0 && instance.Generation > confirmedGeneration &&
-		!lifecycleOnlyGenerationBump(instance)
+	snapshotOnly := lifecycleOnlyGenerationBump(instance)
+	specDrivenUpdate := confirmedGeneration != 0 && instance.Generation > confirmedGeneration && !snapshotOnly
+	// A skipped snapshot generation can cause the RecreatePod rollback check
+	// to blank CurrentRevision. Preserve an ongoing recovery of the same target.
+	if snapshotOnly && instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering &&
+		newStatus.CurrentRevision == "" && instance.Status.UpdateRevision == newStatus.UpdateRevision {
+		revisionUpdate = false
+	}
 	updateActive := revisionUpdate || specDrivenUpdate
 
 	readySatisfied := true
@@ -576,20 +582,16 @@ func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newSta
 	return roleInstancePhaseFacts{
 		updateActive:          updateActive,
 		podsPresent:           podsPresent,
+		restartPending:        podsPresent && r.lifecycleEnabled(instance) && synccontrol.HasRestartTrigger(instance, pods, inactivePods),
 		readySatisfied:        readySatisfied,
 		previouslyEstablished: confirmedGeneration != 0,
 		newInstance:           instance.Status.ObservedGeneration == 0,
 	}
 }
 
-// lifecycleOnlyGenerationBump reports whether the current generation was
-// created by a lifecycle snapshot sync that landed on an already-confirmed
-// generation. The sync writes the generation marker in the same
-// optimistic-lock patch as the lifecycle spec, so the bump changes no
-// workload-relevant spec and must not reclassify the instance as updating.
-// The pre-snapshot generation must have been phase-confirmed: if an update
-// was already in flight (a size change is not in the revision), a lifecycle
-// change must not mask that update.
+// lifecycleOnlyGenerationBump identifies snapshot writes on a confirmed
+// generation or during recovery. An in-flight update (including a size
+// change excluded from the revision) must still converge normally.
 func lifecycleOnlyGenerationBump(instance *workloadsv1alpha2.RoleInstance) bool {
 	if instance == nil || instance.Annotations == nil {
 		return false
@@ -602,10 +604,11 @@ func lifecycleOnlyGenerationBump(instance *workloadsv1alpha2.RoleInstance) bool 
 	if err != nil || generation != instance.Generation {
 		return false
 	}
-	// The generation before the snapshot must have been confirmed: only then
-	// is the current bump purely the lifecycle snapshot write.
+	// Recovery cannot advance the completion latch while a Pod is missing.
+	// Multiple snapshot writes during that wait must keep the same operation.
 	confirmedGeneration := lastConfirmedPhaseGeneration(instance)
-	return confirmedGeneration == generation-1
+	return confirmedGeneration == generation-1 ||
+		(confirmedGeneration > 0 && instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering)
 }
 
 // podPhaseRuntimeReady reports controller-observed runtime readiness: the Pod
@@ -643,7 +646,7 @@ func lastConfirmedPhaseGeneration(instance *workloadsv1alpha2.RoleInstance) int6
 // exists, runtime readiness (plus the controller-owned in-place gate) is
 // satisfied, and the revisions have converged.
 func phaseCompletionSatisfied(facts roleInstancePhaseFacts, newStatus *workloadsv1alpha2.RoleInstanceStatus) bool {
-	return facts.podsPresent && facts.readySatisfied &&
+	return !facts.needsRecovery() && facts.readySatisfied &&
 		newStatus.UpdateRevision != "" && newStatus.UpdateRevision == newStatus.CurrentRevision
 }
 

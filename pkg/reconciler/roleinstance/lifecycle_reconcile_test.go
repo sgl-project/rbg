@@ -216,7 +216,7 @@ func TestPrepareLifecycleOperationSkipsPreRecoverForNewInstance(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 	require.False(t, result.blocked)
-	require.False(t, result.operation)
+	require.True(t, result.operation)
 
 	live := requireLifecycleInstance(t, c, instance)
 	require.NotContains(t, live.Labels, "consumer.example/recover")
@@ -258,43 +258,193 @@ func TestPrepareLifecycleOperationResumesRecoveringWithoutReplay(t *testing.T) {
 	require.Equal(t, constants.RoleInstanceHookStateRecovering, roleinstancelifecycle.HookState(live))
 }
 
-// Mirror of the set-side arbitration: while the owning RoleInstanceSet
-// controller holds an armed preUpdate, the RoleInstance controller must not
-// enter preRecover on the same hook-state label.
-func TestPrepareLifecycleOperationDefersPreRecoverForArmedPreUpdate(t *testing.T) {
+func TestPreRecoverGatesRestartWithAllPodsPresent(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Status.ObservedGeneration = instance.Generation
+	instance.Status.LastReadyGeneration = instance.Generation
+	instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+	instance.Status.CurrentRevision, instance.Status.UpdateRevision = "v1", "v1"
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/recover": "yes"}},
+		PostReady:  &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/register": "yes"}},
+	}
+	pods := make([]*v1.Pod, 0, len(instance.Spec.Components))
+	for _, component := range instance.Spec.Components {
+		pod := newReadinessTestPod(instance, component.Name)
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: component.Name, constants.ComponentIDLabelKey: "0"}
+		pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+		pods = append(pods, pod)
+	}
+	pods[0].Status.ContainerStatuses = []v1.ContainerStatus{{Name: "worker", RestartCount: 1}}
+	c := newLifecycleTestClient(t, instance, pods[0], pods[1])
+	r := newLifecycleTestReconciler(t, c)
+	status := instance.Status.DeepCopy()
+	facts := r.phaseFacts(instance, status, pods)
+	require.True(t, facts.podsPresent && facts.readySatisfied)
+	require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRecovering, nextRoleInstancePhase(instance.Status.Phase, facts))
+	require.False(t, phaseCompletionSatisfied(facts, status))
+	result, err := r.prepareLifecycleOperation(ctx, instance, status, facts, pods)
+	require.NoError(t, err)
+	require.True(t, result.blocked)
+	require.Equal(t, constants.RoleInstanceHookStatePreRecover, roleinstancelifecycle.HookState(instance))
+	for _, pod := range pods {
+		require.Equal(t, "yes", pod.Labels["example.org/recover"])
+	}
+
+	delete(instance.Labels, "example.org/recover")
+	require.NoError(t, c.Update(ctx, instance))
+	result, err = r.prepareLifecycleOperation(ctx, instance, status, facts, pods)
+	require.NoError(t, err)
+	require.False(t, result.blocked)
+	require.NoError(t, r.finishLifecycleOperation(ctx, instance, status, facts, result.operation, pods))
+	require.Equal(t, constants.RoleInstanceHookStateRecovering, roleinstancelifecycle.HookState(instance))
+	require.NotContains(t, instance.Labels, "example.org/register")
+
+	// The existing restart path keeps its original phase semantics without hooks.
+	instance.Spec.Lifecycle = nil
+	require.False(t, r.phaseFacts(instance, status, pods).needsRecovery())
+}
+
+func TestPreUpdateGatesPodWorkAndResumesAcrossRetries(t *testing.T) {
 	ctx := context.Background()
 	instance := newReadinessTestInstance()
 	instance.Status.ObservedGeneration = 1
+	instance.Status.CurrentRevision = "v1"
+	instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
 	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
-		// A preUpdate armed by the set controller is always paired with a
-		// configured preUpdate hook; otherwise the state is stale and cleanup
-		// correctly clears it before preRecover may enter.
 		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{
-			SignalLabels: map[string]string{"consumer.example/update": "blocked"},
+			SignalLabels: map[string]string{"example.org/drain": "yes", "example.org/save": "yes"},
 		},
 		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{
-			SignalLabels: map[string]string{"consumer.example/recover": "true"},
+			SignalLabels: map[string]string{"example.org/recover": "yes"},
 		},
 	}
-	instance.Labels = map[string]string{
-		constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStatePreUpdate),
-		"consumer.example/update":                   "blocked",
+	pod := lifecycleTestPod(instance)
+	c := newLifecycleTestClient(t, instance, pod)
+	status := &workloadsv1alpha2.RoleInstanceStatus{CurrentRevision: "v1", UpdateRevision: "v2"}
+	prepare := func(blocked bool, pods ...*v1.Pod) *workloadsv1alpha2.RoleInstance {
+		t.Helper()
+		live := requireLifecycleInstance(t, c, instance)
+		r := newLifecycleTestReconciler(t, c)
+		result, err := r.prepareLifecycleOperation(ctx, live, status,
+			roleInstancePhaseFacts{updateActive: true, podsPresent: len(pods) > 0}, pods)
+		require.NoError(t, err)
+		require.Equal(t, blocked, result.blocked)
+		require.True(t, result.operation)
+		return requireLifecycleInstance(t, c, instance)
 	}
-	c := newLifecycleTestClient(t, instance)
+
+	live := prepare(true, pod)
+	require.Equal(t, constants.RoleInstanceHookStatePreUpdate, roleinstancelifecycle.HookState(live))
+	require.Equal(t, "yes", live.Labels["example.org/drain"])
+	require.Equal(t, "yes", pod.Labels["example.org/save"])
+	delete(live.Labels, "example.org/drain")
+	require.NoError(t, c.Update(ctx, live))
+
+	// A newer target during drain must not reinstall an acknowledged signal.
+	status.UpdateRevision = "v3"
+	live = prepare(true, pod)
+	require.NotContains(t, live.Labels, "example.org/drain")
+	require.NotContains(t, pod.Labels, "example.org/drain")
+	require.Equal(t, "yes", live.Labels["example.org/save"])
+	delete(live.Labels, "example.org/save")
+	require.NoError(t, c.Update(ctx, live))
+
+	live = prepare(false, pod)
+	require.Equal(t, constants.RoleInstanceHookStateUpdating, roleinstancelifecycle.HookState(live))
+	require.NotContains(t, pod.Labels, "example.org/save")
+	require.NotContains(t, live.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
+
+	// Pod loss after a partial rebuild remains part of the same update.
+	status.UpdateRevision = "v4"
+	live = prepare(false)
+	require.Equal(t, constants.RoleInstanceHookStateUpdating, roleinstancelifecycle.HookState(live))
+	require.NotContains(t, live.Labels, "example.org/recover")
+	require.NotContains(t, live.Labels, "example.org/drain")
+}
+
+func TestUpdateInterruptsRecoveryAndPostReady(t *testing.T) {
+	for _, previous := range []constants.RoleInstanceLifecycleHookStateType{
+		constants.RoleInstanceHookStatePreRecover, constants.RoleInstanceHookStatePostReady,
+	} {
+		for _, withHook := range []bool{true, false} {
+			name := string(previous) + "WithoutPreUpdate"
+			if withHook {
+				name = string(previous) + "WithPreUpdate"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				instance := newReadinessTestInstance()
+				instance.Status.ObservedGeneration = 1
+				instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
+				instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+					PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/recover": "yes"}},
+					PostReady:  &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/register": "yes"}},
+				}
+				if withHook {
+					instance.Spec.Lifecycle.PreUpdate = &workloadsv1alpha2.RoleInstanceLifecycleHook{
+						SignalLabels: map[string]string{"example.org/update": "yes"},
+					}
+				}
+				hook := instance.Spec.Lifecycle.PreRecover
+				if previous == constants.RoleInstanceHookStatePostReady {
+					instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+					hook = instance.Spec.Lifecycle.PostReady
+				}
+				pod := lifecycleTestPod(instance)
+				pods := []*v1.Pod{pod}
+				c := newLifecycleTestClient(t, instance, pod)
+				r := newLifecycleTestReconciler(t, c)
+				require.NoError(t, r.hookControl.EnterHook(ctx, instance, previous, hook, pods))
+
+				status := &workloadsv1alpha2.RoleInstanceStatus{CurrentRevision: "v1", UpdateRevision: "v2"}
+				result, err := r.prepareLifecycleOperation(ctx, instance, status, roleInstancePhaseFacts{updateActive: true}, pods)
+				require.NoError(t, err)
+				require.Equal(t, withHook, result.blocked)
+				live := requireLifecycleInstance(t, c, instance)
+				for key := range hook.SignalLabels {
+					require.NotContains(t, live.Labels, key)
+					require.NotContains(t, pod.Labels, key)
+				}
+				if withHook {
+					require.Equal(t, constants.RoleInstanceHookStatePreUpdate, roleinstancelifecycle.HookState(live))
+					require.Equal(t, "yes", pod.Labels["example.org/update"])
+				} else {
+					require.Empty(t, roleinstancelifecycle.HookState(live))
+				}
+			})
+		}
+	}
+}
+
+func TestPreUpdateCancelledOnRevertBeforePodMutation(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Status.ObservedGeneration = 2
+	instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseUpdating
+	instance.Status.CurrentRevision = "v1"
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/update": "yes"}},
+	}
+	pod := lifecycleTestPod(instance)
+	pods := []*v1.Pod{pod}
+	c := newLifecycleTestClient(t, instance, pod)
 	r := newLifecycleTestReconciler(t, c)
+	require.NoError(t, r.hookControl.EnterHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, instance.Spec.Lifecycle.PreUpdate, pods))
 
-	newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
-	result, err := r.prepareLifecycleOperation(ctx, instance, newStatus, roleInstancePhaseFacts{
-		podsPresent: false,
-	}, nil)
+	// Rollback validation temporarily blanks currentRevision in the new status.
+	status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: "v1"}
+	result, err := r.prepareLifecycleOperation(ctx, instance, status,
+		roleInstancePhaseFacts{updateActive: true, podsPresent: true}, pods)
 	require.NoError(t, err)
-	require.True(t, result.blocked, "recovery must defer while the set controller gates an update")
-	require.True(t, result.operation)
-
+	require.False(t, result.blocked)
+	require.False(t, result.operation)
 	live := requireLifecycleInstance(t, c, instance)
-	require.Equal(t, constants.RoleInstanceHookStatePreUpdate, roleinstancelifecycle.HookState(live),
-		"an armed preUpdate must not be overwritten by a preRecover entry")
-	require.NotContains(t, live.Labels, "consumer.example/recover")
+	require.Empty(t, roleinstancelifecycle.HookState(live))
+	require.NotContains(t, live.Labels, "example.org/update")
+	require.NotContains(t, pod.Labels, "example.org/update")
 }
 
 // A generation created by a lifecycle snapshot sync is not a spec-driven
@@ -328,6 +478,42 @@ func TestPrepareLifecycleOperationIgnoresLifecycleOnlyGenerationBump(t *testing.
 	live := requireLifecycleInstance(t, c, instance)
 	require.Equal(t, constants.RoleInstanceHookStatePreRecover, roleinstancelifecycle.HookState(live))
 	require.Contains(t, live.Labels, "consumer.example/recover")
+}
+
+func TestRepeatedLifecycleSnapshotsPreserveRecoveryUntilWorkloadChanges(t *testing.T) {
+	instance := newReadinessTestInstance()
+	instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
+	instance.Status.LastPhaseCompleteGeneration = 1
+	instance.Status.ObservedGeneration = 1
+	instance.Status.CurrentRevision, instance.Status.UpdateRevision = "v1", "v1"
+	instance.Generation = 3
+	instance.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "3"}
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/recover": "yes"}},
+		PreUpdate:  &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/update": "yes"}},
+	}
+	c := newLifecycleTestClient(t, instance)
+	r := newLifecycleTestReconciler(t, c)
+	ctx := context.Background()
+	status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: "v1"}
+	for _, current := range []string{"v1", ""} {
+		status.CurrentRevision = current
+		facts := r.phaseFacts(instance, status, nil)
+		require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRecovering, nextRoleInstancePhase(instance.Status.Phase, facts))
+		result, err := r.prepareLifecycleOperation(ctx, instance, status, facts, nil)
+		require.NoError(t, err)
+		require.True(t, result.blocked)
+		require.Equal(t, constants.RoleInstanceHookStatePreRecover, roleinstancelifecycle.HookState(instance))
+	}
+
+	status.UpdateRevision = "v2"
+	facts := r.phaseFacts(instance, status, nil)
+	require.Equal(t, workloadsv1alpha2.RoleInstancePhaseUpdating, nextRoleInstancePhase(instance.Status.Phase, facts))
+	result, err := r.prepareLifecycleOperation(ctx, instance, status, facts, nil)
+	require.NoError(t, err)
+	require.True(t, result.blocked)
+	require.Equal(t, constants.RoleInstanceHookStatePreUpdate, roleinstancelifecycle.HookState(instance))
+	require.NotContains(t, instance.Labels, "example.org/recover")
 }
 
 // When no hooks remain configured, reconciliation must remove stale protocol
@@ -400,8 +586,7 @@ func TestFinishLifecycleOperationEntersPostReady(t *testing.T) {
 	require.Equal(t, "true", storedPod.Labels["consumer.example/ready"])
 }
 
-// postReady must not overwrite a pre-operation barrier armed by the other
-// controller writer on the shared hook-state label.
+// An armed preUpdate must survive a stale observation of readiness.
 func TestFinishLifecycleOperationDefersPostReadyBehindArmedPreUpdate(t *testing.T) {
 	ctx := context.Background()
 	instance := newReadinessTestInstance()
@@ -618,45 +803,7 @@ func TestLifecycleOnlyGenerationBumpRequiresConfirmedGeneration(t *testing.T) {
 	require.False(t, lifecycleOnlyGenerationBump(inFlight))
 }
 
-// Updating means the preUpdate mutation already applied. Recovery must not
-// block on it: the instance's Pod may never come back Ready, so preRecover
-// proceeds and gates the rebuild instead of deadlocking until readiness.
-func TestPrepareLifecycleOperationRecoversWhileUpdatingGrantApplied(t *testing.T) {
-	ctx := context.Background()
-	instance := newReadinessTestInstance()
-	instance.Status.ObservedGeneration = 1
-	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
-		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{
-			SignalLabels: map[string]string{"consumer.example/update": "blocked"},
-		},
-		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{
-			SignalLabels: map[string]string{"consumer.example/recover": "true"},
-		},
-	}
-	instance.Labels = map[string]string{
-		constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateUpdating),
-	}
-	c := newLifecycleTestClient(t, instance)
-	r := newLifecycleTestReconciler(t, c)
-
-	newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
-	result, err := r.prepareLifecycleOperation(ctx, instance, newStatus, roleInstancePhaseFacts{
-		podsPresent: false,
-	}, nil)
-	require.NoError(t, err)
-	require.True(t, result.blocked)
-	require.True(t, result.operation)
-
-	live := requireLifecycleInstance(t, c, instance)
-	require.Equal(t, constants.RoleInstanceHookStatePreRecover, roleinstancelifecycle.HookState(live),
-		"recovery must enter preRecover once the update mutation applied")
-	require.Contains(t, live.Labels, "consumer.example/recover")
-}
-
-// A stale Updating status (the status write after arming postReady failed, or
-// a controller restart) must not re-enter postReady after the executor
-// released it: the phase verdict of this pass, not the persisted phase, proves
-// whether a controlled operation is still in flight.
+// A stale phase can survive a failed status write after publishing postReady.
 func TestFinishLifecycleOperationDoesNotRearmReleasedPostReadyOnStalePhase(t *testing.T) {
 	ctx := context.Background()
 	instance := newReadinessTestInstance()
@@ -681,16 +828,18 @@ func TestFinishLifecycleOperationDoesNotRearmReleasedPostReadyOnStalePhase(t *te
 		UpdateRevision:  "rev-1",
 		CurrentRevision: "rev-1",
 	}
-	// The executor already removed the signal: the prepare pass releases
-	// postReady, and this pass's phase machine reports convergence.
-	_, err := r.prepareLifecycleOperation(ctx, instance, newStatus, facts, nil)
+	// Keep the receipt until Running is persisted, even after acknowledgement.
+	result, err := r.prepareLifecycleOperation(ctx, instance, newStatus, facts, nil)
 	require.NoError(t, err)
 	newStatus.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
-	err = r.finishLifecycleOperation(ctx, instance, newStatus, facts, false, nil)
+	err = r.finishLifecycleOperation(ctx, instance, newStatus, facts, result.operation, nil)
 	require.NoError(t, err)
 
 	live := requireLifecycleInstance(t, c, instance)
-	require.Empty(t, roleinstancelifecycle.HookState(live),
-		"a released postReady must not be re-armed from a stale Updating phase")
+	require.Equal(t, constants.RoleInstanceHookStatePostReady, roleinstancelifecycle.HookState(live))
 	require.NotContains(t, live.Labels, "consumer.example/ready")
+	live.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+	_, err = r.prepareLifecycleOperation(ctx, live, newStatus, facts, nil)
+	require.NoError(t, err)
+	require.Empty(t, roleinstancelifecycle.HookState(requireLifecycleInstance(t, c, instance)))
 }

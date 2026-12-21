@@ -38,7 +38,6 @@ func TestProductionPodListInventory(t *testing.T) {
 		"internal/controller/workloads/rolebasedgroupwarmup_controller.go:listWarmupPods":               1,
 		"pkg/reconciler/roleinstance/sync/restart_budget.go:listBudgetPods":                             1,
 		"pkg/reconciler/roleinstance/utils/instance_utils.go:GetActiveAndInactivePods":                  1,
-		"pkg/reconciler/roleinstanceset/statefulmode/stateful_instance_set_control.go:lifecyclePods":    1,
 	}
 	got := map[string]int{}
 	var ownedPodCallers []string
