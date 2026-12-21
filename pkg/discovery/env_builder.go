@@ -47,12 +47,13 @@ func (g *EnvBuilder) Build() []corev1.EnvVar {
 	return envVars
 }
 
-func (b *EnvBuilder) BuildLwsEnv(svcName string) []corev1.EnvVar {
-	envVars := []corev1.EnvVar{
-		{
-			Name:  constants.EnvRBGLeaderAddress,
-			Value: fmt.Sprintf("$(%s)-0.%s.%s", constants.EnvRBGRoleInstanceName, svcName, b.rbg.Namespace),
-		},
+// BuildLwsEnv keeps the service name parameter for compatibility. The RI now supplies the address.
+func (*EnvBuilder) BuildLwsEnv(_ string) []corev1.EnvVar {
+	return buildLwsEnv()
+}
+
+func buildLwsEnv() []corev1.EnvVar {
+	return []corev1.EnvVar{
 		{
 			Name: constants.EnvRBGIndex,
 			ValueFrom: &corev1.EnvVarSource{
@@ -70,7 +71,6 @@ func (b *EnvBuilder) BuildLwsEnv(svcName string) []corev1.EnvVar {
 			},
 		},
 	}
-	return envVars
 }
 
 func (g *EnvBuilder) buildLocalRoleVars() []corev1.EnvVar {

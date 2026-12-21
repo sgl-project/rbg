@@ -18,6 +18,7 @@ package discovery
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,7 +26,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
-	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
 type GroupInfoInjector interface {
@@ -39,18 +39,12 @@ type GroupInfoInjector interface {
 	) error
 }
 
-type DefaultInjector struct {
-	scheme *runtime.Scheme
-	client client.Client
-}
+type DefaultInjector struct{}
 
 var _ GroupInfoInjector = &DefaultInjector{}
 
-func NewDefaultInjector(scheme *runtime.Scheme, client client.Client) *DefaultInjector {
-	return &DefaultInjector{
-		client: client,
-		scheme: scheme,
-	}
+func NewDefaultInjector(_ *runtime.Scheme, _ client.Client) *DefaultInjector {
+	return &DefaultInjector{}
 }
 
 func (i *DefaultInjector) InjectConfig(
@@ -136,26 +130,28 @@ func (i *DefaultInjector) InjectEnv(
 	return nil
 }
 
-func (i *DefaultInjector) InjectLeaderWorkerSetEnv(ctx context.Context,
-	podSpec *corev1.PodTemplateSpec,
-	rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) error {
+// InjectLeaderWorkerSetEnv retains the original injector API for new templates.
+func (*DefaultInjector) InjectLeaderWorkerSetEnv(_ context.Context, podSpec *corev1.PodTemplateSpec,
+	_ *workloadsv1alpha2.RoleBasedGroup, _ *workloadsv1alpha2.RoleSpec) error {
+	InjectLeaderWorkerPatternEnv(podSpec, nil)
+	return nil
+}
 
-	builder := &EnvBuilder{
-		rbg:  rbg,
-		role: role,
-	}
-	svcName, err := utils.GetCompatibleHeadlessServiceName(ctx, i.client, rbg, role)
-	if err != nil {
-		return err
-	}
-
-	envVars := builder.BuildLwsEnv(svcName)
+// InjectLeaderWorkerPatternEnv preserves stored address placeholders only for matching containers.
+func InjectLeaderWorkerPatternEnv(podSpec *corev1.PodTemplateSpec, legacyAddresses map[string]corev1.EnvVar) {
+	envVars := buildLwsEnv()
 	for idx := range podSpec.Spec.Containers {
 		container := &podSpec.Spec.Containers[idx]
-		container.Env = mergeEnvVars(container.Env, envVars)
+		// The RI owns this name, even when a user provided an override.
+		container.Env = slices.DeleteFunc(container.Env, func(v corev1.EnvVar) bool {
+			return v.Name == constants.EnvRBGLeaderAddress
+		})
+		injected := envVars
+		if address, ok := legacyAddresses[container.Name]; ok {
+			injected = append([]corev1.EnvVar{address}, envVars...)
+		}
+		container.Env = mergeEnvVars(container.Env, injected)
 	}
-
-	return nil
 }
 
 // mergeEnvVars deduplicates both slices (preserving last occurrence per name),

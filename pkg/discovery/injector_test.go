@@ -636,10 +636,6 @@ func TestDefaultInjector_InjectLeaderWorkerSetEnv(t *testing.T) {
 			Value: role.Name,
 		},
 		{
-			Name:  constants.EnvRBGLeaderAddress,
-			Value: fmt.Sprintf("$(%s)-0.%s.%s", constants.EnvRBGRoleInstanceName, rbg.GetServiceName(role), rbg.Namespace),
-		},
-		{
 			Name: constants.EnvRBGIndex,
 			ValueFrom: &corev1.EnvVarSource{
 				FieldRef: &corev1.ObjectFieldSelector{
@@ -660,24 +656,24 @@ func TestDefaultInjector_InjectLeaderWorkerSetEnv(t *testing.T) {
 			Value: "existing-value",
 		},
 	}
-	roleInstanceNameIndex := -1
-	leaderAddressIndex := -1
-	for i, envVar := range podSpec.Spec.Containers[0].Env {
-		switch envVar.Name {
-		case constants.EnvRBGRoleInstanceName:
-			roleInstanceNameIndex = i
-		case constants.EnvRBGLeaderAddress:
-			leaderAddressIndex = i
-		}
-	}
-	if roleInstanceNameIndex == -1 || leaderAddressIndex == -1 {
-		t.Fatalf("expected both %s and %s in env, got: %+v", constants.EnvRBGRoleInstanceName, constants.EnvRBGLeaderAddress, podSpec.Spec.Containers[0].Env)
-	}
-	if roleInstanceNameIndex >= leaderAddressIndex {
-		t.Fatalf("expected %s to appear before %s for Kubernetes env expansion, got indexes %d and %d", constants.EnvRBGRoleInstanceName, constants.EnvRBGLeaderAddress, roleInstanceNameIndex, leaderAddressIndex)
-	}
 	if diff := cmp.Diff(expectedEnvVars, podSpec.Spec.Containers[0].Env); diff != "" {
 		t.Fatalf("Environment variables mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLeaderAddressPlaceholderStaysWithExistingContainer(t *testing.T) {
+	legacy := corev1.EnvVar{Name: constants.EnvRBGLeaderAddress, Value: "$(RBG_ROLE_INSTANCE_NAME)-0.old-svc.ns"}
+	template := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{
+		{Name: "new-sidecar"}, {Name: "main"},
+	}}}
+	InjectLeaderWorkerPatternEnv(template, map[string]corev1.EnvVar{"main": legacy})
+
+	vars := (&EnvBuilder{}).BuildLwsEnv("svc")
+	if diff := cmp.Diff(vars, template.Spec.Containers[0].Env); diff != "" {
+		t.Fatalf("new container inherited a placeholder (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(append([]corev1.EnvVar{legacy}, vars...), template.Spec.Containers[1].Env); diff != "" {
+		t.Fatalf("stored placeholder or its position changed (-want +got):\n%s", diff)
 	}
 }
 

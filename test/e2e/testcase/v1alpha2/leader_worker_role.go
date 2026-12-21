@@ -18,7 +18,6 @@ package v1alpha2
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -143,18 +142,11 @@ func RunLeaderWorkerRoleInstanceSetTestCases(f *framework.Framework) {
 			gomega.Expect(logs).To(gomega.ContainSubstring("CHECK_GROUP_SIZE=3"),
 				fmt.Sprintf("pod %s/%s does not have expected GROUP_SIZE", pod.Namespace, pod.Name))
 
-			// Verify RBG_LWP_LEADER_ADDRESS is present and non-empty.
-			addrLine := ""
-			for _, line := range strings.Split(logs, "\n") {
-				if strings.HasPrefix(line, "CHECK_LEADER_ADDRESS=") {
-					addrLine = line
-					break
-				}
-			}
-			gomega.Expect(addrLine).NotTo(gomega.BeEmpty(),
-				fmt.Sprintf("pod %s/%s does not have LEADER_ADDRESS line", pod.Namespace, pod.Name))
-			gomega.Expect(strings.TrimPrefix(addrLine, "CHECK_LEADER_ADDRESS=")).NotTo(gomega.BeEmpty(),
-				fmt.Sprintf("pod %s/%s has empty LEADER_ADDRESS value", pod.Namespace, pod.Name))
+			address := fmt.Sprintf("%s-0.%s.%s", pod.Labels[constants.RoleInstanceNameLabelKey], rbg.GetServiceName(&role), pod.Namespace)
+			gomega.Expect(pod.Spec.Containers[0].Env).To(gomega.ContainElement(corev1.EnvVar{
+				Name: constants.EnvRBGLeaderAddress, Value: address,
+			}))
+			gomega.Expect(logs).To(gomega.ContainSubstring("CHECK_LEADER_ADDRESS=" + address + "\n"))
 
 			if componentName == "leader" {
 				gomega.Expect(logs).To(gomega.ContainSubstring("CHECK_WORKER_INDEX=0"),

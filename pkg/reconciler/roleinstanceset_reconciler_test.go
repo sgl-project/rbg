@@ -225,8 +225,13 @@ func TestRoleInstanceSetReconciler_LeaderWorkerPattern_WithTemplateRef(t *testin
 			assert.NoError(t, err)
 			assert.Equal(t, expectedRevisionHash, ris.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)])
 
-			// Verify RoleInstanceTemplate
-			assert.NotNil(t, ris.Spec.RoleInstanceTemplate)
+			require.Len(t, ris.Spec.RoleInstanceTemplate.Components, 2)
+			for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+				require.NotEmpty(t, component.Template.Spec.Containers)
+				for _, env := range component.Template.Spec.Containers[0].Env {
+					assert.NotEqual(t, constants.EnvRBGLeaderAddress, env.Name)
+				}
+			}
 		})
 	}
 }

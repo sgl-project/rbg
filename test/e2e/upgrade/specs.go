@@ -454,6 +454,20 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				gomega.BeNil(), "restartPolicyConfig was written onto an object that never had it",
 			)
 
+			ris := &workloadsv1alpha2.RoleInstanceSet{}
+			gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKey{
+				Namespace: f.Namespace, Name: lwp.GetWorkloadName(&lwp.Spec.Roles[0]),
+			}, ris)).To(gomega.Succeed())
+			legacyAddress := corev1.EnvVar{
+				Name:  constants.EnvRBGLeaderAddress,
+				Value: fmt.Sprintf("$(RBG_ROLE_INSTANCE_NAME)-0.%s.%s", sharedServiceName(fxLwp, lwpRole), f.Namespace),
+			}
+			gomega.Expect(ris.Spec.RoleInstanceTemplate.Components).To(gomega.HaveLen(2))
+			for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+				gomega.Expect(component.Template.Spec.Containers[0].Env).To(gomega.ContainElement(legacyAddress),
+					"removing the stored %s address placeholder would change the revision", component.Name)
+			}
+
 			cc := &workloadsv1alpha2.RoleBasedGroup{}
 			gomega.Expect(
 				f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxCustom}, cc),

@@ -53,6 +53,9 @@ type PodReconciler struct {
 	injectObjects []string
 	gangScheduler scheduler.GangScheduler
 	recorder      record.EventRecorder
+
+	legacyLeaderAddresses map[string]corev1.EnvVar
+
 	// engineRuntimePlan is the role-level resolver output; engineRuntimePosition
 	// names which template this reconciler renders ("leader", "worker", a
 	// component name, or the role's own name under standalonePattern). Both
@@ -204,9 +207,7 @@ func (r *PodReconciler) ConstructPodTemplateSpecApplyConfiguration(
 		}
 	}
 	if utils.ContainsString(r.injectObjects, lwpEnvInjector) {
-		if err := injector.InjectLeaderWorkerSetEnv(ctx, &podTemplateSpec, rbg, role); err != nil {
-			return nil, fmt.Errorf("failed to inject env vars: %w", err)
-		}
+		discovery.InjectLeaderWorkerPatternEnv(&podTemplateSpec, r.legacyLeaderAddresses)
 	}
 	if r.engineRuntimePlan != nil {
 		// KEP-531 render pipeline: the patch passes run after the full

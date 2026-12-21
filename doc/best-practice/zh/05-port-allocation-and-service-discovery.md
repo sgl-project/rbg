@@ -113,10 +113,11 @@ Controller 自动向每个 Pod 注入以下环境变量，供推理引擎在运�
 #### LeaderWorkerPattern 特有变量
 | 变量 | 值 | 说明 |
 | --- | --- | --- |
-| `RBG_LWP_LEADER_ADDRESS` | Leader Pod 的 FQDN | 计算值：`$(RBG_ROLE_INSTANCE_NAME)-0.{svcName}.{namespace}` |
+| `RBG_LWP_LEADER_ADDRESS` | Leader Pod 的 DNS 地址 | RI 控制器在创建 Pod 时写入 `{instanceName}-0.{leaderServiceName}.{namespace}` |
 | `RBG_LWP_WORKER_INDEX` | 当前 Worker 的索引 | Downward API（`component-index` label） |
 | `RBG_LWP_GROUP_SIZE` | 组内总 Pod 数 | Downward API（`component-size` label） |
 
+Leader 和 Worker 都使用 Leader 组件的 Service 名称。新建的 RoleInstanceSet 模板不再包含 `RBG_LWP_LEADER_ADDRESS`。升级时，已有模板保留原占位符，避免触发滚动更新。新建和重建的 Pod 都会收到完整地址，运行中的 Pod 保留原有环境变量。回退到旧版控制器时，旧版可能会为新模板补上占位符并触发滚动更新。
 
 > **说明**：Size 相关的环境变量（如 `RBG_LWP_GROUP_SIZE`）在扩缩容时会变化，但 Controller 有意不将这些变量注入到非 LWP 场景中，避免因副本数变化触发 Pod 重建。
 >
