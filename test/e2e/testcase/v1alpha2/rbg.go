@@ -240,11 +240,20 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 					// template on the children. Sampling before that reads the partitions the children
 					// were created with, where every role holds its whole replica count back, so the
 					// check reports no progress on a rollout that has simply not been planned yet.
+					// Both children have to exist and be ready before their revisions are captured. An
+					// empty capture would let the wait below accept the first revision it ever sees, and
+					// the completion check would then pass even if both children had been created with
+					// the new template and no coordinated rollout had happened at all.
 					previousRevisions := make(map[string]string, len(rbg.Spec.Roles))
 					for i := range rbg.Spec.Roles {
 						name := rbg.Spec.Roles[i].Name
+						gomega.Eventually(func() string {
+							return roleInstanceSetUpdateRevision(f, rbg, name)
+						}, utils.Timeout, utils.Interval).ShouldNot(gomega.BeEmpty(),
+							"role %s has to render a revision before the change is applied", name)
 						previousRevisions[name] = roleInstanceSetUpdateRevision(f, rbg, name)
 					}
+					f.ExpectRbgV2Equal(rbg)
 
 					updateRbgV2(
 						f, rbg, func(rbg *workloadsv1alpha2.RoleBasedGroup) {
@@ -261,8 +270,10 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 						name := rbg.Spec.Roles[i].Name
 						gomega.Eventually(func() string {
 							return roleInstanceSetUpdateRevision(f, rbg, name)
-						}, utils.Timeout, utils.Interval).ShouldNot(gomega.Equal(previousRevisions[name]),
-							"role %s has to observe the new template before its partition means anything", name)
+						}, utils.Timeout, utils.Interval).Should(gomega.And(
+							gomega.Not(gomega.BeEmpty()),
+							gomega.Not(gomega.Equal(previousRevisions[name])),
+						), "role %s has to observe a new revision before its partition means anything", name)
 					}
 
 					roleInstanceSets := make([]workloadsv1alpha2.RoleInstanceSet, 0, len(rbg.Spec.Roles))
