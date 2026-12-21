@@ -115,6 +115,12 @@ func (r *ReconcileInstanceSet) doReconcile(ctx context.Context, request reconcil
 		return reconcile.Result{}, err
 	}
 
+	// Hooks are Stateful-only. A pattern change since dispatch must go
+	// back through lifecycle validation and stale member cleanup.
+	if set.DeletionTimestamp == nil && workloadsv1alpha2.HasRoleInstanceLifecycleHooks(set.Spec.RoleInstanceTemplate.Lifecycle) {
+		return reconcile.Result{RequeueAfter: time.Second}, nil
+	}
+
 	setControl := core.New(set)
 	if setControl.IsInitializing() {
 		klog.V(4).Infof("InstanceSet %s skip reconcile for initializing", request)

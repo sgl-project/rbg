@@ -1053,7 +1053,7 @@ func TestPreDeleteReleasesRestartBudgetRetentionAfterGrant(t *testing.T) {
 }
 
 func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
-	for _, scenario := range []string{"initial snapshot", "corrected initial target", "update completed", "recovery completed", "lost Running write"} {
+	for _, scenario := range []string{"initial snapshot", "corrected initial target", "missing previous revision", "update completed", "recovery completed", "lost Running write"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			ri := newReadinessTestInstance()
@@ -1074,7 +1074,7 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 				if scenario == "initial snapshot" {
 					ri.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "1:2"}
 				}
-			case "update completed", "recovery completed":
+			case "update completed", "recovery completed", "missing previous revision":
 				ri.Generation = 2
 				ri.Status.ObservedGeneration = 2
 				ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
@@ -1090,6 +1090,15 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 				pod.Labels[constants.ComponentNameLabelKey] = "router"
 				pod.Labels[constants.ComponentIDLabelKey] = "0"
 				instanceutil.WriteRevisionHash(pod, rev.Name)
+				if scenario == "missing previous revision" {
+					// Only the new revision remains in the history cache. The old
+					// member must survive until the pending update is authorized.
+					ri.Spec.UpdatePolicy = nil
+					ri.Status.CurrentRevision = "old"
+					instanceutil.WriteRevisionHash(pod, "old")
+					ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStatePreUpdate), "example.org/update": "yes"}
+					ri.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "example.org/update"}
+				}
 				pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
 				objects = append(objects, pod)
 			case "lost Running write":
@@ -1125,6 +1134,20 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 			case "update completed", "recovery completed":
 				require.Equal(t, "yes", live.Labels["example.org/register"])
 				require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRunning, live.Status.Phase)
+			case "missing previous revision":
+				key := client.ObjectKeyFromObject(lifecycleTestPod(ri))
+				for i := 0; i < 2; i++ {
+					var pod v1.Pod
+					require.NoError(t, c.Get(ctx, key, &pod))
+					require.Nil(t, pod.DeletionTimestamp)
+					require.Equal(t, "old", live.Status.CurrentRevision)
+					require.Equal(t, "yes", live.Labels["example.org/update"])
+					live = step()
+				}
+				delete(live.Labels, "example.org/update")
+				require.NoError(t, c.Update(ctx, live))
+				step()
+				require.True(t, apierrors.IsNotFound(c.Get(ctx, key, &v1.Pod{})))
 			case "lost Running write":
 				require.Equal(t, "yes", live.Labels["example.org/recover"])
 				require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRecovering, live.Status.Phase)
