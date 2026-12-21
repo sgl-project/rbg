@@ -9824,6 +9824,10 @@ func Test_partitionFor_FullyUpdatedChildKeepsTheTargetOnScaleUp(t *testing.T) {
 		stateful: true,
 	}
 
-	assert.Equal(t, int32(6), partitionFor(in),
-		"a fully updated child keeps the boundary the target sets instead of releasing every new ordinal")
+	// The child is already past the target: four instances are updated at the target revision and the
+	// target allows two, so no boundary can satisfy it. The rule stays total by adding nothing: the
+	// role holds at the count it renders with. Granting the two the target would leave it at six
+	// updated, which is further past the target than it already is.
+	assert.Equal(t, int32(8), partitionFor(in),
+		"a child already past its target holds at the rendered count instead of being granted more")
 }
