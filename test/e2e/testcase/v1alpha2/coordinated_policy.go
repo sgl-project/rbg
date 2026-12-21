@@ -102,12 +102,17 @@ func RunCoordinatedPolicyTestCases(f *framework.Framework) {
 			}, 30, 2).Should(gomega.BeTrue(),
 				"update progress skew between role-a and role-b should not exceed maxSkew=1")
 
-			// Wait for full update to complete
+			// Wait for the rollout itself to finish. Readiness alone is not the condition here: the RBG
+			// reports Ready while a coordinated rollout is still moving one instance at a time, so
+			// waiting on it and then asserting the updated counts read a half-rolled state.
+			gomega.Eventually(func() [2]int {
+				return [2]int{
+					countUpdatedRoleInstances(f, rbg, "role-a"),
+					countUpdatedRoleInstances(f, rbg, "role-b"),
+				}
+			}, utils.Timeout, utils.Interval).Should(gomega.Equal([2]int{4, 4}),
+				"both roles have to finish their rollout, not merely report ready")
 			f.ExpectRbgV2Equal(rbg)
-
-			// Verify all instances are updated
-			gomega.Expect(countUpdatedRoleInstances(f, rbg, "role-a")).Should(gomega.Equal(4))
-			gomega.Expect(countUpdatedRoleInstances(f, rbg, "role-b")).Should(gomega.Equal(4))
 
 			// Verify stability after coordinated update
 			finalPodUIDs := getPodUIDsForRole(f, rbg, "role-a")

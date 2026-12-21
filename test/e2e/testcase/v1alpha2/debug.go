@@ -152,6 +152,14 @@ func dumpV2RoleInstanceSetWorkload(f *framework.Framework, namespace, risName st
 			ris.Status.Replicas, ris.Status.ReadyReplicas, ris.Status.CurrentReplicas, ris.Status.UpdatedReplicas)
 		fmt.Printf("[RoleInstanceSet] CurrentRevision=%s, UpdateRevision=%s\n",
 			ris.Status.CurrentRevision, ris.Status.UpdateRevision)
+		// The partition is what the coordination rendered for this role, so a skew failure can be read
+		// against the boundary the controller actually wrote rather than inferred from the pod counts.
+		partition := "<unset>"
+		if ris.Spec.UpdateStrategy.Partition != nil {
+			partition = ris.Spec.UpdateStrategy.Partition.String()
+		}
+		fmt.Printf("[RoleInstanceSet] Spec: Replicas=%v, Partition=%s, MaxUnavailable=%v\n",
+			ris.Spec.Replicas, partition, ris.Spec.UpdateStrategy.MaxUnavailable)
 		for _, cond := range ris.Status.Conditions {
 			fmt.Printf("  - Type=%s, Status=%s, Reason=%s, Message=%s\n",
 				cond.Type, cond.Status, cond.Reason, cond.Message)
