@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	kubecontroller "k8s.io/kubernetes/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -63,6 +64,27 @@ type realStatusUpdater struct {
 }
 
 func (r *realStatusUpdater) UpdateInstanceStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) error {
+	// During early rollback, the RI watch can overtake the Pod DELETE.
+	// Only count cached members still active under the same UID. A newer
+	// same-name replacement must first reach the Pod informer as well.
+	if instance.Spec.GetUpdatePolicy().RecreatesPods() && newStatus.CurrentRevision == "" &&
+		newStatus.UpdateRevision != "" && podsMatchComponentTopology(instance, pods) {
+		// Match the owner-indexed cache even if a member lost its labels.
+		confirmed := make([]*v1.Pod, 0, len(pods))
+		for _, pod := range pods {
+			live := &v1.Pod{}
+			if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(pod), live); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return err
+			}
+			if live.UID == pod.UID && metav1.IsControlledBy(live, instance) && kubecontroller.IsPodActive(live) {
+				confirmed = append(confirmed, pod)
+			}
+		}
+		pods = confirmed
+	}
 	observed := r.calculateStatus(instance, newStatus, newStatus.Conditions, pods)
 	for _, pod := range pods {
 		// Only desired members attribute the Ready snapshot to a group, as in the
