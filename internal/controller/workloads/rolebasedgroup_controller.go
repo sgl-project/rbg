@@ -2938,18 +2938,22 @@ type partitionInput struct {
 //   - a partition a pin decided is left alone, because that is a decision about the role rather than
 //     a target derived from a band.
 //
-// boundarySwitches carries the two readings the maintainer has not settled. Both default to the
-// stricter reading, so his answer moves a constant rather than reopening the derivation.
+// boundarySwitches carries the two readings the maintainer has not settled, so his answer moves a
+// constant rather than reopening the derivation. Each field is read where its decision is made;
+// the value recorded here is the reading the code takes today, which is the one the tests pin.
 type boundarySwitches struct {
 	// scaledRoleInBand measures the band for a role scaled in the same round on the count it renders
-	// with. False leaves such a role outside the band for that round.
+	// with. False leaves such a role out of the band for that round, so a role whose replica count is
+	// moving does not pace its peers until the resize settles.
 	scaledRoleInBand bool
-	// slowestMustAdvance requires the slowest role to advance when the band allows it, rather than
-	// only requiring that some coordinated role advances.
+	// slowestMustAdvance requires the slowest role itself to advance for a round to count as
+	// advancing, rather than accepting any coordinated role advancing in its place. It decides when
+	// an unsatisfiable band is reported: true reports one whenever the slowest role cannot move,
+	// false only when no coordinated role can.
 	slowestMustAdvance bool
 }
 
-var boundaryReading = boundarySwitches{scaledRoleInBand: true, slowestMustAdvance: true}
+var boundaryReading = boundarySwitches{scaledRoleInBand: true, slowestMustAdvance: false}
 
 // partitionFor derives the boundary a role renders with.
 //
@@ -3801,6 +3805,14 @@ func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
 			// iteration order, so such a role takes no part in the band at all.
 			continue
 		}
+		if !boundaryReading.scaledRoleInBand {
+			// The other reading: a role whose replica count is moving in this round is left out of
+			// the band rather than pacing its peers on a count it has not rendered yet.
+			if target, scaled := scalingTargets[role.Name]; scaled &&
+				(role.Replicas == nil || target != *role.Replicas) {
+				continue
+			}
+		}
 		desiredReplicas[role.Name] = rendered
 	}
 	for _, status := range roleStatuses {
@@ -3974,8 +3986,15 @@ func calculateNextRollingTarget(
 			break
 		}
 	}
-	if !anyOtherRoleAdvanced &&
-		uncappedSlowestTarget <= updatedReplicas[slowestRole] &&
+	// Which roles have to advance for the round to count as advancing is the reading the maintainer
+	// has not settled. Today any coordinated role advancing is enough; the stricter reading is that
+	// the slowest role itself has to move, and a round where only its peers move is reported as an
+	// unsatisfiable band instead of being released.
+	roundAdvanced := anyOtherRoleAdvanced || uncappedSlowestTarget > updatedReplicas[slowestRole]
+	if boundaryReading.slowestMustAdvance {
+		roundAdvanced = uncappedSlowestTarget > updatedReplicas[slowestRole]
+	}
+	if !roundAdvanced &&
 		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
 		return nil, &unreachableBandError{detail: fmt.Sprintf(
 			"maxSkew %s cannot be satisfied: %s has %d of %d replicas updated and %s has %d of %d, "+
