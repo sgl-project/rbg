@@ -2,6 +2,7 @@ package workloads
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,9 +16,11 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	constants "sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/scheduler"
 	"sigs.k8s.io/rbgs/pkg/scheduler/common"
+	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
 // These tests state the invariants the coordinated rolling boundary has to hold, one per test, so a
@@ -365,6 +368,94 @@ func TestInvariant_GangMarkerAloneDoesNotEstablishTheSchedulingFields(t *testing
 	// so it is not evidence of a change either way.
 	assert.False(t, gangDecorationMismatch(role, ris, strategy, "", false),
 		"nothing was injected, so the schedulerName is not the controller's to compare")
+}
+
+// I1, at the revision boundary: switching a role from an inline template to a shared one that
+// renders the same Pod template is not a template change. The projection has to credit the progress
+// the child already made instead of reading its label as the previous template's.
+func TestInvariant_TemplateFormSwitchKeepsTheCreditedProgress(t *testing.T) {
+	ctx := context.Background()
+	podTemplate := func(image string) *corev1.PodTemplateSpec {
+		return &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: image}}},
+		}
+	}
+	inline := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{
+			{Name: "a", Replicas: ptr.To(int32(4)), Pattern: workloadsv1alpha2.Pattern{
+				StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+					TemplateSource: workloadsv1alpha2.TemplateSource{Template: podTemplate("nginx:v1")},
+				},
+			}},
+			{Name: "b", Replicas: ptr.To(int32(4)), Pattern: workloadsv1alpha2.Pattern{
+				StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+					TemplateSource: workloadsv1alpha2.TemplateSource{Template: podTemplate("nginx:v1")},
+				},
+			}},
+		}},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(inline).Build()
+
+	inlineRevision, err := utils.NewRevision(ctx, cli, inline, nil)
+	require.NoError(t, err)
+	require.NoError(t, cli.Create(ctx, inlineRevision))
+	inlineHashes, err := utils.GetRolesRevisionHash(inlineRevision)
+	require.NoError(t, err)
+
+	// The same group, written the other way: both roles reference one shared template whose Pod
+	// template is the one they carried inline.
+	switched := inline.DeepCopy()
+	switched.Spec.RoleTemplates = []workloadsv1alpha2.RoleTemplate{{Name: "shared", Template: *podTemplate("nginx:v1")}}
+	for i := range switched.Spec.Roles {
+		switched.Spec.Roles[i].Pattern = workloadsv1alpha2.Pattern{
+			StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+				TemplateSource: workloadsv1alpha2.TemplateSource{TemplateRef: &workloadsv1alpha2.TemplateRef{Name: "shared"}},
+			},
+		}
+	}
+	switchedRevision, err := utils.NewRevision(ctx, cli, switched, inlineRevision)
+	require.NoError(t, err)
+	switchedHashes, err := utils.GetRolesRevisionHash(switchedRevision)
+	require.NoError(t, err)
+	switchedProjection, err := utils.GetRolesTemplateHash(switchedRevision)
+	require.NoError(t, err)
+	require.NotEqual(t, inlineHashes["a"], switchedHashes["a"],
+		"the persisted label covers the form the role was written in, so the switch moves it")
+
+	// Both children still render the inline label, and both are one of four into the rollout.
+	children := map[string]*workloadsv1alpha2.RoleInstanceSet{}
+	for _, name := range []string{"a", "b"} {
+		role := &workloadsv1alpha2.RoleSpec{Name: name}
+		children[name] = &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       switched.GetWorkloadName(role),
+				Namespace:  switched.Namespace,
+				Generation: 2,
+				Labels:     map[string]string{fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, name): inlineHashes[name]},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To(int32(4))},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: 2, Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4,
+			},
+		}
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+	}
+
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+	progress := r.progressAtTargetRevision(ctx, switched, roleStatuses, children, switchedHashes, switchedProjection)
+	for _, name := range []string{"a", "b"} {
+		require.True(t, progress[name].known, "role %s: the child's status describes what it renders", name)
+		assert.Equal(t, int32(1), progress[name].updated,
+			"role %s: the instance it already updated is progress toward the template it still renders, whichever form the role is written in", name)
+	}
 }
 
 func abs32(v int32) int32 {
