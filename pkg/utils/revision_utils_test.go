@@ -1321,3 +1321,88 @@ func TestGetRolesTemplateHash_UnmergeablePatchIsAnError(t *testing.T) {
 			"a patch the merge cannot apply has to be reported rather than hashed as the unpatched body")
 	}
 }
+
+// TestGetRolesTemplateHash_ResolvesComponentPatches covers a leader-worker role: the projection
+// hashes the leader and worker templates the child renders, so a shared base edit that both
+// component patches override leaves every rendered template identical and must not move the
+// projection. Hashing the base alone would read that edit as a template change, reset a partially
+// updated role's progress and hand it a partition that rolls instances back.
+func TestGetRolesTemplateHash_ResolvesComponentPatches(t *testing.T) {
+	imagePatch := func(image string) map[string]interface{} {
+		return map[string]interface{}{
+			"spec": map[string]interface{}{"containers": []interface{}{
+				map[string]interface{}{"name": "c", "image": image},
+			}},
+		}
+	}
+	// leader and worker patches may be empty, which leaves that component rendering the base.
+	revisionFor := func(name, sharedImage, leaderImage, workerImage string) *appsv1.ControllerRevision {
+		pattern := map[string]interface{}{
+			"size":        int64(2),
+			"templateRef": map[string]interface{}{"name": "shared"},
+		}
+		if leaderImage != "" {
+			pattern["leaderTemplatePatch"] = imagePatch(leaderImage)
+		}
+		if workerImage != "" {
+			pattern["workerTemplatePatch"] = imagePatch(workerImage)
+		}
+		raw := map[string]interface{}{
+			"spec": map[string]interface{}{
+				"roles": []interface{}{
+					map[string]interface{}{"name": "lw", "leaderWorkerPattern": pattern},
+				},
+				"roleTemplates": []interface{}{
+					map[string]interface{}{
+						"name": "shared",
+						"template": map[string]interface{}{
+							"spec": map[string]interface{}{"containers": []interface{}{
+								map[string]interface{}{"name": "c", "image": sharedImage},
+							}},
+						},
+					},
+				},
+			},
+		}
+		data, err := json.Marshal(raw)
+		require.NoError(t, err)
+		return &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Data:       runtime.RawExtension{Raw: data},
+		}
+	}
+
+	// Both components override the image, so the shared edit reaches nothing the child runs.
+	before, err := GetRolesTemplateHash(revisionFor("grp-1", "nginx:v1", "nginx:leader", "nginx:worker"))
+	require.NoError(t, err)
+	after, err := GetRolesTemplateHash(revisionFor("grp-2", "nginx:v1b", "nginx:leader", "nginx:worker"))
+	require.NoError(t, err)
+	assert.Equal(t, before["lw"], after["lw"],
+		"both component patches override the image, so the shared edit does not change what either component renders")
+
+	// The persisted role hash keeps the raw base and the raw patches, which is what earlier releases
+	// wrote and what the child's revision label was built from.
+	persistedBefore, err := GetRolesRevisionHash(revisionFor("grp-1", "nginx:v1", "nginx:leader", "nginx:worker"))
+	require.NoError(t, err)
+	persistedAfter, err := GetRolesRevisionHash(revisionFor("grp-2", "nginx:v1b", "nginx:leader", "nginx:worker"))
+	require.NoError(t, err)
+	assert.NotEqual(t, persistedBefore["lw"], persistedAfter["lw"],
+		"the persisted role hash covers the raw shared template, which is what earlier releases wrote")
+
+	// With only the leader patched, the worker still renders the shared image, so the same edit has
+	// to move the projection.
+	partialBefore, err := GetRolesTemplateHash(revisionFor("grp-3", "nginx:v1", "nginx:leader", ""))
+	require.NoError(t, err)
+	partialAfter, err := GetRolesTemplateHash(revisionFor("grp-4", "nginx:v1b", "nginx:leader", ""))
+	require.NoError(t, err)
+	assert.NotEqual(t, partialBefore["lw"], partialAfter["lw"],
+		"the worker renders the shared image, so editing it changes what the child runs")
+
+	// Editing a component patch changes what that component renders, so the projection moves.
+	patched, err := GetRolesTemplateHash(revisionFor("grp-5", "nginx:v1", "nginx:leader", "nginx:worker"))
+	require.NoError(t, err)
+	repatched, err := GetRolesTemplateHash(revisionFor("grp-6", "nginx:v1", "nginx:leader-2", "nginx:worker"))
+	require.NoError(t, err)
+	assert.NotEqual(t, patched["lw"], repatched["lw"],
+		"the leader patch decides what the leader renders, so editing it moves the projection")
+}

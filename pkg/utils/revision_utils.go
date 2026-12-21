@@ -407,7 +407,17 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 			templateBytes = inlineTemplate
 		}
 		if len(templateBytes) > 0 {
-			hf.Write(templateBytes)
+			components, hasComponents, err := componentTemplateBytes(roleMap, templateBytes, withoutStrategy)
+			if err != nil {
+				return nil, err
+			}
+			if hasComponents {
+				for _, component := range components {
+					hf.Write(component)
+				}
+			} else {
+				hf.Write(templateBytes)
+			}
 		}
 
 		result[nameVal] = rand.SafeEncodeString(fmt.Sprint(hf.Sum32()))
@@ -565,6 +575,50 @@ func referencedTemplateBytes(
 	}
 
 	return templateBytes, nil
+}
+
+// componentTemplateBytes returns the effective leader and worker templates of a leader-worker role:
+// the base template with each component's own patch applied, in that order. A role with another
+// pattern, or with no component patch, returns false so the base template is hashed once.
+//
+// The projection has to hash what each component renders for the same reason it resolves a
+// templateRef patch: when both component patches override a field, editing the shared base leaves
+// every rendered template identical, and hashing the base alone would read that edit as a template
+// change, reset the role's progress and hand a partially updated role a partition that rolls
+// instances back. The patches themselves stay in the role JSON, so editing one still moves the
+// projection.
+func componentTemplateBytes(roleMap map[string]interface{}, base []byte, resolve bool) ([][]byte, bool, error) {
+	if !resolve {
+		return nil, false, nil
+	}
+	pattern, ok := roleMap["leaderWorkerPattern"].(map[string]interface{})
+	if !ok {
+		return nil, false, nil
+	}
+	keys := []string{"leaderTemplatePatch", "workerTemplatePatch"}
+	if pattern[keys[0]] == nil && pattern[keys[1]] == nil {
+		return nil, false, nil
+	}
+	components := make([][]byte, 0, len(keys))
+	for _, key := range keys {
+		raw := pattern[key]
+		if raw == nil {
+			components = append(components, base)
+			continue
+		}
+		patchBytes, err := json.Marshal(raw)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to marshal %s: %w", key, err)
+		}
+		merged, err := strategicpatch.StrategicMergePatch(base, patchBytes, corev1.PodTemplateSpec{})
+		if err != nil {
+			// The renderer applies the same patch to the same base and fails the role for the same
+			// reason, so hashing past it would credit progress the child never made.
+			return nil, false, fmt.Errorf("failed to apply %s: %w", key, err)
+		}
+		components = append(components, merged)
+	}
+	return components, true, nil
 }
 
 // stripTemplateRef removes the template reference from the role's pattern. The projection hashes the
