@@ -51,9 +51,11 @@ changes only controller-side fields (`restartPolicyConfig`, `readinessGates` —
 neither renders into a Pod spec) still moves the RoleInstance spec, and the
 new policy governs subsequent reconciles immediately. The move leaves the
 instance’s Pods running. With stateless surge, scale-in can still remove
-original instances and their Pods even on a policy-only revision. To force
-a full restart of an otherwise unchanged template, change a Pod-affecting
-field or delete the Pods.
+original instances and their Pods even on a policy-only revision. To request a rollout
+without changing the image, change an annotation on the component's Pod
+template. Manually deleting Pods can trigger group recovery and exhaust
+the [restart budget](failure-handling.md), preventing replacement Pods
+from being created.
 
 Three paths still replace the RoleInstance object itself:
 

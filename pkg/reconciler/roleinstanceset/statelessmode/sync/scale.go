@@ -183,10 +183,8 @@ func validateSurgePorts(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet
 }
 
 func (rc *realControl) managePreparingDelete(set *workloadsv1alpha2.RoleInstanceSet, instances, instancesInPreDelete []*workloadsv1alpha2.RoleInstance, numToDelete int) (bool, error) {
-	//  We do not allow regret once the instance enter PreparingDelete state if MarkNotReady is set.
-	// Actually, there is a bug cased by this transformation from PreparingDelete to Normal,
-	// i.e., Lifecycle Updated Hook may be lost if the instance was transformed from Updating state
-	// to PreparingDelete.
+	// Do not cancel a drain while the configured lifecycle still requires MarkNotReady.
+	// Returning directly to Normal can skip the Updated hook if deletion interrupted an update.
 	if lifecycle.IsLifecycleMarkRoleInstanceNotReady(set.Spec.Lifecycle) {
 		return false, nil
 	}
@@ -203,7 +201,8 @@ func (rc *realControl) managePreparingDelete(set *workloadsv1alpha2.RoleInstance
 
 		klog.V(3).Infof("InstanceSet %s patch instance %s lifecycle from PreparingDelete to Normal",
 			utils.GetControllerKey(set), instance.Name)
-		if updated, gotInstance, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, false); err != nil {
+		// Clear any preDeleteHook hold before dropping the label that identifies it.
+		if updated, gotInstance, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, true); err != nil {
 			return modified, err
 		} else if updated {
 			modified = true

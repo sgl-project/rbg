@@ -1064,7 +1064,7 @@ func (ssc *defaultStatefulInstanceSetControl) persistRolloutReplacementState(
 //	   waiting for the API to acknowledge).
 //	⑤ The observed in-memory snapshot for every base ord [partition,
 //	   replicas) shows: at updateRev, isCreated, isHealthy, !isTerminating,
-//	   and ObservedGeneration synced.
+//	   ObservedGeneration synced, and all RecreatePod members updated.
 //
 // We never write to the in-memory rev label after an in-place update (see
 // inPlaceUpdateInstance), so the snapshot is the unmodified Phase-A read.
@@ -1108,7 +1108,7 @@ func shouldAdvanceCurrentRevision(
 		if !isHealthy(inst) {
 			return false
 		}
-		if inst.Status.ObservedGeneration < inst.Generation {
+		if inst.Status.ObservedGeneration < inst.Generation || instanceinplace.RecreatePodUpdatePending(inst) {
 			return false
 		}
 	}

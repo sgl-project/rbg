@@ -226,16 +226,23 @@ The per-component annotation **`rolebasedgroup.workloads.x-k8s.io/component-depe
 
 | Field | Description |
 |-------|-------------|
-| `startAfter` | Component names that must have `ReadyReplicas >= Size` before this component starts |
+| `startAfter` | Components that must satisfy the [start order](#start-order) check before this component starts |
 | `deleteAfter` | Component names that must be fully deleted before this component is removed |
 
 #### Start Order
 
-A component listed in `startAfter` is considered ready when its entry in `RoleInstance.Status.ComponentStatuses` satisfies:
+By default, a component listed in `startAfter` is considered ready when its entry in `RoleInstance.Status.ComponentStatuses` satisfies:
 
 ```text
 ReadyReplicas >= Size  &&  Size > 0
 ```
+
+During a `RecreatePod` rebuild, the controller counts only Pods at the target
+revision and checks against the desired component size. A runtime-ready Pod
+also counts if the instance controller's `InstanceReady` hold is the only
+reason it is not Ready. This lets dependent components start before the
+whole instance is ready. Other readiness gates still apply, and this check
+does not make the Pod a Ready service endpoint.
 
 Components without `startAfter` constraints start immediately in parallel.
 

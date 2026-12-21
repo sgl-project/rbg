@@ -1022,3 +1022,59 @@ func TestRecreateBudgetRejectsStaleReady(t *testing.T) {
 	moved.Status.ComponentStatuses[0].UpdatedReplicas = 1
 	check(1)
 }
+
+func TestCanceledDeleteReleasesRecreatePodBudget(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	set.Spec.Replicas = ptr.To[int32](2)
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+	ri := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+		Name: "cancel-delete", Namespace: "default", UID: "cancel-delete",
+		Labels: map[string]string{apps.ControllerRevisionHashLabelKey: "old"},
+	}}
+	ri.Spec.ReadinessGates = []workloadsv1alpha2.RoleInstanceReadinessGate{{ConditionType: workloadsv1alpha2.RoleInstanceCustomReady}}
+	ri.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{
+		{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"},
+		{Type: workloadsv1alpha2.RoleInstanceCustomReady, Status: "True"},
+	}
+	other := ri.DeepCopy()
+	other.Name, other.UID = "other", "other"
+	lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStatePreparingDelete)(ri)
+	ri.Status.Conditions[1].Status = "False"
+	ri.Status.Conditions[1].Message = `[{"userAgent":"Lifecycle","key":"preDeleteHook"}]`
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).WithObjects(ri).Build()
+	move := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+	rc := &realControl{
+		Client: c, lifecycleControl: lifecycle.New(c),
+		recorder: record.NewFakeRecorder(10), inplaceControl: move,
+	}
+
+	// The set restored its replica count and removed lifecycle during the drain.
+	instances := []*workloadsv1alpha2.RoleInstance{ri, other}
+	_, preDelete, count := getPlannedDeletedInstances(set, instances)
+	if changed, err := rc.managePreparingDelete(set, instances, preDelete, count); err != nil || !changed {
+		t.Fatalf("cancel deletion: changed=%v err=%v", changed, err)
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ri), live); err != nil {
+		t.Fatal(err)
+	}
+	if lifecycle.GetRoleInstanceLifecycleState(live) != constants.RoleInstanceLifecycleStateNormal || requireCustomReadyCondition(t, live).Status != "True" {
+		t.Fatalf("canceled drain left a lifecycle hold: %v", live.Status.Conditions)
+	}
+	control := core.New(set)
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new"}}
+	if moved, err := rc.moveInstanceSpecForRecreatePod(set, control, target, nil, live); err != nil || !moved || move.updateCalls != 1 {
+		t.Fatalf("move spec: moved=%v calls=%d err=%v", moved, move.updateCalls, err)
+	}
+	// The recording update control only applies the policy. Model the revision label after the move.
+	live.Labels[apps.ControllerRevisionHashLabelKey] = target.Name
+	instances[0] = live
+	indexes := limitUpdateIndexes(control, 0, expectationDiffs{updateNum: 1, updateMaxUnavailable: 1}, []int{1}, instances, target.Name)
+	if len(indexes) != 1 || indexes[0] != 1 {
+		t.Fatalf("expected next replica to be eligible, got %v", indexes)
+	}
+}
