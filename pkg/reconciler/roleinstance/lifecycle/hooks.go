@@ -119,6 +119,20 @@ func (c *HookControl) EnterHook(
 		return c.SetHookState(ctx, instance, state, pods)
 	}
 
+	if err := c.PublishHook(ctx, instance, state, hook); err != nil {
+		return err
+	}
+	return c.mirrorSignalLabels(ctx, instance, pods)
+}
+
+// PublishHook persists a hook on its authoritative RI. The caller must sync
+// the Pod mirrors, which can be delayed until after status for postReady.
+func (c *HookControl) PublishHook(
+	ctx context.Context,
+	instance *workloadsv1alpha2.RoleInstance,
+	state constants.RoleInstanceLifecycleHookStateType,
+	hook *workloadsv1alpha2.RoleInstanceLifecycleHook,
+) error {
 	base := instance.DeepCopy()
 	if instance.Labels == nil {
 		instance.Labels = make(map[string]string)
@@ -140,11 +154,7 @@ func (c *HookControl) EnterHook(
 		formatSignalKeys(unionSignalKeys(recorded, hook.SignalLabels))
 
 	// Retry if the executor acknowledged a signal or the target changed.
-	if err := c.Patch(ctx, instance,
-		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-		return err
-	}
-	return c.mirrorSignalLabels(ctx, instance, pods)
+	return c.Patch(ctx, instance, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 // SetHookState leaves a hook without arming another one. Clear any
@@ -290,6 +300,16 @@ func (c *HookControl) mirrorSignalLabels(
 			continue
 		}
 		labels := make(map[string]any)
+		// A partially acknowledged key can be absent from the durable record
+		// while its hook is still active. Repair visible Pod drift without
+		// repeatedly patching keys that have already been cleared.
+		for key := range activeSignals(instance) {
+			if _, present := pod.Labels[key]; present {
+				if _, exists := instance.Labels[key]; !exists {
+					labels[key] = nil
+				}
+			}
+		}
 		for key := range recorded {
 			value, exists := instance.Labels[key]
 			if !exists {
@@ -343,9 +363,9 @@ func (c *HookControl) mirrorSignalLabels(
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
-// CleanupPostReady clears the asynchronous postReady state after its executor
-// removed the signal label.
-func (c *HookControl) CleanupPostReady(
+// SyncPostReady runs after the status write succeeds. Until then the state
+// proves that the transition was published, even after a fast acknowledgement.
+func (c *HookControl) SyncPostReady(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
 	lifecycle *workloadsv1alpha2.RoleInstanceLifecycle,
@@ -357,13 +377,35 @@ func (c *HookControl) CleanupPostReady(
 	if HookState(instance) != constants.RoleInstanceHookStatePostReady {
 		return nil
 	}
-	if !HookReleased(instance, lifecycle.PostReady) {
-		return nil
-	}
 	if err := c.SyncRuntimeLabels(ctx, instance, lifecycle, pods); err != nil {
 		return err
 	}
+	if !HookReleased(instance, lifecycle.PostReady) {
+		return nil
+	}
 	return c.SetHookState(ctx, instance, "", pods)
+}
+
+func activeSignals(instance *workloadsv1alpha2.RoleInstance) map[string]string {
+	cfg := instance.Spec.Lifecycle
+	if cfg == nil {
+		return nil
+	}
+	var hook *workloadsv1alpha2.RoleInstanceLifecycleHook
+	switch HookState(instance) {
+	case constants.RoleInstanceHookStatePreUpdate:
+		hook = cfg.PreUpdate
+	case constants.RoleInstanceHookStatePreRecover:
+		hook = cfg.PreRecover
+	case constants.RoleInstanceHookStatePreDelete:
+		hook = cfg.PreDelete
+	case constants.RoleInstanceHookStatePostReady:
+		hook = cfg.PostReady
+	}
+	if hook == nil {
+		return nil
+	}
+	return hook.SignalLabels
 }
 
 func configuredSignalKeys(lifecycle *workloadsv1alpha2.RoleInstanceLifecycle) map[string]struct{} {

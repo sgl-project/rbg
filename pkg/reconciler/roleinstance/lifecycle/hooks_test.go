@@ -319,7 +319,7 @@ func contains(obj metav1.Object, finalizer string) bool {
 	return false
 }
 
-func TestHookControlCleanupPostReady(t *testing.T) {
+func TestHookControlSyncPostReady(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
@@ -364,8 +364,8 @@ func TestHookControlCleanupPostReady(t *testing.T) {
 		ctx, instance, constants.RoleInstanceHookStatePostReady, hook, []*corev1.Pod{}); err != nil {
 		t.Fatalf("EnterHook() error = %v", err)
 	}
-	if err := control.CleanupPostReady(ctx, instance, lifecycle, []*corev1.Pod{pod}); err != nil {
-		t.Fatalf("CleanupPostReady() error = %v", err)
+	if err := control.SyncPostReady(ctx, instance, lifecycle, []*corev1.Pod{pod}); err != nil {
+		t.Fatalf("SyncPostReady() error = %v", err)
 	}
 	live := &workloadsv1alpha2.RoleInstance{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(instance), live); err != nil {
@@ -380,8 +380,8 @@ func TestHookControlCleanupPostReady(t *testing.T) {
 	if err := c.Update(ctx, live); err != nil {
 		t.Fatal(err)
 	}
-	if err := control.CleanupPostReady(ctx, live, lifecycle, []*corev1.Pod{pod}); err != nil {
-		t.Fatalf("CleanupPostReady() error = %v", err)
+	if err := control.SyncPostReady(ctx, live, lifecycle, []*corev1.Pod{pod}); err != nil {
+		t.Fatalf("SyncPostReady() error = %v", err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(instance), live); err != nil {
 		t.Fatal(err)

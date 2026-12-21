@@ -214,13 +214,10 @@ func (r *reconciler) prepareLifecycleOperation(
 			return lifecycleOperationResult{}, err
 		}
 	}
-	if err := r.hookControl.SyncRuntimeLabels(ctx, instance, lifecycleConfig, pods); err != nil {
-		return lifecycleOperationResult{}, err
-	}
-	// Acknowledge postReady cleanup only once the phase write succeeded.
-	// Until then its state proves that the transition was already published.
-	if instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRunning {
-		if err := r.hookControl.CleanupPostReady(ctx, instance, lifecycleConfig, pods); err != nil {
+	// Pending postReady mirrors are asynchronous. Retry them after status
+	// so Pod patch failures cannot stall readiness or superseding operations.
+	if lifecycle.HookState(instance) != constants.RoleInstanceHookStatePostReady {
+		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, lifecycleConfig, pods); err != nil {
 			return lifecycleOperationResult{}, err
 		}
 	}
@@ -388,8 +385,8 @@ func (r *reconciler) finishLifecycleOperation(
 		if !operation {
 			return nil
 		}
-		return r.hookControl.EnterHook(
-			ctx, instance, constants.RoleInstanceHookStatePostReady, instance.Spec.Lifecycle.PostReady, pods)
+		return r.hookControl.PublishHook(
+			ctx, instance, constants.RoleInstanceHookStatePostReady, instance.Spec.Lifecycle.PostReady)
 	}
 
 	if state == constants.RoleInstanceHookStateUpdating ||

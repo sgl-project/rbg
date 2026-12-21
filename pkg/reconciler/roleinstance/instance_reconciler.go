@@ -186,6 +186,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 	var res syncResult
 	if lifecycleResult.blocked {
+		logger.V(4).Info("Waiting for lifecycle acknowledgement", "instance", klog.KObj(instance), "state", lifecycle.HookState(instance))
 		res = syncResult{requeue: lifecycleHookRequeue}
 	} else {
 		res = r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
@@ -207,6 +208,20 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, err
 	}
 
+	r.clearRestartingIfReady(instance, &newStatus)
+	if lifecycle.HookState(instance) == constants.RoleInstanceHookStatePostReady {
+		if err := r.hookControl.SyncPostReady(ctx, instance, instance.Spec.Lifecycle, lifecyclePods); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
+
+	if err = r.truncateHistory(filteredPods, revisions, currentRevision, updateRevision); err != nil {
+		logger.Error(err, "Failed to truncate history for Instance")
+	}
+	return reconcile.Result{RequeueAfter: res.requeue}, res.err
+}
+
+func (r *reconciler) clearRestartingIfReady(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) {
 	// Clear the in-memory restarting cache when the instance becomes Ready, but
 	// only when no restart wave is in progress: a trigger can fire while the pod
 	// snapshot is still Ready (for example a container restart), and clearing the
@@ -226,11 +241,6 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 			}
 		}
 	}
-
-	if err = r.truncateHistory(filteredPods, revisions, currentRevision, updateRevision); err != nil {
-		logger.Error(err, "Failed to truncate history for Instance")
-	}
-	return reconcile.Result{RequeueAfter: res.requeue}, res.err
 }
 
 func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (reconcile.Result, error) {
@@ -247,6 +257,7 @@ func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *wo
 		}
 	}
 	if blocked {
+		klog.FromContext(ctx).V(4).Info("Waiting for preDelete acknowledgement or Pod termination", "instance", klog.KObj(instance), "state", lifecycle.HookState(instance))
 		return reconcile.Result{RequeueAfter: lifecycleHookRequeue}, nil
 	}
 	return reconcile.Result{}, nil
