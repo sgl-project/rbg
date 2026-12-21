@@ -542,9 +542,11 @@ func referencedTemplateBytes(
 		}
 		merged, err := strategicpatch.StrategicMergePatch(templateBytes, patchBytes, corev1.PodTemplateSpec{})
 		if err != nil {
-			// A patch the merge cannot apply is still part of what the child renders, and failing
-			// the hash here would stop the reconcile. The unpatched body is the closest reading.
-			return templateBytes, nil
+			// A patch the merge cannot apply is not something to hash past: the renderer applies the
+			// same patch to the same template and fails the role for the same reason, so a projection
+			// that fell back to the unpatched body would report two different unmergeable patches as
+			// the same template and credit progress the child never made.
+			return nil, fmt.Errorf("failed to apply roleTemplate patch %q: %w", templateName, err)
 		}
 		return merged, nil
 	}

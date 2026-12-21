@@ -9802,3 +9802,28 @@ func Test_CalculateRollingUpdateForAllCoordination_InvalidBudgetKeepsTheRulePin(
 	assert.Nil(t, strategies["a"].MaxUnavailable,
 		"the malformed budget must not reach the child")
 }
+
+// Test_partitionFor_FullyUpdatedChildKeepsTheTargetOnScaleUp covers the seam in partitionFor: a child
+// that is fully updated at the count it was observed at has no partial mix, so the ordinal-count loop
+// is skipped. With four of four updated at four replicas, a scale to eight and a target of two, the
+// boundary is six. The skip is load-bearing: with no ordinal short of the boundary the loop reads
+// every ordinal below it as carried, need falls to zero and the boundary walks to eight, which
+// creates all four new ordinals at the target revision in one round.
+func Test_partitionFor_FullyUpdatedChildKeepsTheTargetOnScaleUp(t *testing.T) {
+	held := intstr.FromInt32(0)
+	in := partitionInput{
+		rendered:  8,
+		target:    2,
+		hasTarget: true,
+		observed: roleProgressAtTargetRevision{
+			known:         true,
+			replicas:      4,
+			updated:       4,
+			heldPartition: &held,
+		},
+		stateful: true,
+	}
+
+	assert.Equal(t, int32(6), partitionFor(in),
+		"a fully updated child keeps the boundary the target sets instead of releasing every new ordinal")
+}

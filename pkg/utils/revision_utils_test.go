@@ -1216,3 +1216,54 @@ func TestGetRolesTemplateHash_ResolvesTheRolePatch(t *testing.T) {
 	assert.Equal(t, plain["a"], redundant["a"],
 		"a patch that repeats the shared template renders the same workload, so the projection stays")
 }
+
+// TestGetRolesTemplateHash_UnmergeablePatchIsAnError covers a role patch the strategic merge cannot
+// apply. The renderer applies the same patch to the same template and fails the role for the same
+// reason, so the projection must not fall back to the unpatched body: two different unmergeable
+// patches would then hash identically and the role would be credited with progress it never made.
+func TestGetRolesTemplateHash_UnmergeablePatchIsAnError(t *testing.T) {
+	revisionFor := func(patch interface{}) *appsv1.ControllerRevision {
+		raw := map[string]interface{}{
+			"spec": map[string]interface{}{
+				"roles": []interface{}{
+					map[string]interface{}{
+						"name": "a",
+						"standalonePattern": map[string]interface{}{
+							"templateRef": map[string]interface{}{
+								"name":  "shared",
+								"patch": patch,
+							},
+						},
+					},
+				},
+				"roleTemplates": []interface{}{
+					map[string]interface{}{
+						"name": "shared",
+						"template": map[string]interface{}{
+							"spec": map[string]interface{}{"containers": []interface{}{
+								map[string]interface{}{"name": "c", "image": "nginx:v1"},
+							}},
+						},
+					},
+				},
+			},
+		}
+		data, err := json.Marshal(raw)
+		require.NoError(t, err)
+		return &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "grp-1", Namespace: "default"},
+			Data:       runtime.RawExtension{Raw: data},
+		}
+	}
+
+	// The patch field is a raw JSON extension, so a body that is not an object is storable and the
+	// strategic merge refuses it. Two such patches used to project as the same unpatched template.
+	for _, patch := range []interface{}{
+		[]interface{}{1, 2},
+		"scalar",
+	} {
+		_, err := GetRolesTemplateHash(revisionFor(patch))
+		require.ErrorContains(t, err, "failed to apply roleTemplate patch",
+			"a patch the merge cannot apply has to be reported rather than hashed as the unpatched body")
+	}
+}
