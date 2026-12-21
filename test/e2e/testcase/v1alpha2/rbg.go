@@ -297,11 +297,15 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 					}
 					gomega.Expect(coordinatedPartitions).Should(gomega.Equal(len(rbg.Spec.Roles)))
 
-					// Read the partitions again until the controller has planned the round: the sample
-					// above is taken as soon as the children exist, which can be before the first
-					// coordinated pass writes anything but the whole-count hold.
-					gomega.Eventually(func() int {
-						allowed := 0
+					// "Can start" is a property of the rollout, not of one sample of the partitions. A
+					// single-replica role finishes its update as soon as it is allowed to, and the
+					// partition then returns to the replica count because there is nothing left to
+					// update - so sampling for a partition that allows progress catches either the
+					// moment before the round is planned or the moment after it has completed, and
+					// misses the only window that answers the question. What cannot happen is the
+					// deadlock: the rollout has to reach the new revision on every instance.
+					gomega.Eventually(func() int32 {
+						updated := int32(0)
 						for i := range rbg.Spec.Roles {
 							ris := &workloadsv1alpha2.RoleInstanceSet{}
 							if err := f.Client.Get(f.Ctx, client.ObjectKey{
@@ -310,13 +314,14 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 							}, ris); err != nil {
 								return 0
 							}
-							if roleInstanceSetAllowsRollingProgress(ris) {
-								allowed++
+							if ris.Status.UpdateRevision != "" &&
+								ris.Status.CurrentRevision == ris.Status.UpdateRevision {
+								updated += ris.Status.UpdatedReplicas
 							}
 						}
-						return allowed
-					}, utils.Timeout, utils.Interval).Should(gomega.BeNumerically(">", 0),
-						"a coordinated rollout over single-replica roles has to be allowed to start")
+						return updated
+					}, utils.Timeout, utils.Interval).Should(gomega.BeNumerically(">=", 2),
+						"a coordinated rollout over single-replica roles has to reach the new revision on both roles")
 				},
 			)
 
@@ -564,25 +569,6 @@ func updateRbgV2(
 			return f.Client.Update(f.Ctx, rbg) == nil
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.BeTrue())
-}
-
-func roleInstanceSetAllowsRollingProgress(ris *workloadsv1alpha2.RoleInstanceSet) bool {
-	if ris.Spec.Replicas == nil {
-		return false
-	}
-	if ris.Spec.UpdateStrategy.Partition == nil {
-		return true
-	}
-
-	partition, err := intstr.GetScaledValueFromIntOrPercent(
-		ris.Spec.UpdateStrategy.Partition,
-		int(*ris.Spec.Replicas),
-		true,
-	)
-	if err != nil {
-		return false
-	}
-	return int32(partition) < *ris.Spec.Replicas
 }
 
 // updateRbgSetV2 updates a v1alpha2 RoleBasedGroupSet with the given update function.
