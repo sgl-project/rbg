@@ -146,7 +146,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 	newStatus := workloadsv1alpha2.RoleInstanceStatus{
 		ObservedGeneration:          instance.Generation,
-		CurrentRevision:             currentRevision.Name,
+		CurrentRevision:             observedCurrentRevision(instance, currentRevision.Name, updateRevision.Name),
 		UpdateRevision:              updateRevision.Name,
 		CollisionCount:              new(int32),
 		LabelSelector:               selector.String(),
@@ -250,6 +250,16 @@ func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *wo
 		return reconcile.Result{RequeueAfter: lifecycleHookRequeue}, nil
 	}
 	return reconcile.Result{}, nil
+}
+
+// getActiveRevisions falls back to the target when history is missing.
+// That fallback cannot authorize Pod replacement or cancel preUpdate.
+// Keep the last observed revision until calculateStatus confirms convergence.
+func observedCurrentRevision(instance *workloadsv1alpha2.RoleInstance, current, target string) string {
+	if current == target && instance.Status.CurrentRevision != "" && instance.Spec.Lifecycle.Effective() != nil {
+		return instance.Status.CurrentRevision
+	}
+	return current
 }
 
 // A target can return before its last rollout completed (C -> A -> B -> A).
