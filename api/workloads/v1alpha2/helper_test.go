@@ -672,6 +672,22 @@ func TestValidateRollingUpdate_PartitionBelowReplicas(t *testing.T) {
 			wantErr: "spec.roles[0].rolloutStrategy.rollingUpdate.partition: 3 must be less than replicas 3; " +
 				"set paused: true to hold the whole rollout",
 		},
+		{
+			// The shared parser clamps a negative value to zero, so a negative partition used to be
+			// admitted and then read as "release everything". The coordination refuses it while
+			// deriving a rule and holds the rollout with a warning, which is a reachable warning path
+			// that admission is the right place to close.
+			name:      "negative_absolute_partition",
+			replicas:  4,
+			partition: intstr.FromInt32(-1),
+			wantErr:   `spec.roles[0].rolloutStrategy.rollingUpdate.partition: must not be negative, got "-1"`,
+		},
+		{
+			name:      "negative_percentage_partition",
+			replicas:  4,
+			partition: intstr.FromString("-10%"),
+			wantErr:   `spec.roles[0].rolloutStrategy.rollingUpdate.partition: must not be negative, got "-10%"`,
+		},
 	}
 
 	for _, tt := range tests {

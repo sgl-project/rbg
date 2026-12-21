@@ -196,8 +196,21 @@ func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []e
 	}
 
 	if ru.Partition != nil {
+		// The shared parser clamps a negative value to zero, so the raw form has to be inspected:
+		// admitting a negative partition used to be read as "release everything", and the
+		// coordination then refuses it while deriving a rule and holds the rollout with a warning.
+		// Both the integer and the percentage form are checked before the parser sees them.
+		negative := ru.Partition.Type == intstr.Int && ru.Partition.IntVal < 0
+		if ru.Partition.Type == intstr.String && strings.HasPrefix(strings.TrimSpace(ru.Partition.StrVal), "-") {
+			negative = true
+		}
 		partition, err := intstr.GetScaledValueFromIntOrPercent(ru.Partition, int(replicas), true)
-		if err != nil {
+		if negative {
+			errs = append(errs, fmt.Errorf(
+				"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: must not be negative, got %q",
+				index, ru.Partition.String(),
+			))
+		} else if err != nil {
 			errs = append(errs, fmt.Errorf(
 				"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: invalid value %q",
 				index, ru.Partition.String(),
