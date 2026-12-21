@@ -216,7 +216,7 @@ func (r *reconciler) prepareLifecycleOperation(
 	}
 	// Pending postReady mirrors are asynchronous. Retry them after status
 	// so Pod patch failures cannot stall readiness or superseding operations.
-	if lifecycle.HookState(instance) != constants.RoleInstanceHookStatePostReady {
+	if !lifecycle.MirrorsAfterStatus(lifecycle.HookState(instance)) {
 		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, lifecycleConfig, pods); err != nil {
 			return lifecycleOperationResult{}, err
 		}

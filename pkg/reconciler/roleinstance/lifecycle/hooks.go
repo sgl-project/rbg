@@ -143,7 +143,7 @@ func (c *HookControl) PublishHook(
 	instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(state)
 	// A new operation supersedes any outstanding signals. Keep their keys
 	// recorded until the same transition has reached every Pod mirror.
-	recorded := recordedSignalKeys(instance)
+	recorded := transitionKeys(base)
 	for key := range recorded {
 		delete(instance.Labels, key)
 	}
@@ -180,12 +180,21 @@ func (c *HookControl) SetHookState(
 		}
 		instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(state)
 	}
-	for key := range recordedSignalKeys(instance) {
+	recorded := transitionKeys(base)
+	if len(recorded) > 0 {
+		instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] = formatSignalKeys(recorded)
+	}
+	for key := range recorded {
 		delete(instance.Labels, key)
 	}
 	if err := c.Patch(ctx, instance,
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
+	}
+	// Once granted, retry any superseded signals after the workload and
+	// status have progressed, just like the original asynchronous postReady.
+	if MirrorsAfterStatus(state) {
+		return nil
 	}
 	return c.mirrorSignalLabels(ctx, instance, pods)
 }
@@ -257,12 +266,12 @@ func (c *HookControl) SyncRuntimeLabels(
 	if len(recorded) == 0 {
 		return nil
 	}
-	configured := configuredSignalKeys(lifecycle)
+	configured := activeSignals(HookState(instance), lifecycle)
 
 	base := instance.DeepCopy()
 	changed := false
 	for key := range recorded {
-		if _, active := configured[key]; active {
+		if value, active := configured[key]; active && value == instance.Labels[key] {
 			continue
 		}
 		if _, exists := instance.Labels[key]; exists {
@@ -303,7 +312,7 @@ func (c *HookControl) mirrorSignalLabels(
 		// A partially acknowledged key can be absent from the durable record
 		// while its hook is still active. Repair visible Pod drift without
 		// repeatedly patching keys that have already been cleared.
-		for key := range activeSignals(instance) {
+		for key := range activeSignals(HookState(instance), instance.Spec.Lifecycle) {
 			if _, present := pod.Labels[key]; present {
 				if _, exists := instance.Labels[key]; !exists {
 					labels[key] = nil
@@ -363,36 +372,32 @@ func (c *HookControl) mirrorSignalLabels(
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
-// SyncPostReady runs after the status write succeeds. Until then the state
+// SyncAfterStatus runs after the status write succeeds. Until then the state
 // proves that the transition was published, even after a fast acknowledgement.
-func (c *HookControl) SyncPostReady(
+func (c *HookControl) SyncAfterStatus(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
 	lifecycle *workloadsv1alpha2.RoleInstanceLifecycle,
 	pods []*v1.Pod,
 ) error {
-	if instance == nil || lifecycle == nil || lifecycle.PostReady == nil {
-		return nil
-	}
-	if HookState(instance) != constants.RoleInstanceHookStatePostReady {
+	if instance == nil || !MirrorsAfterStatus(HookState(instance)) {
 		return nil
 	}
 	if err := c.SyncRuntimeLabels(ctx, instance, lifecycle, pods); err != nil {
 		return err
 	}
-	if !HookReleased(instance, lifecycle.PostReady) {
+	if HookState(instance) != constants.RoleInstanceHookStatePostReady || lifecycle == nil || !HookReleased(instance, lifecycle.PostReady) {
 		return nil
 	}
 	return c.SetHookState(ctx, instance, "", pods)
 }
 
-func activeSignals(instance *workloadsv1alpha2.RoleInstance) map[string]string {
-	cfg := instance.Spec.Lifecycle
+func activeSignals(state constants.RoleInstanceLifecycleHookStateType, cfg *workloadsv1alpha2.RoleInstanceLifecycle) map[string]string {
 	if cfg == nil {
 		return nil
 	}
 	var hook *workloadsv1alpha2.RoleInstanceLifecycleHook
-	switch HookState(instance) {
+	switch state {
 	case constants.RoleInstanceHookStatePreUpdate:
 		hook = cfg.PreUpdate
 	case constants.RoleInstanceHookStatePreRecover:
@@ -408,21 +413,25 @@ func activeSignals(instance *workloadsv1alpha2.RoleInstance) map[string]string {
 	return hook.SignalLabels
 }
 
-func configuredSignalKeys(lifecycle *workloadsv1alpha2.RoleInstanceLifecycle) map[string]struct{} {
-	out := make(map[string]struct{})
-	if lifecycle == nil {
-		return out
-	}
-	for _, hookName := range workloadsv1alpha2.LifecycleHookNames() {
-		hook := workloadsv1alpha2.RoleInstanceLifecycleHookFor(lifecycle, hookName)
-		if hook == nil {
-			continue
-		}
-		for key := range hook.SignalLabels {
-			out[key] = struct{}{}
+// transitionKeys keeps partially acknowledged keys through preemption.
+// A Pod may have regained an old signal since the last cleanup, and after
+// switching hooks the previous configuration can no longer identify it.
+func transitionKeys(previous *workloadsv1alpha2.RoleInstance) map[string]struct{} {
+	keys := recordedSignalKeys(previous)
+	if len(keys) > 0 {
+		for key := range activeSignals(HookState(previous), previous.Spec.Lifecycle) {
+			if _, exists := previous.Labels[key]; !exists {
+				keys[key] = struct{}{}
+			}
 		}
 	}
-	return out
+	return keys
+}
+
+// MirrorsAfterStatus identifies operations whose Pod mirrors must never
+// gate workload progress. Pending barriers still synchronize before release.
+func MirrorsAfterStatus(state constants.RoleInstanceLifecycleHookStateType) bool {
+	return state == constants.RoleInstanceHookStatePostReady || state == constants.RoleInstanceHookStateUpdating || state == constants.RoleInstanceHookStateRecovering
 }
 
 func recordedSignalKeys(instance *workloadsv1alpha2.RoleInstance) map[string]struct{} {

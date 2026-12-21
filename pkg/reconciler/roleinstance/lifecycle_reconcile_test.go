@@ -320,7 +320,7 @@ func TestPreRecoverGatesRestartWithAllPodsPresent(t *testing.T) {
 	permit, err := r.prepareLifecycleOperation(ctx, instance, status, oldFacts, cached)
 	require.NoError(t, err)
 	require.False(t, permit.blocked)
-	require.NoError(t, r.hookControl.SyncPostReady(ctx, instance, instance.Spec.Lifecycle, cached))
+	require.NoError(t, r.hookControl.SyncAfterStatus(ctx, instance, instance.Spec.Lifecycle, cached))
 	require.False(t, r.phaseFacts(instance, status, cached).needsRecovery(), "gate and Scale must consume the same restart evidence")
 	require.NotContains(t, cached[0].Labels, "example.org/register")
 	facts := r.phaseFacts(instance, status, pods)
@@ -445,6 +445,7 @@ func TestUpdateInterruptsRecoveryAndPostReady(t *testing.T) {
 				result, err := r.prepareLifecycleOperation(ctx, instance, status, roleInstancePhaseFacts{updateActive: true}, pods)
 				require.NoError(t, err)
 				require.Equal(t, withHook, result.blocked)
+				require.NoError(t, r.hookControl.SyncAfterStatus(ctx, instance, instance.Spec.Lifecycle, pods))
 				live := requireLifecycleInstance(t, c, instance)
 				for key := range hook.SignalLabels {
 					require.NotContains(t, live.Labels, key)
@@ -667,7 +668,7 @@ func TestFinishLifecycleOperationEntersPostReady(t *testing.T) {
 	live := requireLifecycleInstance(t, c, instance)
 	require.Equal(t, constants.RoleInstanceHookStatePostReady, roleinstancelifecycle.HookState(live))
 	require.Equal(t, "true", live.Labels["consumer.example/ready"])
-	require.NoError(t, r.hookControl.SyncPostReady(ctx, live, live.Spec.Lifecycle, []*v1.Pod{pod}))
+	require.NoError(t, r.hookControl.SyncAfterStatus(ctx, live, live.Spec.Lifecycle, []*v1.Pod{pod}))
 	storedPod := &v1.Pod{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), storedPod))
 	require.Equal(t, "true", storedPod.Labels["consumer.example/ready"])
@@ -770,7 +771,7 @@ func TestFinishLifecycleOperationSkipsSteadyReadyInstance(t *testing.T) {
 
 // After the postReady executor removes the signal label, reconciliation
 // clears the asynchronous state instead of re-arming it on every pass.
-func TestSyncPostReadyCleansReleasedSignal(t *testing.T) {
+func TestSyncAfterStatusCleansReleasedSignal(t *testing.T) {
 	ctx := context.Background()
 	instance := newReadinessTestInstance()
 	instance.Status.ObservedGeneration = 1
@@ -795,7 +796,7 @@ func TestSyncPostReadyCleansReleasedSignal(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 
-	require.NoError(t, r.hookControl.SyncPostReady(ctx, instance, instance.Spec.Lifecycle, nil))
+	require.NoError(t, r.hookControl.SyncAfterStatus(ctx, instance, instance.Spec.Lifecycle, nil))
 	live := requireLifecycleInstance(t, c, instance)
 	require.Empty(t, roleinstancelifecycle.HookState(live))
 	require.NotContains(t, live.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
@@ -927,7 +928,7 @@ func TestFinishLifecycleOperationDoesNotRearmReleasedPostReadyOnStalePhase(t *te
 	require.Equal(t, constants.RoleInstanceHookStatePostReady, roleinstancelifecycle.HookState(live))
 	require.NotContains(t, live.Labels, "consumer.example/ready")
 	live.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
-	require.NoError(t, r.hookControl.SyncPostReady(ctx, live, live.Spec.Lifecycle, nil))
+	require.NoError(t, r.hookControl.SyncAfterStatus(ctx, live, live.Spec.Lifecycle, nil))
 	require.Empty(t, roleinstancelifecycle.HookState(requireLifecycleInstance(t, c, instance)))
 }
 
@@ -1193,6 +1194,7 @@ func TestRepairPartiallyAcknowledgedMirror(t *testing.T) {
 	ri := newReadinessTestInstance()
 	hook := &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/a": "yes", "example.org/b": "yes"}}
 	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreUpdate: hook}
+	ri.Spec.Lifecycle.PreDelete = &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/delete": "yes"}}
 	pod := lifecycleTestPod(ri)
 	c := newLifecycleTestClient(t, ri, pod)
 	ri = requireLifecycleInstance(t, c, ri)
@@ -1210,4 +1212,68 @@ func TestRepairPartiallyAcknowledgedMirror(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
 	require.NotContains(t, pod.Labels, "example.org/a")
 	require.Equal(t, "yes", pod.Labels["example.org/b"])
+	pod.Labels["example.org/a"] = "yes"
+	require.NoError(t, c.Update(ctx, pod))
+	require.NoError(t, control.EnterHook(ctx, ri, constants.RoleInstanceHookStatePreDelete, ri.Spec.Lifecycle.PreDelete, pods))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	require.NotContains(t, pod.Labels, "example.org/a")
+	require.NotContains(t, pod.Labels, "example.org/b")
+	require.Equal(t, "yes", pod.Labels["example.org/delete"])
+}
+
+func TestPendingSignalsRetireOnReconfiguration(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	hook := &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/a": "yes", "example.org/b": "yes", "example.org/c": "yes"}}
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreUpdate: hook}
+	pod := lifecycleTestPod(ri)
+	c := newLifecycleTestClient(t, ri, pod)
+	ri = requireLifecycleInstance(t, c, ri)
+	control := roleinstancelifecycle.NewHookControl(c)
+	pods := []*v1.Pod{pod}
+	require.NoError(t, control.EnterHook(ctx, ri, constants.RoleInstanceHookStatePreUpdate, hook, pods))
+	ri.Spec.Lifecycle.PreUpdate.SignalLabels["example.org/a"] = "new"
+	delete(ri.Spec.Lifecycle.PreUpdate.SignalLabels, "example.org/c")
+	ri.Spec.Lifecycle.PreDelete = &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/c": "yes"}}
+	require.NoError(t, c.Update(ctx, ri))
+	require.NoError(t, control.SyncRuntimeLabels(ctx, ri, ri.Spec.Lifecycle, pods))
+	for _, key := range []string{"example.org/a", "example.org/c"} {
+		require.NotContains(t, ri.Labels, key)
+		require.NotContains(t, pod.Labels, key)
+	}
+	require.Equal(t, "yes", pod.Labels["example.org/b"])
+	require.False(t, roleinstancelifecycle.HookReleased(ri, ri.Spec.Lifecycle.PreUpdate))
+}
+
+func TestRecoveryCanSupersedeFailedPostReadyMirror(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PostReady: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/ready": "yes"}}}
+	pod := lifecycleTestPod(ri)
+	pod.Labels["example.org/ready"] = "yes"
+	denied := true
+	c := interceptor.NewClient(newLifecycleTestClient(t, ri, pod), interceptor.Funcs{Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+		if _, ok := obj.(*v1.Pod); ok && denied {
+			return apierrors.NewForbidden(v1.Resource("pods"), obj.GetName(), nil)
+		}
+		return cl.Patch(ctx, obj, patch, opts...)
+	}})
+	r := newLifecycleTestReconciler(t, c)
+	ri = requireLifecycleInstance(t, c, ri)
+	require.NoError(t, r.hookControl.PublishHook(ctx, ri, constants.RoleInstanceHookStatePostReady, ri.Spec.Lifecycle.PostReady))
+	pods := []*v1.Pod{pod}
+	for i := 0; i < 2; i++ {
+		result, err := r.prepareLifecycleOperation(ctx, ri, ri.Status.DeepCopy(), roleInstancePhaseFacts{podsPresent: false}, pods)
+		require.NoError(t, err)
+		require.False(t, result.blocked)
+		require.Equal(t, constants.RoleInstanceHookStateRecovering, roleinstancelifecycle.HookState(ri))
+		require.True(t, apierrors.IsForbidden(r.hookControl.SyncAfterStatus(ctx, ri, ri.Spec.Lifecycle, pods)))
+		ri = requireLifecycleInstance(t, c, ri)
+		require.NotEmpty(t, ri.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys])
+	}
+	denied = false
+	require.NoError(t, r.hookControl.SyncAfterStatus(ctx, ri, ri.Spec.Lifecycle, pods))
+	require.NotContains(t, pod.Labels, "example.org/ready")
+	require.NotContains(t, ri.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
 }
