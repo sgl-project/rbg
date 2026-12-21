@@ -25,6 +25,7 @@ import (
 	"sort"
 
 	appsv1 "k8s.io/api/apps/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -74,6 +75,11 @@ type groupSetRevision struct {
 
 func normalizedGroupSetTemplate(template *workloadsv1alpha2.RoleBasedGroupTemplateSpec) *workloadsv1alpha2.RoleBasedGroupTemplateSpec {
 	result := template.DeepCopy()
+	// Lifecycle is live configuration. It must neither change revision
+	// identity nor be restored from an old snapshot on rollback.
+	for i := range result.Spec.Roles {
+		result.Spec.Roles[i].Lifecycle = nil
+	}
 	normalizeRolloutUpdateTypes(result.Spec.Roles)
 	sort.Slice(result.Spec.Roles, func(i, j int) bool { return result.Spec.Roles[i].Name < result.Spec.Roles[j].Name })
 	sort.Slice(result.Spec.RoleTemplates, func(i, j int) bool {
@@ -109,8 +115,9 @@ func (r *RoleBasedGroupSetReconciler) groupSetMatchesRevision(rbg *workloadsv1al
 	if name := rbg.Labels[constants.GroupSetRevisionLabelKey]; name != "" && name != revision.name {
 		return false
 	}
-	return r.rolesEqual(rbg.Spec.Roles, revision.template.Spec.Roles) &&
-		groupSetTemplatesEqual(groupSetChildTemplate(rbg), revision.template)
+	child := groupSetChildTemplate(rbg)
+	return r.rolesEqual(child.Spec.Roles, revision.template.Spec.Roles) &&
+		groupSetTemplatesEqual(child, revision.template)
 }
 
 func groupSetOnlyReplicasChanged(rbg *workloadsv1alpha2.RoleBasedGroup, template *workloadsv1alpha2.RoleBasedGroupTemplateSpec) bool {
@@ -314,10 +321,38 @@ func (r *RoleBasedGroupSetReconciler) bootstrapGroupSetCurrentRevision(
 	return current, update, err
 }
 
+// syncGroupSetLifecycles overlays the live configuration by role name.
+// A partition-held child can have a different role order or an older role
+// set. Leave roles absent from the live template on their existing policy.
+func syncGroupSetLifecycles(set *workloadsv1alpha2.RoleBasedGroupSet, child *workloadsv1alpha2.RoleBasedGroup) bool {
+	desired := make(map[string]*workloadsv1alpha2.RoleInstanceLifecycle, len(set.Spec.GroupTemplate.Spec.Roles))
+	for i := range set.Spec.GroupTemplate.Spec.Roles {
+		role := &set.Spec.GroupTemplate.Spec.Roles[i]
+		desired[role.Name] = role.Lifecycle
+	}
+	changed := false
+	for i := range child.Spec.Roles {
+		role := &child.Spec.Roles[i]
+		lifecycle, exists := desired[role.Name]
+		if !exists || role.Lifecycle == lifecycle || apiequality.Semantic.DeepEqual(role.Lifecycle, lifecycle) {
+			continue
+		}
+		// A held revision may still run the stateless pattern while the
+		// target switches to stateful and enables hooks in the same edit.
+		if lifecycle != nil && !workloadsv1alpha2.IsStatefulRole(role) {
+			continue
+		}
+		role.Lifecycle = lifecycle.DeepCopy()
+		changed = true
+	}
+	return changed
+}
+
 func newRBGForSetRevision(set *workloadsv1alpha2.RoleBasedGroupSet, index int, revision *groupSetRevision) *workloadsv1alpha2.RoleBasedGroup {
 	templateSet := set.DeepCopy()
 	templateSet.Spec.GroupTemplate = *revision.template.DeepCopy()
 	child := newRBGForSet(templateSet, index)
+	syncGroupSetLifecycles(set, child)
 	// Only unversioned keys come from the live template; held revisions retain their user metadata.
 	for key, value := range set.Spec.GroupTemplate.Annotations {
 		if liveTemplateAnnotation(key) {

@@ -312,15 +312,14 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 		return changed, err
 	}
 
-	// Unversioned and template-owned annotations must converge even on settled
-	// or partition-held groups.
+	// Live settings must converge even on settled or partition-held groups.
 	for i := range children.Items {
 		child := &children.Items[i]
 		if !child.DeletionTimestamp.IsZero() {
 			continue
 		}
 		updated := child.DeepCopy()
-		annotationChanged := false
+		childChanged := false
 		for key, value := range set.Spec.GroupTemplate.Annotations {
 			if !liveTemplateAnnotation(key) {
 				continue
@@ -332,21 +331,29 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 				updated.Annotations = make(map[string]string)
 			}
 			updated.Annotations[key] = value
-			annotationChanged = true
+			childChanged = true
 		}
 		if convergeTemplateOwnedAnnotations(set, updated) {
-			annotationChanged = true
+			childChanged = true
 		}
-		if r.groupSetMatchesRevision(child, update) {
+		matches := r.groupSetMatchesRevision(child, update)
+		index, valid := groupSetOrdinal(set, child)
+		// Changing lifecycle advances the child's generation. An outdated
+		// rollout target must receive it in the budgeted spec write below,
+		// or every target would look unavailable on the next pass.
+		if matches || (valid && index < limits.partition) {
+			if syncGroupSetLifecycles(set, updated) {
+				childChanged = true
+			}
+		}
+		if matches {
 			policyChanged, err := r.syncGroupSetPodGroupPolicy(ctx, set, updated, update.template)
 			if err != nil {
 				return changed, err
 			}
-			annotationChanged = annotationChanged || policyChanged
+			childChanged = childChanged || policyChanged
 		}
-		if annotationChanged {
-			// This write is outside the budget and reaches every child at once, so it must not
-			// make them count as unavailable; that would let the next pass update all of them.
+		if childChanged {
 			if err := r.client.Update(ctx, updated); err != nil {
 				return changed, err
 			}
@@ -611,6 +618,7 @@ func (r *RoleBasedGroupSetReconciler) updateRollingGroupSetChild(
 ) error {
 	updated := child.DeepCopy()
 	updated.Spec = *update.template.Spec.DeepCopy()
+	syncGroupSetLifecycles(set, updated)
 	if _, err := r.syncGroupSetPodGroupPolicy(ctx, set, updated, update.template); err != nil {
 		return err
 	}
