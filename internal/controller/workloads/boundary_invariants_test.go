@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/lru"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	constants "sigs.k8s.io/rbgs/api/workloads/constants"
@@ -114,6 +115,34 @@ func TestInvariant_BandHoldsOnEveryRound(t *testing.T) {
 	}
 }
 
+// simulatedInstances returns the RoleInstances a child owns after a rollout that reached the given
+// partition: every position at or above it carries the update revision, the rest the previous one.
+// The projection reads the updated positions from these objects, so a harness that models a
+// partially updated stateful role has to supply them: without them the controller cannot tell which
+// positions are updated and holds the partition it finds instead of advancing.
+func simulatedInstances(
+	child *workloadsv1alpha2.RoleInstanceSet, replicas, partition int32, updateRevision string,
+) []client.Object {
+	out := make([]client.Object, 0, replicas)
+	for position := int32(0); position < replicas; position++ {
+		revision := updateRevision + "-previous"
+		if position >= partition {
+			revision = updateRevision
+		}
+		out = append(out, &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("%s-%d", child.Name, position),
+				Namespace: child.Namespace,
+				Labels: map[string]string{
+					appsv1.ControllerRevisionHashLabelKey: revision,
+					constants.RoleInstanceIndexLabelKey:   strconv.Itoa(int(position)),
+				},
+			},
+		})
+	}
+	return out
+}
+
 // I4 - liveness. With no pins, no unreadable input and a reachable band, a coordinated rollout of two
 // stateful roles finishes: every role reaches the full updated count in a bounded number of rounds.
 // This is the invariant the partition floor violated: it kept a role at the boundary its child
@@ -148,7 +177,16 @@ func TestInvariant_SerialRolloutOfTwoStatefulRolesFinishes(t *testing.T) {
 		childB := heldRoleInstanceSet(rbg, "b", hash, updated["b"])
 		childB.Spec.Replicas = replicas(4)
 		childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["b"]))
-		r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+		// The children carry the instances their partitions produced: the positions at or above the
+		// partition are at the update revision, the rest are not.
+		for _, child := range []*workloadsv1alpha2.RoleInstanceSet{childA, childB} {
+			child.Status.UpdateRevision = hash
+			child.Status.Replicas = 4
+		}
+		objects := []client.Object{childA, childB}
+		objects = append(objects, simulatedInstances(childA, 4, partition["a"], hash)...)
+		objects = append(objects, simulatedInstances(childB, 4, partition["b"], hash)...)
+		r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(objects...).Build()
 		r.apiReader = r.client
 
 		strategies, err := r.CalculateRollingUpdateForAllCoordination(
@@ -460,7 +498,14 @@ func TestInvariant_TemplateFormSwitchKeepsTheCreditedProgress(t *testing.T) {
 			Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To(int32(4))},
 			Status: workloadsv1alpha2.RoleInstanceSetStatus{
 				ObservedGeneration: 2, Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4,
+				UpdateRevision: "rev-2",
 			},
+		}
+	}
+	// One instance of each child is at the update revision, at the position its partition allows.
+	for _, name := range []string{"a", "b"} {
+		for _, object := range simulatedInstances(children[name], 4, 3, "rev-2") {
+			require.NoError(t, cli.Create(ctx, object))
 		}
 	}
 	roleStatuses := []workloadsv1alpha2.RoleStatus{
