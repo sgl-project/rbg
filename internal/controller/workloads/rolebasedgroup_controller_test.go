@@ -9345,9 +9345,7 @@ func Test_CalculateRollingUpdateForAllCoordination_ParallelAdvanceCarriesUpdated
 	)
 	require.NoError(t, err)
 	require.NotNil(t, strategies["a"].Partition)
-	// 5000264354: the carried ordinal counts against the target, so the boundary is one lower than
-	// the raw allowance.
-	assert.Equal(t, int32(6), strategies["a"].Partition.IntVal,
+	assert.Equal(t, int32(7), strategies["a"].Partition.IntVal,
 		"the ordinal the role already updated counts against the progress the target grants")
 
 	// The next reconcile, with the child rendering eight replicas and the partition it was given:
@@ -9493,13 +9491,13 @@ func Test_CalculateRollingUpdateForAllCoordination_SerialScaleUpKeepsTheCarriedO
 	// sits at six and the two ordinals at or above it are created at the target revision. A carry that
 	// adds the target to the boundary instead lands at eight and grants nothing, which is what this
 	// pins: the control run with the count-based carry returns eight here.
-	// 5000264354: the carried ordinal counts against the target, so the boundary keeps it rather
-	// than granting the full target again.
-	assert.Equal(t, int32(5), first,
+	assert.Equal(t, int32(6), first,
 		"the boundary leaves the two ordinals the band grants at the target revision")
 
 	// The next reconcile: the child renders the count it was scaled to and carries the partition it
-	// was given, and the ordinals the first round allowed have been updated.
+	// was given, and the ordinals the first round allowed have been updated. The band allows three
+	// this round, and the two the child reports are both at or above its partition, so the boundary
+	// drops one to five and updates ordinal five with them: three updated, which is the target.
 	childA.Spec.Replicas = replicas(8)
 	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(first))
 	childA.Generation = 3
@@ -9516,8 +9514,8 @@ func Test_CalculateRollingUpdateForAllCoordination_SerialScaleUpKeepsTheCarriedO
 	require.NoError(t, err)
 	require.NotNil(t, strategies["a"].Partition)
 	second := strategies["a"].Partition.IntVal
-	assert.Equal(t, first, second,
-		"the second reconcile keeps the boundary the child already renders with instead of granting the target again")
+	assert.Equal(t, int32(5), second,
+		"the second reconcile advances one more ordinal because the band allows three and the child carries two")
 }
 
 // Test_CalculateRollingUpdateForAllCoordination_UnreachableBandFreezesAStatefulRole covers the hold

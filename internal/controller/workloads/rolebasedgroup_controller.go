@@ -2913,14 +2913,9 @@ var boundaryReading = boundarySwitches{scaledRoleInBand: true, slowestMustAdvanc
 //
 // The invariant: after the round the role has at most `target` instances at the target revision.
 // Ordinals at or above the boundary are set to the target revision; ordinals below it keep the
-// revision they have. So, for a stateful child whose updated ordinals are the top `updated` of the
-// count it was observed at:
-//
-//	updatedAfter(b) = max(0, rendered-b) + max(0, min(b, observed)-(observed-updated))
-//
-// The first term is the ordinals the boundary creates, the second the ordinals it leaves below the
-// boundary that are already updated. A stateless child has no positions, so its updated instances
-// are the complement of the boundary: updatedAfter(b) = max(0, rendered-b).
+// revision they have, so a stateful child that was already updated below the boundary keeps those
+// updates and they count against the target. A stateless child has no positions, so its updated
+// instances are the complement of the boundary.
 //
 // The answer is the smallest boundary that satisfies the target and the pin. When no boundary
 // satisfies it - the target is below what the child already carries - the rule is still total: the
@@ -2956,45 +2951,57 @@ func partitionFor(in partitionInput) int32 {
 	target := max(in.target, 0)
 	updated := min(max(in.observed.updated, 0), in.observed.replicas)
 
+	// The child reports a count of instances at the target revision, not which ordinals they are,
+	// so the boundary has to count them without knowing where they sit. The partition the child
+	// renders with is the evidence there is: the ordinals at or above it are at the target
+	// revision, filled from the top of the range down, which is the order a child rolls in. Any
+	// updated instances the count has beyond those were updated before the partition moved, and
+	// their positions are not reported at all, so every one of them counts as below the boundary.
+	// Reading the count as the top `updated` ordinals regardless of the partition instead credits
+	// the boundary with re-creating ordinals that are in fact carried, which lets the next
+	// reconcile advance one past the target.
+	held := int32(0)
+	if in.observed.heldPartition != nil && in.observed.replicas > 0 {
+		if resolved, err := resolvedPartition(in.observed.heldPartition, in.observed.replicas); err == nil {
+			held = resolved
+		}
+	}
+	held = min(max(held, 0), in.observed.replicas)
+	aboveCount := min(updated, in.observed.replicas-held)
+	carried := updated - aboveCount
+	lowestAbove := in.observed.replicas - aboveCount
+
+	// updatedAfter is the count the role would have at the target revision after a round at this
+	// boundary: the ordinals at or above it, plus the updated ones it leaves below it. It never
+	// increases as the boundary rises, because each step down creates one ordinal and can retain at
+	// most one more, so the smallest feasible boundary is a binary search rather than a fixpoint or
+	// a set of corners that has to anticipate every kink.
 	updatedAfter := func(boundary int32) int32 {
 		created := max(rendered-boundary, 0)
-		retained := int32(0)
-		if in.stateful && updated > 0 {
-			retained = max(0, min(boundary, in.observed.replicas)-(in.observed.replicas-updated))
+		if !in.stateful || updated == 0 {
+			return created
 		}
-		return created + retained
+		below := min(aboveCount, max(0, min(boundary, in.observed.replicas)-lowestAbove))
+		return created + carried + below
 	}
 
-	// updatedAfter is piecewise linear in the boundary with its corners at these points, so the
-	// smallest feasible boundary is one of them. Evaluating the corners is exact and needs no
-	// iteration, which is what the eight-pass fixpoint could not guarantee.
-	corners := []int32{floor, 0, rendered - target, in.observed.replicas - updated, in.observed.replicas, rendered}
-	if target >= updated {
-		// Above the observed count the only updates the boundary adds are the new ordinals, so the
-		// smallest boundary that fits the target is the rendered count minus what is left of it.
-		corners = append(corners, rendered-(target-updated))
+	if updatedAfter(rendered) > target {
+		// No boundary meets the target: the child already carries more than it allows. Add nothing.
+		if in.hasPin {
+			return floor
+		}
+		return rendered
 	}
-	best := int32(-1)
-	for _, candidate := range corners {
-		if candidate < 0 || candidate > rendered || candidate < floor {
-			continue
-		}
-		if updatedAfter(candidate) > target {
-			continue
-		}
-		if best < 0 || candidate < best {
-			best = candidate
+	lo, hi := int32(0), rendered
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if updatedAfter(mid) <= target {
+			hi = mid
+		} else {
+			lo = mid + 1
 		}
 	}
-	if best >= 0 {
-		return best
-	}
-
-	// No boundary meets the target: the child already carries more than it allows. Add nothing.
-	if in.hasPin {
-		return floor
-	}
-	return rendered
+	return max(lo, floor)
 }
 
 // keepUnobservedHolds puts back the partition a role's child renders with when the role's progress
