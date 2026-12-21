@@ -149,8 +149,11 @@ type RollingUpdateCoordinationStrategy struct {
 	// The bound is a guarantee: a rollout whose remaining skew cannot be reached from the current
 	// state holds instead of being released past it. The rule reports that maxSkew cannot be
 	// satisfied together with the counts it compared, and the coordinated roles stay at their
-	// observed mix until maxSkew or the replica counts change. A value below 1 is rejected at
-	// admission, because a zero-width band can never advance.
+	// observed mix until maxSkew or the replica counts change. Admission requires a positive value,
+	// because a band of zero gives the roles nothing to advance into. A percentage already stored
+	// below that requirement keeps the reading it always had: the percentage rounding allowance
+	// still lets such a rule advance rather than freezing a rollout an operator cannot correct
+	// without an edit.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
 	MaxSkew *intstr.IntOrString `json:"maxSkew,omitempty"`
