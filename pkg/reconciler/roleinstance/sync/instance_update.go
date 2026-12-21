@@ -24,8 +24,10 @@ import (
 	"github.com/openkruise/kruise/pkg/util/requeueduration"
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -88,6 +90,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
 			"no matching revision found for pod %s, falling back to recreate", pod.Name)
 		if err := c.Delete(ctx, pod); err != nil {
+			c.retireReplacedPodBaselines(ctx, instance, newStatus, pod, err)
 			c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate",
 				"failed to delete pod %s for update: %v", pod.Name, err)
 			return 0, err
@@ -117,11 +120,44 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 	}
 	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))
 	if err := c.Delete(ctx, pod); err != nil {
+		c.retireReplacedPodBaselines(ctx, instance, newStatus, pod, err)
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate", "failed to delete pod %s for update: %v", pod.Name, err)
 		return 0, err
 	}
 	clearPodRestartBaselines(newStatus, pod.Name)
 	return 0, nil
+}
+
+// A conflict alone cannot distinguish a replacement from a failed delete of
+// the same Pod. Only retire UID-less entries from the original observation.
+func (c *realControl) retireReplacedPodBaselines(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	status *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod, err error) {
+	if !apierrors.IsConflict(err) || c.apiReader == nil || pod.UID == "" || instance.UID == "" || !metav1.IsControlledBy(pod, instance) {
+		return
+	}
+	observed := instance.Status.GetRestartContainerBaselines()[pod.Name]
+	if len(observed) == 0 {
+		return
+	}
+	live := &v1.Pod{}
+	if err := c.apiReader.Get(ctx, client.ObjectKeyFromObject(pod), live); err != nil {
+		log.FromContext(ctx).Error(err, "Could not verify Pod replacement", "pod", klog.KObj(pod))
+		return
+	}
+	if live.UID == "" || live.UID == pod.UID || !metav1.IsControlledBy(live, instance) {
+		return
+	}
+	baselines := maps.Clone(status.GetRestartContainerBaselines())
+	entries := maps.Clone(baselines[pod.Name])
+	for name, old := range observed {
+		if current, ok := entries[name]; ok && old.PodUID == "" && current == old {
+			delete(entries, name)
+		}
+	}
+	if len(entries) < len(baselines[pod.Name]) {
+		baselines[pod.Name] = entries
+		status.SetRestartContainerBaselines(baselines)
+	}
 }
 
 // A replacement Pod must not inherit the old Pod's image-change allowance,
