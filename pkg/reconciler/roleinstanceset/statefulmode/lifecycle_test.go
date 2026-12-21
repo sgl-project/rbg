@@ -631,6 +631,8 @@ func TestNewInstanceProtectedBeforeFirstReconcile(t *testing.T) {
 	set := h.set
 	build := func() *workloadsv1alpha2.RoleInstance { return newVersionedInstance(set, set, "a", "b", 0, 0) }
 	require.Empty(t, build().Finalizers)
+	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{}
+	require.Nil(t, build().Spec.Lifecycle)
 	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}}}
 	set.Labels = map[string]string{constants.RoleInstanceLifecycleConfiguredLabelKey: "true"}
 	instance := build()
@@ -638,4 +640,25 @@ func TestNewInstanceProtectedBeforeFirstReconcile(t *testing.T) {
 	require.Contains(t, instance.Finalizers, constants.RoleInstancePreDeleteFinalizer)
 	require.Equal(t, "true", instance.Labels[constants.RoleInstancePreDeleteGuardLabelKey])
 	require.NotContains(t, instance.Labels, constants.RoleInstanceLifecycleHookStateKey)
+}
+
+func TestLifecycleSnapshotPrecedesRollout(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-target", 1, 0, 0)
+	instance := h.instance(0, h.current.Name, true)
+	instances := []*workloadsv1alpha2.RoleInstance{instance}
+	// The outer reconcile read the old spec. The inner lister already
+	// sees the new image together with a newly enabled preUpdate.
+	h.set.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	require.NoError(t, h.control.UpdateStatefulInstanceSet(context.Background(), h.set, instances))
+	require.Positive(t, durationStore.Pop(getInstanceSetKey(h.set)))
+	require.Empty(t, h.objects.deleted)
+	instance.Spec.Lifecycle = h.set.Spec.RoleInstanceTemplate.Lifecycle.DeepCopy()
+	require.False(t, lifecycleSnapshotsPending(h.set, instances))
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = nil
+	require.True(t, lifecycleSnapshotsPending(h.set, instances))
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{}
+	require.False(t, lifecycleSnapshotsPending(h.set, instances))
 }

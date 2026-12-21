@@ -155,6 +155,8 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 		Spec: *setToUse.Spec.RoleInstanceTemplate.RoleInstanceSpec.DeepCopy(),
 	}
 
+	instance.Spec.Lifecycle = instance.Spec.Lifecycle.Effective()
+
 	// The update policy is a snapshot of the set-level update strategy, not part
 	// of the revision template: changing the strategy must not cut a new
 	// ControllerRevision. It is stamped only when it changes Pod behavior, so

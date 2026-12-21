@@ -57,19 +57,24 @@ func (r *reconciler) lifecycleEnabled(instance *workloadsv1alpha2.RoleInstance) 
 // even on the deletion path until an operator corrects the object.
 func (r *reconciler) validateHookState(instance *workloadsv1alpha2.RoleInstance) error {
 	state := lifecycle.HookState(instance)
+	valid := true
 	switch state {
 	case "":
-		if _, present := instance.Labels[constants.RoleInstanceLifecycleHookStateKey]; !present {
-			return nil
-		}
+		_, present := instance.Labels[constants.RoleInstanceLifecycleHookStateKey]
+		valid = !present
 	case constants.RoleInstanceHookStatePreUpdate, constants.RoleInstanceHookStateUpdating,
 		constants.RoleInstanceHookStatePreRecover, constants.RoleInstanceHookStateRecovering,
 		constants.RoleInstanceHookStatePreDelete, constants.RoleInstanceHookStateTerminating,
 		constants.RoleInstanceHookStatePostReady:
+	default:
+		valid = false
+	}
+	if valid {
+		r.lifecycleWarnings.Observe(r.recorder, instance, "InvalidLifecycleState", "")
 		return nil
 	}
 	err := fmt.Errorf("invalid RoleInstance hook-state %q", state)
-	r.recorder.Event(instance, v1.EventTypeWarning, "InvalidLifecycleState", err.Error())
+	r.lifecycleWarnings.Observe(r.recorder, instance, "InvalidLifecycleState", err.Error())
 	return err
 }
 
@@ -95,8 +100,10 @@ func (r *reconciler) reconcileLifecycleDeletion(
 		// Kubernetes forbids adding a finalizer after deletion has begun. This is
 		// the documented Alpha enablement window; the deletion continues without
 		// exposing the hook.
-		r.recorder.Eventf(instance, v1.EventTypeWarning, "PreDeleteFinalizerMissing",
-			"RoleInstance has preDelete configuration but deletion began before the reserved finalizer was added")
+		if lifecycle.HookState(instance) != constants.RoleInstanceHookStateTerminating {
+			r.lifecycleWarnings.Observe(r.recorder, instance, "PreDeleteFinalizerMissing",
+				"RoleInstance has preDelete configuration but deletion began before the reserved finalizer was added")
+		}
 		return false, nil
 	}
 
@@ -227,8 +234,9 @@ func (r *reconciler) prepareLifecycleOperation(
 		}
 	}
 
-	// Initial target changes and missing members converge as part of Create.
-	if facts.newInstance || instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseCreating {
+	// A previously published operation (including postReady) proves that
+	// creation completed even when the subsequent status write was lost.
+	if state == "" && (facts.newInstance || instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseCreating) {
 		return lifecycleOperationResult{operation: true}, nil
 	}
 
@@ -324,17 +332,34 @@ func (r *reconciler) cleanupStaleLifecycle(
 }
 
 func setOperationPhase(instance *workloadsv1alpha2.RoleInstance, status *workloadsv1alpha2.RoleInstanceStatus, facts roleInstancePhaseFacts) {
-	status.Phase = nextRoleInstancePhase(instance.Status.Phase, facts)
-	// A canceled update can leave a missing Pod. Expose Recovering to
-	// the executor and retain the serving revision until recovery completes,
-	// even if there is no preRecover barrier or it was already released.
+	// A hook transition can persist before the corresponding status write.
+	// Prefer that operation over a stale phase or generation latch.
 	state := lifecycle.HookState(instance)
-	if state == constants.RoleInstanceHookStatePreRecover ||
-		(state == constants.RoleInstanceHookStateRecovering && !phaseCompletionSatisfied(facts, status)) {
+	switch state {
+	case constants.RoleInstanceHookStatePreUpdate, constants.RoleInstanceHookStateUpdating:
+		status.Phase = workloadsv1alpha2.RoleInstancePhaseUpdating
+	case constants.RoleInstanceHookStatePreRecover, constants.RoleInstanceHookStateRecovering:
 		status.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
-		if instance.Status.CurrentRevision == status.UpdateRevision {
+		// A canceled update can leave a missing Pod. Retain the serving
+		// revision during recovery so the next pass cannot re-arm preUpdate.
+		if instance.Status.CurrentRevision == status.UpdateRevision && facts.needsRecovery() {
 			status.CurrentRevision = instance.Status.CurrentRevision
 		}
+	case constants.RoleInstanceHookStatePostReady:
+		status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+	default:
+		// Even a real target change before the first observation is part
+		// of initial creation. Keep rollback safety checks enabled for it.
+		if facts.newInstance && facts.updateActive && workloadsv1alpha2.HasRoleInstanceLifecycleHooks(instance.Spec.Lifecycle) {
+			status.Phase = workloadsv1alpha2.RoleInstancePhaseCreating
+			return
+		}
+		status.Phase = nextRoleInstancePhase(instance.Status.Phase, facts)
+		return
+	}
+	if (state == constants.RoleInstanceHookStateUpdating || state == constants.RoleInstanceHookStateRecovering) &&
+		phaseCompletionSatisfied(facts, status) {
+		status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
 	}
 }
 

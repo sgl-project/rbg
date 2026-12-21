@@ -216,6 +216,7 @@ func GenInstanceFromTemplate(template *workloadsv1alpha2.RoleInstanceTemplate, s
 		instance.OwnerReferences = append(instance.OwnerReferences, *controllerRef)
 	}
 	instance.Spec = *template.RoleInstanceSpec.DeepCopy()
+	instance.Spec.Lifecycle = instance.Spec.Lifecycle.Effective()
 	// spec.updatePolicy is a controller-owned snapshot rendered from the
 	// set-level update strategy; the set controller stamps it on the
 	// identity-preserving RecreatePod move and on propagated in-place spec
