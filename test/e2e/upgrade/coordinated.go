@@ -733,6 +733,67 @@ func updatedOnly(original, at map[string]PodFacts) map[string]PodFacts {
 	return updated
 }
 
+// waitCoordinatedPinRendered waits until the upgraded controller has reconciled the coordinated
+// fixture with the pin still rendered on the child, and the pinned instances have held still across
+// a settling interval.
+//
+// A single snapshot before the release cannot tell a controller that has not looked at this group
+// yet from one that looked and kept the pin, and a pin dropped between the snapshot and the release
+// is invisible in it: the replacements that follow the release satisfy the release assertion either
+// way. Requiring the rendered partition, the reconciled generation and two agreeing samples makes
+// the release a statement about a controller that has acted on this group.
+func waitCoordinatedPinRendered(f *framework.Framework, target *workloadsv1alpha2.RoleBasedGroup) {
+	ginkgo.By("waiting for the upgraded controller to reconcile " + target.Name + " with its pin still rendered")
+	var previous map[string]PodFacts
+	gomega.Eventually(func(g gomega.Gomega) {
+		live := &workloadsv1alpha2.RoleBasedGroup{}
+		g.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(target), live)).To(gomega.Succeed())
+		g.Expect(live.Status.ObservedGeneration).To(gomega.BeNumerically(">=", live.Generation),
+			"the upgraded controller has not reconciled %s yet", live.Name)
+		g.Expect(renderedRolePartition(g, f, live, coordRoleA)).To(gomega.Equal(int32(coordPartition)),
+			"the child of %s does not render the partition the rollout halted at", coordRoleA)
+		sample := listPodFactsForRole(g, f, target, coordRoleA)
+		g.Expect(sample).To(gomega.HaveLen(coordReplicas), "the pinned roster is not complete")
+		if previous != nil {
+			for name, was := range previous {
+				now, found := sample[name]
+				g.Expect(found).To(gomega.BeTrue(),
+					"%s instance %s moved while the pin was in place", coordRoleA, name)
+				g.Expect(now.UID).To(gomega.Equal(was.UID),
+					"%s instance %s was replaced while the pin was in place", coordRoleA, name)
+			}
+		}
+		previous = sample
+		time.Sleep(settleDuration)
+	}, quiesceTimeout, utils.Interval).Should(gomega.Succeed())
+}
+
+// renderedRolePartition returns the partition the role's child renders with, or -1 when the child is
+// missing or carries none. The child's own spec is the evidence: the RBG's spec still holds the
+// partition the fixture wrote, whether or not the controller has copied it down yet.
+func renderedRolePartition(
+	g gomega.Gomega, f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup, roleName string,
+) int32 {
+	wanted := ""
+	for i := range rbg.Spec.Roles {
+		if rbg.Spec.Roles[i].Name == roleName {
+			wanted = rbg.GetWorkloadName(&rbg.Spec.Roles[i])
+		}
+	}
+	g.Expect(wanted).ToNot(gomega.BeEmpty(), "role %s is not in the group", roleName)
+	child := &workloadsv1alpha2.RoleInstanceSet{}
+	g.Expect(f.Client.Get(f.Ctx, client.ObjectKey{Namespace: rbg.Namespace, Name: wanted}, child)).To(gomega.Succeed())
+	partition := child.Spec.UpdateStrategy.Partition
+	if partition == nil {
+		return -1
+	}
+	resolved, err := intstr.GetScaledValueFromIntOrPercent(partition, int(ptr.Deref(child.Spec.Replicas, 0)), true)
+	if err != nil {
+		return -1
+	}
+	return int32(resolved)
+}
+
 // assertCoordinatedMidRolloutHeld checks that the hop left the coordinated mid-rollout where it
 // halted, that the policy it read is intact, and that lifting the partition still finishes the
 // rollout the old controller started.
@@ -743,6 +804,11 @@ func assertCoordinatedMidRolloutHeld(
 	before, at map[string]map[string]PodFacts,
 ) {
 	target := findFixture(rbgs, fxCoordinated)
+	// The snapshot below is only evidence about a controller that has already acted on this group.
+	// A read taken before the upgraded controller's first reconcile of it, or one taken just after
+	// the pin was dropped, still shows the pinned instances in place, and the replacements that
+	// follow the release satisfy the release assertion either way.
+	waitCoordinatedPinRendered(f, target)
 	// The mid-rollout fixture above is pinned by a partition alone. This one is pinned by
 	// coordRoleA's role-level partition while it rolls under a CoordinatedPolicy, the object
 	// whose maxSkew interpretation changed: the hop
