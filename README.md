@@ -302,70 +302,21 @@ cluster that installed v0.7.0 or v0.8.0 and has already completed the migration 
 A cluster that has not, including anything from v0.6.0 or earlier, which has no
 `RoleInstanceSet`, upgrades to v0.9.0 first and then to v0.10.0.
 
-One prerequisite applies to every path below: the target release needs Kubernetes 1.28 or later, as
-`doc/install.md` states, so a cluster on an older control plane upgrades that first, because the
-compatibility table above lists the minimum for the release it names, not for this one.
+| Leaving | What must be true before you leave it | Reference |
+|:--|:--|:--|
+| v0.6.0 | The legacy Deployments are gone: they carry `rolebasedgroup.workloads.x-k8s.io/name`, which the v0.9.0 inventory and `CleanupOrphanedWorkloads` do not select, so check each workload's labels and owner references. Exclusive-topology Pods are expected to be replaced, and a v1alpha1 InstanceSet role needs the manual handoff, because v0.9.0 has no reconciler for it. | [migration guide](doc/migration-v1alpha1-to-v1alpha2.md), [exclusive topology](doc/features/exclusive-topology.md#existing-workloads) |
+| v0.7.0 | `sharedServiceSelection: All` is set on every `RoleInstanceSet` `leaderWorkerPattern` role whose worker addresses you resolve, because from v0.8.0 an unset field resolves to `LeaderOnly` and the worker endpoints go on this hop. The window allows the Pod replacement that follows: the worker Pods of those roles, plus the leader of a `RecreatePod` role or its legacy `Recreate` spelling. A values file still on the flat layout, v0.8.0-alpha.2 or earlier, is moved. | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations), [chart values](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080) |
+| v0.8.0 | Replacement Pods can be placed for a role that uses exclusive topology: this hop still migrates the selector from `group-unique-hash` to `group-uid` and replaces those Pods, and a group sharing its topology domain with another RBG in the same namespace can leave a replacement Pending. The worker endpoints are already gone. | [exclusive topology](doc/features/exclusive-topology.md#existing-workloads) |
+| v0.9.0 | The migration guide is complete, including the removal of the two v1alpha1-only CRDs, which has to happen at this hop: the guide needs v0.9.0 running, and deleting those CRDs earlier removes the `InstanceSet` objects the handoff still reads. Any manager command line that passes `--enable-deprecated-workload-types` is updated. Nothing else changes on this hop. | [migration guide](doc/migration-v1alpha1-to-v1alpha2.md), [deprecated workload types](#deprecated-workload-types) |
 
-An installation still on the chart's flat values layout, which is v0.8.0-alpha.2 and earlier, also
-needs its values file moved before the upgrade. Helm ignores keys it does not know, so a flat file
-that still sets `image.repository`, `imagePullSecrets`, `portAllocator.enabled` or `schedulerName`
-runs with the chart defaults. The released v0.8.0 chart already uses `controller.*` and
-`global.imagePullSecrets`, so this only affects a path that starts at v0.7.0 or earlier; the
-old-to-new table is in
-[the chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080).
-
-#### Before leaving v0.6.0 or v0.7.0
-
-- Check the legacy workload inventory of a cluster that comes from v0.6.0. Its Deployments are
-  labelled `rolebasedgroup.workloads.x-k8s.io/name`, while the v0.9.0 Deployment cache and
-  `CleanupOrphanedWorkloads` select `rbg.workloads.x-k8s.io/group-name`, and the migration guide's
-  Pod selector uses the newer labels as well. Check the labels and owner references of each
-  workload and confirm the old backing is gone before going on to v0.10.0, or it can escape
-  inventory and cleanup once its role moves to a RoleInstanceSet.
-- Check that replacement Pods can be placed for a role that uses exclusive topology. v0.6.0 derives
-  the generated selector from `rolebasedgroup.workloads.x-k8s.io/group-unique-key` and v0.7.0 from
-  `rbg.workloads.x-k8s.io/group-unique-hash`; either way this hop migrates it to the group-uid key
-  and replaces those Pods, running ones included, and a group sharing its topology domain with
-  another RBG in the same namespace can leave a replacement Pending and a single-replica role
-  unavailable. The automatic replacement covers RoleInstanceSet roles only: a v1alpha1 InstanceSet
-  role has no reconciler in v0.9.0 and needs the manual handoff the migration guide describes. See
-  [exclusive topology for existing workloads](doc/features/exclusive-topology.md#existing-workloads).
-
-#### Before leaving v0.7.0
-
-- Set `sharedServiceSelection: All` on every `RoleInstanceSet` `leaderWorkerPattern` role whose
-  worker addresses you resolve. From v0.8.0 an unset field resolves to `LeaderOnly`, so the worker
-  Pod IPs leave the shared Service's DNS record and EndpointSlice while the Pods keep running: the
-  endpoints go on this hop. See the
-  [KEP-260 upgrade considerations](keps/260-leaderonly-service/README.md#upgrade-considerations).
-- Plan a window for Pod replacement. Setting `All` changes nothing while the cluster is still on
-  v0.7.0, because that release renders no worker `serviceName` even under `All`; this hop replaces
-  the worker Pods of those roles instead. A role on `rollingUpdate.type: RecreatePod`, or on the
-  legacy `Recreate` spelling that both target controllers normalize to it, loses its leader as
-  well, so a single instance without surge has no leader while its Pods are rebuilt. On the v0.9.0
-  controller that means the whole RoleInstance is deleted and recreated; a direct hop to v0.10.0
-  keeps the RoleInstance and rebuilds its member Pods, unless the role keeps legacy
-  `spec.lifecycle` or changes component names, sizes, role type or port configuration. A stateless
-  role with `maxSurge` above zero keeps a weaker guarantee even then: a scale-in during the rollout
-  can remove an original RoleInstance, so size the window for that as well.
-
-#### Before leaving v0.8.0
-
-- Check placement for roles that use exclusive topology. This hop still migrates the selector from
-  `group-unique-hash` and replaces their Pods, with the same Pending risk as above. The shared
-  Service selector is already `LeaderOnly` here, so the worker endpoints went on the previous hop.
-
-#### Before leaving v0.9.0
-
-- Complete the [v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) at this
-  hop, including removing the two v1alpha1-only CRDs. It has to happen here rather than earlier:
-  the guide needs v0.9.0 running, and deleting those CRDs before the per-role handoff removes the
-  old `InstanceSet` objects the migration still has to read.
-- Installations that manage the manager arguments themselves have to drop
-  `--enable-deprecated-workload-types` before starting v0.10.0: the new binary rejects unknown
-  flags, so a command line that still passes it does not start. See
-  [deprecated workload types](#deprecated-workload-types).
-- Otherwise nothing else. This hop writes the current selector and changes no workload template.
+Two things are not about a single hop. The target release needs Kubernetes 1.28 or later, as
+`doc/install.md` states, so an older control plane is upgraded first; the compatibility table above
+lists the minimum for the release it names, not for this one. And the identity a direct v0.10.0 hop
+preserves is weaker than it looks: on the v0.9.0 controller a `RecreatePod` update deletes and
+recreates the whole RoleInstance, while a direct hop keeps it and rebuilds its member Pods unless
+the role keeps legacy `spec.lifecycle` or changes component names, sizes, role type or port
+configuration, and a stateless role with `maxSurge` above zero can still lose an original
+RoleInstance to a scale-in during the rollout.
 
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
 from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop

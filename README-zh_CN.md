@@ -298,60 +298,14 @@ RBG 集成生态组件用于生产级 LLM 推理：
 v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，包括 v0.6.0 及更早版本（其中没有
 `RoleInstanceSet`），请先升级到 v0.9.0，再升级到 v0.10.0。
 
-下面每一条升级路径都先满足一个前提：目标版本需要 Kubernetes 1.28 或更高版本（见 `doc/install.md`），
-控制面低于该版本时请先升级，因为上表中的版本是各发行版本自身的最低要求，不是本版本的要求。
+| 离开的版本 | 离开之前必须满足 | 参考 |
+|:--|:--|:--|
+| v0.6.0 | 遗留的 Deployment 已经消失：它们带有 `rolebasedgroup.workloads.x-k8s.io/name`，而 v0.9.0 的清单和 `CleanupOrphanedWorkloads` 不会按该标签选择，因此请逐个检查工作负载的标签和 owner reference。使用独占拓扑的 Pod 预期会被重建，v1alpha1 的 InstanceSet 角色需要手工交接，因为 v0.9.0 没有对应的控制器。 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)、[独占拓扑](doc/features/exclusive-topology.md#existing-workloads) |
+| v0.7.0 | 每个依赖 worker 地址的 `RoleInstanceSet` `leaderWorkerPattern` 角色都已设置 `sharedServiceSelection: All`，因为从 v0.8.0 起未设置会解析为 `LeaderOnly`，端点在这一跳消失。窗口要容纳随之而来的 Pod 重建：这些角色的 worker Pod，以及 `RecreatePod` 角色或旧写法 `Recreate` 角色的 leader。仍在使用扁平 values 结构（v0.8.0-alpha.2 或更早）的文件已经迁移。 | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations)、[chart values](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080) |
+| v0.8.0 | 使用独占拓扑的角色，其替换 Pod 能够被调度：这一跳仍会把选择器从 `group-unique-hash` 迁移为 `group-uid` 并重建这些 Pod，与同一命名空间中的另一个 RBG 共用拓扑域时替换 Pod 可能一直处于 Pending。worker 端点此时已经消失。 | [独占拓扑](doc/features/exclusive-topology.md#existing-workloads) |
+| v0.9.0 | 迁移指南已经完成，包括删除两个只提供 v1alpha1 的 CRD，这一步必须在当前这一跳完成：指南要求 v0.9.0 已经在运行，而提前删除这些 CRD 会一并删除交接仍需读取的 `InstanceSet` 对象。仍在传递 `--enable-deprecated-workload-types` 的控制器命令行已经更新。这一跳没有其他变化。 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)、[已弃用的 workload 类型](#已弃用的-workload-类型) |
 
-仍在使用 chart 扁平 values 结构（v0.8.0-alpha.2 及更早版本）的安装，在升级前还需要迁移 values
-文件。Helm 会忽略它不认识的键，仍在顶层设置 `image.repository`、`imagePullSecrets`、
-`portAllocator.enabled` 或 `schedulerName` 的 values 文件会静默地按 chart 默认值运行。正式发布的
-v0.8.0 chart 已经改用 `controller.*` 和 `global.imagePullSecrets`，因此这只会影响从 v0.7.0 或更早
-版本开始的升级路径，新旧对照表见
-[chart README](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080)。
-
-#### 离开 v0.6.0 或 v0.7.0 之前
-
-- 检查来自 v0.6.0 的集群遗留的工作负载清单。该版本的 Deployment 带有
-  `rolebasedgroup.workloads.x-k8s.io/name` 标签，而 v0.9.0 的 Deployment 缓存和
-  `CleanupOrphanedWorkloads` 按 `rbg.workloads.x-k8s.io/group-name` 选择，迁移指南里的 Pod 选择器
-  也使用较新的标签。请逐个检查工作负载的标签和 owner reference，并在继续升级到 v0.10.0 之前确认旧的
-  底层工作负载已经消失，否则它的角色改为 RoleInstanceSet 之后，旧对象可能逃出清单和清理。
-- 对使用独占拓扑的角色确认替换的 Pod 能够被调度。v0.6.0 用
-  `rolebasedgroup.workloads.x-k8s.io/group-unique-key` 生成选择器，v0.7.0 用
-  `rbg.workloads.x-k8s.io/group-unique-hash`；两者都会在这一跳迁移为 group-uid 键并重建这些 Pod，
-  包括正在运行的 Pod，而如果某个组与同一命名空间中的另一个 RBG 共用拓扑域，替换的 Pod 可能一直处于
-  Pending，单副本角色会因此不可用。这种自动替换只覆盖 RoleInstanceSet 角色：v1alpha1 的 InstanceSet
-  角色在 v0.9.0 中没有对应的控制器，需要按迁移指南手工交接。参见
-  [独占拓扑对既有工作负载的说明](doc/features/exclusive-topology.md#existing-workloads)。
-
-#### 离开 v0.7.0 之前
-
-- 对每个依赖 worker 地址的 `RoleInstanceSet` `leaderWorkerPattern` 角色设置
-  `sharedServiceSelection: All`。从 v0.8.0 起，未设置该字段会解析为 `LeaderOnly`，worker Pod 的 IP
-  将从共享 Service 的 DNS 记录和 EndpointSlice 中移除，而 Pod 仍在运行，也就是说端点在这一跳就会
-  消失。参见 [KEP-260 升级注意事项](keps/260-leaderonly-service/README.md#upgrade-considerations)。
-- 为 Pod 重建安排窗口。集群仍在 v0.7.0 时设置 `All` 不会改变 worker 模板，因为该版本即使在 `All`
-  下也不会为 worker 组件渲染 `serviceName`；这些角色的 worker Pod 会在这一跳被重建。设置了
-  `rollingUpdate.type: RecreatePod`，或使用旧写法 `Recreate`（两个目标版本都会把它规范化为
-  `RecreatePod`）的角色还会失去 leader，只运行一个实例且没有 surge 的角色在 Pod 重建期间没有
-  leader。在 v0.9.0 控制器上，这意味着整个 RoleInstance 被删除并重建；直接升级到 v0.10.0 则保留
-  RoleInstance，只重建其成员 Pod，除非该角色保留了旧的 `spec.lifecycle`，或改变了组件名、组件数量、
-  角色类型或端口配置。即使满足这些条件，`maxSurge` 大于零的无状态角色保证也更弱：滚动期间的缩容可能
-  删除原有的 RoleInstance，窗口大小也要把这一点算进去。
-
-#### 离开 v0.8.0 之前
-
-- 对使用独占拓扑的角色确认调度。这一跳仍会迁移 `group-unique-hash` 选择器并重建这些 Pod，风险与上
-  一条相同。共享 Service 的选择器在这里已经是 `LeaderOnly`，worker 端点已在上一跳消失。
-
-#### 离开 v0.9.0 之前
-
-- 在这一跳完成 [v1alpha1 到 v1alpha2 迁移指南](doc/migration-v1alpha1-to-v1alpha2.md)，包括删除两个只
-  提供 v1alpha1 的 CRD。它必须在这里完成而不是更早：指南要求 v0.9.0 已经在运行，而提前删除这些 CRD
-  会连同迁移仍需读取的旧 `InstanceSet` 对象一起删除。
-- 自行管理控制器启动参数的安装，还需要在启动 v0.10.0 之前去掉
-  `--enable-deprecated-workload-types`：新版本会拒绝未知参数，命令行里仍然带着它就无法启动。参见
-  [已弃用的 workload 类型](#已弃用的-workload-类型)。
-- 除此之外没有别的。这一跳写入的是当前选择器，不改变任何工作负载模板。
+有两件事与具体某一跳无关。目标版本需要 Kubernetes 1.28 或更高版本（见 `doc/install.md`），控制面更低时请先升级；上表中的版本是各发行版本自身的最低要求，不是本版本的要求。另外，直接升级到 v0.10.0 所保留的身份比看上去更弱：在 v0.9.0 控制器上，`RecreatePod` 更新会删除并重建整个 RoleInstance，而直接升级会保留它并重建成员 Pod，除非该角色保留了旧的 `spec.lifecycle`，或改变了组件名、组件数量、角色类型或端口配置；`maxSurge` 大于零的无状态角色在滚动期间的缩容中仍可能失去原有的 RoleInstance。
 
 升级测试套件（`make test-e2e-upgrade`）可以选择 v0.7.0、v0.8.0 或 v0.9.0 作为来源版本，
 通过 `RBGS_FROM_GIT_TAG` 指定。v0.7.0 这一跳会触发两项多跳改写：KEP-260 共享 Service
