@@ -692,6 +692,33 @@ func prepareCoordinatedMidRollout(
 	return before, at
 }
 
+// podsCarryingEnv returns the names of the live Pods of the role that carry the environment variable,
+// taken from the same list the caller uses for its roster checks, so a subset cannot pass for a
+// complete rollout.
+func podsCarryingEnv(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup, roleName, envName string) []string {
+	podList := &corev1.PodList{}
+	if err := f.Client.List(f.Ctx, podList,
+		client.InNamespace(rbg.Namespace),
+		client.MatchingLabels{
+			constants.GroupNameLabelKey: rbg.Name,
+			constants.RoleNameLabelKey:  roleName,
+		},
+	); err != nil {
+		return nil
+	}
+	var carrying []string
+	for i := range podList.Items {
+		for _, container := range podList.Items[i].Spec.Containers {
+			for _, env := range container.Env {
+				if env.Name == envName {
+					carrying = append(carrying, podList.Items[i].Name)
+				}
+			}
+		}
+	}
+	return carrying
+}
+
 // updatedOnly returns the pods in at that the from-release had already replaced, which are the
 // instances of a role that are already updated. A pod that survives unchanged from the original
 // roster is not one of them: it may still move inside the band without the upgrade causing it.
@@ -780,8 +807,10 @@ func assertCoordinatedMidRolloutHeld(
 				)
 				// Zero survivors only proves that replacements happened: a replacement running the
 				// previous template satisfies it too, and the readiness check on the RBG does not look
-				// at what the Pods run. Every Pod has to carry the changed template's marker.
-				g.Expect(rolePodsCarryEnv(f, target, role, coordinatedEnv)).To(gomega.BeTrue(),
+				// at what the Pods run. Every Pod in the same list has to carry the changed template's
+				// marker: a subset check passes while the last old Pod is still being replaced, and the
+				// zero-survivor check accepts a partial roster at that moment.
+				g.Expect(podsCarryingEnv(f, target, role, coordinatedEnv)).To(gomega.HaveLen(coordReplicas),
 					"the released rollout of %s left a Pod on the previous template", role)
 				for name, facts := range pods {
 					g.Expect(facts.Phase).To(gomega.Equal(corev1.PodRunning), "pod %s/%s is %s", role, name, facts.Phase)
