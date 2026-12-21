@@ -1398,6 +1398,20 @@ func TestGetRolesTemplateHash_ResolvesComponentPatches(t *testing.T) {
 	assert.NotEqual(t, partialBefore["lw"], partialAfter["lw"],
 		"the worker renders the shared image, so editing it changes what the child runs")
 
+	// A patch that only repeats what the base template already renders changes nothing either
+	// component runs, so adding the first component patch must not move the projection: the raw
+	// patches are resolved into the hashed templates rather than hashed themselves.
+	absent, err := GetRolesTemplateHash(revisionFor("grp-7", "nginx:v1", "", ""))
+	require.NoError(t, err)
+	redundantLeader, err := GetRolesTemplateHash(revisionFor("grp-8", "nginx:v1", "nginx:v1", ""))
+	require.NoError(t, err)
+	assert.Equal(t, absent["lw"], redundantLeader["lw"],
+		"a leader patch that repeats the shared image renders the same leader template, so the projection stays")
+	redundantBoth, err := GetRolesTemplateHash(revisionFor("grp-9", "nginx:v1", "nginx:v1", "nginx:v1"))
+	require.NoError(t, err)
+	assert.Equal(t, absent["lw"], redundantBoth["lw"],
+		"both components still render the shared image, so the projection stays")
+
 	// Editing a component patch changes what that component renders, so the projection moves.
 	patched, err := GetRolesTemplateHash(revisionFor("grp-5", "nginx:v1", "nginx:leader", "nginx:worker"))
 	require.NoError(t, err)

@@ -396,6 +396,8 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 
 		var patch interface{}
 		var inlineTemplate []byte
+		var componentPatches map[string]interface{}
+		isLeaderWorker := false
 		templateName := ""
 		if withoutStrategy {
 			// Fields that render outside roleInstanceTemplate do not create a child revision, so
@@ -425,6 +427,11 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 			// roleTemplate and updating its references leaves the resolved template identical, so the
 			// name must not move the projection either. The persisted role hash keeps it.
 			stripTemplateRef(roleMap)
+			// The component patches are resolved into the templates hashed below, so the raw patches
+			// leave the projected role JSON for the same reason the reference patch does: a patch that
+			// repeats what the base template already renders must not move the projection. The
+			// persisted role hash keeps them, which is what the child's revision label was built from.
+			componentPatches, isLeaderWorker = takeComponentPatches(roleMap)
 		}
 
 		roleBytes, err := json.Marshal(roleMap)
@@ -447,7 +454,7 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 			templateBytes = inlineTemplate
 		}
 		if len(templateBytes) > 0 {
-			components, hasComponents, err := componentTemplateBytes(roleMap, templateBytes, withoutStrategy)
+			components, hasComponents, err := componentTemplateBytes(componentPatches, isLeaderWorker, templateBytes, withoutStrategy)
 			if err != nil {
 				roleErrs[nameVal] = err
 				continue
@@ -619,8 +626,9 @@ func referencedTemplateBytes(
 }
 
 // componentTemplateBytes returns the effective leader and worker templates of a leader-worker role:
-// the base template with each component's own patch applied, in that order. A role with another
-// pattern, or with no component patch, returns false so the base template is hashed once.
+// the base template with each component's own patch applied, in that order, for both components
+// whether or not they carry a patch. A role with another pattern returns false so the base template
+// is hashed once.
 //
 // The projection has to hash what each component renders for the same reason it resolves a
 // templateRef patch: when both component patches override a field, editing the shared base leaves
@@ -628,21 +636,16 @@ func referencedTemplateBytes(
 // change, reset the role's progress and hand a partially updated role a partition that rolls
 // instances back. The patches themselves stay in the role JSON, so editing one still moves the
 // projection.
-func componentTemplateBytes(roleMap map[string]interface{}, base []byte, resolve bool) ([][]byte, bool, error) {
-	if !resolve {
-		return nil, false, nil
-	}
-	pattern, ok := roleMap["leaderWorkerPattern"].(map[string]interface{})
-	if !ok {
+func componentTemplateBytes(
+	patches map[string]interface{}, isLeaderWorker bool, base []byte, resolve bool,
+) ([][]byte, bool, error) {
+	if !resolve || !isLeaderWorker {
 		return nil, false, nil
 	}
 	keys := []string{"leaderTemplatePatch", "workerTemplatePatch"}
-	if pattern[keys[0]] == nil && pattern[keys[1]] == nil {
-		return nil, false, nil
-	}
 	components := make([][]byte, 0, len(keys))
 	for _, key := range keys {
-		raw := pattern[key]
+		raw := patches[key]
 		if raw == nil {
 			components = append(components, base)
 			continue
@@ -660,6 +663,26 @@ func componentTemplateBytes(roleMap map[string]interface{}, base []byte, resolve
 		components = append(components, merged)
 	}
 	return components, true, nil
+}
+
+// takeComponentPatches removes a leader-worker role's raw component patches from the role JSON and
+// returns them. The
+// projection hashes the effective leader and worker templates instead, so keeping the patches would
+// let a patch that repeats what the base template already renders move the projection, which resets
+// a partially updated role's credited progress and can roll an instance back.
+func takeComponentPatches(roleMap map[string]interface{}) (map[string]interface{}, bool) {
+	pattern, ok := roleMap["leaderWorkerPattern"].(map[string]interface{})
+	if !ok {
+		return nil, false
+	}
+	patches := make(map[string]interface{}, 2)
+	for _, key := range []string{"leaderTemplatePatch", "workerTemplatePatch"} {
+		if raw, found := pattern[key]; found && raw != nil {
+			patches[key] = raw
+		}
+		delete(pattern, key)
+	}
+	return patches, true
 }
 
 // stripTemplateRef removes the template reference from the role's pattern. The projection hashes the
