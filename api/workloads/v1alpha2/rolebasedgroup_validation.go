@@ -51,7 +51,17 @@ func ValidateRollingUpdate(rbg *RoleBasedGroup) error {
 
 	for i := range rbg.Spec.Roles {
 		role := &rbg.Spec.Roles[i]
-		if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil || role.Replicas == nil || *role.Replicas == 0 {
+		if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil {
+			continue
+		}
+		// The sign of a partition does not depend on the replica count. Checking it behind the
+		// zero-replica skip let a role at zero replicas store partition -1, and scaling it back to
+		// one then made the unchanged partition read as a newly introduced violation, which the
+		// update ratchet rejects. Only the replica-dependent checks belong behind the skip.
+		if err := negativePartitionError(i, role.Name, role.RolloutStrategy.RollingUpdate); err != nil {
+			allErrs = append(allErrs, err)
+		}
+		if role.Replicas == nil || *role.Replicas == 0 {
 			continue
 		}
 		if err := validateRoleRollingUpdate(i, role.Name, role.RolloutStrategy.RollingUpdate, *role.Replicas); err != nil {
@@ -196,23 +206,10 @@ func validateRoleRollingUpdate(index int, roleName string, ru *RollingUpdate, re
 	}
 
 	if ru.Partition != nil {
-		// The shared parser clamps a negative value to zero, so the raw form has to be inspected:
-		// admitting a negative partition used to be read as "release everything", and the
-		// coordination then refuses it while deriving a rule and holds the rollout with a warning.
-		// Both the integer and the percentage form are checked before the parser sees them.
-		negative := ru.Partition.Type == intstr.Int && ru.Partition.IntVal < 0
-		if ru.Partition.Type == intstr.String && strings.HasPrefix(strings.TrimSpace(ru.Partition.StrVal), "-") {
-			negative = true
-		}
 		partition, err := intstr.GetScaledValueFromIntOrPercent(ru.Partition, int(replicas), true)
-		if negative {
-			// Keyed by role name rather than by index: the update ratchet compares violation text
-			// across updates, so an index key would reject a role whose position moved and let a
-			// different role inherit the exemption at the same position.
-			errs = append(errs, fmt.Errorf(
-				"spec.roles[name=%q].rolloutStrategy.rollingUpdate.partition: must not be negative, got %q",
-				roleName, ru.Partition.String(),
-			))
+		if negativePartition(ru.Partition) {
+			// Reported by negativePartitionError before the replica-dependent checks, so nothing to
+			// add here.
 		} else if err != nil {
 			errs = append(errs, fmt.Errorf(
 				"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: invalid value %q",
@@ -224,6 +221,35 @@ func validateRoleRollingUpdate(index int, roleName string, ru *RollingUpdate, re
 	}
 
 	return errs
+}
+
+// negativePartition reports whether a partition is written as a negative value. The shared parser
+// clamps a negative value to zero, so the raw form has to be inspected: admitting one used to be
+// read as "release everything", and the coordination then refuses it while deriving a rule and
+// holds the rollout with a warning. Both the integer and the percentage form are checked before the
+// parser sees them.
+func negativePartition(partition *intstr.IntOrString) bool {
+	if partition == nil {
+		return false
+	}
+	if partition.Type == intstr.Int && partition.IntVal < 0 {
+		return true
+	}
+	return partition.Type == intstr.String && strings.HasPrefix(strings.TrimSpace(partition.StrVal), "-")
+}
+
+// negativePartitionError reports a negative partition. It is keyed by role name rather than by
+// index because the update ratchet compares violation text across updates, so an index key would
+// reject a role whose position moved and let a different role inherit the exemption at the same
+// position.
+func negativePartitionError(index int, roleName string, ru *RollingUpdate) error {
+	if ru == nil || !negativePartition(ru.Partition) {
+		return nil
+	}
+	return fmt.Errorf(
+		"spec.roles[name=%q].rolloutStrategy.rollingUpdate.partition: must not be negative, got %q",
+		roleName, ru.Partition.String(),
+	)
 }
 
 // partitionNotBelowReplicasError reports a role partition that resolves to replicas or more.

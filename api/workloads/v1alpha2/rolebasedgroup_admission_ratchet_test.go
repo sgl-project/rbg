@@ -72,6 +72,39 @@ func TestRatchetKeysTheNegativePartitionViolationByRoleName(t *testing.T) {
 	require.Contains(t, err.Error(), `name="c"`)
 }
 
+// TestNegativePartitionCheckedAtZeroReplicas covers the replica-dependent skip. A role at zero
+// replicas stored partition -1 because the sign check sat behind that skip; scaling it back to one
+// then made the unchanged partition read as a newly introduced violation, and the ratchet rejected
+// the scale-up.
+func TestNegativePartitionCheckedAtZeroReplicas(t *testing.T) {
+	zeroReplicas := func(name string, partition int32) RoleSpec {
+		role := patternedRole(name)
+		role.Replicas = ptr.To(int32(0))
+		role.RolloutStrategy = &RolloutStrategy{
+			Type: RollingUpdateStrategyType,
+			RollingUpdate: &RollingUpdate{
+				Partition: ptr.To(intstr.FromInt32(partition)),
+			},
+		}
+		return role
+	}
+
+	// Creation at zero replicas with a negative partition is rejected at its source.
+	invalid := rbgWithRoles(zeroReplicas("a", -1))
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
+	_, err := validator.ValidateCreate(context.Background(), invalid)
+	require.Error(t, err, "a negative partition must be rejected even at zero replicas")
+	require.Contains(t, err.Error(), `name="a"`)
+
+	// A role scaled from zero to one keeps its stored partition, so the ratchet must not read the
+	// unchanged violation as a new one.
+	stored := rbgWithRoles(zeroReplicas("a", -1))
+	scaled := stored.DeepCopy()
+	scaled.Spec.Roles[0].Replicas = ptr.To(int32(1))
+	_, err = validator.ValidateUpdate(context.Background(), stored, scaled)
+	require.NoError(t, err, "a stored negative partition must not block the scale-up: %v", err)
+}
+
 func TestRatchetAllowsUpdatesToInvalidDiscoveryConfigVersions(t *testing.T) {
 	base := &RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "group"},
