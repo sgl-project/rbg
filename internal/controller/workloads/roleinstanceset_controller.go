@@ -169,7 +169,7 @@ func (r *RoleInstanceSetReconciler) syncRoleInstanceLifecycleSnapshots(ctx conte
 		client.InNamespace(set.Namespace),
 		client.MatchingLabelsSelector{Selector: selector},
 	); err != nil {
-		return err
+		return roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
 	}
 	for i := range instanceList.Items {
 		instance := &instanceList.Items[i]
