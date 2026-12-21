@@ -209,10 +209,8 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 
 	r.clearRestartingIfReady(instance, &newStatus)
-	if lifecycle.HookState(instance) == constants.RoleInstanceHookStatePostReady {
-		if err := r.hookControl.SyncPostReady(ctx, instance, instance.Spec.Lifecycle, lifecyclePods); err != nil {
-			return reconcile.Result{}, err
-		}
+	if err := r.hookControl.SyncAfterStatus(ctx, instance, instance.Spec.Lifecycle, lifecyclePods); err != nil {
+		return reconcile.Result{}, err
 	}
 
 	if err = r.truncateHistory(filteredPods, revisions, currentRevision, updateRevision); err != nil {
