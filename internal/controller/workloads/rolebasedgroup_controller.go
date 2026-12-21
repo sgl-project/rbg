@@ -2407,7 +2407,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 		keepFailedBandHolds(rbg, policy.Spec.Policies, failedRules, scalingTargets, strategyRollingUpdate, progress)
 	}
 	if err := keepUnobservedHolds(rbg, scalingTargets, strategyRollingUpdate, progress, effectivePartitions,
-		rolesCoveredBySkewRules(policy.Spec.Policies)); err != nil {
+		rolesNeedingHoldRestored(policy.Spec.Policies, failedRules)); err != nil {
 		ruleErrors = append(ruleErrors, err)
 	}
 	if len(ruleErrors) > 0 {
@@ -3544,6 +3544,30 @@ func keepFailedBandHolds(
 			strategies[roleName] = strategy
 		}
 	}
+}
+
+// rolesNeedingHoldRestored returns the roles whose hold has to be restored when their progress could
+// not be observed: the roles a skew-bounded rule paces, plus the roles of every rule that failed or
+// is being held. A healthy rule with no skew paces its roles on their own budgets and needs nothing,
+// but a failed one renders a hold from the count it computed, and a stateless child that has not yet
+// observed that partition would otherwise be re-planned from a zero progress and roll the instance it
+// already updated back to the previous revision.
+func rolesNeedingHoldRestored(
+	policies []workloadsv1alpha2.CoordinatedPolicyRule,
+	ruleSets ...sets.Set[int],
+) sets.Set[string] {
+	roles := rolesCoveredBySkewRules(policies)
+	for _, ruleSet := range ruleSets {
+		for i := range policies {
+			if !ruleSet.Has(i) {
+				continue
+			}
+			for _, roleName := range policies[i].Roles {
+				roles.Insert(roleName)
+			}
+		}
+	}
+	return roles
 }
 
 // rolesCoveredBySkewRules returns the roles a rule with a skew bound coordinates. Those are the only

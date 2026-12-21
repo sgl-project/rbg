@@ -9889,6 +9889,71 @@ func Test_CalculateRollingUpdateForAllCoordination_MalformedBudgetFreezesAStatef
 // boundary is six. The skip is load-bearing: with no ordinal short of the boundary the loop reads
 // every ordinal below it as carried, need falls to zero and the boundary walks to eight, which
 // creates all four new ordinals at the target revision in one round.
+// Test_CalculateRollingUpdateForAllCoordination_FailedBudgetRuleKeepsItsHold covers the restore a
+// failed rule needs when its child has not yet observed the partition the rule wrote. The rule's
+// roles are not skew-paced, so restoring unknown progress only for skew-covered roles left this one
+// to be re-planned from a zero progress: the stateless child then gets partition four, selects the
+// previous revision for its instances and rolls back the one it already updated.
+func Test_CalculateRollingUpdateForAllCoordination_FailedBudgetRuleKeepsItsHold(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	badBudget := intstr.FromString("half")
+
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{
+			Roles: []workloadsv1alpha2.RoleSpec{
+				{Name: "a", Replicas: replicas(4)},
+				{Name: "b", Replicas: replicas(4)},
+			},
+		},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+				Name:  "bad-budget",
+				Roles: []string{"a", "b"},
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+						MaxUnavailable: &badBudget,
+					},
+				},
+			}},
+		},
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+	}
+	hash := "target"
+	expectedHashes := map[string]string{"a": hash, "b": hash}
+	// Both children render partition three, and neither has observed the generation that wrote it.
+	childA := heldRoleInstanceSet(rbg, "a", hash, 1)
+	childA.Spec.Replicas = replicas(4)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childA.Generation = 4
+	childA.Status.ObservedGeneration = 3
+	childB := heldRoleInstanceSet(rbg, "b", hash, 1)
+	childB.Spec.Replicas = replicas(4)
+	childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childB.Generation = 4
+	childB.Status.ObservedGeneration = 3
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(childA, childB).Build()
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, nil, expectedHashes, nil,
+	)
+	require.Error(t, err, "the malformed budget is still reported")
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Equal(t, int32(3), strategies["a"].Partition.IntVal,
+		"a failed rule keeps the partition its child renders with while its progress is unconfirmed")
+}
+
 // Test_partitionFor_FullTargetReleasesTheHold covers a hold that would otherwise outlive the rollout
 // it protects. A role that is fully updated at the count it renders with keeps every updated ordinal
 // below any boundary, so the retained term makes a held boundary look feasible no matter how large
