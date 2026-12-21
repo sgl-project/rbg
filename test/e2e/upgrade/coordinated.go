@@ -754,14 +754,14 @@ func waitCoordinatedPinRendered(f *framework.Framework, target *workloadsv1alpha
 			"the child of %s does not render the partition the rollout halted at", coordRoleA)
 		sample := listPodFactsForRole(g, f, target, coordRoleA)
 		g.Expect(sample).To(gomega.HaveLen(coordReplicas), "the pinned roster is not complete")
-		if previous != nil {
-			for name, was := range previous {
-				now, found := sample[name]
-				g.Expect(found).To(gomega.BeTrue(),
-					"%s instance %s moved while the pin was in place", coordRoleA, name)
-				g.Expect(now.UID).To(gomega.Equal(was.UID),
-					"%s instance %s was replaced while the pin was in place", coordRoleA, name)
-			}
+		// The first pass has nothing to compare against, and ranging the nil map it holds is a
+		// no-op, so the comparison is written once rather than behind a guard.
+		for name, was := range previous {
+			now, found := sample[name]
+			g.Expect(found).To(gomega.BeTrue(),
+				"%s instance %s moved while the pin was in place", coordRoleA, name)
+			g.Expect(now.UID).To(gomega.Equal(was.UID),
+				"%s instance %s was replaced while the pin was in place", coordRoleA, name)
 		}
 		previous = sample
 		time.Sleep(settleDuration)

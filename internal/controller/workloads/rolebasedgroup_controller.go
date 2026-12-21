@@ -2730,6 +2730,99 @@ type roleProgressAtTargetRevision struct {
 // value build the same Pods, so the comparison is against this one string rather than a literal.
 const annotationEnabled = "true"
 
+// mismatchedChildProgress reports what a child whose role-revision label does not match the one this
+// controller writes says about its progress toward the target revision. done is false when the label
+// settles nothing and the caller should read the child's counts.
+func (r *RoleBasedGroupReconciler) mismatchedChildProgress(
+	ctx context.Context,
+	scan *deferredTemplateHashScan,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+	status workloadsv1alpha2.RoleStatus,
+	ris *workloadsv1alpha2.RoleInstanceSet,
+	gangStrategy *gangcommon.GangStrategy,
+	gangErr error,
+) (roleProgressAtTargetRevision, bool) {
+	// A child whose label matches neither the role hash nor a hash of the same template is still on
+	// the previous template, so it has made no progress toward this one. A child whose template is
+	// unchanged but whose role hash moved had only its strategy edited, and its counts are still
+	// progress.
+	label := ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)]
+	injectedScheduler, injectsScheduler := r.injectedSchedulerName(gangStrategy)
+	if label == scan.expectedHashes[status.Name] {
+		if gangDecorationMismatch(role, ris, gangStrategy, injectedScheduler, injectsScheduler) {
+			// A matching label is not evidence that the decorations are unchanged: enabling gang
+			// scheduling through the policy alone leaves the role hash untouched while the scheduler
+			// injects new pod-group markers into the child template. Crediting the previous
+			// template's progress to the new one lets a follower advance before either role has
+			// updated to the newly decorated template.
+			return roleProgressAtTargetRevision{known: true}, true
+		}
+		return roleProgressAtTargetRevision{}, false
+	}
+	stable, seen, historyResolved := scan.hashes(ctx)
+	if historyResolved && decorationMismatch(rbg, role, ris, gangStrategy, injectedScheduler, injectsScheduler) {
+		// The child demonstrably lacks the decorations the group carries now: an exclusive topology
+		// key changed, or a gang decoration moved. That is a confirmed change to what the child
+		// renders rather than a missing revision, and reading it as unknown progress would restore
+		// the partition the child already had and open the new template in full behind it.
+		return roleProgressAtTargetRevision{known: true}, true
+	}
+	if !historyResolved || !seen[status.Name][label] {
+		if historyResolved && status.UpdatedReplicas >= status.Replicas && status.Replicas > 0 {
+			// A settled child whose revision cannot be found has finished the rollout it was rendered
+			// for, so there is no partial mix to protect: reading it as unknown would restore its old
+			// partition and release the new template in full on the same reconcile, with no
+			// coordination. It is held at the whole count instead.
+			return roleProgressAtTargetRevision{known: true}, true
+		}
+		// Nothing establishes that this child's template differs: the history could not be read, or it
+		// was read and no longer records this child's label at all. Cleanup keeps only five revisions
+		// and runs even while a dependency blocks rendering, so a run of strategy-only edits can evict
+		// the revision a partially updated child references. A successful listing is not proof that
+		// the source revision survived, and reading its absence as zero progress reverses a rollout
+		// that was in flight. The progress is unknown and the hold the child renders with is kept.
+		entry := roleProgressAtTargetRevision{replicas: ptr.Deref(ris.Spec.Replicas, ris.Status.Replicas)}
+		if partition := ris.Spec.UpdateStrategy.Partition; partition != nil {
+			entry.heldPartition = ptr.To(*partition)
+		}
+		return entry, true
+	}
+	if !stable[status.Name][label] || !decorationsReflected(rbg, role, ris, gangStrategy, gangErr) {
+		return roleProgressAtTargetRevision{known: true}, true
+	}
+	return roleProgressAtTargetRevision{}, false
+}
+
+// deferredTemplateHashScan runs the retained-history scan at most once, and only when a child's label
+// does not match what this controller writes: a reconcile where every child already carries its
+// expected hash does no listing and no hashing at all. Whether the scan succeeded is reported
+// separately, because a history that could not be read is not evidence that the child's template
+// differs, and reading it that way releases a hold that is protecting an in-flight rollout.
+type deferredTemplateHashScan struct {
+	reconciler             *RoleBasedGroupReconciler
+	rbg                    *workloadsv1alpha2.RoleBasedGroup
+	expectedHashes         map[string]string
+	expectedTemplateHashes map[string]string
+	stable                 map[string]map[string]bool
+	seen                   map[string]map[string]bool
+	resolved               bool
+}
+
+// hashes reports, for every role, the labels whose template matches the one about to be rendered,
+// every label the retained history records at all, and whether the history could be read. The two
+// label sets answer different questions: a label the history records with a different template is a
+// confirmed template difference, while a label it does not record at all may only mean cleanup
+// evicted the revision the child references.
+func (s *deferredTemplateHashScan) hashes(ctx context.Context) (map[string]map[string]bool, map[string]map[string]bool, bool) {
+	if s.stable == nil && !s.resolved {
+		s.stable, s.seen, s.resolved = s.reconciler.templateStableRoleHashes(
+			ctx, s.rbg, s.expectedHashes, s.expectedTemplateHashes,
+		)
+	}
+	return s.stable, s.seen, s.resolved
+}
+
 func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
@@ -2747,24 +2840,11 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 		}
 		return progress
 	}
-	// The history scan is only needed for a child whose label does not match what this controller
-	// writes, so it is deferred: a reconcile where every child already carries its expected hash
-	// does no listing and no hashing at all. Whether the scan succeeded is reported separately: a
-	// history that could not be read is not evidence that the child's template differs, and reading
-	// it that way releases a hold that is protecting an in-flight rollout.
-	var templateStable map[string]map[string]bool
-	var templateSeen map[string]map[string]bool
-	var templateStableResolved bool
-	// stableHashes reports, for every role, the labels whose template matches the one about to be
-	// rendered, every label the retained history records at all, and whether the history could be
-	// read. The two label sets answer different questions: a label the history records with a
-	// different template is a confirmed template difference, while a label it does not record at
-	// all may only mean cleanup evicted the revision the child references.
-	stableHashes := func() (map[string]map[string]bool, map[string]map[string]bool, bool) {
-		if templateStable == nil && !templateStableResolved {
-			templateStable, templateSeen, templateStableResolved = r.templateStableRoleHashes(ctx, rbg, expectedHashes, expectedTemplateHashes)
-		}
-		return templateStable, templateSeen, templateStableResolved
+	scan := &deferredTemplateHashScan{
+		reconciler:             r,
+		rbg:                    rbg,
+		expectedHashes:         expectedHashes,
+		expectedTemplateHashes: expectedTemplateHashes,
 	}
 	// The gang strategy decides what a gang-enabled role's template carries, so it is resolved once
 	// for the whole calculation rather than per role.
@@ -2802,59 +2882,9 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 			progress[status.Name] = roleProgressAtTargetRevision{known: true}
 			continue
 		}
-		// A child whose label matches neither the role hash nor a hash of the same template is
-		// still on the previous template, so it has made no progress toward this one. A child
-		// whose template is unchanged but whose role hash moved had only its strategy edited, and
-		// its counts are still progress.
-		label := ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)]
-		injectedScheduler, injectsScheduler := r.injectedSchedulerName(gangStrategy)
-		if label == expectedHashes[status.Name] && gangDecorationMismatch(role, ris, gangStrategy, injectedScheduler, injectsScheduler) {
-			// A matching label is not evidence that the decorations are unchanged: enabling gang
-			// scheduling through the policy alone leaves the role hash untouched while the scheduler
-			// injects new pod-group markers into the child template. Crediting the previous
-			// template's progress to the new one lets a follower advance before either role has
-			// updated to the newly decorated template.
-			progress[status.Name] = roleProgressAtTargetRevision{known: true}
+		if entry, done := r.mismatchedChildProgress(ctx, scan, rbg, role, status, ris, gangStrategy, gangErr); done {
+			progress[status.Name] = entry
 			continue
-		}
-		if label != expectedHashes[status.Name] {
-			stable, seen, historyResolved := stableHashes()
-			if historyResolved && decorationMismatch(rbg, role, ris, gangStrategy, injectedScheduler, injectsScheduler) {
-				// The child demonstrably lacks the decorations the group carries now: an exclusive
-				// topology key changed, or a gang decoration moved. That is a confirmed change to
-				// what the child renders rather than a missing revision, and reading it as unknown
-				// progress would restore the partition the child already had and open the new
-				// template in full behind it.
-				progress[status.Name] = roleProgressAtTargetRevision{known: true}
-				continue
-			}
-			if !historyResolved || !seen[status.Name][label] {
-				if historyResolved && status.UpdatedReplicas >= status.Replicas && status.Replicas > 0 {
-					// A settled child whose revision cannot be found has finished the rollout it was
-					// rendered for, so there is no partial mix to protect: reading it as unknown would
-					// restore its old partition and release the new template in full on the same
-					// reconcile, with no coordination. It is held at the whole count instead.
-					progress[status.Name] = roleProgressAtTargetRevision{known: true}
-					continue
-				}
-				// Nothing establishes that this child's template differs: the history could not be
-				// read, or it was read and no longer records this child's label at all. Cleanup
-				// keeps only five revisions and runs even while a dependency blocks rendering, so a
-				// run of strategy-only edits can evict the revision a partially updated child
-				// references. A successful listing is not proof that the source revision survived,
-				// and reading its absence as zero progress reverses a rollout that was in flight.
-				// The progress is unknown and the hold the child renders with is kept.
-				entry := roleProgressAtTargetRevision{replicas: ptr.Deref(ris.Spec.Replicas, ris.Status.Replicas)}
-				if partition := ris.Spec.UpdateStrategy.Partition; partition != nil {
-					entry.heldPartition = ptr.To(*partition)
-				}
-				progress[status.Name] = entry
-				continue
-			}
-			if !stable[status.Name][label] || !decorationsReflected(rbg, role, ris, gangStrategy, gangErr) {
-				progress[status.Name] = roleProgressAtTargetRevision{known: true}
-				continue
-			}
 		}
 		// The child's own replica count, from its spec, falling back to its own status when the spec
 		// does not carry one. The RBG's cached role status is deliberately not used: it can retain
