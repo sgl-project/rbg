@@ -9889,6 +9889,42 @@ func Test_CalculateRollingUpdateForAllCoordination_MalformedBudgetFreezesAStatef
 // boundary is six. The skip is load-bearing: with no ordinal short of the boundary the loop reads
 // every ordinal below it as carried, need falls to zero and the boundary walks to eight, which
 // creates all four new ordinals at the target revision in one round.
+// Test_partitionFor_FullTargetReleasesTheHold covers a hold that would otherwise outlive the rollout
+// it protects. A role that is fully updated at the count it renders with keeps every updated ordinal
+// below any boundary, so the retained term makes a held boundary look feasible no matter how large
+// the target is: with four of four updated, four replicas and a held partition of four, the search
+// used to return four for a target of four. The child needs partition zero to promote its
+// CurrentRevision, and an instance lost below a held partition is recreated from the old revision.
+func Test_partitionFor_FullTargetReleasesTheHold(t *testing.T) {
+	held := intstr.FromInt32(4)
+	got := partitionFor(partitionInput{
+		rendered:  4,
+		target:    4,
+		hasTarget: true,
+		observed: roleProgressAtTargetRevision{
+			updated: 4, known: true, heldPartition: &held, replicas: 4,
+		},
+		stateful: true,
+	})
+	assert.Equal(t, int32(0), got,
+		"a target that covers every rendered instance releases the hold instead of keeping it")
+
+	// A configured pin is still a floor: the target does not overrule the operator.
+	pin := intstr.FromInt32(2)
+	got = partitionFor(partitionInput{
+		rendered:  4,
+		target:    4,
+		hasTarget: true,
+		pin:       2,
+		hasPin:    true,
+		observed: roleProgressAtTargetRevision{
+			updated: 4, known: true, heldPartition: &pin, replicas: 4,
+		},
+		stateful: true,
+	})
+	assert.Equal(t, int32(2), got, "a configured pin still bounds the released boundary")
+}
+
 func Test_partitionFor_FullyUpdatedChildKeepsTheTargetOnScaleUp(t *testing.T) {
 	held := intstr.FromInt32(0)
 	in := partitionInput{

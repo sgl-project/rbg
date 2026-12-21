@@ -3000,6 +3000,16 @@ func partitionFor(in partitionInput) int32 {
 	target := max(in.target, 0)
 	updated := min(max(in.observed.updated, 0), in.observed.replicas)
 
+	// A target that covers every rendered instance is the band saying "all of this role may be at
+	// the target revision". The boundary is then the floor, not a count that happens to satisfy the
+	// arithmetic: a role that is already fully updated keeps its updated ordinals below the boundary,
+	// so the retained term makes a higher boundary look feasible forever. That hold outlives the
+	// rollout it was protecting - the child needs partition zero to promote CurrentRevision, and an
+	// instance lost below a held partition is recreated from the old revision.
+	if target >= rendered {
+		return floor
+	}
+
 	// The child reports a count of instances at the target revision, not which ordinals they are,
 	// so the boundary has to count them without knowing where they sit. The partition the child
 	// renders with is the evidence there is: the ordinals at or above it are at the target
