@@ -482,7 +482,7 @@ func TestComponentTopologyRequiresReplacement(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			old, target := &workloadsv1alpha2.RoleInstanceTemplate{}, &workloadsv1alpha2.RoleInstanceTemplate{}
 			old.Components, target.Components = tt.oldComponents, tt.newComponents
-			result := canNotInPlaceUpdate(target, old)
+			result := canNotInPlaceUpdate(target, old, false)
 			if result != tt.expected {
 				t.Errorf("canNotInPlaceUpdate() = %v, want %v", result, tt.expected)
 			}
@@ -789,16 +789,46 @@ func TestPortConfigurationRequiresReplacement(t *testing.T) {
 	template.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}, {Name: "leader"}}
 	target := template.DeepCopy()
 	target.Components[0].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/port-allocator": "config"}
-	if !canNotInPlaceUpdate(target, template) || !canNotInPlaceUpdate(template, target) {
+	if !canNotInPlaceUpdate(target, template, true) || !canNotInPlaceUpdate(template, target, true) {
 		t.Fatal("adding or removing port allocations must replace the instance")
 	}
 	reordered := target.DeepCopy()
 	reordered.Components[0], reordered.Components[1] = reordered.Components[1], reordered.Components[0]
-	if canNotInPlaceUpdate(reordered, target) {
+	if canNotInPlaceUpdate(reordered, target, true) {
 		t.Fatal("reordering must preserve unchanged allocations")
 	}
 	reordered.Components[1].Template.Annotations["rolebasedgroup.workloads.x-k8s.io/port-allocator"] = "changed"
-	if !canNotInPlaceUpdate(reordered, target) {
+	if !canNotInPlaceUpdate(reordered, target, true) {
 		t.Fatal("reordering must not hide a changed port configuration")
+	}
+}
+
+func TestPortRenameKeepsInPlaceIfPossible(t *testing.T) {
+	old := &workloadsv1alpha2.RoleInstanceTemplate{}
+	old.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "leader"}, {Name: "worker"}}
+	const key = "rolebasedgroup.workloads.x-k8s.io/port-allocator"
+	old.Components[0].Template.Annotations = map[string]string{key: `{"allocations":[{"name":"rpc","env":"RPC"}]}`}
+	old.Components[1].Template.Annotations = map[string]string{key: `{"references":[{"from":"role.leader.rpc","env":"REMOTE"}]}`}
+	next := old.DeepCopy()
+	next.Components[0].Template.Annotations[key] = `{"allocations":[{"name":"grpc","env":"RPC"}]}`
+	before := makeControllerRevisionWithTemplate(t, "before", *old)
+	after := makeControllerRevisionWithTemplate(t, "after", *next)
+	if defaultCalculateInPlaceUpdateSpec(before, after, &UpdateOptions{RecreatePod: true}) != nil {
+		t.Fatal("RecreatePod must not reuse obsolete port assignments")
+	}
+	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Name: "ri", UID: "original"}}
+	instance.Spec = old.RoleInstanceSpec
+	var written *workloadsv1alpha2.RoleInstance
+	control := &realControl{clientAdapter: &fakeClientAdapter{
+		getRoleInstanceFunc: func(_, _ string) (*workloadsv1alpha2.RoleInstance, error) { return instance.DeepCopy(), nil },
+		updateRoleInstanceFunc: func(ri *workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+			written = ri
+			return ri, nil
+		},
+	}, revisionAdapter: &fakeRevisionAdapter{}}
+	result := control.Update(instance, before, after, nil)
+	if !result.InPlaceUpdate || result.UpdateErr != nil || written == nil || written.UID != instance.UID ||
+		written.Spec.Components[0].Template.Annotations[key] != next.Components[0].Template.Annotations[key] {
+		t.Fatalf("expected InPlaceIfPossible to keep the instance and apply the allocator edit, got %+v", result)
 	}
 }

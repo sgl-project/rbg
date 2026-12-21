@@ -78,8 +78,8 @@ func defaultPatchUpdateSpecToRoleInstance(instance *workloadsv1alpha2.RoleInstan
 	return instance, nil
 }
 
-// defaultCalculateInPlaceUpdateSpec allows a spec update only when component
-// topology and port allocator configuration are unchanged.
+// defaultCalculateInPlaceUpdateSpec checks topology for both strategies. Only
+// RecreatePod requires stable port assignments for the rebuilt Pods.
 func defaultCalculateInPlaceUpdateSpec(oldRevision, newRevision *apps.ControllerRevision, opts *UpdateOptions) *UpdateSpec {
 	if oldRevision == nil || newRevision == nil {
 		return nil
@@ -96,7 +96,7 @@ func defaultCalculateInPlaceUpdateSpec(oldRevision, newRevision *apps.Controller
 	}
 
 	// some fields cannot be in-place update, fallback to ReCreate.
-	if canNotInPlaceUpdate(newTemp, oldTemp) {
+	if canNotInPlaceUpdate(newTemp, oldTemp, opts.RecreatePod) {
 		return nil
 	}
 
@@ -178,7 +178,7 @@ func validateReusablePorts(instance *workloadsv1alpha2.RoleInstance, spec *Updat
 
 // Only instance creation allocates ports. Match each component exactly once
 // by name so reordering is safe, but duplicates and zero-size renames are not.
-func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanceTemplate) bool {
+func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanceTemplate, recreatePod bool) bool {
 	if len(newTemplate.Components) != len(oldTemplate.Components) {
 		return true
 	}
@@ -194,7 +194,7 @@ func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanc
 		next := &newTemplate.Components[i]
 		old := remaining[next.Name]
 		if old == nil || inplaceutil.GetComponentSize(old) != inplaceutil.GetComponentSize(next) ||
-			old.Template.Annotations[portallocator.PortAllocatorAnnotationKey] != next.Template.Annotations[portallocator.PortAllocatorAnnotationKey] {
+			recreatePod && old.Template.Annotations[portallocator.PortAllocatorAnnotationKey] != next.Template.Annotations[portallocator.PortAllocatorAnnotationKey] {
 			return true
 		}
 		delete(remaining, next.Name)

@@ -692,7 +692,7 @@ func TestPortReuseBeforeRevisionWrite(t *testing.T) {
 			return nil, nil
 		},
 	}, revisionAdapter: &fakeRevisionAdapter{}}
-	opts := &UpdateOptions{CalculateSpec: func(_, _ *apps.ControllerRevision, _ *UpdateOptions) *UpdateSpec { return spec }}
+	opts := &UpdateOptions{RecreatePod: true, CalculateSpec: func(_, _ *apps.ControllerRevision, _ *UpdateOptions) *UpdateSpec { return spec }}
 	for _, annotations := range []map[string]string{
 		nil,
 		{"worker.rpc": "31000", "ri-worker-0.http": "31001"},

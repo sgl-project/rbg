@@ -129,9 +129,8 @@ var _ = Describe("Stateful RoleInstance orphan Pod recovery", func() {
 		}, timeout, interval).Should(BeTrue(),
 			"controller-runtime retry should create the replacement Pod without a manual reconcile")
 
-		replacementKey := types.NamespacedName{Namespace: replacement.Namespace, Name: replacement.Name}
 		Eventually(func() error {
-			return setPodReady(replacementKey, true)
+			return setPodReady(replacement, true)
 		}, timeout, interval).Should(Succeed(), "the replacement Pod should become ready")
 
 		Eventually(func() (bool, error) {

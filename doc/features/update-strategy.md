@@ -49,9 +49,9 @@ For revisions that keep the component names and sizes unchanged, the rebuild
 covers any Pod-affecting field inside `components`, such as an image or command. A revision that
 changes only controller-side fields (`restartPolicyConfig`, `readinessGates` —
 neither renders into a Pod spec) still moves the RoleInstance spec, and the
-new policy governs subsequent reconciles immediately, but member Pods are not
-restarted: a restart has no functional effect for these fields. This mirrors
-the Deployment behavior where only pod-template changes restart Pods. To force
+new policy governs subsequent reconciles immediately. The move leaves the
+instance’s Pods running. With stateless surge, scale-in can still remove
+original instances and their Pods even on a policy-only revision. To force
 a full restart of an otherwise unchanged template, change a Pod-affecting
 field or delete the Pods.
 

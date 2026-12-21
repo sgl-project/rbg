@@ -48,6 +48,8 @@ type UpdateResult struct {
 }
 
 type UpdateOptions struct {
+	// RecreatePod moves the spec but rebuilds Pods using existing port assignments.
+	RecreatePod        bool
 	GracePeriodSeconds int32
 	AdditionalFuncs    []func(instance *workloadsv1alpha2.RoleInstance)
 
@@ -171,7 +173,11 @@ func (c *realControl) Update(instance *workloadsv1alpha2.RoleInstance, oldRevisi
 			Status:             v1.ConditionFalse,
 			Reason:             "StartInPlaceUpdate",
 		}
-		if err := c.updateCondition(instance, newCondition, spec); err != nil {
+		var preflight *UpdateSpec
+		if opts.RecreatePod {
+			preflight = spec
+		}
+		if err := c.updateCondition(instance, newCondition, preflight); err != nil {
 			return UpdateResult{InPlaceUpdate: true, UpdateErr: err}
 		}
 	}
@@ -195,8 +201,10 @@ func (c *realControl) prepareRoleInstanceClone(instance *workloadsv1alpha2.RoleI
 	}
 
 	// Recheck on the fresh object on every retry, before committing the revision.
-	if err := validateReusablePorts(clone, spec); err != nil {
-		return nil, err
+	if opts.RecreatePod {
+		if err := validateReusablePorts(clone, spec); err != nil {
+			return nil, err
+		}
 	}
 
 	// update new revision

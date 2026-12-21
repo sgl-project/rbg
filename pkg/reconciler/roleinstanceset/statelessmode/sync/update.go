@@ -30,6 +30,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
+	"sigs.k8s.io/rbgs/pkg/inplace/instance/readiness"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/specifieddelete"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
@@ -151,6 +152,15 @@ func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSe
 
 	var state constants.RoleInstanceLifecycleStateType
 	switch lifecycle.GetRoleInstanceLifecycleState(instance) {
+	case constants.RoleInstanceLifecycleStateNormal:
+		// A completed spec move can restore a gate that was absent during
+		// pre-move cleanup. Retry the status cleanup even after a restart.
+		if instance.DeletionTimestamp == nil && gs.Spec.Lifecycle == nil && instance.Spec.GetUpdatePolicy().RecreatesPods() &&
+			readiness.ContainsReadinessGate(instance) && lifecycle.HasPreparingUpdateNotReadyKey(instance) &&
+			opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
+			_, _, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, true)
+			return true, 0, err
+		}
 	case constants.RoleInstanceLifecycleStateUpdating:
 		if opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
 			if gs.Spec.Lifecycle != nil && !lifecycle.IsRoleInstanceHooked(gs.Spec.Lifecycle.InPlaceUpdate, instance) {
@@ -321,17 +331,8 @@ func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleIns
 	}
 	// A Normal instance with no readiness gate cannot change. Reporting a
 	// successful transition in that case would stall every subsequent move.
-	if state == constants.RoleInstanceLifecycleStateNormal {
-		gated := false
-		for _, gate := range instance.Spec.ReadinessGates {
-			if gate.ConditionType == workloadsv1alpha2.RoleInstanceCustomReady {
-				gated = true
-				break
-			}
-		}
-		if !gated {
-			return false, nil
-		}
+	if state == constants.RoleInstanceLifecycleStateNormal && !readiness.ContainsReadinessGate(instance) {
+		return false, nil
 	}
 	updated, got, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, true)
 	if err != nil {
@@ -363,6 +364,7 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	}
 
 	opts := coreControl.GetUpdateOptions()
+	opts.RecreatePod = true
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
 		return false, nil
@@ -387,9 +389,7 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 			utils.ResourceVersionExpectations.Expect(&metav1.ObjectMeta{UID: instance.UID, ResourceVersion: res.NewResourceVersion})
 			return true, nil
 		}
-		rc.recorder.Eventf(set, v1.EventTypeWarning, "FailedUpdateInstanceInPlace",
-			"failed to update instance %s in-place(revision %v): %v", instance.Name, updateRevision.Name, res.UpdateErr)
-		return false, res.UpdateErr
+		return false, fmt.Errorf("move instance %s to revision %s: %w", instance.Name, updateRevision.Name, res.UpdateErr)
 	}
 	return false, nil
 }

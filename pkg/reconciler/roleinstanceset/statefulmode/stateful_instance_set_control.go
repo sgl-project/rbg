@@ -1387,7 +1387,8 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// so the controller-owned snapshot must be re-stamped after every
 	// propagated spec replacement — including the legacy-lifecycle in-place
 	// path, whose template replacement would otherwise silently drop the
-	// snapshot. Port configuration changes require replacement.
+	// snapshot. Only RecreatePod requires stable port configuration.
+	opts.RecreatePod = set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 
 	if currentRevision == nil {

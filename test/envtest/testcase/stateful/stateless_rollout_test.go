@@ -149,7 +149,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 				initialPods[name] = pod
 				return nil
 			}, timeout, interval).Should(Succeed())
-			Expect(setPodReady(types.NamespacedName{Name: initialPods[name].Name, Namespace: testNs}, true)).To(Succeed())
+			Expect(setPodReady(initialPods[name], true)).To(Succeed())
 		}
 		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
 			return current.Status.ReadyReplicas == 2 && current.Status.CurrentRevision == current.Status.UpdateRevision
@@ -218,7 +218,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 
 			Expect(pod.UID).NotTo(Equal(initialPods[name].UID), "member Pods are rebuilt under RecreatePod")
 			Expect(podutil.IsPodReady(pod)).To(BeFalse(), "the rebuilt Pod starts unready")
-			Expect(setPodReady(types.NamespacedName{Name: pod.Name, Namespace: testNs}, true)).To(Succeed())
+			Expect(setPodReady(pod, true)).To(Succeed())
 		}
 
 		final := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
@@ -258,12 +258,12 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 				next = moved()
 				return len(next)
 			}, timeout, interval).Should(Equal(i + 1))
-			var key types.NamespacedName
+			var selected *corev1.Pod
 			Eventually(func() bool {
 				for _, name := range next {
 					pod, err := instancePod(initial[name])
 					if err == nil && pod.DeletionTimestamp == nil && pod.Spec.Containers[0].Image == "nginx:1.0" && !podutil.IsPodReady(pod) {
-						key = client.ObjectKeyFromObject(pod)
+						selected = pod
 						return true
 					}
 				}
@@ -272,7 +272,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 			if i == 0 {
 				Consistently(moved, 2*time.Second, interval).Should(Equal(next))
 			}
-			Expect(setPodReady(key, true)).To(Succeed())
+			Expect(setPodReady(selected, true)).To(Succeed())
 		}
 		awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
 			return current.Status.ReadyReplicas == 2 && current.Status.CurrentRevision == initialRevision &&
@@ -351,11 +351,14 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 
 		initialPods := make(map[string]types.UID, len(initial))
 		for _, instance := range initial {
-			pods := listInstancePods(instance)
-			Expect(pods).To(HaveLen(1), "one member Pod per standalone stateless instance")
+			var pods []corev1.Pod
+			Eventually(func() int {
+				pods = listInstancePods(instance)
+				return len(pods)
+			}, timeout, interval).Should(Equal(1), "one member Pod per standalone stateless instance")
 			Expect(pods[0].Spec.Containers[0].Image).To(Equal("nginx:1.0"))
 			initialPods[instance.Name] = pods[0].UID
-			Expect(setPodReady(types.NamespacedName{Name: pods[0].Name, Namespace: testNs}, true)).To(Succeed())
+			Expect(setPodReady(&pods[0], true)).To(Succeed())
 		}
 		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
 			return current.Status.ReadyReplicas == 3 && current.Status.CurrentRevision == current.Status.UpdateRevision
@@ -392,7 +395,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 					if pod.DeletionTimestamp != nil || pod.Spec.Containers[0].Image != "nginx:2.0" || podutil.IsPodReady(&pod) {
 						continue
 					}
-					if err := setPodReady(types.NamespacedName{Name: pod.Name, Namespace: testNs}, true); err != nil {
+					if err := setPodReady(&pod, true); err != nil {
 						return err
 					}
 				}
@@ -538,7 +541,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 				initialPod = pod
 				return nil
 			}, timeout, interval).Should(Succeed())
-			Expect(setPodReady(types.NamespacedName{Name: initialPod.Name, Namespace: testNs}, true)).To(Succeed())
+			Expect(setPodReady(initialPod, true)).To(Succeed())
 		}
 		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
 			return current.Status.ReadyReplicas == 1 && current.Status.CurrentRevision == current.Status.UpdateRevision
@@ -754,7 +757,7 @@ var _ = Describe("Stateless RoleInstanceSet RecreatePod rollouts", func() {
 		Eventually(func() error {
 			return testutil.K8sClient.Get(testutil.Ctx, podKey, initialPod)
 		}, timeout, interval).Should(Succeed())
-		Expect(setPodReady(podKey, true)).To(Succeed())
+		Expect(setPodReady(initialPod, true)).To(Succeed())
 		initialSet := awaitRolloutSet(setKey, func(current *workloadsv1alpha2.RoleInstanceSet) bool {
 			return current.Status.ReadyReplicas == 1 && current.Status.CurrentRevision == current.Status.UpdateRevision
 		})

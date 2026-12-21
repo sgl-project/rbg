@@ -28,7 +28,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/client-go/util/retry"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -72,11 +71,9 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		podKey := types.NamespacedName{Name: fmt.Sprintf("%s-0-worker-0", setName), Namespace: testNs}
 		initialPod := &corev1.Pod{}
 		Eventually(func() error {
-			if err := testutil.K8sClient.Get(testutil.Ctx, podKey, initialPod); err != nil {
-				return err
-			}
-			return setPodReady(podKey, true)
-		}, timeout, interval).Should(Succeed(), "initial pod should become ready")
+			return testutil.K8sClient.Get(testutil.Ctx, podKey, initialPod)
+		}, timeout, interval).Should(Succeed(), "initial pod should be created")
+		Expect(setPodReady(initialPod, true)).To(Succeed())
 		Eventually(func() (int32, error) {
 			created := &workloadsv1alpha2.RoleInstanceSet{}
 			if err := testutil.K8sClient.Get(testutil.Ctx, setKey, created); err != nil {
@@ -86,7 +83,7 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		}, timeout, interval).Should(Equal(int32(1)), "initial instance should become ready")
 
 		Eventually(func() error {
-			return setPodReady(podKey, false)
+			return setPodReady(initialPod, false)
 		}, timeout, interval).Should(Succeed(), "initial pod should become unhealthy")
 		Eventually(func() (int32, error) {
 			created := &workloadsv1alpha2.RoleInstanceSet{}
@@ -202,9 +199,11 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		}
 		Expect(testutil.K8sClient.Create(testutil.Ctx, surge)).To(Succeed())
 		surgePodKey := types.NamespacedName{Name: surge.Name + "-worker-0", Namespace: testNs}
+		surgePod := &corev1.Pod{}
 		Eventually(func() error {
-			return setPodReady(surgePodKey, true)
+			return testutil.K8sClient.Get(testutil.Ctx, surgePodKey, surgePod)
 		}, timeout, interval).Should(Succeed())
+		Expect(setPodReady(surgePod, true)).To(Succeed())
 		assertSurgeProtected := func() {
 			Consistently(func() (types.UID, error) {
 				current := &workloadsv1alpha2.RoleInstance{}
@@ -225,9 +224,11 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		assertSurgeProtected()
 
 		basePodKey := types.NamespacedName{Name: base.Name + "-worker-0", Namespace: testNs}
+		basePod := &corev1.Pod{}
 		Eventually(func() error {
-			return setPodReady(basePodKey, true)
+			return testutil.K8sClient.Get(testutil.Ctx, basePodKey, basePod)
 		}, timeout, interval).Should(Succeed())
+		Expect(setPodReady(basePod, true)).To(Succeed())
 		Eventually(func() bool {
 			current := &workloadsv1alpha2.RoleInstance{}
 			return apierrors.IsNotFound(testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{Name: surge.Name, Namespace: testNs}, current))
@@ -469,7 +470,7 @@ func awaitRolloutInstance(setKey types.NamespacedName, ordinal int, wantUID type
 
 func makeRolloutPodReady(instance rolloutInstance) {
 	Eventually(func() error {
-		return setPodReady(types.NamespacedName{Name: instance.pod.Name, Namespace: instance.Namespace}, true)
+		return setPodReady(instance.pod, true)
 	}, 25*time.Second, 250*time.Millisecond).Should(Succeed())
 	Eventually(func() (bool, error) {
 		current := &workloadsv1alpha2.RoleInstance{}
@@ -568,15 +569,8 @@ func deleteOrphanedRolloutPod(pod *corev1.Pod) error {
 	return client.IgnoreNotFound(testutil.K8sClient.Delete(testutil.Ctx, pod, client.GracePeriodSeconds(0), client.Preconditions{UID: &pod.UID}))
 }
 
-func setPodReady(key types.NamespacedName, ready bool) error {
-	// The controller concurrently writes the same Pod (revision labels,
-	// in-place update conditions), which can conflict with this status write
-	// on slower CI runners. Retry on conflict with the latest version.
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		pod := &corev1.Pod{}
-		if err := testutil.K8sClient.Get(testutil.Ctx, key, pod); err != nil {
-			return err
-		}
+func setPodReady(snapshot *corev1.Pod, ready bool) error {
+	return testutil.UpdatePodStatusOnConflict(testutil.Ctx, snapshot, func(pod *corev1.Pod) bool {
 		if ready {
 			testutil.SetPodRunningAndReady(pod)
 		} else {
@@ -597,7 +591,7 @@ func setPodReady(key types.NamespacedName, ready bool) error {
 				pod.Status.ContainerStatuses[i].Ready = false
 			}
 		}
-		return testutil.K8sClient.Status().Update(testutil.Ctx, pod)
+		return false
 	})
 }
 

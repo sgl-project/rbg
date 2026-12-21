@@ -10,12 +10,14 @@ Installing RBG to a Kubernetes Cluster
 
 ## Upgrade note for existing RecreatePod users
 
-Upgrade CRDs before the controller. Installing both alone does not trigger a rollout. On the
-first subsequent same-topology rollout without legacy `spec.lifecycle`, each
-updated RoleInstance keeps its UID if the port configuration is unchanged. Restart budgets follow revision changes. An image change still
-replaces member Pods. Changing only restart limits or readiness gates no
-longer restarts them. Check any automation that relies on instance deletion
-or a fresh restart budget before upgrading.
+Upgrade CRDs before the controller. Installing both alone does not trigger a rollout. During a
+same-topology rollout without legacy `spec.lifecycle`, an instance updated in
+place keeps its UID when the port configuration and role type are unchanged.
+An image change rebuilds its member Pods. Changing only restart limits or
+readiness gates leaves those Pods running. With stateless `maxSurge > 0`,
+scale-in can remove an original instance and its Pods even for a policy-only
+revision. Restart budgets follow revision changes. Check any automation that
+relies on instance deletion or a fresh restart budget before upgrading.
 
 For a canary, record the instance and Pod UIDs and restart counts before the
 upgrade. Verify that the upgrade leaves the revision unchanged, then roll out

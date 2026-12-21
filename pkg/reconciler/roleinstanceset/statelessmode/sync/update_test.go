@@ -482,6 +482,44 @@ func TestUpdateDoesNotShortCircuitWhenStaleKeyCannotChange(t *testing.T) {
 	if rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls != 1 {
 		t.Fatalf("the rollout must proceed past the state refresh, got %d update calls", rc.inplaceControl.(*fakeStatelessInplaceControl).updateCalls)
 	}
+
+	// Persist the spec and revision the recording control would have written.
+	instance.Labels[apps.ControllerRevisionHashLabelKey] = updateRevision.Name
+	instance.Generation = 2
+	instance.Spec.ReadinessGates = []workloadsv1alpha2.RoleInstanceReadinessGate{{ConditionType: workloadsv1alpha2.RoleInstanceCustomReady}}
+	if err := fakeClient.Update(context.Background(), instance); err != nil {
+		t.Fatal(err)
+	}
+	instance.Status.Conditions = append(instance.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"})
+	if err := fakeClient.Status().Update(context.Background(), instance); err != nil {
+		t.Fatal(err)
+	}
+	if IsInstanceReady(core.New(set), instance) {
+		t.Fatal("stale hook should block the restored gate")
+	}
+	refresh := func() *workloadsv1alpha2.RoleInstance {
+		t.Helper()
+		if err := rc.Update(set, oldRevision, updateRevision, []*apps.ControllerRevision{oldRevision, updateRevision}, []*workloadsv1alpha2.RoleInstance{instance}); err != nil {
+			t.Fatal(err)
+		}
+		live := &workloadsv1alpha2.RoleInstance{}
+		if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+			t.Fatal(err)
+		}
+		return live
+	}
+	instance = refresh()
+	if !lifecycle.HasPreparingUpdateNotReadyKey(instance) {
+		t.Fatal("released the hook before the instance observed the restored gate")
+	}
+	instance.Status.ObservedGeneration = instance.Generation
+	if err := fakeClient.Status().Update(context.Background(), instance); err != nil {
+		t.Fatal(err)
+	}
+	live := refresh()
+	if lifecycle.HasPreparingUpdateNotReadyKey(live) || !IsInstanceReady(core.New(set), live) {
+		t.Fatalf("restored gate did not recover: %+v", live.Status.Conditions)
+	}
 }
 
 func TestUpdateLeavesStalePreparingUpdateWithoutSelectedTarget(t *testing.T) {
@@ -606,6 +644,9 @@ func TestUpdateInstanceRecreatePodMoveErrorKeepsInstance(t *testing.T) {
 	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
 	if err == nil || !strings.Contains(err.Error(), "transient update failure") {
 		t.Fatalf("expected the move error to be returned, got %v", err)
+	}
+	if !strings.Contains(err.Error(), instance.Name) || !strings.Contains(err.Error(), updateRevision.Name) || len(rc.recorder.(*record.FakeRecorder).Events) != 0 {
+		t.Fatalf("expected only a contextual error for the outer reconciler, got %v", err)
 	}
 	updated := &workloadsv1alpha2.RoleInstance{}
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated); err != nil {
