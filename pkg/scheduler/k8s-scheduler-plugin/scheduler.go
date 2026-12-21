@@ -169,6 +169,13 @@ func getScheduleTimeoutSeconds(rbg *workloadsv1alpha2.RoleBasedGroup) *int32 {
 	return &t
 }
 
+// InjectedSchedulerName returns the profile name scheduler-plugins runs under. It is supplied at
+// deploy time, so nothing is injected when the flag is empty and the schedulerName the pods run
+// with is whatever the cluster or the role template says.
+func (m *GangScheduler) InjectedSchedulerName() (string, bool) {
+	return m.schedulerProfileName, m.schedulerProfileName != ""
+}
+
 func (m *GangScheduler) createOrUpdate(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,

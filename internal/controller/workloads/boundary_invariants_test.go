@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -15,6 +16,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/scheduler"
+	"sigs.k8s.io/rbgs/pkg/scheduler/common"
 )
 
 // These tests state the invariants the coordinated rolling boundary has to hold, one per test, so a
@@ -325,6 +328,43 @@ func TestInvariant_UnmergeablePatchDoesNotBlockAnotherRole(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, strategies["b"].Partition,
 		"role b has to keep its strategy when role a is the one with the problem")
+}
+
+// I6 - decoration evidence. A child that carries the pod-group marker is not thereby shown to
+// render the scheduling fields this controller would write now. Both plugins inject schedulerName
+// into every role in the group, in-gang or not, so a role the gang leaves out has no marker to
+// compare while its schedulerName was injected all the same, and a child rendered while a different
+// plugin or profile was configured keeps its marker with a stale name under it.
+func TestInvariant_GangMarkerAloneDoesNotEstablishTheSchedulingFields(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+	}
+	role := &workloadsv1alpha2.RoleSpec{Name: "a"}
+	// An empty Roles set covers every role, which is the shape the legacy annotation resolves to.
+	strategy := &common.GangStrategy{}
+	ris := heldRoleInstanceSet(rbg, "a", "target", 0)
+	ris.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "component0",
+		Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{scheduler.VolcanoPodGroupAnnotationKey: rbg.Name},
+			},
+			Spec: corev1.PodSpec{SchedulerName: "volcano"},
+		},
+	}}
+	assert.False(t, gangDecorationMismatch(role, ris, strategy, "volcano", true),
+		"a child carrying the marker and the schedulerName the plugin writes is not a mismatch")
+
+	// The same child, rendered while the controller ran a different plugin: the marker is still
+	// there, and the field it would render with now is not.
+	ris.Spec.RoleInstanceTemplate.Components[0].Template.Spec.SchedulerName = "scheduler-plugins-scheduler"
+	assert.True(t, gangDecorationMismatch(role, ris, strategy, "volcano", true),
+		"the marker cannot establish the scheduling fields when the schedulerName differs")
+
+	// A plugin that injects no schedulerName leaves the field to the cluster and the role template,
+	// so it is not evidence of a change either way.
+	assert.False(t, gangDecorationMismatch(role, ris, strategy, "", false),
+		"nothing was injected, so the schedulerName is not the controller's to compare")
 }
 
 func abs32(v int32) int32 {

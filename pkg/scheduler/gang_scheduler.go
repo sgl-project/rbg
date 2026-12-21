@@ -105,6 +105,13 @@ type GangScheduler interface {
 		gangStrategy *common.GangStrategy,
 		pts *coreapplyv1.PodTemplateSpecApplyConfiguration,
 	)
+
+	// InjectedSchedulerName returns the pod.spec.schedulerName this implementation writes into
+	// the pod template, and whether it writes one at all. It is injected for every role in the
+	// group, in-gang or not, and it is not one of the pod-group markers: a caller deciding whether
+	// a child still renders what this controller would render now has to compare the field, because
+	// a decorated child keeps its markers when the plugin or the profile name changes under it.
+	InjectedSchedulerName() (string, bool)
 }
 
 // NewGangScheduler returns a GangScheduler for the given plugin type.

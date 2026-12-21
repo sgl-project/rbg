@@ -2527,6 +2527,37 @@ func (r *RoleBasedGroupReconciler) templateStableRoleHashes(
 	return stable, seen, true
 }
 
+// injectedSchedulerName returns the schedulerName the gang path writes into every role's pod
+// template, when a gang strategy is in force and the plugin injects one.
+func (r *RoleBasedGroupReconciler) injectedSchedulerName(gangStrategy *gangcommon.GangStrategy) (string, bool) {
+	if r.gangScheduler == nil || gangStrategy == nil {
+		return "", false
+	}
+	return r.gangScheduler.InjectedSchedulerName()
+}
+
+// schedulerNameMismatch reports whether a child's pod template carries a schedulerName other than
+// the one the gang path writes now. The pod-group markers cannot establish that the scheduling
+// fields are unchanged: both plugins inject schedulerName into every role in the group, in-gang or
+// not, so a role the gang leaves out has no marker to compare while its schedulerName was injected
+// all the same. Switching the plugin, or the profile name scheduler-plugins runs under, leaves a
+// decorated child decorated with a stale schedulerName under it.
+func schedulerNameMismatch(
+	ris *workloadsv1alpha2.RoleInstanceSet,
+	injectedScheduler string,
+	injectsScheduler bool,
+) bool {
+	if ris == nil || !injectsScheduler {
+		return false
+	}
+	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+		if component.Template.Spec.SchedulerName != injectedScheduler {
+			return true
+		}
+	}
+	return false
+}
+
 // decorationMismatch reports whether the child demonstrably renders different decorations from the
 // ones the group carries now: a gang decoration that is missing, or an exclusive topology key it no
 // longer matches. Unlike decorationsReflected, a child with nothing to inspect is not a mismatch.
@@ -2538,9 +2569,14 @@ func decorationMismatch(
 	role *workloadsv1alpha2.RoleSpec,
 	ris *workloadsv1alpha2.RoleInstanceSet,
 	gangStrategy *gangcommon.GangStrategy,
+	injectedScheduler string,
+	injectsScheduler bool,
 ) bool {
 	if ris == nil || len(ris.Spec.RoleInstanceTemplate.Components) == 0 {
 		return false
+	}
+	if schedulerNameMismatch(ris, injectedScheduler, injectsScheduler) {
+		return true
 	}
 	inGang := gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy)
 	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
@@ -2584,9 +2620,14 @@ func gangDecorationMismatch(
 	role *workloadsv1alpha2.RoleSpec,
 	ris *workloadsv1alpha2.RoleInstanceSet,
 	gangStrategy *gangcommon.GangStrategy,
+	injectedScheduler string,
+	injectsScheduler bool,
 ) bool {
 	if ris == nil || len(ris.Spec.RoleInstanceTemplate.Components) == 0 {
 		return false
+	}
+	if schedulerNameMismatch(ris, injectedScheduler, injectsScheduler) {
+		return true
 	}
 	inGang := gangStrategy != nil && gangcommon.RoleInGang(role, gangStrategy)
 	for _, component := range ris.Spec.RoleInstanceTemplate.Components {
@@ -2705,7 +2746,8 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 		// whose template is unchanged but whose role hash moved had only its strategy edited, and
 		// its counts are still progress.
 		label := ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)]
-		if label == expectedHashes[status.Name] && gangDecorationMismatch(role, ris, gangStrategy) {
+		injectedScheduler, injectsScheduler := r.injectedSchedulerName(gangStrategy)
+		if label == expectedHashes[status.Name] && gangDecorationMismatch(role, ris, gangStrategy, injectedScheduler, injectsScheduler) {
 			// A matching label is not evidence that the decorations are unchanged: enabling gang
 			// scheduling through the policy alone leaves the role hash untouched while the scheduler
 			// injects new pod-group markers into the child template. Crediting the previous
@@ -2716,7 +2758,7 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 		}
 		if label != expectedHashes[status.Name] {
 			stable, seen, historyResolved := stableHashes()
-			if historyResolved && decorationMismatch(rbg, role, ris, gangStrategy) {
+			if historyResolved && decorationMismatch(rbg, role, ris, gangStrategy, injectedScheduler, injectsScheduler) {
 				// The child demonstrably lacks the decorations the group carries now: an exclusive
 				// topology key changed, or a gang decoration moved. That is a confirmed change to
 				// what the child renders rather than a missing revision, and reading it as unknown

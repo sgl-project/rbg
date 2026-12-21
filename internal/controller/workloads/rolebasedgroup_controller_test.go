@@ -3003,7 +3003,8 @@ func TestRaiseScalingTargetsToGangMinimum(t *testing.T) {
 
 // stubGangScheduler lets a test drive Step 7 of Reconcile without a real PodGroup CRD.
 type stubGangScheduler struct {
-	err error
+	err           error
+	schedulerName string
 }
 
 func (s *stubGangScheduler) ReconcilePodGroup(
@@ -3015,6 +3016,10 @@ func (s *stubGangScheduler) ReconcilePodGroup(
 	client.Reader,
 ) error {
 	return s.err
+}
+
+func (s *stubGangScheduler) InjectedSchedulerName() (string, bool) {
+	return s.schedulerName, s.schedulerName != ""
 }
 
 func (s *stubGangScheduler) InjectPodSchedulingFields(

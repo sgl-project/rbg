@@ -148,6 +148,12 @@ func (m *GangScheduler) InjectPodSchedulingFields(
 	pts.WithAnnotations(map[string]string{AnnotationKey: rbg.Name})
 }
 
+// InjectedSchedulerName returns the scheduler name Volcano owns. It is a fixed contract of the
+// plugin rather than a deploy-time choice, so it is injected whenever a gang strategy exists.
+func (m *GangScheduler) InjectedSchedulerName() (string, bool) {
+	return SchedulerName, true
+}
+
 func (m *GangScheduler) createOrUpdate(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
