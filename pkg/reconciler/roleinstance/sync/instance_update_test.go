@@ -262,6 +262,12 @@ func TestFallbackDeletePreconditions(t *testing.T) {
 			if err := update(); err != nil || ri.Status.GetRestartContainerBaselines()[pod.Name] != nil {
 				t.Fatalf("NotFound must complete deletion and clear the baseline, got %v", err)
 			}
+			ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				pod.Name: {"main": {PodUID: "replacement"}},
+			})
+			if err := update(); err != nil || ri.Status.GetRestartContainerBaselines()[pod.Name]["main"].PodUID != "replacement" {
+				t.Fatalf("stale NotFound must preserve the replacement baseline, got %v", err)
+			}
 		})
 	}
 }

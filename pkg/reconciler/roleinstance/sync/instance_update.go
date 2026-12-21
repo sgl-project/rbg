@@ -122,15 +122,22 @@ func (c *realControl) deletePodForUpdate(ctx context.Context, instance *workload
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate", "failed to delete pod %s for update: %v", pod.Name, err)
 		return err
 	}
-	clearPodRestartBaselines(newStatus, pod.Name)
+	clearPodRestartBaselines(newStatus, pod)
 	return nil
 }
 
 // A replacement Pod must not inherit the old Pod's image-change allowance,
 // even when both Pods have a zero restart count.
-func clearPodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, podName string) {
+func clearPodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) {
 	baselines := maps.Clone(status.GetRestartContainerBaselines())
-	delete(baselines, podName)
+	if len(baselines[pod.Name]) == 0 {
+		return
+	}
+	containers := maps.Clone(baselines[pod.Name])
+	maps.DeleteFunc(containers, func(_ string, b workloadsv1alpha2.ContainerUpdateBaseline) bool {
+		return b.PodUID == "" || b.PodUID == pod.UID
+	})
+	baselines[pod.Name] = containers
 	status.SetRestartContainerBaselines(baselines)
 }
 
