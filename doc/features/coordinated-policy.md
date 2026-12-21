@@ -66,6 +66,7 @@ partition the user raises mid-rollout can still cap that role below its observed
 rule sets `parallelAdvance: true`, the followers advance in the same round, so the spread
 between two roles can exceed `maxSkew`; without it only the slowest role moves in a round and
 the spread cannot grow faster than one role's step.
+
 With roles at 1000, 1 and 100 desired replicas, observed at 50, 1 and 45, and a skew of 50
 pods, the next targets are 51, 1 and 100, and the spread between the widest pair goes from
 49 pods to 99. That is a consequence of advancing the roles in parallel, so it applies to
