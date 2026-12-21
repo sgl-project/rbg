@@ -319,42 +319,6 @@ func childTemplateCarriesEnv(f *framework.Framework, rbg *workloadsv1alpha2.Role
 	return false
 }
 
-// rolePodsCarryEnv reports whether every live pod of the role carries the given environment
-// variable. It is the post-release check: before the partition is released the pinned role keeps
-// most of its pods on the original template by design.
-func rolePodsCarryEnv(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup, roleName, envName string) bool {
-	podList := &corev1.PodList{}
-	if err := f.Client.List(f.Ctx, podList,
-		client.InNamespace(rbg.Namespace),
-		client.MatchingLabels{
-			constants.GroupNameLabelKey: rbg.Name,
-			constants.RoleNameLabelKey:  roleName,
-		},
-	); err != nil {
-		return false
-	}
-	seen := 0
-	for i := range podList.Items {
-		pod := &podList.Items[i]
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		seen++
-		carries := false
-		for _, container := range pod.Spec.Containers {
-			for _, env := range container.Env {
-				if env.Name == envName {
-					carries = true
-				}
-			}
-		}
-		if !carries {
-			return false
-		}
-	}
-	return seen > 0
-}
-
 // changedInputsPermitProgress reports whether the role partitions as the from-release stored them
 // leave any instance of the fixture free to move.
 func changedInputsPermitProgress(f *framework.Framework, rbg *workloadsv1alpha2.RoleBasedGroup) bool {
@@ -593,22 +557,21 @@ func assertChangedInputsHeld(
 
 	// Once the partition is released the whole roster runs the changed template, which is the check
 	// that cannot be made before the release: the pinned role keeps most of its pods on the original
-	// one until then.
+	// one until then. The four facts are asserted together in one condition, because each of them
+	// alone accepts a partial roster: the marker check accepts any positive number of marked Pods,
+	// the survivor check accepts missing Pods, and the phase check says nothing about the template.
+	// Three updated Pods would satisfy all three separately while the fourth is still being replaced.
 	gomega.Eventually(
 		func(g gomega.Gomega) {
 			for _, role := range []string{chgPinned, chgPlain} {
-				g.Expect(rolePodsCarryEnv(f, target, role, changedInputsEnv)).To(gomega.BeTrue(),
-					"the %s pods have not all moved to the changed template after the release", role)
-			}
-		}, utils.Timeout, utils.Interval,
-	).Should(gomega.Succeed())
-	gomega.Eventually(
-		func(g gomega.Gomega) {
-			for _, role := range []string{chgPinned, chgPlain} {
+				want := map[string]int{chgPinned: chgPinnedReplicas, chgPlain: chgPlainReplicas}[role]
 				pods := listPodFactsForRole(g, f, target, role)
+				g.Expect(pods).To(gomega.HaveLen(want), "the %s roster is not complete", role)
 				g.Expect(countSurvivors(before[role], pods)).To(
 					gomega.BeZero(), "the rollout of %s is stuck part-way through", role,
 				)
+				g.Expect(podsCarryingEnv(f, target, role, changedInputsEnv)).To(gomega.HaveLen(want),
+					"the %s roster is not entirely on the changed template after the release", role)
 				for name, facts := range pods {
 					g.Expect(facts.Phase).To(gomega.Equal(corev1.PodRunning), "pod %s/%s is %s", role, name, facts.Phase)
 				}
@@ -744,7 +707,10 @@ func updatedOnly(original, at map[string]PodFacts) map[string]PodFacts {
 // the release a statement about a controller that has acted on this group.
 func waitCoordinatedPinRendered(f *framework.Framework, target *workloadsv1alpha2.RoleBasedGroup) {
 	ginkgo.By("waiting for the upgraded controller to reconcile " + target.Name + " with its pin still rendered")
-	var previous map[string]PodFacts
+	// First the group has to have been reconciled by the upgraded controller at all, with the pin
+	// still rendered on the child. Until that holds, a snapshot of the pinned instances cannot tell a
+	// controller that has not looked at this group from one that looked and kept the pin.
+	var baseline map[string]PodFacts
 	gomega.Eventually(func(g gomega.Gomega) {
 		live := &workloadsv1alpha2.RoleBasedGroup{}
 		g.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(target), live)).To(gomega.Succeed())
@@ -752,20 +718,29 @@ func waitCoordinatedPinRendered(f *framework.Framework, target *workloadsv1alpha
 			"the upgraded controller has not reconciled %s yet", live.Name)
 		g.Expect(renderedRolePartition(g, f, live, coordRoleA)).To(gomega.Equal(int32(coordPartition)),
 			"the child of %s does not render the partition the rollout halted at", coordRoleA)
+		baseline = listPodFactsForRole(g, f, target, coordRoleA)
+		g.Expect(baseline).To(gomega.HaveLen(coordReplicas), "the pinned roster is not complete")
+	}, quiesceTimeout, utils.Interval).Should(gomega.Succeed())
+
+	// Then the pin and the pinned instances have to hold through a settling interval. An Eventually
+	// returns on its first successful pass, so a comparison inside it never sees a second sample: a
+	// partition dropped during the window would be invisible, and the replacements after the release
+	// would satisfy the release assertion either way.
+	gomega.Consistently(func(g gomega.Gomega) {
+		live := &workloadsv1alpha2.RoleBasedGroup{}
+		g.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(target), live)).To(gomega.Succeed())
+		g.Expect(renderedRolePartition(g, f, live, coordRoleA)).To(gomega.Equal(int32(coordPartition)),
+			"the pin on %s was dropped before the release", coordRoleA)
 		sample := listPodFactsForRole(g, f, target, coordRoleA)
 		g.Expect(sample).To(gomega.HaveLen(coordReplicas), "the pinned roster is not complete")
-		// The first pass has nothing to compare against, and ranging the nil map it holds is a
-		// no-op, so the comparison is written once rather than behind a guard.
-		for name, was := range previous {
+		for name, was := range baseline {
 			now, found := sample[name]
 			g.Expect(found).To(gomega.BeTrue(),
 				"%s instance %s moved while the pin was in place", coordRoleA, name)
 			g.Expect(now.UID).To(gomega.Equal(was.UID),
 				"%s instance %s was replaced while the pin was in place", coordRoleA, name)
 		}
-		previous = sample
-		time.Sleep(settleDuration)
-	}, quiesceTimeout, utils.Interval).Should(gomega.Succeed())
+	}, settleDuration, utils.Interval).Should(gomega.Succeed())
 }
 
 // renderedRolePartition returns the partition the role's child renders with, or -1 when the child is
