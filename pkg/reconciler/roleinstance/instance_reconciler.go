@@ -157,13 +157,13 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	previous := &instance.Status
 	skippedGeneration := instance.Generation > previous.ObservedGeneration+1
 	if instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
-		(previous.CurrentRevision == "" || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
+		(previous.CurrentRevision != newStatus.UpdateRevision || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
 		if newStatus.CurrentRevision == newStatus.UpdateRevision {
 			// Let calculateStatus confirm all target members before declaring success.
 			newStatus.CurrentRevision = ""
 		}
-		// The RI watch can overtake a Pod DELETE. Check the snapshot before
-		// it can release startAfter or publish a completed revision.
+		// Recording the target does not mean the Pod watch has caught up.
+		// A delayed ADD or Ready can precede the DELETE on a later reconcile.
 		current, err := r.rollbackSnapshotCurrent(ctx, instance, filteredPods, updateRevision.Name)
 		if err != nil {
 			return reconcile.Result{}, err
@@ -222,7 +222,15 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 // change the revision without replacing the Pod.
 func (r *reconciler) rollbackSnapshotCurrent(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod, revision string) (bool, error) {
 	complete := podsMatchComponentTopology(instance, pods)
-	if !complete && !componentdiscovery.HasAnyDependency(instance.Spec.Components) {
+	if complete {
+		// A mixed revision cannot complete the rollout and has no missing
+		// dependents to start. Avoid live reads until all members match.
+		for _, pod := range pods {
+			if !instanceutil.EqualToRevisionHash("", pod, revision) {
+				return true, nil
+			}
+		}
+	} else if !componentdiscovery.HasAnyDependency(instance.Spec.Components) {
 		return true, nil
 	}
 	for _, pod := range pods {

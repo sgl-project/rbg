@@ -2543,3 +2543,143 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestRecreatePodRollbackRechecksDelayedMembers(t *testing.T) {
+	for _, ordered := range []bool{false, true} {
+		name := "parallel delayed ADD"
+		if ordered {
+			name = "ordered delayed Ready"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				ActivateAfter:    workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+				MaxGroupRestarts: ptr.To[int32](0),
+			}
+			if ordered {
+				ri.Spec.Components[1].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["router"]}`}
+			}
+
+			// C -> A -> B -> A. Neither A nor B finished, so C is still current.
+			revisions := revisioncontrol.NewRevisionControl()
+			ri.Spec.Components[0].Template.Annotations = map[string]string{"version": "C"}
+			current, err := revisions.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			ri.Spec.Components[0].Template.Annotations = map[string]string{"version": "A"}
+			target, err := revisions.NewRevision(ri, 2, new(int32))
+			require.NoError(t, err)
+			current.Namespace, target.Namespace = ri.Namespace, ri.Namespace
+			ri.Generation, ri.Status.ObservedGeneration = 4, 3
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = current.Name, "B"
+			member := func(component string) *v1.Pod {
+				pod := newReadinessTestPod(ri, component)
+				pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+				pod.UID = types.UID(component)
+				pod.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: component, constants.ComponentIDLabelKey: "0"}
+				instanceutil.WriteRevisionHash(pod, target.Name)
+				return pod
+			}
+			router, sidecar := member("router"), member("sidecar")
+			router.Finalizers = []string{"test.rbg.io/hold"}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, router).WithObjects(ri, current, target, router).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+			cached := &v1.PodList{Items: []v1.Pod{*router.DeepCopy()}}
+			if ordered {
+				cached.Items[0].Status.Conditions = nil
+				unready := router.DeepCopy()
+				unready.Status.Conditions = nil
+				require.NoError(t, live.Status().Update(ctx, unready))
+			} else {
+				require.NoError(t, live.Create(ctx, sidecar))
+				require.NoError(t, live.Delete(ctx, router))
+			}
+			// Only Pod reads lag. Writes (including a duplicate create) hit the API.
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				List: func(ctx context.Context, base client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if pods, ok := list.(*v1.PodList); ok && cached != nil {
+						cached.DeepCopyInto(pods)
+						return nil
+					}
+					return base.List(ctx, list, opts...)
+				},
+				Get: func(ctx context.Context, base client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*v1.Pod); ok && cached != nil && len(cached.Items) == 1 && key.Name == sidecar.Name {
+						return apierrors.NewNotFound(v1.Resource("pods"), key.Name)
+					}
+					return base.Get(ctx, key, obj, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(30)
+			control := synccontrol.New(c, live, recorder, nil)
+			t.Cleanup(func() { control.ClearRestarting(ri) })
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: control, revisionControl: revisions,
+				apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			run := func() (reconcile.Result, error) {
+				return r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			}
+			status := func() workloadsv1alpha2.RoleInstanceStatus {
+				got := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, live.Get(ctx, key, got))
+				return got.Status
+			}
+			_, err = run()
+			if ordered {
+				require.NoError(t, err)
+				// The informer sees a transient Ready event after the live Pod lost readiness.
+				cached.Items[0].Status = router.Status
+			} else {
+				require.ErrorContains(t, err, "already exists")
+				// The sidecar ADD arrives before the router DELETE.
+				cached.Items = append(cached.Items, *sidecar.DeepCopy())
+			}
+			before := status()
+			require.Equal(t, ri.Generation, before.ObservedGeneration)
+			require.Equal(t, current.Name, before.CurrentRevision)
+			require.Equal(t, target.Name, before.UpdateRevision)
+
+			result, err := run()
+			require.NoError(t, err)
+			if ordered {
+				require.True(t, apierrors.IsNotFound(live.Get(ctx, client.ObjectKeyFromObject(sidecar), &v1.Pod{})))
+			}
+			assert.Equal(t, current.Name, status().CurrentRevision)
+			assert.Positive(t, result.RequeueAfter)
+
+			// Deliver the actual Pod state. The rollout deletion must not be
+			// charged to the zero restart budget.
+			cached = nil
+			_, err = run()
+			require.NoError(t, err)
+			require.False(t, status().RestartBudgetExhausted)
+
+			// A confirmed replacement or a genuinely ready prerequisite must
+			// still let the rollout progress.
+			fresh := &v1.Pod{}
+			require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), fresh))
+			if ordered {
+				fresh.Status = router.Status
+				require.NoError(t, live.Status().Update(ctx, fresh))
+			} else {
+				fresh.Finalizers = nil
+				require.NoError(t, live.Update(ctx, fresh))
+				replacement := member("router")
+				replacement.UID = "replacement"
+				require.NoError(t, live.Create(ctx, replacement))
+			}
+			_, err = run()
+			require.NoError(t, err)
+			if ordered {
+				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(sidecar), &v1.Pod{}))
+			} else {
+				require.Equal(t, target.Name, status().CurrentRevision)
+			}
+			require.False(t, status().RestartBudgetExhausted)
+		})
+	}
+}
