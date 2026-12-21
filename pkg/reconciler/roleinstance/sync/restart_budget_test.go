@@ -1892,3 +1892,25 @@ func TestBudgetMissingMemberAtLimitPersistsExhaustionBeforeRepair(t *testing.T) 
 	require.Equal(t, survivor.UID, pods.Items[0].UID)
 	require.NotNil(t, pods.Items[0].DeletionTimestamp, "the exhausted group is torn down")
 }
+
+func TestBudgetMissingMemberAcrossLifecycleSnapshots(t *testing.T) {
+	ctx := context.Background()
+	c, instance, _, survivor := missingMemberBudgetFixture(t, ptr.To[int32](1))
+	instance.Generation = 3
+	instance.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "1:3"}
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	require.NoError(t, c.Client.Update(ctx, instance))
+	require.True(t, HasRestartTrigger(instance, []*v1.Pod{survivor}, nil))
+	instance.Status.ObservedGeneration = 3
+	require.NoError(t, c.Status().Update(ctx, instance))
+	toDelete, accepted, err := c.acceptBudgetRestart(ctx, instance, budgetTemplateRevision(t, instance))
+	require.NoError(t, err)
+	require.True(t, accepted)
+	require.Len(t, toDelete, 1)
+	require.Equal(t, survivor.UID, toDelete[0].UID)
+	require.EqualValues(t, 1, liveBudgetInstance(t, c, instance).Status.GroupRestartCount)
+	instance.Generation++
+	require.False(t, HasRestartTrigger(instance, []*v1.Pod{survivor}, nil), "a workload edit resets restart eligibility")
+}

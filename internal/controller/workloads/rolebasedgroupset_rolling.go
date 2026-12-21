@@ -40,6 +40,8 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
+const groupSetLifecycleGenerationAnnotation = constants.RBGPrefix + "groupset-lifecycle-generation"
+
 const groupSetReplicasAnnotation = constants.RBGPrefix + "groupset-observed-replicas"
 
 type groupSetRolloutLimits struct {
@@ -343,6 +345,12 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 		// or every target would look unavailable on the next pass.
 		if matches || (valid && index < limits.partition) {
 			if syncGroupSetLifecycles(set, updated) {
+				// A second template edit can arrive before the child observes
+				// this write. Its stale generation is not a free repair slot.
+				if updated.Annotations == nil {
+					updated.Annotations = make(map[string]string)
+				}
+				updated.Annotations[groupSetLifecycleGenerationAnnotation] = strconv.FormatInt(child.Generation+1, 10)
 				childChanged = true
 			}
 		}
@@ -593,6 +601,10 @@ func (r *RoleBasedGroupSetReconciler) rolloutGroupSetChildren(
 	})
 	changed := false
 	for _, child := range outdated {
+		if child.Status.ObservedGeneration < child.Generation &&
+			child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) {
+			continue
+		}
 		isReady := groupSetChildReady(child)
 		if isReady && ready <= minimumReady {
 			continue

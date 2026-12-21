@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 
+	apps "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubevalidation "k8s.io/apimachinery/pkg/util/validation"
 
@@ -94,10 +95,8 @@ func ValidateRoleInstanceLifecycle(
 					"%s.%s.signalLabels[%s] uses reserved prefix %q", path, hookName, key, constants.RBGPrefix))
 				continue
 			}
-			if key == constants.RoleInstanceLifecycleHookStateKey {
-				errs = append(errs, fmt.Sprintf(
-					"%s.%s.signalLabels[%s] collides with the controller-reserved hook-state key",
-					path, hookName, key))
+			if key == apps.ControllerRevisionHashLabelKey || key == apps.StatefulSetPodNameLabel {
+				errs = append(errs, fmt.Sprintf("%s.%s.signalLabels[%s] collides with a controller-owned label", path, hookName, key))
 				continue
 			}
 			if reasons := kubevalidation.IsQualifiedName(key); len(reasons) > 0 {
@@ -139,9 +138,9 @@ func ValidateRoleInstanceLifecycle(
 			selectorKeys[expression.Key] = struct{}{}
 		}
 		for key := range selectorKeys {
-			if key == constants.RoleInstanceLifecycleHookStateKey {
+			if key == constants.RoleInstanceLifecycleHookStateKey || key == constants.RoleInstancePreDeleteGuardLabelKey {
 				errs = append(errs, fmt.Sprintf(
-					"selector key %s is reserved for the RoleInstance lifecycle hook-state", key))
+					"selector key %s is reserved for RoleInstance lifecycle coordination", key))
 			}
 		}
 	}
@@ -162,6 +161,9 @@ func ValidateRoleInstanceSetLifecycle(set *RoleInstanceSet) error {
 	lifecycle := set.Spec.RoleInstanceTemplate.Lifecycle
 	if !HasRoleInstanceLifecycleHooks(lifecycle) {
 		return nil
+	}
+	if pattern := set.Annotations[constants.RoleInstancePatternKey]; pattern != "" && pattern != string(constants.StatefulPattern) {
+		return fmt.Errorf("spec.roleInstanceTemplate.lifecycle requires the native Stateful RoleInstanceSet pattern")
 	}
 	if set.Spec.Lifecycle != nil {
 		return fmt.Errorf(

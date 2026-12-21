@@ -40,6 +40,7 @@ import (
 
 // These keys do not affect revision identity; PodGroupPolicy is still snapshotted with its effective configuration.
 var systemManagedAnnotationKeys = map[string]bool{
+	groupSetLifecycleGenerationAnnotation: true,
 	// The mode selector is retired, but children written by older controllers
 	// still carry it. Keep ignoring it so an upgrade does not classify those
 	// children as template drift and roll them.
@@ -65,7 +66,7 @@ var templateOwnedAnnotationKeys = map[string]bool{
 func liveTemplateAnnotation(key string) bool {
 	return systemManagedAnnotationKeys[key] &&
 		key != constants.ConversionV1alpha1PodGroupPolicyAnnotationKey &&
-		key != constants.RolloutRequestAnnotationKey
+		key != groupSetLifecycleGenerationAnnotation && key != constants.RolloutRequestAnnotationKey
 }
 
 type groupSetRevision struct {

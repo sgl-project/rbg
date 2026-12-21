@@ -868,7 +868,7 @@ func (c *realControl) checkRestartBackoff(instance *workloadsv1alpha2.RoleInstan
 	// backoff — doing so would freeze updates until the backoff window expires.
 	if !shouldRecreateInstance(instance, allPods, instance.Status.GetRestartContainerBaselines()) {
 		// Skip backoff when a spec change or rolling update is in progress
-		if instance.Generation != instance.Status.ObservedGeneration ||
+		if instanceutil.WorkloadGeneration(instance) > instance.Status.ObservedGeneration ||
 			instance.Status.CurrentRevision != instance.Status.UpdateRevision {
 			return 0
 		}
@@ -1353,7 +1353,7 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 //
 //   - readyPolicy AllPodReady (or empty/unknown, which readiness treats the same),
 //     under which Ready requires a Pod in every slot;
-//   - status.lastReadyGeneration equals the generation, so the slots match the
+//   - status.lastReadyGeneration covers the workload generation, so the slots match the
 //     spec that was Ready (creation, scale-up and spec changes create Pods first);
 //   - no Restarting condition. A recreation wave sets it before deleting the group,
 //     and it stays (False, RestartCompleted) until the replacement group becomes
@@ -1367,7 +1367,7 @@ func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 	if instance.Spec.ReadyPolicy == workloadsv1alpha2.RoleInstanceReadyPolicyTypeNone {
 		return "", false
 	}
-	if instance.Status.LastReadyGeneration != instance.Generation {
+	if instance.Status.LastReadyGeneration < instanceutil.WorkloadGeneration(instance) {
 		return "", false
 	}
 	for _, cond := range instance.Status.Conditions {
@@ -1405,13 +1405,13 @@ func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 // Status is written after scaling, so a fault makes the instance NotReady before the
 // restart signal becomes visible; a gate on the current condition closes first and the
 // policy never fires again. status.lastReadyGeneration records "Ready at this
-// generation" instead, and the generation check resets it on any spec change, so
+// generation" instead, and the generation check resets it on any workload change, so
 // creation, scale-up, rolling and in-place updates keep their protection by construction.
 //
 // hasRecentRestart keeps the previous bypass for the window right after a rebuild, where
 // the instance is legitimately NotReady again. It is bounded by the stable threshold.
 func restartTriggersArmed(instance *workloadsv1alpha2.RoleInstance) bool {
-	if instance.Generation != instance.Status.ObservedGeneration {
+	if instanceutil.WorkloadGeneration(instance) > instance.Status.ObservedGeneration {
 		return false
 	}
 	if instance.Spec.GetRestartPolicyConfig().GetActivateAfter() == workloadsv1alpha2.RestartPolicyActivateAfterCreated {
@@ -1419,7 +1419,7 @@ func restartTriggersArmed(instance *workloadsv1alpha2.RoleInstance) bool {
 		return true
 	}
 	return wasInstanceReady(instance) ||
-		instance.Status.LastReadyGeneration == instance.Generation ||
+		instance.Status.LastReadyGeneration >= instanceutil.WorkloadGeneration(instance) ||
 		hasRecentRestart(instance)
 }
 

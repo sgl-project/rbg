@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha1 "sigs.k8s.io/rbgs/api/workloads/v1alpha1"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
@@ -276,6 +277,55 @@ var _ = Describe("Mutating webhook defaulters", func() {
 				Equal(workloadsv1alpha2.RecreatePodUpdateStrategyType),
 			)
 		})
+	})
+
+	It("routes the first lifecycle configuration through validation", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		set := buildRIS("hooks", testNs, workloadsv1alpha2.RecreatePodUpdateStrategyType)
+		bad := &workloadsv1alpha2.RoleInstanceLifecycle{PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{}}
+		set.Spec.RoleInstanceTemplate.Lifecycle = bad
+		Expect(cli.Create(ctx, set)).To(MatchError(ContainSubstring("signalLabels must not be empty")))
+		set.Spec.RoleInstanceTemplate.Lifecycle = nil
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		Expect(set.Labels).NotTo(HaveKey(constants.RoleInstanceLifecycleConfiguredLabelKey))
+		set.Spec.RoleInstanceTemplate.Lifecycle = bad
+		Expect(cli.Update(ctx, set)).To(MatchError(ContainSubstring("signalLabels must not be empty")))
+		set = getRIS(set.Name, testNs)
+		Expect(set.Spec.RoleInstanceTemplate.Lifecycle).To(BeNil())
+		set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+		}
+		Expect(cli.Update(ctx, set)).To(Succeed())
+		Expect(set.Labels).To(HaveKeyWithValue(constants.RoleInstanceLifecycleConfiguredLabelKey, "true"))
+		// Pattern switches are allowed with a warning. Validate the new
+		// snapshot so disabling hooks in the same write remains possible.
+		set.Annotations = map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}
+		Expect(cli.Update(ctx, set)).To(MatchError(ContainSubstring("Stateful RoleInstanceSet pattern")))
+		set.Spec.RoleInstanceTemplate.Lifecycle = nil
+		Expect(cli.Update(ctx, set)).To(Succeed())
+	})
+
+	It("keeps the lifecycle deletion guard active throughout background deletion", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		ri := &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{Name: "guarded", Namespace: testNs, Finalizers: []string{constants.RoleInstancePreDeleteFinalizer},
+				Labels: map[string]string{constants.RoleInstancePreDeleteGuardLabelKey: "true"}},
+			Spec: buildRIS("hooks", testNs, workloadsv1alpha2.RecreatePodUpdateStrategyType).Spec.RoleInstanceTemplate.RoleInstanceSpec,
+		}
+		ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+		}
+		Expect(cli.Create(ctx, ri)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(cli.Get(ctx, client.ObjectKeyFromObject(ri), ri)).To(Succeed())
+			ri.Finalizers = nil
+			Expect(cli.Update(ctx, ri)).To(Succeed())
+		})
+		Expect(cli.Delete(ctx, ri, client.PropagationPolicy(metav1.DeletePropagationForeground))).To(MatchError(ContainSubstring("foreground propagation")))
+		Expect(cli.Delete(ctx, ri, client.PropagationPolicy(metav1.DeletePropagationBackground))).To(Succeed())
+		for _, policy := range []metav1.DeletionPropagation{metav1.DeletePropagationForeground, metav1.DeletePropagationOrphan} {
+			Expect(cli.Delete(ctx, ri, client.PropagationPolicy(policy))).To(MatchError(ContainSubstring("retry with background propagation")))
+		}
 	})
 
 	Context("RoleInstanceSet", func() {

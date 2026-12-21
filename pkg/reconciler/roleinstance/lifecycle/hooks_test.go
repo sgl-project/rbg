@@ -64,6 +64,7 @@ func TestHookControlEnterAndCleanup(t *testing.T) {
 	}
 	lifecycle := &workloadsv1alpha2.RoleInstanceLifecycle{PreUpdate: hook}
 
+	stale := pod.DeepCopy()
 	if err := control.EnterHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook, []*corev1.Pod{pod}); err != nil {
 		t.Fatalf("EnterHook() error = %v", err)
 	}
@@ -96,7 +97,8 @@ func TestHookControlEnterAndCleanup(t *testing.T) {
 	if err := c.Update(ctx, storedInstance); err != nil {
 		t.Fatal(err)
 	}
-	if err := control.SyncRuntimeLabels(ctx, storedInstance, lifecycle, []*corev1.Pod{storedPod}); err != nil {
+	// A fast acknowledgement reaches the RI cache before the Pod label write.
+	if err := control.SyncRuntimeLabels(ctx, storedInstance, lifecycle, []*corev1.Pod{stale}); err != nil {
 		t.Fatalf("SyncRuntimeLabels() error = %v", err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(storedPod), storedPod); err != nil {

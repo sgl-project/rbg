@@ -732,7 +732,7 @@ func (r *RoleBasedGroupSetReconciler) syncRBGMetadata(
 		}
 	}
 	for k, v := range rbgset.Spec.GroupTemplate.Annotations {
-		if k != constants.RolloutRequestAnnotationKey {
+		if k != constants.RolloutRequestAnnotationKey && k != groupSetLifecycleGenerationAnnotation {
 			newAnnotations[k] = v
 		}
 	}

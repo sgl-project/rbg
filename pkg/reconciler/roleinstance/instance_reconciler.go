@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/openkruise/kruise/pkg/util/expectations"
@@ -109,6 +108,9 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, err
 	}
 
+	if err := r.validateHookState(instance); err != nil {
+		return reconcile.Result{}, err
+	}
 	if instance.DeletionTimestamp != nil {
 		return r.reconcileDeletingInstance(ctx, instance)
 	}
@@ -172,7 +174,11 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	*newStatus.CollisionCount = collisionCount
 
 	phaseFacts := r.phaseFacts(instance, &newStatus, filteredPods, inactivePods...)
-	lifecycleResult, err := r.prepareLifecycleOperation(ctx, instance, &newStatus, phaseFacts, filteredPods)
+	lifecyclePods := filteredPods
+	if instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" && len(inactivePods) > 0 {
+		lifecyclePods = slices.Concat(filteredPods, inactivePods)
+	}
+	lifecycleResult, err := r.prepareLifecycleOperation(ctx, instance, &newStatus, phaseFacts, lifecyclePods)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -184,7 +190,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		res = r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
 		phaseFacts = r.phaseFacts(instance, &newStatus, filteredPods, inactivePods...)
 	}
-	newStatus.Phase = nextRoleInstancePhase(instance.Status.Phase, phaseFacts)
+	setOperationPhase(instance, &newStatus, phaseFacts)
 	if phaseCompletionSatisfied(phaseFacts, &newStatus) {
 		// Latch phase completion separately from serving readiness: external
 		// readiness gates must not keep spec-driven updates classified as
@@ -242,7 +248,7 @@ func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *wo
 // A skipped generation can also hide a successful Pod delete or in-place update.
 func needsRollbackSnapshotCheck(instance *workloadsv1alpha2.RoleInstance, target string) bool {
 	previous := &instance.Status
-	skippedGeneration := instance.Generation > previous.ObservedGeneration+1
+	skippedGeneration := instanceutil.WorkloadGeneration(instance) > previous.ObservedGeneration+1
 	return instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
 		(previous.CurrentRevision != target || previous.UpdateRevision != target || skippedGeneration)
 }
@@ -589,26 +595,13 @@ func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newSta
 	}
 }
 
-// lifecycleOnlyGenerationBump identifies snapshot writes on a confirmed
-// generation or during recovery. An in-flight update (including a size
-// change excluded from the revision) must still converge normally.
+// A lifecycle sync cannot hide an unconfirmed workload edit.
 func lifecycleOnlyGenerationBump(instance *workloadsv1alpha2.RoleInstance) bool {
-	if instance == nil || instance.Annotations == nil {
+	if instance == nil {
 		return false
 	}
-	value, ok := instance.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey]
-	if !ok {
-		return false
-	}
-	generation, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || generation != instance.Generation {
-		return false
-	}
-	// Recovery cannot advance the completion latch while a Pod is missing.
-	// Multiple snapshot writes during that wait must keep the same operation.
-	confirmedGeneration := lastConfirmedPhaseGeneration(instance)
-	return confirmedGeneration == generation-1 ||
-		(confirmedGeneration > 0 && instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering)
+	base := instanceutil.WorkloadGeneration(instance)
+	return base < instance.Generation && lastConfirmedPhaseGeneration(instance) >= base
 }
 
 // podPhaseRuntimeReady reports controller-observed runtime readiness: the Pod

@@ -282,7 +282,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	// lifecycle configuration, so ordinary writes from an old controller
 	// never depend on webhook availability during a mixed version rollout.
 	if workloadsv1alpha2.HasRoleInstanceLifecycleHooks(role.Lifecycle) {
-		roleInstanceSetLabel[constants.RoleInstanceLifecycleConfiguredLabelKey] = "true"
+		roleInstanceSetLabel[constants.RoleInstanceLifecycleConfiguredLabelKey] = constants.RoleInstanceLifecycleConfiguredLabelValue
 	}
 
 	// set default instance pattern annotation to Stateful only if not explicitly set in role.Annotations

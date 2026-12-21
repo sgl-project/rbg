@@ -119,7 +119,8 @@ const (
 	// controller writes it together with the lifecycle configuration, so
 	// ordinary writes never depend on webhook availability during a mixed
 	// version rollout.
-	RoleInstanceLifecycleConfiguredLabelKey = RBGPrefix + "role-instance-lifecycle-configured"
+	RoleInstanceLifecycleConfiguredLabelKey   = RBGPrefix + "role-instance-lifecycle-configured"
+	RoleInstanceLifecycleConfiguredLabelValue = "true"
 )
 
 const (

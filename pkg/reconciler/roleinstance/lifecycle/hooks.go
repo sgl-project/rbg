@@ -18,11 +18,13 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -247,63 +249,41 @@ func (c *HookControl) mirrorSignalLabels(
 		return nil
 	}
 
-	for _, pod := range pods {
-		if pod == nil {
-			continue
-		}
-		podBase := pod.DeepCopy()
-		podChanged := false
-		for key := range recorded {
-			value, exists := instance.Labels[key]
-			if exists {
-				if pod.Labels == nil {
-					pod.Labels = make(map[string]string)
-				}
-				// A missing Pod label also reads as "", so mirror presence as
-				// well as value: an empty-valued signal must appear as a
-				// present label on the Pod.
-				_, podHas := pod.Labels[key]
-				if !podHas || pod.Labels[key] != value {
-					pod.Labels[key] = value
-					podChanged = true
-				}
-				continue
-			}
-			if pod.Labels != nil {
-				if _, had := pod.Labels[key]; had {
-					delete(pod.Labels, key)
-					podChanged = true
-				}
-			}
-		}
-		if podChanged {
-			// The optimistic lock protects against a stale cached Pod hitting
-			// a same-name replacement (the new object has a different
-			// resourceVersion). It is more conservative than the convention's
-			// UID-only suggestion, but controller-runtime cannot express a UID
-			// precondition on patch calls.
-			if err := c.Patch(ctx, pod,
-				client.MergeFromWithOptions(podBase, client.MergeFromWithOptimisticLock{})); err != nil {
-				return err
-			}
-		}
-	}
-
 	remaining := make(map[string]struct{}, len(recorded))
 	for key := range recorded {
 		if _, exists := instance.Labels[key]; exists {
 			remaining[key] = struct{}{}
-			continue
-		}
-		for _, pod := range pods {
-			if pod != nil && pod.Labels != nil {
-				if _, exists := pod.Labels[key]; exists {
-					remaining[key] = struct{}{}
-					break
-				}
-			}
 		}
 	}
+	for _, pod := range pods {
+		if pod == nil {
+			continue
+		}
+		labels := make(map[string]any)
+		for key := range recorded {
+			value, exists := instance.Labels[key]
+			if !exists {
+				// RI acknowledgements can overtake the Pod watch. Explicitly
+				// remove the key even if the cached Pod predates our last write.
+				labels[key] = nil
+			} else if old, present := pod.Labels[key]; !present || old != value {
+				labels[key] = value
+			}
+		}
+		if len(labels) == 0 {
+			continue
+		}
+		// Only touch the signal keys. UID fences same-name replacements
+		// without conflicting with unrelated kubelet status writes.
+		data, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": pod.UID, "labels": labels}})
+		if err != nil {
+			return err
+		}
+		if err := c.Patch(ctx, pod, client.RawPatch(types.MergePatchType, data)); err != nil {
+			return err
+		}
+	}
+
 	if len(remaining) == len(recorded) {
 		return nil
 	}

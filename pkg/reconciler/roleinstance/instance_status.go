@@ -334,7 +334,7 @@ func shouldRecordReadyRestartBaselines(instance *workloadsv1alpha2.RoleInstance,
 	if instance.Spec.GetRestartPolicyConfig().GetActivateAfter() != workloadsv1alpha2.RestartPolicyActivateAfterReady {
 		return false
 	}
-	if instance.Status.LastReadyGeneration >= instance.Generation {
+	if instance.Status.LastReadyGeneration >= instanceutils.WorkloadGeneration(instance) {
 		return false
 	}
 	// If the instance was already Ready (e.g. upgraded object with

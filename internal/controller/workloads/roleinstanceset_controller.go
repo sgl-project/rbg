@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode"
@@ -139,26 +139,14 @@ func (r *RoleInstanceSetReconciler) syncRoleInstanceLifecycleSnapshots(ctx conte
 		return nil
 	}
 	desired := set.Spec.RoleInstanceTemplate.Lifecycle
-	if HasLifecycleHooks(desired) && !isStatefulPattern(set) {
-		// The Alpha scope is Stateful-only. Admission rejects this, but the
-		// controller must fail safely when admission is bypassed.
-		return fmt.Errorf("spec.roleInstanceTemplate.lifecycle requires the Stateful RoleInstanceSet pattern")
-	}
-	// Keep the webhook routing label in step with the configuration. The RBG
-	// reconciler stamps it for RBG-owned sets; this pass covers standalone
-	// RoleInstanceSets, and removes it when the last hook is removed.
-	if err := r.syncLifecycleRoutingLabel(ctx, set, HasLifecycleHooks(desired)); err != nil {
+	// Admission may be disabled. Validate before writing routing metadata
+	// or propagating any snapshot to the RI controller.
+	if err := v1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
+		r.recorder.Event(set, corev1.EventTypeWarning, "InvalidLifecycle", err.Error())
 		return err
 	}
-	if HasLifecycleHooks(desired) {
-		// Admission validates the same static rules, but the controller must
-		// fail safely when admission is bypassed: a standalone set is created
-		// before the routing label can land, and --enable-webhooks=none skips
-		// admission entirely. Validation must precede snapshot propagation and
-		// set-side arming, which write the hook's signal labels directly.
-		if err := v1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
-			return err
-		}
+	if err := r.syncLifecycleRoutingLabel(ctx, set, v1alpha2.HasRoleInstanceLifecycleHooks(desired)); err != nil {
+		return err
 	}
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
@@ -194,8 +182,6 @@ func (r *RoleInstanceSetReconciler) syncRoleInstanceLifecycleSnapshots(ctx conte
 // RoleInstanceSet validating webhook to lifecycle-configured sets. The write
 // is skipped when the label already matches, so sets that never use the
 // feature are untouched.
-const lifecycleRoutingLabelEnabled = "true"
-
 func (r *RoleInstanceSetReconciler) syncLifecycleRoutingLabel(
 	ctx context.Context,
 	set *v1alpha2.RoleInstanceSet,
@@ -203,7 +189,7 @@ func (r *RoleInstanceSetReconciler) syncLifecycleRoutingLabel(
 ) error {
 	want := ""
 	if configured {
-		want = lifecycleRoutingLabelEnabled
+		want = constants.RoleInstanceLifecycleConfiguredLabelValue
 	}
 	if set.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey] == want {
 		return nil
@@ -221,61 +207,23 @@ func (r *RoleInstanceSetReconciler) syncLifecycleRoutingLabel(
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
-// patchLifecycleSnapshot writes the lifecycle spec and the generation marker
-// in one optimistic-lock patch. The apiserver bumps metadata.generation by
-// exactly one for a spec-changing write applied at the pinned resource
-// version, so the predicted generation is exact; a conflict means a
-// concurrent write landed first, and the retry recomputes from fresh state.
+// patchLifecycleSnapshot records the workload generation and the generation
+// of this spec change together. On conflict the outer reconcile reselects
+// members, including UID and owner, before attempting another write.
 func (r *RoleInstanceSetReconciler) patchLifecycleSnapshot(
 	ctx context.Context,
 	instance *v1alpha2.RoleInstance,
 	desired *v1alpha2.RoleInstanceLifecycle,
 ) error {
-	for attempt := 0; ; attempt++ {
-		base := instance.DeepCopy()
-		instance.Spec.Lifecycle = desired.DeepCopy()
-		if instance.Annotations == nil {
-			instance.Annotations = make(map[string]string)
-		}
-		instance.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey] =
-			strconv.FormatInt(base.Generation+1, 10)
-		err := r.client.Patch(ctx, instance,
-			client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
-		if err == nil {
-			return nil
-		}
-		if !apierrors.IsConflict(err) || attempt >= 5 {
-			return err
-		}
-		latest := &v1alpha2.RoleInstance{}
-		if err := r.client.Get(ctx, client.ObjectKeyFromObject(instance), latest); err != nil {
-			return err
-		}
-		*instance = *latest
-		// A concurrent writer may have applied the lifecycle spec while this
-		// patch was in flight. The retry would then be annotation-only: the
-		// spec is unchanged so metadata.generation is not bumped, but the
-		// marker is still written as base.Generation+1. The next real spec
-		// write would reach exactly that generation and be misclassified as
-		// a lifecycle snapshot, so return without patching instead.
-		if equality.Semantic.DeepEqual(instance.Spec.Lifecycle, desired) {
-			return nil
-		}
+	updated := instance.DeepCopy()
+	updated.Spec.Lifecycle = desired.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = make(map[string]string)
 	}
-}
-
-// hasLifecycleHooks reports whether any KEP-527 hook is configured.
-func HasLifecycleHooks(lifecycle *v1alpha2.RoleInstanceLifecycle) bool {
-	return v1alpha2.HasRoleInstanceLifecycleHooks(lifecycle)
-}
-
-// isStatefulPattern reports whether the set uses the Stateful pattern.
-func isStatefulPattern(set *v1alpha2.RoleInstanceSet) bool {
-	if set == nil {
-		return false
-	}
-	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
-	return pattern == "" || pattern == constants.StatefulPattern
+	updated.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey] =
+		fmt.Sprintf("%d:%d", instanceutil.WorkloadGeneration(instance), instance.Generation+1)
+	return r.client.Patch(ctx, updated,
+		client.MergeFromWithOptions(instance, client.MergeFromWithOptimisticLock{}))
 }
 
 const invalidCommittedOrdinalsReason = "InvalidCommittedOrdinals"

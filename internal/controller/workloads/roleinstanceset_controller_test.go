@@ -742,8 +742,8 @@ func TestSyncRoleInstanceLifecycleSnapshotsRecordsGenerationMarker(t *testing.T)
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
 		t.Fatal(err)
 	}
-	if got := live.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey]; got != "3" {
-		t.Fatalf("lifecycle snapshot generation marker = %q, want 3 (base generation 2 + one spec write)",
+	if got := live.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey]; got != "2:3" {
+		t.Fatalf("lifecycle snapshot generation marker = %q, want 2:3 (base generation 2 + one spec write)",
 			got)
 	}
 }
@@ -955,11 +955,10 @@ func TestForegroundDeletedSetDrainsPreDeleteInstances(t *testing.T) {
 	}
 }
 
-// When a concurrent writer already applied the lifecycle spec, the retried
-// snapshot patch must notice and return without writing the generation
-// marker: the annotation-only patch would not bump metadata.generation, and
-// the predicted marker would then misclassify the next real spec write.
-func TestPatchLifecycleSnapshotReturnsAfterConcurrentApply(t *testing.T) {
+// A conflict must reselect the member before writing again. A concurrent
+// apply could otherwise cause an annotation-only write predicting a future
+// spec generation, and a same-name replacement may have another owner.
+func TestPatchLifecycleSnapshotReselectsAfterConflict(t *testing.T) {
 	matchLabels := map[string]string{"app": "conflict-app"}
 	desired := &workloadsv1alpha2.RoleInstanceLifecycle{
 		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{
@@ -990,8 +989,8 @@ func TestPatchLifecycleSnapshotReturnsAfterConcurrentApply(t *testing.T) {
 		Build()
 	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
 
-	if err := r.patchLifecycleSnapshot(context.Background(), stale, desired); err != nil {
-		t.Fatalf("patchLifecycleSnapshot() error = %v", err)
+	if err := r.patchLifecycleSnapshot(context.Background(), stale, desired); !apierrors.IsConflict(err) {
+		t.Fatalf("expected conflict to reselect members, got %v", err)
 	}
 
 	live := &workloadsv1alpha2.RoleInstance{}

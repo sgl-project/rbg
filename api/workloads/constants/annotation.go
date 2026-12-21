@@ -174,11 +174,9 @@ const (
 	// schema has no spec.groupTemplate.annotations field.
 	ConversionV1alpha2DiscoveryConfigVersionAnnotationKey = "conversion.workloads.x-k8s.io/v1alpha2-discovery-config-version"
 
-	// RoleInstanceLifecycleSnapshotGenerationAnnotationKey records the metadata
-	// generation created by a lifecycle snapshot sync. The annotation is
-	// written in the same optimistic-lock patch as the lifecycle spec, so the
-	// RoleInstance controller can treat that generation bump as lifecycle-only
-	// instead of a spec-driven workload update.
+	// RoleInstanceLifecycleSnapshotGenerationAnnotationKey records
+	// "<workload generation>:<latest snapshot generation>" atomically with
+	// each lifecycle spec write. Any other spec edit invalidates the range.
 	RoleInstanceLifecycleSnapshotGenerationAnnotationKey = RBGPrefix + "role-instance-lifecycle-snapshot-generation"
 )
 

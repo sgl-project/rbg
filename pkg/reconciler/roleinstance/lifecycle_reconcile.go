@@ -18,6 +18,7 @@ package roleinstance
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -29,6 +30,7 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
+	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
 
 const lifecycleHookRequeue = 30 * time.Second
@@ -51,32 +53,24 @@ func (r *reconciler) lifecycleEnabled(instance *workloadsv1alpha2.RoleInstance) 
 	return true
 }
 
-// staleHookStates lists states whose owning hook is no longer configured but
-// whose state label would still block other operations.
-func staleHookStates(instance *workloadsv1alpha2.RoleInstance) []constants.RoleInstanceLifecycleHookStateType {
-	if instance == nil || instance.Spec.Lifecycle == nil {
-		return nil
-	}
+// An unknown state cannot establish authorization. Preserve it for diagnosis
+// even on the deletion path until an operator corrects the object.
+func (r *reconciler) validateHookState(instance *workloadsv1alpha2.RoleInstance) error {
 	state := lifecycle.HookState(instance)
 	switch state {
-	case constants.RoleInstanceHookStatePreUpdate, constants.RoleInstanceHookStateUpdating:
-		if instance.Spec.Lifecycle.PreUpdate == nil {
-			return []constants.RoleInstanceLifecycleHookStateType{state}
+	case "":
+		if _, present := instance.Labels[constants.RoleInstanceLifecycleHookStateKey]; !present {
+			return nil
 		}
-	case constants.RoleInstanceHookStatePreRecover, constants.RoleInstanceHookStateRecovering:
-		if instance.Spec.Lifecycle.PreRecover == nil {
-			return []constants.RoleInstanceLifecycleHookStateType{state}
-		}
-	case constants.RoleInstanceHookStatePostReady:
-		if instance.Spec.Lifecycle.PostReady == nil {
-			return []constants.RoleInstanceLifecycleHookStateType{state}
-		}
-	case constants.RoleInstanceHookStatePreDelete, constants.RoleInstanceHookStateTerminating:
-		if instance.Spec.Lifecycle.PreDelete == nil {
-			return []constants.RoleInstanceLifecycleHookStateType{state}
-		}
+	case constants.RoleInstanceHookStatePreUpdate, constants.RoleInstanceHookStateUpdating,
+		constants.RoleInstanceHookStatePreRecover, constants.RoleInstanceHookStateRecovering,
+		constants.RoleInstanceHookStatePreDelete, constants.RoleInstanceHookStateTerminating,
+		constants.RoleInstanceHookStatePostReady:
+		return nil
 	}
-	return nil
+	err := fmt.Errorf("invalid RoleInstance hook-state %q", state)
+	r.recorder.Event(instance, v1.EventTypeWarning, "InvalidLifecycleState", err.Error())
+	return err
 }
 
 func (r *reconciler) reconcileLifecycleDeletion(
@@ -84,15 +78,17 @@ func (r *reconciler) reconcileLifecycleDeletion(
 	instance *workloadsv1alpha2.RoleInstance,
 ) (bool, error) {
 	if !r.lifecycleEnabled(instance) || instance.Spec.Lifecycle.PreDelete == nil {
-		// The preDelete hook will not run here: it is unconfigured, no hooks
-		// remain, or the feature gate is disabled. The reserved finalizer must
-		// not outlive the hook that installed it, or deletion hangs forever.
-		if removed, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance); err != nil {
-			return false, err
-		} else if removed {
-			return false, nil
+		// Removing the hook while deletion is held must retire its signals
+		// even if another finalizer keeps this instance around.
+		if lifecycle.HookState(instance) != "" || instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
+			pods, inactive, err := r.getOwnedPods(ctx, instance)
+			if err != nil {
+				return true, err
+			}
+			return false, r.cleanupStaleLifecycle(ctx, instance, append(pods, inactive...))
 		}
-		return false, nil
+		_, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance)
+		return false, err
 	}
 
 	if !containsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
@@ -142,12 +138,15 @@ func (r *reconciler) reconcileLifecycleDeletion(
 	if err != nil {
 		return true, err
 	}
-	if err := r.hookControl.SetHookState(ctx, instance, constants.RoleInstanceHookStateTerminating, pods); err != nil {
-		return true, err
+	membersToDelete := append(pods, inactivePods...)
+	if state != constants.RoleInstanceHookStateTerminating || instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
+		if err := r.hookControl.SetHookState(ctx, instance, constants.RoleInstanceHookStateTerminating, membersToDelete); err != nil {
+			return true, err
+		}
 	}
 	r.setTerminatingPhase(ctx, instance)
-	for _, pod := range append(pods, inactivePods...) {
-		if pod == nil {
+	for _, pod := range membersToDelete {
+		if pod == nil || pod.DeletionTimestamp != nil {
 			continue
 		}
 		// A cached Pod can be stale: deleting by name alone would remove a
@@ -160,6 +159,18 @@ func (r *reconciler) reconcileLifecycleDeletion(
 			return true, err
 		}
 	}
+	// A successful DELETE can leave a terminating Pod behind. Check the
+	// apiserver before releasing the RI, including when its cache is empty.
+	members := &v1.PodList{}
+	if err := r.apiReader.List(ctx, members, client.InNamespace(instance.Namespace),
+		client.MatchingLabels(instanceutil.GetSelectorMatchLabels(instance.Name))); err != nil {
+		return true, err
+	}
+	for i := range members.Items {
+		if metav1.IsControlledBy(&members.Items[i], instance) {
+			return true, nil
+		}
+	}
 	if _, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance); err != nil {
 		return true, err
 	}
@@ -167,6 +178,9 @@ func (r *reconciler) reconcileLifecycleDeletion(
 }
 
 func (r *reconciler) setTerminatingPhase(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) {
+	if instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseTerminating {
+		return
+	}
 	base := instance.DeepCopy()
 	instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseTerminating
 	if err := r.Status().Patch(ctx, instance, client.MergeFrom(base)); err != nil {
@@ -189,13 +203,17 @@ func (r *reconciler) prepareLifecycleOperation(
 		}
 		return lifecycleOperationResult{}, nil
 	}
-	// Clear states whose owning hook was removed while other hooks remain.
-	if len(staleHookStates(instance)) > 0 {
+	lifecycleConfig := instance.Spec.Lifecycle
+	// Retire removed barriers, but keep an operation that has already
+	// started until the workload converges.
+	state := lifecycle.HookState(instance)
+	if (state == constants.RoleInstanceHookStatePreUpdate && lifecycleConfig.PreUpdate == nil) ||
+		(state == constants.RoleInstanceHookStatePreRecover && lifecycleConfig.PreRecover == nil) ||
+		(state == constants.RoleInstanceHookStatePostReady && lifecycleConfig.PostReady == nil) {
 		if err := r.hookControl.SetHookState(ctx, instance, "", pods); err != nil {
 			return lifecycleOperationResult{}, err
 		}
 	}
-	lifecycleConfig := instance.Spec.Lifecycle
 	if err := r.hookControl.SyncRuntimeLabels(ctx, instance, lifecycleConfig, pods); err != nil {
 		return lifecycleOperationResult{}, err
 	}
@@ -221,7 +239,7 @@ func (r *reconciler) prepareLifecycleOperation(
 		return lifecycleOperationResult{operation: true}, nil
 	}
 
-	state := lifecycle.HookState(instance)
+	state = lifecycle.HookState(instance)
 	// RIS publishes the target under its rollout budget. Only RI may start
 	// the Pod work. A policy-only change or a revert to the serving revision
 	// needs no drain, even when the generation has advanced. During rollback
@@ -232,9 +250,7 @@ func (r *reconciler) prepareLifecycleOperation(
 		if err := r.hookControl.SetHookState(ctx, instance, "", pods); err != nil {
 			return lifecycleOperationResult{}, err
 		}
-	} else if state == constants.RoleInstanceHookStateUpdating ||
-		(instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseUpdating && state == "" &&
-			lastConfirmedPhaseGeneration(instance) < instance.Status.ObservedGeneration) {
+	} else if state == constants.RoleInstanceHookStateUpdating {
 		// Acknowledgement survives retries. Subsequent targets and missing
 		// members belong to this update until it reaches workload readiness.
 		return lifecycleOperationResult{operation: true}, nil
@@ -247,6 +263,11 @@ func (r *reconciler) prepareLifecycleOperation(
 	if facts.needsRecovery() {
 		return r.preparePodOperation(ctx, instance, pods, lifecycleConfig.PreRecover,
 			constants.RoleInstanceHookStatePreRecover, constants.RoleInstanceHookStateRecovering)
+	}
+	if state == constants.RoleInstanceHookStatePreRecover {
+		// The trigger disappeared before release. A later independent
+		// failure must receive a new barrier.
+		return lifecycleOperationResult{}, r.hookControl.SetHookState(ctx, instance, "", pods)
 	}
 	return lifecycleOperationResult{operation: instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering}, nil
 }
@@ -266,9 +287,9 @@ func (r *reconciler) preparePodOperation(
 	case state == granted:
 		return result, nil
 	case hook == nil:
-		// An operation without a hook can still interrupt preRecover or
-		// background postReady. Retire the superseded signals immediately.
-		return result, r.hookControl.SetHookState(ctx, instance, "", pods)
+		// Record the actual operation before mutating Pods even without a
+		// barrier. A phase write can fail after the Pod has been recreated.
+		return result, r.hookControl.SetHookState(ctx, instance, granted, pods)
 	case state != pending:
 		if err := r.hookControl.EnterHook(ctx, instance, pending, hook, pods); err != nil {
 			return lifecycleOperationResult{}, err
@@ -307,6 +328,18 @@ func (r *reconciler) cleanupStaleLifecycle(
 	}
 	_, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance)
 	return err
+}
+
+func setOperationPhase(instance *workloadsv1alpha2.RoleInstance, status *workloadsv1alpha2.RoleInstanceStatus, facts roleInstancePhaseFacts) {
+	status.Phase = nextRoleInstancePhase(instance.Status.Phase, facts)
+	// A canceled update can leave a missing Pod. Expose Recovering to
+	// the executor and retain the serving revision while the barrier holds.
+	if lifecycle.HookState(instance) == constants.RoleInstanceHookStatePreRecover {
+		status.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
+		if instance.Status.CurrentRevision == status.UpdateRevision {
+			status.CurrentRevision = instance.Status.CurrentRevision
+		}
+	}
 }
 
 func (r *reconciler) finishLifecycleOperation(

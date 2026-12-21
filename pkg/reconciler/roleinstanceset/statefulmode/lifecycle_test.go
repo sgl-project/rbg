@@ -625,3 +625,15 @@ func TestLifecycleOnlyTemplateChangeReusesRevision(t *testing.T) {
 	require.Equal(t, set.Spec.RoleInstanceTemplate.Lifecycle, restored.Spec.RoleInstanceTemplate.Lifecycle,
 		"ApplyRevision must preserve the live lifecycle snapshot")
 }
+
+func TestNewInstanceProtectedBeforeFirstReconcile(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-guard", 1, 0, 0)
+	set := h.set
+	build := func() *workloadsv1alpha2.RoleInstance { return newVersionedInstance(set, set, "a", "b", 0, 0) }
+	require.Empty(t, build().Finalizers)
+	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}}}
+	instance := build()
+	require.Contains(t, instance.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+	require.Equal(t, "true", instance.Labels[constants.RoleInstancePreDeleteGuardLabelKey])
+	require.NotContains(t, instance.Labels, constants.RoleInstanceLifecycleHookStateKey)
+}

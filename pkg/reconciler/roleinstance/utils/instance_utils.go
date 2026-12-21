@@ -278,3 +278,15 @@ func IsPodRuntimeReady(pod *v1.Pod, minReadySeconds int32) bool {
 	}
 	return true
 }
+
+// WorkloadGeneration is the start of the current run of lifecycle-only
+// writes. A workload edit invalidates the marker even when RI missed events.
+func WorkloadGeneration(instance *workloadsv1alpha2.RoleInstance) int64 {
+	start, end, ok := strings.Cut(instance.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey], ":")
+	if ok && end == strconv.FormatInt(instance.Generation, 10) {
+		if base, err := strconv.ParseInt(start, 10, 64); err == nil && base > 0 && base < instance.Generation {
+			return base
+		}
+	}
+	return instance.Generation
+}

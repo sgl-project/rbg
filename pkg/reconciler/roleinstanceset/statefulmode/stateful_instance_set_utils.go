@@ -192,6 +192,13 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 	}
 	inplaceutil.InjectIdentityLabelsIntoComponents(instance)
 
+	// Protect a newly created RI even if deletion wins the race with its
+	// first reconcile. Only the RI controller executes the hook.
+	if hooks := instance.Spec.Lifecycle; hooks != nil && hooks.PreDelete != nil {
+		instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+		instance.Labels[constants.RoleInstancePreDeleteGuardLabelKey] = "true"
+	}
+
 	// Set owner reference
 	instance.OwnerReferences = []metav1.OwnerReference{
 		*metav1.NewControllerRef(currentSet, controllerKind),
