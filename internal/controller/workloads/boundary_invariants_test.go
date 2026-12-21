@@ -717,6 +717,7 @@ func TestUpdatedInstancePositions_ReadsTheChildLayout(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "grp-worker",
 			Namespace: "default",
+			UID:       "child-uid",
 			// Membership {0,2,3,4}: ordinal 2 is position 1.
 			Annotations: map[string]string{constants.CommittedSkipOrdinalsAnnotationKey: "1"},
 		},
@@ -732,9 +733,22 @@ func TestUpdatedInstancePositions_ReadsTheChildLayout(t *testing.T) {
 					appsv1.ControllerRevisionHashLabelKey: revision,
 					constants.RoleInstanceIndexLabelKey:   strconv.Itoa(int(ordinal)),
 				},
+				// The positions are read from this child's instances only.
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.GroupVersion.String(),
+					Kind:       "RoleInstanceSet",
+					Name:       child.Name,
+					UID:        child.UID,
+					Controller: ptr.To(true),
+				}},
 			},
 		}
 	}
+	// An instance of another child that happens to carry the same revision must not be counted.
+	foreign := instance(4, updateRevision)
+	foreign.Name = "grp-other-4"
+	foreign.OwnerReferences[0].Name = "grp-other"
+	foreign.OwnerReferences[0].UID = "other-uid"
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
@@ -743,6 +757,7 @@ func TestUpdatedInstancePositions_ReadsTheChildLayout(t *testing.T) {
 		instance(2, updateRevision),
 		instance(3, updateRevision),
 		instance(4, "grp-worker-rev-1"),
+		foreign,
 	).Build()
 	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
 

@@ -70,6 +70,7 @@ import (
 	"sigs.k8s.io/rbgs/pkg/reconciler"
 	instancesync "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
+	risutils "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
 	"sigs.k8s.io/rbgs/pkg/scale"
 	"sigs.k8s.io/rbgs/pkg/scheduler"
 	gangcommon "sigs.k8s.io/rbgs/pkg/scheduler/common"
@@ -2973,21 +2974,39 @@ func (r *RoleBasedGroupReconciler) updatedInstancePositions(
 	if err != nil {
 		return nil, false
 	}
+	// The list is scoped to the child and every instance has to be controlled by it: an unscoped
+	// list in a namespace with many roles would fetch and decode every instance of every workload
+	// there, on every reconcile of every partially updated stateful role.
+	listOptions := []client.ListOption{client.InNamespace(ris.Namespace)}
+	if ris.Spec.Selector != nil {
+		selector, err := metav1.LabelSelectorAsSelector(ris.Spec.Selector)
+		if err != nil {
+			return nil, false
+		}
+		listOptions = append(listOptions, client.MatchingLabelsSelector{Selector: selector})
+	} else if group, ok := ris.Labels[constants.GroupNameLabelKey]; ok && group != "" {
+		// A child without a selector of its own still belongs to one group, which bounds the list
+		// the same way for every role of that group.
+		listOptions = append(listOptions, client.MatchingLabels{constants.GroupNameLabelKey: group})
+	}
 	reader := r.apiReader
 	if reader == nil {
 		reader = r.client
 	}
 	instances := &workloadsv1alpha2.RoleInstanceList{}
-	if err := reader.List(ctx, instances, client.InNamespace(ris.Namespace)); err != nil {
+	if err := reader.List(ctx, instances, listOptions...); err != nil {
 		return nil, false
 	}
 	positions := make(map[int32]bool, len(members))
 	for i := range instances.Items {
 		instance := &instances.Items[i]
-		if !strings.HasPrefix(instance.Name, ris.Name+"-") {
+		// The owner check is what makes the scoped list safe: a selector shared with another child,
+		// or a group label spanning every role of the group, would otherwise contribute instances
+		// that are not this child's.
+		if !metav1.IsControlledBy(instance, ris) {
 			continue
 		}
-		if instance.Labels[appsv1.ControllerRevisionHashLabelKey] != ris.Status.UpdateRevision {
+		if !risutils.EqualToRevisionHash("", instance, ris.Status.UpdateRevision) {
 			continue
 		}
 		ordinal, err := strconv.Atoi(instance.Labels[constants.RoleInstanceIndexLabelKey])
