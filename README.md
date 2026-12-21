@@ -306,11 +306,14 @@ The target release also requires Kubernetes 1.28 or later, as `doc/install.md` s
 hop from a cluster running an older Kubernetes still needs the control plane upgraded first: the
 compatibility table above lists the minimum for the release it names, not for this one.
 
-A direct v0.7.0 hop carries the KEP-260 service-selector change. A `leaderWorkerPattern` role that
-leaves `sharedServiceSelection` unset resolves to `LeaderOnly`, so its worker Pod IPs leave the
-shared Service's DNS record and EndpointSlice while the Pods keep running. Workloads that resolve
-those addresses need `sharedServiceSelection: All`, which replaces the worker Pods and should be
-planned for a window that tolerates a worker rollout. See the
+A cluster on v0.7.0 carries the KEP-260 service-selector change, on a direct upgrade and on the
+first hop of a staged one alike. From v0.9.0 on, a `RoleInstanceSet` role with a
+`leaderWorkerPattern` that leaves `sharedServiceSelection` unset resolves to `LeaderOnly`, so its
+worker Pod IPs leave the shared Service's DNS record and EndpointSlice while the Pods keep running;
+v0.7.0 kept every Pod in that selector. A cluster that stages through v0.9.0 therefore loses those
+endpoints on the first hop, and a workload that resolves them needs `sharedServiceSelection: All`
+set before that hop. Setting it replaces the worker Pods, so plan a window that tolerates a worker
+rollout. See the
 [KEP-260 upgrade considerations](keps/260-leaderonly-service/README.md#upgrade-considerations).
 
 That rollout also reaches a role that already sets `sharedServiceSelection: All`: v0.7.0 renders no
@@ -321,8 +324,8 @@ staged upgrade it happens on the first hop, from v0.7.0 to v0.9.0, not on the la
 The v0.7.0 and v0.8.0 hops also migrate the generated exclusive-topology selector from
 `group-unique-hash` to `group-uid`, which changes the RoleInstanceSet template and replaces the Pods
 of a role that uses exclusive topology, running Pods included. Before upgrading, check that the
-replacement Pods can be placed: a group that shares its topology domain with another RBG can leave a
-replacement Pending and a single-replica role unavailable. See
+replacement Pods can be placed: a group that shares its topology domain with another RBG in the same
+namespace can leave a replacement Pending and a single-replica role unavailable. See
 [exclusive topology for existing workloads](doc/features/exclusive-topology.md#existing-workloads).
 The v0.9.0 hop writes the current selector and migrates nothing.
 

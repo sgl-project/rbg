@@ -301,10 +301,12 @@ v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，�
 目标版本还要求 Kubernetes 1.28 或更高版本（见 `doc/install.md`），因此从更低版本的
 Kubernetes 直接升级前仍需先升级控制面：上表中的版本是各发行版本自身的最低要求，不是本版本的要求。
 
-从 v0.7.0 直接升级会带来 KEP-260 的 Service 选择器变更。`leaderWorkerPattern` 角色若未设置
-`sharedServiceSelection`，会解析为 `LeaderOnly`，其 worker Pod 的 IP 将从共享 Service 的 DNS
-记录和 EndpointSlice 中移除，而 Pod 仍在运行。依赖这些地址的工作负载需要设置
-`sharedServiceSelection: All`，这会重建 worker Pod，应安排在允许 worker 滚动的窗口内。参见
+从 v0.7.0 升级会带来 KEP-260 的 Service 选择器变更，直接升级和分步升级都一样。从 v0.9.0 起，
+`RoleInstanceSet` 的 `leaderWorkerPattern` 角色若未设置 `sharedServiceSelection`，会解析为
+`LeaderOnly`，其 worker Pod 的 IP 将从共享 Service 的 DNS 记录和 EndpointSlice 中移除，而 Pod 仍在
+运行；v0.7.0 仍把所有 Pod 保留在该选择器中。分步升级到 v0.9.0 的集群会在第一跳就失去这些端点，
+因此依赖这些地址的工作负载需要在那一跳之前设置 `sharedServiceSelection: All`。设置该字段会重建
+worker Pod，应安排在允许 worker 滚动的窗口内。参见
 [KEP-260 升级注意事项](keps/260-leaderonly-service/README.md#upgrade-considerations)。
 
 这一滚动也会影响已经设置 `sharedServiceSelection: All` 的角色：v0.7.0 即使在 `All` 下也不会为
