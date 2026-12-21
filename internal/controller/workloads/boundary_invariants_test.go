@@ -29,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/lru"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -526,3 +528,50 @@ func abs32(v int32) int32 {
 }
 
 var _ = appsv1.ControllerRevision{}
+
+// I7 - a projection failure stays with the role that caused it. Computing the projected hashes used
+// to abort the whole group's reconcile, including groups with no CoordinatedPolicy: one role whose
+// templateRef patch cannot be merged stopped every independent sibling and the cleanup of removed
+// roles. The renderer applies the same patch to the same template and reports the error against the
+// role, so the projection hands back the hashes it could resolve and names the role it could not.
+func TestInvariant_UnmergeableRolePatchDoesNotAbortTheGroup(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	sharedRef := func(patch string) workloadsv1alpha2.RoleSpec {
+		ref := &workloadsv1alpha2.TemplateRef{Name: "shared"}
+		if patch != "" {
+			ref.Patch = &runtime.RawExtension{Raw: []byte(patch)}
+		}
+		return workloadsv1alpha2.RoleSpec{
+			Name:     "role",
+			Replicas: replicas(1),
+			Pattern: workloadsv1alpha2.Pattern{
+				StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+					TemplateSource: workloadsv1alpha2.TemplateSource{TemplateRef: ref},
+				},
+			},
+		}
+	}
+	broken := sharedRef(`{"spec":{"containers":[{"image":"nginx:v2"}]}}`)
+	broken.Name = "broken"
+	sibling := sharedRef("")
+	sibling.Name = "sibling"
+
+	r, rbg, _ := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{broken, sibling}, workloadsv1alpha2.CoordinatedPolicyRule{})
+	r.recorder = record.NewFakeRecorder(10)
+	r.revisionEqualityCache = lru.New(utils.MaxRevisionEqualityCacheEntries)
+	rbg.Spec.RoleTemplates = []workloadsv1alpha2.RoleTemplate{{
+		Name: "shared",
+		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{
+			{Name: "c", Image: "nginx:v1"},
+		}}},
+	}}
+
+	hashes, templates, err := r.handleRevisions(context.Background(), rbg)
+	require.NoError(t, err, "one unmergeable role patch must not abort the group's reconcile")
+	require.NotEmpty(t, hashes["sibling"], "the independent sibling has to keep its revision hash")
+	require.NotEmpty(t, templates["sibling"], "the independent sibling has to keep its projected hash")
+	// The persisted role hash covers the raw role JSON and never resolves the patch, so it keeps the
+	// failing role. Only the projection leaves it out, which withholds its progress credit.
+	require.NotEmpty(t, hashes["broken"], "the persisted role hash does not resolve patches and keeps the role")
+	require.NotContains(t, templates, "broken", "the failing role has no projected hash")
+}

@@ -1406,3 +1406,65 @@ func TestGetRolesTemplateHash_ResolvesComponentPatches(t *testing.T) {
 	assert.NotEqual(t, patched["lw"], repatched["lw"],
 		"the leader patch decides what the leader renders, so editing it moves the projection")
 }
+
+// TestGetRolesTemplateHashPerRole_UnmergeablePatchStaysWithItsRole covers a projection that cannot
+// resolve one role's template. The failure has to stay with that role: the renderer applies the
+// same patch to the same template and reports the error against the role, so the sibling roles must
+// still get their hashes instead of the whole group failing on one role's patch.
+func TestGetRolesTemplateHashPerRole_UnmergeablePatchStaysWithItsRole(t *testing.T) {
+	raw := map[string]interface{}{
+		"spec": map[string]interface{}{
+			"roles": []interface{}{
+				map[string]interface{}{
+					"name": "broken",
+					"standalonePattern": map[string]interface{}{
+						"templateRef": map[string]interface{}{
+							"name": "shared",
+							// A container entry without the name merge key: strategic merge cannot
+							// place it, and the renderer fails this role for the same reason.
+							"patch": map[string]interface{}{
+								"spec": map[string]interface{}{"containers": []interface{}{
+									map[string]interface{}{"image": "nginx:v2"},
+								}},
+							},
+						},
+					},
+				},
+				map[string]interface{}{
+					"name": "sibling",
+					"standalonePattern": map[string]interface{}{
+						"templateRef": map[string]interface{}{"name": "shared"},
+					},
+				},
+			},
+			"roleTemplates": []interface{}{
+				map[string]interface{}{
+					"name": "shared",
+					"template": map[string]interface{}{
+						"spec": map[string]interface{}{"containers": []interface{}{
+							map[string]interface{}{"name": "c", "image": "nginx:v1"},
+						}},
+					},
+				},
+			},
+		},
+	}
+	data, err := json.Marshal(raw)
+	require.NoError(t, err)
+	revision := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp-1", Namespace: "default"},
+		Data:       runtime.RawExtension{Raw: data},
+	}
+
+	hashes, roleErrs, err := GetRolesTemplateHashPerRole(revision)
+	require.NoError(t, err, "one unmergeable role patch is not a group-wide failure")
+	require.Error(t, roleErrs["broken"], "the unmergeable role has to report its own failure")
+	require.NotEmpty(t, hashes["sibling"], "the sibling has to keep its projection")
+	require.NotContains(t, hashes, "broken", "a role the projection could not resolve has no hash")
+
+	// The all-or-nothing form still reports the failure, so callers that treat the projection as a
+	// single value do not silently accept a group with an unresolved role.
+	_, err = GetRolesTemplateHash(revision)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `role "broken"`)
+}

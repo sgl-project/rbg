@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -307,54 +308,90 @@ func revisionName(prefix string, hash string, revisionNumber int64) string {
 }
 
 func GetRolesRevisionHash(revision *appsv1.ControllerRevision) (map[string]string, error) {
-	return rolesHash(revision, false)
+	hashes, roleErrs, err := rolesHash(revision, false)
+	if err != nil {
+		return nil, err
+	}
+	return hashes, joinRoleErrors(roleErrs)
 }
 
 // GetRolesTemplateHash returns each role's hash with its rollout strategy left out. The revision
 // hash covers the whole role, so a strategy-only edit moves it even though the generated child
 // template does not change; this hash is what tells the two apart.
 func GetRolesTemplateHash(revision *appsv1.ControllerRevision) (map[string]string, error) {
+	hashes, roleErrs, err := GetRolesTemplateHashPerRole(revision)
+	if err != nil {
+		return nil, err
+	}
+	return hashes, joinRoleErrors(roleErrs)
+}
+
+// GetRolesTemplateHashPerRole returns the projected hashes together with the roles whose template
+// could not be resolved, keyed by role name. A role the projection cannot resolve - an unmergeable
+// component patch, for example - is not the group's problem: the renderer applies the same patch to
+// the same template and fails that role on its own, so callers can carry on with the roles that did
+// resolve instead of failing the whole group.
+func GetRolesTemplateHashPerRole(revision *appsv1.ControllerRevision) (map[string]string, map[string]error, error) {
 	return rolesHash(revision, true)
 }
 
-func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[string]string, error) {
+// joinRoleErrors folds the per-role failures into one error in role-name order, so a caller that
+// treats the projection as all-or-nothing reports the same failure the same way each time.
+func joinRoleErrors(roleErrs map[string]error) error {
+	if len(roleErrs) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(roleErrs))
+	for name := range roleErrs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	errs := make([]error, 0, len(names))
+	for _, name := range names {
+		errs = append(errs, fmt.Errorf("role %q: %w", name, roleErrs[name]))
+	}
+	return stderrors.Join(errs...)
+}
+
+func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[string]string, map[string]error, error) {
 	result := make(map[string]string)
+	roleErrs := make(map[string]error)
 
 	if len(revision.Data.Raw) == 0 {
-		return result, nil
+		return result, roleErrs, nil
 	}
 
 	var obj map[string]interface{}
 	if err := json.Unmarshal(revision.Data.Raw, &obj); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal ControllerRevision data: %w", err)
+		return nil, nil, fmt.Errorf("failed to unmarshal ControllerRevision data: %w", err)
 	}
 
 	spec, ok := obj["spec"].(map[string]interface{})
 	if !ok {
-		return nil, fmt.Errorf("spec not found or wrong type")
+		return nil, nil, fmt.Errorf("spec not found or wrong type")
 	}
 
 	roles, ok := spec["roles"].([]interface{})
 	if !ok {
-		return nil, fmt.Errorf("roles not found or wrong type")
+		return nil, nil, fmt.Errorf("roles not found or wrong type")
 	}
 
 	templateLookup, err := roleTemplateLookup(spec)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for _, r := range roles {
 		roleMap, ok := r.(map[string]interface{})
 		if !ok {
-			return nil, fmt.Errorf("invalid role structure")
+			return nil, nil, fmt.Errorf("invalid role structure")
 		}
 		nameVal, ok := roleMap["name"].(string)
 		if !ok || nameVal == "" {
 			if roleMap["$patch"] == replacePatchDirective {
 				continue
 			}
-			return nil, fmt.Errorf("role missing name field")
+			return nil, nil, fmt.Errorf("role missing name field")
 		}
 
 		var patch interface{}
@@ -381,7 +418,8 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 			// earlier releases wrote.
 			inlineTemplate, err = stripInlineTemplate(roleMap)
 			if err != nil {
-				return nil, err
+				roleErrs[nameVal] = err
+				continue
 			}
 			// The reference is a lookup key, not something the child renders: renaming a shared
 			// roleTemplate and updating its references leaves the resolved template identical, so the
@@ -391,7 +429,8 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 
 		roleBytes, err := json.Marshal(roleMap)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal role: %w", err)
+			roleErrs[nameVal] = fmt.Errorf("failed to marshal role: %w", err)
+			continue
 		}
 
 		hf := fnv.New32a()
@@ -401,7 +440,8 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 
 		templateBytes, err := referencedTemplateBytes(roleMap, templateLookup, patch, templateName, withoutStrategy)
 		if err != nil {
-			return nil, err
+			roleErrs[nameVal] = err
+			continue
 		}
 		if len(templateBytes) == 0 {
 			templateBytes = inlineTemplate
@@ -409,7 +449,8 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 		if len(templateBytes) > 0 {
 			components, hasComponents, err := componentTemplateBytes(roleMap, templateBytes, withoutStrategy)
 			if err != nil {
-				return nil, err
+				roleErrs[nameVal] = err
+				continue
 			}
 			if hasComponents {
 				for _, component := range components {
@@ -423,7 +464,7 @@ func rolesHash(revision *appsv1.ControllerRevision, withoutStrategy bool) (map[s
 		result[nameVal] = rand.SafeEncodeString(fmt.Sprint(hf.Sum32()))
 	}
 
-	return result, nil
+	return result, roleErrs, nil
 }
 
 // roleTemplateLookup indexes the revision's roleTemplates by name, skipping the replace directives

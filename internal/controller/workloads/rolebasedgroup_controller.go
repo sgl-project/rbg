@@ -633,10 +633,18 @@ func (r *RoleBasedGroupReconciler) handleRevisions(ctx context.Context, rbg *wor
 	// The template hashes come from this same revision object rather than from a list: the revision
 	// may have just been created, and a list served from the informer cache can still be missing it,
 	// which would read a strategy-only edit as a template change and reset the role's progress.
-	expectedTemplateHashes, err := utils.GetRolesTemplateHash(expectedRevision)
+	// A role whose template the projection cannot resolve is not the group's failure: the renderer
+	// applies the same patch to the same template and reports the error against that role, so the
+	// siblings still reconcile and the cleanup of removed roles still runs. The role is left out of
+	// the expected hashes, which withholds its progress credit rather than granting it.
+	expectedTemplateHashes, unresolvedTemplates, err := utils.GetRolesTemplateHashPerRole(expectedRevision)
 	if err != nil {
 		logger.Error(err, "Failed to get roles template hash")
 		return nil, nil, err
+	}
+	for roleName, roleErr := range unresolvedTemplates {
+		logger.Error(roleErr, "Failed to project a role's template; the role renders and reports this itself",
+			"role", roleName)
 	}
 
 	return expectedRolesRevisionHash, expectedTemplateHashes, nil
@@ -2462,6 +2470,7 @@ func (r *RoleBasedGroupReconciler) templateStableRoleHashes(
 	if err != nil {
 		return stable, seen, false
 	}
+	logger := log.FromContext(ctx)
 
 	type revisionHashes struct {
 		// legacy is the hash the group's annotations are not folded into, which is what releases
@@ -2477,9 +2486,15 @@ func (r *RoleBasedGroupReconciler) templateStableRoleHashes(
 		if hashErr != nil {
 			continue
 		}
-		templateHashes, templateErr := utils.GetRolesTemplateHash(revision)
+		templateHashes, unresolvedTemplates, templateErr := utils.GetRolesTemplateHashPerRole(revision)
 		if templateErr != nil {
 			continue
+		}
+		for roleName, roleErr := range unresolvedTemplates {
+			// A role the projection cannot resolve is left out of this revision's hashes, so it is
+			// never credited as template-stable; the renderer reports the failure against the role.
+			logger.Error(roleErr, "Failed to project a retained revision's role template",
+				"role", roleName, "revision", revision.Name)
 		}
 		decorated := make(map[string]string, len(legacy))
 		for roleName, hash := range legacy {
