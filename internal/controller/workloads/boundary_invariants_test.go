@@ -142,6 +142,110 @@ func TestInvariant_SerialRolloutOfTwoStatefulRolesFinishes(t *testing.T) {
 		"the rollout has to finish: after 12 rounds a is at %d of 4 and b at %d of 4", updated["a"], updated["b"])
 }
 
+// I2 - no rollback, and no release. Two things: a role never loses an instance it already updated,
+// and a role whose band has no headroom does not advance while the role it is paced against stands
+// still. Monotonicity alone cannot see the second, which is the shape the two Musts cite: the hold
+// was released and the role advanced on top of the instances it already had.
+func TestInvariant_RolloutNeverRollsBackOrReleasesTheHold(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(1)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(4)},
+		{Name: "b", Replicas: replicas(4)},
+	}, rule)
+
+	// b never advances: its child keeps the partition it was given and reports nothing updated, so
+	// the pair sits at the skew limit from the first round the band lets a move.
+	updated := map[string]int32{"a": 0, "b": 0}
+	partition := map[string]int32{"a": 0, "b": 0}
+	hash := "target"
+	for round := 1; round <= 6; round++ {
+		roleStatuses := []workloadsv1alpha2.RoleStatus{
+			{Name: "a", Replicas: 4, UpdatedReplicas: updated["a"], ReadyReplicas: 4},
+			{Name: "b", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+		}
+		childA := heldRoleInstanceSet(rbg, "a", hash, updated["a"])
+		childA.Spec.Replicas = replicas(4)
+		childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["a"]))
+		childB := heldRoleInstanceSet(rbg, "b", hash, 0)
+		childB.Spec.Replicas = replicas(4)
+		childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["b"]))
+		r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+		r.apiReader = r.client
+
+		strategies, err := r.CalculateRollingUpdateForAllCoordination(
+			context.Background(), rbg, policy, roleStatuses, nil, nil,
+			map[string]string{"a": hash, "b": hash}, nil,
+		)
+		require.NoError(t, err, "round %d", round)
+		require.NotNil(t, strategies["a"].Partition, "round %d: a has no partition", round)
+		partition["a"] = strategies["a"].Partition.IntVal
+		if strategies["b"].Partition != nil {
+			partition["b"] = strategies["b"].Partition.IntVal
+		}
+		previous := updated["a"]
+		updated["a"] = max(updated["a"], 4-partition["a"])
+		assert.GreaterOrEqual(t, updated["a"], previous,
+			"round %d: a lost an instance it had already updated (%d -> %d)", round, previous, updated["a"])
+		assert.LessOrEqual(t, updated["a"], updated["b"]+skew.IntVal,
+			"round %d: a advanced to %d while b stands at %d, past the skew the rule allows",
+			round, updated["a"], updated["b"])
+	}
+	assert.Equal(t, int32(1), updated["a"],
+		"a has to reach the one instance the band allows against a stalled b and then hold there, not advance round after round")
+}
+
+// I5 - unknown progress. A child whose status has not caught up with its own generation does not
+// establish that the role has updated nothing: the boundary it renders with is the hold to keep, and
+// recomputing a hold from a zero count releases it.
+func TestInvariant_UnknownProgressKeepsTheHoldTheChildRendersWith(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(2)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(4)},
+		{Name: "b", Replicas: replicas(4)},
+	}, rule)
+
+	// a renders four replicas with a partition of three and has been given a new generation, so its
+	// status still describes the previous one and says nothing about the rollout it just started.
+	childA := heldRoleInstanceSet(rbg, "a", "target", 0)
+	childA.Spec.Replicas = replicas(4)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childA.Generation = 4
+	childA.Status.ObservedGeneration = 3
+	childB := heldRoleInstanceSet(rbg, "b", "target", 0)
+	childB.Spec.Replicas = replicas(4)
+	r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+	r.apiReader = r.client
+
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+	}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, nil,
+		map[string]string{"a": "target", "b": "target"}, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Equal(t, int32(3), strategies["a"].Partition.IntVal,
+		"the boundary has to stay at the one the child renders with instead of being recomputed from a count that has not caught up")
+}
+
 // I1 - retained updated positions. A stateful role that already updated an ordinal keeps it when the
 // boundary moves past it on a scale-up: the ordinal sits below the new boundary and stays updated.
 func TestInvariant_RetainedUpdatedOrdinalSurvivesAScaleUp(t *testing.T) {
