@@ -37,6 +37,7 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	instancepolicy "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 )
 
@@ -233,7 +234,9 @@ func updateStatus(
 			// count updated instances
 			if getInstanceRevision(instances[i]) == updateRevision.Name {
 				status.UpdatedReplicas++
-				if isHealthy(instances[i]) {
+				// The revision label moves before the RI observes its new spec.
+				inst := instances[i]
+				if isHealthy(inst) && !instanceinplace.RecreatePodUpdatePending(inst) {
 					status.UpdatedReadyReplicas++
 				}
 			}

@@ -2562,3 +2562,29 @@ func TestNewVersionedInstanceDoesNotShareComponentTemplateLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestRecreateUpdatedReadyWaitsForMembers(t *testing.T) {
+	moved := &workloadsv1alpha2.RoleInstance{}
+	moved.Generation = 2
+	moved.Status.ObservedGeneration = 1
+	moved.Labels = map[string]string{apps.ControllerRevisionHashLabelKey: "new"}
+	moved.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	moved.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	moved.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "worker", Size: 1, ReadyReplicas: 1, UpdatedReplicas: 1}}
+	moved.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"}}
+
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new"}}
+	status := &workloadsv1alpha2.RoleInstanceSetStatus{}
+	check := func(want int32) {
+		t.Helper()
+		updateStatus(status, 0, &apps.ControllerRevision{}, target, []*workloadsv1alpha2.RoleInstance{moved})
+		require.EqualValues(t, 1, status.UpdatedReplicas)
+		require.Equal(t, want, status.UpdatedReadyReplicas)
+	}
+	check(0)
+	moved.Status.ObservedGeneration = 2
+	moved.Status.ComponentStatuses[0].UpdatedReplicas = 0
+	check(0)
+	moved.Status.ComponentStatuses[0].UpdatedReplicas = 1
+	check(1)
+}

@@ -42,10 +42,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	inplaceupdatepod "sigs.k8s.io/rbgs/pkg/inplace/pod"
-	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
 	revisioncontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/revision"
 	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
@@ -666,10 +667,9 @@ func prepareRecreatePods(instance *workloadsv1alpha2.RoleInstance, revision stri
 	// startAfter must not use a Ready count from before the previous DELETE.
 	// Supply the scale copy with readiness of the target generation only.
 	if componentdiscovery.HasAnyDependency(instance.Spec.Components) {
-		control := instancecore.New(instance)
 		ready := make(map[string]int32)
 		for _, p := range active {
-			if instanceutil.EqualToRevisionHash("", p, revision) && control.IsPodUpdateReady(p, 0) {
+			if instanceutil.EqualToRevisionHash("", p, revision) && readyForStartAfter(p) {
 				ready[instanceutil.GetPodComponentName(p)]++
 			}
 		}
@@ -687,4 +687,30 @@ func prepareRecreatePods(instance *workloadsv1alpha2.RoleInstance, revision stri
 		}
 	}
 	return active, inactive
+}
+
+// readyForStartAfter breaks the cycle where InstanceReady waits for the
+// dependent Pod to exist. This does not change the Pod's serving readiness.
+func readyForStartAfter(pod *v1.Pod) bool {
+	if !instanceutil.PodContainsReadinessGate(pod, constants.InstancePodReadyConditionType) {
+		return podPhaseRuntimeReady(pod) && podutil.IsPodReady(pod)
+	}
+	if !instanceutil.IsPodRuntimeReady(pod, 0) {
+		return false
+	}
+	held := false
+	for _, gate := range pod.Spec.ReadinessGates {
+		_, condition := podutil.GetPodCondition(&pod.Status, gate.ConditionType)
+		if condition == nil {
+			return false
+		}
+		if condition.Status == v1.ConditionTrue {
+			continue
+		}
+		if gate.ConditionType != constants.InstancePodReadyConditionType || !lifecycle.HeldOnlyByInstanceReady(condition) {
+			return false
+		}
+		held = true
+	}
+	return held || podutil.IsPodReady(pod)
 }

@@ -2359,6 +2359,7 @@ func TestRecreateStartAfterUsesReadyTargetMembers(t *testing.T) {
 	terminating := old.DeepCopy()
 	terminating.DeletionTimestamp = ptr.To(metav1.Now())
 	current := old.DeepCopy()
+	current.Status.Conditions = append(current.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
 	instanceutil.WriteRevisionHash(current, "target")
 	_, inactive := prepareRecreatePods(instance, "target", []*v1.Pod{old, current}, []*v1.Pod{terminating})
 	require.Len(t, inactive, 1)
@@ -2366,4 +2367,48 @@ func TestRecreateStartAfterUsesReadyTargetMembers(t *testing.T) {
 	require.EqualValues(t, 1, instance.Status.ComponentStatuses[1].ReadyReplicas)
 	prepareRecreatePods(instance, "target", nil, []*v1.Pod{terminating})
 	require.Zero(t, instance.Status.ComponentStatuses[1].ReadyReplicas)
+}
+
+func TestRecreateStartAfterCreatesDependentWhileInstanceGateIsHeld(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Name = "ordered"
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	ri.Spec.Components[0].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["sidecar"]}`}
+	ri.Status.Conditions[0].Status = v1.ConditionFalse
+	revisions := revisioncontrol.NewRevisionControl()
+	target, err := revisions.NewRevision(ri, 2, new(int32))
+	require.NoError(t, err)
+	pod := newReadinessTestPod(ri, "sidecar")
+	pod.Labels = map[string]string{constants.ComponentNameLabelKey: "sidecar", constants.ComponentIDLabelKey: "0"}
+	instanceutil.WriteRevisionHash(pod, target.Name)
+	pod.Spec.ReadinessGates = []v1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}, {ConditionType: constants.InstancePodReadyConditionType}, {ConditionType: "example.com/ready"}}
+	const held = `[{"userAgent":"Lifecycle","key":"InstanceReady"}]`
+	pod.Status.Conditions = []v1.PodCondition{
+		{Type: v1.PodReady, Status: v1.ConditionFalse},
+		{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+		{Type: constants.InPlaceUpdateReady, Status: v1.ConditionTrue},
+		{Type: constants.InstancePodReadyConditionType, Status: v1.ConditionFalse, Message: held},
+		{Type: "example.com/ready", Status: v1.ConditionTrue},
+	}
+	for _, i := range []int{1, 2, 4} {
+		blocked := pod.DeepCopy()
+		blocked.Status.Conditions[i].Status = v1.ConditionFalse
+		copyRI := ri.DeepCopy()
+		prepareRecreatePods(copyRI, target.Name, []*v1.Pod{blocked}, nil)
+		require.Zero(t, copyRI.Status.ComponentStatuses[1].ReadyReplicas, "blocked by %s", blocked.Status.Conditions[i].Type)
+	}
+	blocked := pod.DeepCopy()
+	blocked.Status.Conditions[3].Message = `[{"userAgent":"Lifecycle","key":"InstanceReady"},{"userAgent":"Other","key":"Hold"}]`
+	prepareRecreatePods(ri, target.Name, []*v1.Pod{blocked}, nil)
+	require.Zero(t, ri.Status.ComponentStatuses[1].ReadyReplicas)
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri, pod).Build()
+	recorder := record.NewFakeRecorder(20)
+	control := synccontrol.New(c, c, recorder, nil)
+	t.Cleanup(func() { control.ClearRestarting(ri) })
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: recorder}
+	result := r.syncInstance(ctx, ri, &workloadsv1alpha2.RoleInstanceStatus{}, target, target, []*apps.ControllerRevision{target}, []*v1.Pod{pod}, nil)
+	require.NoError(t, result.err)
+	router := newReadinessTestPod(ri, "router")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(router), &v1.Pod{}))
 }

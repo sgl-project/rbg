@@ -102,13 +102,12 @@ instance for replacement in the same rollout step instead of deleting them one
 by one, so the controller never leaves a partially rebuilt podgroup behind and
 the gang scheduler dispatches the replacement subGroup as a whole.
 
-With a stateless `maxSurge`, the final set keeps `replicas - maxSurge`
-original identities plus `maxSurge` new ones: when the number of instances at
-the update revision (including not-yet-ready ones) reaches `replicas`, the
-last `maxSurge` old instances that were never updated are deleted without
-replacement and the instances created at the update revision take their place.
-With `maxSurge = 0` every stateless instance is moved and all identities are
-preserved. Stateful rollouts preserve all base identities and recycle the
+For a stateless rollout, `maxSurge` limits how many extra instances may run
+at once. The number of original identities retained depends on the rollout.
+For example, with four replicas, `partition: 3` and `maxSurge: 2`, only one
+instance needs updating. A single surge instance can take its place, leaving
+three original identities. With zero surge, eligible spec moves preserve all
+original identities. Stateful rollouts preserve all base identities and recycle the
 surge.
 
 RoleInstanceSet object-replacement paths — legacy-lifecycle recreate rollouts,

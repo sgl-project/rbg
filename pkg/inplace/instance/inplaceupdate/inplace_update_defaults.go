@@ -111,6 +111,12 @@ func defaultCalculateInPlaceUpdateSpec(oldRevision, newRevision *apps.Controller
 	return updateSpec
 }
 
+// RecreatePodUpdatePending guards against Ready conditions carried over
+// from before a spec move, even when the revision label is already current.
+func RecreatePodUpdatePending(instance *workloadsv1alpha2.RoleInstance) bool {
+	return instance.Spec.GetUpdatePolicy().RecreatesPods() && DefaultCheckInPlaceUpdateCompleted(instance) != nil
+}
+
 // DefaultCheckInPlaceUpdateCompleted checks whether role instance status has been changed since in-place update.
 // If all pods owned by this role instance are updated to new version, we consider this update is completed.
 func DefaultCheckInPlaceUpdateCompleted(instance *workloadsv1alpha2.RoleInstance) error {

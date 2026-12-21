@@ -131,6 +131,11 @@ func (c *commonControl) IsInstanceUpdatePaused(instance *workloadsv1alpha2.RoleI
 }
 
 func (c *commonControl) IsInstanceUpdateReady(instance *workloadsv1alpha2.RoleInstance, minReadySeconds int32) bool {
+	// A concurrent status retry can restore both Ready conditions from
+	// before a RecreatePod move. Keep the slot occupied until RI catches up.
+	if inplaceupdate.RecreatePodUpdatePending(instance) {
+		return false
+	}
 	if !utils.IsRunningAndAvailable(instance, minReadySeconds) {
 		return false
 	}

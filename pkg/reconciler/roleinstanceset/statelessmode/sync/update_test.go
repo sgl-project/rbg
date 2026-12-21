@@ -990,3 +990,35 @@ func (f *fakeStatelessCoreControl) ExtraStatusCalculation(_ *workloadsv1alpha2.R
 func (f *fakeStatelessCoreControl) ValidateInstanceSetUpdate(_, _ *workloadsv1alpha2.RoleInstanceSet) error {
 	return nil
 }
+
+func TestRecreateBudgetRejectsStaleReady(t *testing.T) {
+	moved := &workloadsv1alpha2.RoleInstance{}
+	moved.Generation = 2
+	moved.Status.ObservedGeneration = 1
+	moved.Labels = map[string]string{apps.ControllerRevisionHashLabelKey: "new"}
+	moved.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	moved.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	moved.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "worker", Size: 1, ReadyReplicas: 1, UpdatedReplicas: 1}}
+	moved.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"}}
+
+	moved.Labels[constants.RoleInstanceSetLifecycleStateKey] = string(constants.RoleInstanceLifecycleStateNormal)
+	moved.Spec.ReadinessGates = []workloadsv1alpha2.RoleInstanceReadinessGate{{ConditionType: workloadsv1alpha2.RoleInstanceInPlaceUpdateReady}}
+	moved.Status.Conditions = append(moved.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{Type: workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, Status: "True"})
+	other := moved.DeepCopy()
+	other.Generation = 1
+	other.Labels[apps.ControllerRevisionHashLabelKey] = "old"
+	// An old status retry restored both Ready conditions after the first spec move.
+	check := func(want int) {
+		t.Helper()
+		indexes := limitUpdateIndexes(core.New(&workloadsv1alpha2.RoleInstanceSet{}), 0, expectationDiffs{updateNum: 1, updateMaxUnavailable: 1}, []int{1}, []*workloadsv1alpha2.RoleInstance{moved, other}, "new")
+		if len(indexes) != want {
+			t.Fatalf("expected %d selectable instances, got %v", want, indexes)
+		}
+	}
+	check(0)
+	moved.Status.ObservedGeneration = 2
+	moved.Status.ComponentStatuses[0].UpdatedReplicas = 0
+	check(0)
+	moved.Status.ComponentStatuses[0].UpdatedReplicas = 1
+	check(1)
+}
