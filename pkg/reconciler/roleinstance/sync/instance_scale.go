@@ -452,7 +452,10 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			if oldRevision == nil || !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 				c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't inplace updated, "+
 					"recreate all pods of instance: %v", instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
-				return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
+				// deletePods stops at the first error. Keep the trigger observable
+				// for the next reconcile if a sibling deletion fails.
+				ordered := slices.Concat(pods[:i], pods[i+1:], pods[i:i+1])
+				return &expectationDiff{toDeleteNum: len(ordered), toDeletePod: ordered}, nil
 			}
 		}
 	}
@@ -477,6 +480,16 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	prt, err := coreControl.GetComponentsTopology(pods)
 	if err != nil {
 		return nil, err
+	}
+	// The topology only covers declared components. Gang Update cannot
+	// recreate individual Pods, so scale in removed components here.
+	if isGangSchedulingEnabled(updateInstance) {
+		for _, pod := range pods {
+			if !prt.Components.Has(instanceutil.GetPodComponentName(pod)) {
+				toDeletePods = append(toDeletePods, pod)
+				toDeleteNum++
+			}
+		}
 	}
 	scaleNum, scaleRoleIDs, deleteNum, deletePods, err := topologyScaleDiff(updateInstance, prt)
 	if err != nil {
