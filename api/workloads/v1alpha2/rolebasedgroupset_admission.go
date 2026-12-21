@@ -54,6 +54,9 @@ func (v *RoleBasedGroupSetValidator) ValidateCreate(ctx context.Context, obj run
 		return nil, err
 	}
 	var allErrs []error
+	if err := validateRBGSetRolePartitions(rbgs); err != nil {
+		allErrs = append(allErrs, err)
+	}
 	if err := validateGroupSetRolloutStrategy(&rbgs.Spec); err != nil {
 		allErrs = append(allErrs, err)
 	}
@@ -134,6 +137,9 @@ func (v *RoleBasedGroupSetValidator) ValidateUpdate(ctx context.Context, oldObj,
 		if err := ratchetRBGSetDiscoveryConfigVersion(oldRBGS, rbgs); err != nil {
 			allErrs = append(allErrs, err)
 		}
+		if err := ratchetRBGSetRolePartitions(oldRBGS, rbgs); err != nil {
+			allErrs = append(allErrs, err)
+		}
 		warnings = groupSetRoleInstancePatternChangeWarnings(rbgs, oldRBGS)
 	}
 
@@ -151,6 +157,42 @@ func ratchetRBGSetDiscoveryConfigVersion(oldRBGS, rbgs *RoleBasedGroupSet) error
 	}
 	oldViolation := make(map[string]bool)
 	for _, key := range violationKeys(validateRBGSetDiscoveryConfigVersion(oldRBGS)) {
+		oldViolation[key] = true
+	}
+	return ratchetError(newErr, oldViolation)
+}
+
+// validateRBGSetRolePartitions applies the role-partition sign check to a set's
+// group template. The set controller copies the template onto every child, so a
+// template the parent accepts but a child rejects fails the child's creation
+// instead of the template's. The check is keyed by role name, like the same check
+// on a RoleBasedGroup, so the update ratchet can match violations across updates.
+func validateRBGSetRolePartitions(rbgs *RoleBasedGroupSet) error {
+	var allErrs []error
+	roles := rbgs.Spec.GroupTemplate.Spec.Roles
+	for i := range roles {
+		role := &roles[i]
+		if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil {
+			continue
+		}
+		if err := negativePartitionError("spec.groupTemplate.spec.roles", role.Name, role.RolloutStrategy.RollingUpdate); err != nil {
+			allErrs = append(allErrs, err)
+		}
+	}
+	return utilerrors.NewAggregate(allErrs)
+}
+
+// ratchetRBGSetRolePartitions rejects a negative role partition the update
+// introduces while leaving a template that already stores one updatable, so a
+// set written before this check existed (or while admission was unavailable) can
+// still be repaired. Deletion-carried updates skip the check entirely.
+func ratchetRBGSetRolePartitions(oldRBGS, rbgs *RoleBasedGroupSet) error {
+	newErr := validateRBGSetRolePartitions(rbgs)
+	if newErr == nil {
+		return nil
+	}
+	oldViolation := make(map[string]bool)
+	for _, key := range violationKeys(validateRBGSetRolePartitions(oldRBGS)) {
 		oldViolation[key] = true
 	}
 	return ratchetError(newErr, oldViolation)

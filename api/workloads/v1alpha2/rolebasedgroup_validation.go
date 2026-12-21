@@ -58,7 +58,7 @@ func ValidateRollingUpdate(rbg *RoleBasedGroup) error {
 		// zero-replica skip let a role at zero replicas store partition -1, and scaling it back to
 		// one then made the unchanged partition read as a newly introduced violation, which the
 		// update ratchet rejects. Only the replica-dependent checks belong behind the skip.
-		if err := negativePartitionError(i, role.Name, role.RolloutStrategy.RollingUpdate); err != nil {
+		if err := negativePartitionError("spec.roles", role.Name, role.RolloutStrategy.RollingUpdate); err != nil {
 			allErrs = append(allErrs, err)
 		}
 		if role.Replicas == nil || *role.Replicas == 0 {
@@ -241,14 +241,15 @@ func negativePartition(partition *intstr.IntOrString) bool {
 // negativePartitionError reports a negative partition. It is keyed by role name rather than by
 // index because the update ratchet compares violation text across updates, so an index key would
 // reject a role whose position moved and let a different role inherit the exemption at the same
-// position.
-func negativePartitionError(index int, roleName string, ru *RollingUpdate) error {
+// position. fieldPath is the roles list the role came from, so the same check reports
+// spec.roles for a RoleBasedGroup and spec.groupTemplate.spec.roles for a RoleBasedGroupSet.
+func negativePartitionError(fieldPath, roleName string, ru *RollingUpdate) error {
 	if ru == nil || !negativePartition(ru.Partition) {
 		return nil
 	}
 	return fmt.Errorf(
-		"spec.roles[name=%q].rolloutStrategy.rollingUpdate.partition: must not be negative, got %q",
-		roleName, ru.Partition.String(),
+		"%s[name=%q].rolloutStrategy.rollingUpdate.partition: must not be negative, got %q",
+		fieldPath, roleName, ru.Partition.String(),
 	)
 }
 

@@ -563,3 +563,54 @@ func TestRoleBasedGroupSetValidator_ScalingAdapterTransitions(t *testing.T) {
 		})
 	}
 }
+
+// A set copies its group template onto every child, so a negative role partition has to be
+// rejected at the template. Without this check the parent accepts the template and the set
+// controller then fails creating each child, which reports the violation against a child the
+// user never wrote rather than against the template that carries it.
+func TestRBGSetRolePartitionSignAdmission(t *testing.T) {
+	withPartition := func(name string, partition int32) RoleSpec {
+		role := patternedRole(name)
+		role.RolloutStrategy = &RolloutStrategy{
+			Type: RollingUpdateStrategyType,
+			RollingUpdate: &RollingUpdate{
+				Partition: ptr.To(intstr.FromInt32(partition)),
+			},
+		}
+		return role
+	}
+	setWith := func(roles ...RoleSpec) *RoleBasedGroupSet {
+		return &RoleBasedGroupSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "set"},
+			Spec: RoleBasedGroupSetSpec{
+				Replicas: ptr.To(int32(1)),
+				GroupTemplate: RoleBasedGroupTemplateSpec{
+					Spec: RoleBasedGroupSpec{Roles: roles},
+				},
+			},
+		}
+	}
+
+	validator := &RoleBasedGroupSetValidator{}
+
+	// Creation rejects the template at its source, naming the template path and the role.
+	_, err := validator.ValidateCreate(context.Background(), setWith(withPartition("worker", -1)))
+	require.Error(t, err, "a negative partition in the group template must be rejected")
+	require.Contains(t, err.Error(), `spec.groupTemplate.spec.roles[name="worker"]`)
+
+	// A template that already stores one stays updatable, so an object written before this check
+	// can still be repaired.
+	stored := setWith(withPartition("worker", -1))
+	unrelated := stored.DeepCopy()
+	unrelated.Labels = map[string]string{"team": "a"}
+	_, err = validator.ValidateUpdate(context.Background(), stored, unrelated)
+	require.NoError(t, err, "a persisted invalid template must not block unrelated updates: %v", err)
+
+	// Introducing one in an update is rejected.
+	valid := setWith(withPartition("worker", 1))
+	newlyInvalid := valid.DeepCopy()
+	newlyInvalid.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy.RollingUpdate.Partition = ptr.To(intstr.FromInt32(-1))
+	_, err = validator.ValidateUpdate(context.Background(), valid, newlyInvalid)
+	require.Error(t, err, "a newly introduced negative partition must be rejected")
+	require.Contains(t, err.Error(), `spec.groupTemplate.spec.roles[name="worker"]`)
+}
