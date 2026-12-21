@@ -22,8 +22,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
@@ -43,7 +41,7 @@ type DefaultInjector struct{}
 
 var _ GroupInfoInjector = &DefaultInjector{}
 
-func NewDefaultInjector(_ *runtime.Scheme, _ client.Client) *DefaultInjector {
+func NewDefaultInjector() *DefaultInjector {
 	return &DefaultInjector{}
 }
 
@@ -127,13 +125,6 @@ func (i *DefaultInjector) InjectEnv(
 		container := &podSpec.Spec.Containers[idx]
 		container.Env = mergeEnvVars(container.Env, envVars)
 	}
-	return nil
-}
-
-// InjectLeaderWorkerSetEnv retains the original injector API for new templates.
-func (*DefaultInjector) InjectLeaderWorkerSetEnv(_ context.Context, podSpec *corev1.PodTemplateSpec,
-	_ *workloadsv1alpha2.RoleBasedGroup, _ *workloadsv1alpha2.RoleSpec) error {
-	InjectLeaderWorkerPatternEnv(podSpec, nil)
 	return nil
 }
 

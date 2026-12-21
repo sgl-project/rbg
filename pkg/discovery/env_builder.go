@@ -47,11 +47,6 @@ func (g *EnvBuilder) Build() []corev1.EnvVar {
 	return envVars
 }
 
-// BuildLwsEnv keeps the service name parameter for compatibility. The RI now supplies the address.
-func (*EnvBuilder) BuildLwsEnv(_ string) []corev1.EnvVar {
-	return buildLwsEnv()
-}
-
 func buildLwsEnv() []corev1.EnvVar {
 	return []corev1.EnvVar{
 		{

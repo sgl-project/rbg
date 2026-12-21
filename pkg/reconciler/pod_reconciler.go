@@ -144,7 +144,7 @@ func (r *PodReconciler) ConstructPodTemplateSpecApplyConfiguration(
 	}
 	var roleContainerNames, roleInitContainerNames map[string]struct{}
 	// inject objects
-	injector := discovery.NewDefaultInjector(r.scheme, r.client)
+	injector := discovery.NewDefaultInjector()
 	if r.injectObjects == nil {
 		r.injectObjects = []string{configInjector, commonEnvInjector}
 	}
