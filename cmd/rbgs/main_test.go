@@ -29,10 +29,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	schev1alpha1 "sigs.k8s.io/scheduler-plugins/apis/scheduling/v1alpha1"
@@ -55,7 +55,6 @@ func TestInitFunction(t *testing.T) {
 
 	// Verify that various schemes are added correctly
 	assert.NoError(t, clientgoscheme.AddToScheme(scheme))
-	assert.NoError(t, lwsv1.AddToScheme(scheme))
 	assert.NoError(t, schev1alpha1.AddToScheme(scheme))
 	assert.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
 }
@@ -101,26 +100,24 @@ func TestMainSchemeRegistration(t *testing.T) {
 	err := testClient.Create(context.Background(), rbg)
 	assert.NoError(t, err)
 
-	lws := &lwsv1.LeaderWorkerSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-lws",
-			Namespace: "default",
-		},
-	}
-
-	err = testClient.Create(context.Background(), lws)
-	assert.NoError(t, err)
-
 	// Verify that the scheme includes core types
 	assert.True(t, scheme.Recognizes(corev1.SchemeGroupVersion.WithKind("Pod")))
 	assert.True(t, scheme.Recognizes(appsv1.SchemeGroupVersion.WithKind("StatefulSet")))
 	assert.True(t, scheme.Recognizes(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup")))
+	// v0.10 no longer watches or reads LeaderWorkerSet objects, so the manager
+	// scheme must not register their type. Pin the cutoff: a regression here
+	// would silently reintroduce an unnecessary external scheme dependency.
+	assert.False(t, scheme.Recognizes(schema.GroupVersionKind{
+		Group:   "leaderworkerset.x-k8s.io",
+		Version: "v1",
+		Kind:    "LeaderWorkerSet",
+	}))
 }
 
-// The manager Deployment's terminationGracePeriodSeconds in the Helm chart and
-// config/manager is the preStop sleep plus controller-runtime's default 30s
-// graceful shutdown (asserted in test/chart/manager_shutdown_test.go). If the
-// manager sets its own GracefulShutdownTimeout, raise that grace period to match.
+// The manager Deployment relies on Kubernetes' default 30s termination grace
+// period while controller-runtime's default graceful shutdown is also 30s. If
+// the manager sets a longer GracefulShutdownTimeout, set a matching
+// terminationGracePeriodSeconds in the Helm chart and config/manager.
 func TestManagerOptionsKeepDefaultGracefulShutdownTimeout(t *testing.T) {
 	for _, mode := range []string{WebhookModeAll, WebhookModeNone} {
 		opts := newManagerOptions(mode, nil, metricsserver.Options{}, ":8081", true)

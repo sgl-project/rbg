@@ -585,7 +585,14 @@ var _ = Describe("Stateful selective scale-down", func() {
 			g.Spec.Roles[0].StandalonePattern.Template.Spec.Containers[0].Image = "nginx:2.0"
 		})
 		Eventually(func() bool { _, exists := instances(group.Name)[setKey.Name+"-6"]; return exists }, timeout, interval).Should(BeTrue())
-		Consistently(func() types.UID { return instances(group.Name)[setKey.Name+"-4"] }, time.Second, interval).Should(Equal(original[setKey.Name+"-4"]))
+		checkUnchanged := func(g Gomega) {
+			candidate := &workloadsv1alpha2.RoleInstance{}
+			name := setKey.Name + "-4"
+			g.Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKey{Namespace: namespace, Name: name}, candidate)).To(Succeed())
+			g.Expect(candidate.UID).To(Equal(original[name]))
+			g.Expect(candidate.Labels[apps.ControllerRevisionHashLabelKey]).To(Equal(oldRevision))
+		}
+		Consistently(checkUnchanged, time.Second, interval).Should(Succeed())
 		update(key, func(g *workloadsv1alpha2.RoleBasedGroup) { g.Spec.Roles[0].RolloutStrategy.RollingUpdate.Paused = true })
 		Eventually(func() bool {
 			current := &workloadsv1alpha2.RoleInstanceSet{}
@@ -599,7 +606,7 @@ var _ = Describe("Stateful selective scale-down", func() {
 		Eventually(func() error {
 			return markPodsReady()
 		}, timeout, interval).Should(Succeed())
-		Consistently(func() types.UID { return instances(group.Name)[setKey.Name+"-4"] }, time.Second, interval).Should(Equal(original[setKey.Name+"-4"]))
+		Consistently(checkUnchanged, time.Second, interval).Should(Succeed())
 		Expect(instances(group.Name)).To(HaveKey(setKey.Name + "-6"))
 		Expect(instances(group.Name)).NotTo(HaveKey(setKey.Name + "-5"))
 		surgeUID := instances(group.Name)[setKey.Name+"-6"]
@@ -629,7 +636,9 @@ var _ = Describe("Stateful selective scale-down", func() {
 			if err := testutil.K8sClient.Get(testutil.Ctx, client.ObjectKey{Namespace: namespace, Name: setKey.Name + "-4"}, candidate); err != nil {
 				return false, err
 			}
-			return candidate.UID != original[candidate.Name] && candidate.Labels[apps.ControllerRevisionHashLabelKey] == current.Status.UpdateRevision && current.Status.ReadyReplicas == 3 && len(instances(group.Name)) == 3, nil
+			// A same-shape revision moves the spec in place: the member keeps
+			// its identity while its Pods are rebuilt at the update revision.
+			return candidate.UID == original[candidate.Name] && candidate.Labels[apps.ControllerRevisionHashLabelKey] == current.Status.UpdateRevision && current.Status.ReadyReplicas == 3 && len(instances(group.Name)) == 3, nil
 		}, timeout, interval).Should(BeTrue())
 		for _, ordinal := range []int{0, 2} {
 			name := fmt.Sprintf("%s-%d", setKey.Name, ordinal)

@@ -128,12 +128,13 @@ func newCachedRollbackReconciler(t *testing.T) *cachedRollbackReconciler {
 		core: &defaultStatefulInstanceSetControl{
 			instanceControl: NewStatefulInstanceControlFromManager(h.objects, recorder),
 			inplaceControl:  &fakeInplaceControl{},
-			statusUpdater:   NewRealStatefulInstanceSetStatusUpdater(h.api, setLister, nil),
+			statusUpdater:   NewRealStatefulInstanceSetStatusUpdater(h.api, setLister, recorder),
 			recorder:        recorder,
 		},
 	}
 	h.reconciler = &ReconcileStatefulInstanceSet{
 		control:               h.control,
+		statusUpdater:         h.control.core.statusUpdater,
 		instanceControl:       &realInstanceControl{client: h.api, recorder: recorder},
 		roleInstanceSetLister: setLister,
 		roleInstanceLister:    instancelisters.NewRoleInstanceLister(h.instanceCache),
@@ -208,6 +209,83 @@ func TestReconcileListFailureReportsDegraded(t *testing.T) {
 	require.Equal(t, v1.ConditionUnknown, got.Status.Conditions[0].Status)
 	require.Equal(t, constants.DegradedReasonObservationIncomplete, got.Status.Conditions[0].Reason)
 	require.Equal(t, set.Generation, got.Status.Conditions[0].ObservedGeneration)
+}
+
+type failingRevisionHistory struct {
+	fakeStatefulHistory
+	failList, listCalls int
+	err                 error
+}
+
+func (h *failingRevisionHistory) ListControllerRevisions(metav1.Object, labels.Selector) ([]*apps.ControllerRevision, error) {
+	h.listCalls++
+	if h.listCalls == h.failList {
+		return nil, h.err
+	}
+	return nil, nil
+}
+
+func (h *failingRevisionHistory) CreateControllerRevision(metav1.Object, *apps.ControllerRevision, *int32) (*apps.ControllerRevision, error) {
+	return nil, h.err
+}
+
+func TestRevisionFailureRefreshesOnlyDegraded(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failList int
+	}{
+		{"adoption list", 1},
+		{"update list", 2},
+		{"create", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCachedRollbackReconciler(t)
+			history := &failingRevisionHistory{failList: tc.failList, err: errors.New("revision failed")}
+			h.control.core.controllerHistory = history
+			h.reconciler.control = h.control.core
+			ri := h.instance(0, h.control.current.Name, false)
+			ri.Status.RestartBudgetExhausted = true
+			require.NoError(t, h.instanceCache.Add(ri))
+
+			_, err := h.reconciler.Reconcile(context.Background(), h.request)
+			require.ErrorIs(t, err, history.err)
+			got := h.advanceSetCache(t)
+			require.Len(t, got.Status.Conditions, 1)
+			cond := got.Status.Conditions[0]
+			require.Equal(t, workloadsv1alpha2.RoleInstanceSetDegraded, cond.Type)
+			require.Equal(t, v1.ConditionTrue, cond.Status)
+			require.Equal(t, constants.ProgressingReasonGroupRestartBudgetExceeded, cond.Reason)
+			require.Equal(t, got.Generation, cond.ObservedGeneration)
+			require.Equal(t, h.set.Status.CurrentRevision, got.Status.CurrentRevision)
+			require.Equal(t, h.set.Status.UpdateRevision, got.Status.UpdateRevision)
+			require.Equal(t, h.set.Status.ObservedGeneration, got.Status.ObservedGeneration)
+			require.Len(t, h.control.core.recorder.(*record.FakeRecorder).Events, 1)
+			require.Empty(t, h.objects.created)
+			require.Empty(t, h.objects.deleted)
+		})
+	}
+}
+
+func TestFailedRevisionAdoptionObservesOnlyOwnedInstances(t *testing.T) {
+	h := newCachedRollbackReconciler(t)
+	history := &failingRevisionHistory{failList: 1, err: errors.New("revision list failed")}
+	h.control.core.controllerHistory = history
+	h.reconciler.control = h.control.core
+	foreign := h.instance(0, h.control.current.Name, false)
+	foreign.OwnerReferences[0].UID = "other"
+	foreign.Status.RestartBudgetExhausted = true
+	orphan := h.instance(1, h.control.current.Name, false)
+	orphan.OwnerReferences = nil
+	orphan.Status.RestartBudgetExhausted = true
+	require.NoError(t, h.instanceCache.Add(foreign))
+	require.NoError(t, h.instanceCache.Add(orphan))
+	_, err := h.reconciler.Reconcile(context.Background(), h.request)
+	require.ErrorIs(t, err, history.err)
+	got := h.advanceSetCache(t)
+	require.Len(t, got.Status.Conditions, 1)
+	require.Equal(t, v1.ConditionFalse, got.Status.Conditions[0].Status)
+	require.Empty(t, orphan.OwnerReferences)
+	require.Empty(t, h.control.core.recorder.(*record.FakeRecorder).Events)
 }
 
 func TestReconcileWaitsForPersistedReplacementStateInSetCache(t *testing.T) {

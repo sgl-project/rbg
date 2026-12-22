@@ -183,5 +183,5 @@ spec:
       protocol: TCP
       targetPort: 8000
   selector:
-    rolebasedgroup.workloads.x-k8s.io/name: dynamo-agg-multi-nodes-inference
-    rolebasedgroup.workloads.x-k8s.io/role: processor
+    rbg.workloads.x-k8s.io/group-name: dynamo-agg-multi-nodes-inference
+    rbg.workloads.x-k8s.io/role-name: processor

@@ -214,7 +214,8 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 					restartCounts[cs.Name] = cs.RestartCount
 				}
 				for cName, baseline := range containerBaselines {
-					if rc, ok := restartCounts[cName]; !ok || rc < baseline.RestartCount {
+					if rc, ok := restartCounts[cName]; !ok || rc < baseline.RestartCount ||
+						(baseline.PodUID != "" && baseline.PodUID != pod.UID) {
 						delete(containerBaselines, cName)
 					}
 				}
@@ -381,6 +382,7 @@ func recordReadyRestartBaselines(newStatus *workloadsv1alpha2.RoleInstanceStatus
 			podBaselines[cs.Name] = workloadsv1alpha2.ContainerUpdateBaseline{
 				RestartCount: cs.RestartCount,
 				ImageID:      cs.ImageID,
+				PodUID:       pod.UID,
 			}
 			changed = true
 		}
@@ -500,6 +502,7 @@ func getInstanceReadyCondition(instance *workloadsv1alpha2.RoleInstance, podsRea
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	}
 	if instance.Status.RestartBudgetExhausted {
+		instanceReady.ObservedGeneration = instance.Generation
 		instanceReady.Reason = synccontrol.GroupRestartBudgetExceeded
 		instanceReady.Message = synccontrol.GroupRestartBudgetMessage
 		return instanceReady
@@ -569,7 +572,8 @@ func inconsistentBaselines(old, new map[string]map[string]workloadsv1alpha2.Cont
 		}
 		for cName, oldBaseline := range oldContainers {
 			newBaseline, exists := newContainers[cName]
-			if !exists || oldBaseline.RestartCount != newBaseline.RestartCount || oldBaseline.ImageID != newBaseline.ImageID {
+			if !exists || oldBaseline.RestartCount != newBaseline.RestartCount ||
+				oldBaseline.ImageID != newBaseline.ImageID || oldBaseline.PodUID != newBaseline.PodUID {
 				return true
 			}
 		}
@@ -654,11 +658,6 @@ func (r *realStatusUpdater) refreshBudgetDependentConditions(live *workloadsv1al
 	status.LastReadyGeneration = max(status.LastReadyGeneration, live.Status.LastReadyGeneration)
 	if isReady && status.UpdateRevision != "" && status.CurrentRevision == status.UpdateRevision {
 		status.LastReadyGeneration = max(status.LastReadyGeneration, live.Generation)
-		// Budget recovery can make this the first Ready observation. Commit its
-		// baseline in the same write, just as calculateStatus does.
-		if shouldRecordReadyRestartBaselines(live, status.Conditions) {
-			recordReadyRestartBaselines(status, observed.pods)
-		}
 	}
 	// Ready was computed using the live in-place gate. Keep that writer's
 	// fact rather than persisting the old snapshot's gate alongside it.
@@ -757,6 +756,15 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 				})
 			}
 		}
+		restartTrackingModified := restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveBudget.LastRestartTime)
+		preserveReadyStatus(&instance.Status, &liveBudget, computed, restartTrackingModified)
+		// A stale cleanup can conflict with a replacement's startup baseline.
+		// Snapshot after merging only if this write first arms the live generation.
+		// On retry, an already committed Ready must not absorb a later crash.
+		if !restartTrackingModified && computed.LastReadyGeneration == clone.Generation &&
+			shouldRecordReadyRestartBaselines(clone, computed.Conditions) {
+			recordReadyRestartBaselines(computed, observed.pods)
+		}
 		clone.Status = *computed
 		// These fields belong only to the budget lifecycle, including when the
 		// informer snapshot does not know that budgeting has been enabled yet.
@@ -764,11 +772,10 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 		clone.Status.GroupRestartRevision = liveBudget.GroupRestartRevision
 		clone.Status.RestartBudgetExhausted = liveBudget.RestartBudgetExhausted
 		clone.Status.Conditions = append(clone.Status.Conditions, liveCustomConditions...)
-		restartTrackingModified := restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveBudget.LastRestartTime)
-		preserveReadyStatus(&instance.Status, &liveBudget, &clone.Status, restartTrackingModified)
 		clone.Status.LastPhaseCompleteGeneration = max(clone.Status.LastPhaseCompleteGeneration, liveBudget.LastPhaseCompleteGeneration)
 		if budgetManaged {
 			synccontrol.EnforceRestartBudgetConditions(clone)
+			preserveLiveBudgetTransitionTimes(clone, liveBudget)
 		}
 		// Preserve live restart tracking unless this reconcile intentionally changed it.
 		if !restartTrackingModified {
@@ -781,9 +788,8 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 
 // preserveReadyStatus keeps a newer committed Ready generation and its baselines.
 // calculateStatus may already have advanced a stale snapshot to the same generation;
-// its repeated baseline snapshot must not absorb post-Ready crashes. It also
-// preserves same-generation live baselines when an unrelated status write is built
-// from a stale informer snapshot that did not intentionally modify baselines.
+// its repeated baseline snapshot must not absorb post-Ready crashes. Concurrent
+// baseline changes are merged per container on each status write attempt.
 func preserveReadyStatus(cachedStatus, liveStatus, newStatus *workloadsv1alpha2.RoleInstanceStatus, restartTrackingModified bool) {
 	liveReadyAhead := liveStatus.LastReadyGeneration > newStatus.LastReadyGeneration ||
 		(liveStatus.LastReadyGeneration == newStatus.LastReadyGeneration && liveStatus.LastReadyGeneration > cachedStatus.LastReadyGeneration)
@@ -794,10 +800,62 @@ func preserveReadyStatus(cachedStatus, liveStatus, newStatus *workloadsv1alpha2.
 		}
 		return
 	}
-	if !restartTrackingModified &&
-		!inconsistentBaselines(cachedStatus.GetRestartContainerBaselines(), newStatus.GetRestartContainerBaselines()) &&
-		inconsistentBaselines(newStatus.GetRestartContainerBaselines(), liveStatus.GetRestartContainerBaselines()) {
-		newStatus.SetRestartContainerBaselines(liveStatus.GetRestartContainerBaselines())
+	if restartTrackingModified {
+		return
+	}
+	mergeRestartBaselines(cachedStatus, liveStatus, newStatus)
+}
+
+func mergeRestartBaselines(cachedStatus, liveStatus, newStatus *workloadsv1alpha2.RoleInstanceStatus) {
+	cached, live := cachedStatus.GetRestartContainerBaselines(), liveStatus.GetRestartContainerBaselines()
+	if !inconsistentBaselines(cached, live) {
+		return
+	}
+	// Apply local edits only where the persisted entry still matches the snapshot.
+	// A stale fallback DELETE must neither erase a sibling nor undo a newer update.
+	computed := newStatus.GetRestartContainerBaselines()
+	merged := deepCopyBaselines(live)
+	if merged == nil {
+		merged = make(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline)
+	}
+	for pod, containers := range cached {
+		for name, old := range containers {
+			if _, kept := computed[pod][name]; !kept && live[pod][name] == old {
+				delete(merged[pod], name)
+			}
+		}
+	}
+	for pod, containers := range computed {
+		for name, next := range containers {
+			old, existed := cached[pod][name]
+			current, exists := live[pod][name]
+			if exists != existed || current != old {
+				continue
+			}
+			if merged[pod] == nil {
+				merged[pod] = make(map[string]workloadsv1alpha2.ContainerUpdateBaseline)
+			}
+			merged[pod][name] = next
+		}
+	}
+	newStatus.SetRestartContainerBaselines(merged)
+}
+
+// preserveLiveBudgetTransitionTimes keeps the API object's transition time when
+// budget enforcement restores the same live condition status. A stale computed
+// status may temporarily replace a live True condition with False; the final
+// status is still True, so KEP-502 requires the original transition time.
+func preserveLiveBudgetTransitionTimes(instance *workloadsv1alpha2.RoleInstance, live workloadsv1alpha2.RoleInstanceStatus) {
+	for _, liveCondition := range live.Conditions {
+		if liveCondition.Reason != synccontrol.GroupRestartBudgetExceeded {
+			continue
+		}
+		for i := range instance.Status.Conditions {
+			final := &instance.Status.Conditions[i]
+			if final.Type == liveCondition.Type && final.Status == liveCondition.Status && final.Reason == liveCondition.Reason {
+				final.LastTransitionTime = liveCondition.LastTransitionTime
+			}
+		}
 	}
 }
 

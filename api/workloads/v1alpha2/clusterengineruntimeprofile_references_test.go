@@ -20,12 +20,15 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -159,7 +162,8 @@ func TestEngineRuntimeLabelStartupScannerDoesNotConvergePreLabelObjects(t *testi
 	delete(unlabeled.Labels, constants.HasEngineRuntimesLabelKey)
 	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(unlabeled).Build()
 
-	converged, err := scanEngineRuntimeLabelState(context.Background(), reader)
+	scanner := &engineRuntimeLabelStartupScanner{reader: reader}
+	converged, err := scanner.scan(context.Background())
 	require.NoError(t, err)
 	assert.False(t, converged,
 		"a referencing object written before the label shipped must keep the startup scan unconverged")
@@ -211,10 +215,48 @@ func TestEngineRuntimeLabelStartupScannerDoesNotConvergePreLabelSets(t *testing.
 	require.NoError(t, AddToScheme(scheme))
 	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(unlabeled).Build()
 
-	converged, err := scanEngineRuntimeLabelState(context.Background(), reader)
+	scanner := &engineRuntimeLabelStartupScanner{reader: reader}
+	converged, err := scanner.scan(context.Background())
 	require.NoError(t, err)
 	assert.False(t, converged,
 		"an unlabeled referencing RoleBasedGroupSet must keep the startup scan unconverged")
+}
+
+func TestEngineRuntimeLabelStartupScannerLogsFirstMismatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		require.NoError(t, AddToScheme(scheme))
+		group := rbgReferencing("worker", "ns-a", "ik")
+		set := rbgsReferencing("batch", "ns-b", "ik", 0)
+		delete(group.Labels, constants.HasEngineRuntimesLabelKey)
+		delete(set.Labels, constants.HasEngineRuntimesLabelKey)
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(group, set).Build()
+		scanner := &engineRuntimeLabelStartupScanner{reader: reader, retryAfter: 5 * time.Second}
+
+		var lines []string
+		ctx := klog.NewContext(t.Context(), funcr.New(func(_, args string) {
+			lines = append(lines, args)
+		}, funcr.Options{}))
+		go func() { assert.NoError(t, scanner.Start(ctx)) }()
+		synctest.Wait()
+		require.Len(t, lines, 1)
+		assert.Contains(t, lines[0], `"kind"="RoleBasedGroup"`)
+		assert.Contains(t, lines[0], "ns-a/worker")
+
+		time.Sleep(scanner.retryAfter - time.Nanosecond)
+		scanner.wake()
+		synctest.Wait()
+		require.Len(t, lines, 1, "a second scan in the same interval should stay quiet")
+
+		time.Sleep(time.Nanosecond)
+		require.Len(t, lines, 1, "a mismatch must not trigger polling")
+		require.NoError(t, reader.Delete(ctx, group))
+		scanner.wake()
+		synctest.Wait()
+		require.Len(t, lines, 2)
+		assert.Contains(t, lines[1], `"kind"="RoleBasedGroupSet"`)
+		assert.Contains(t, lines[1], "ns-b/batch")
+	})
 }
 
 func TestEngineRuntimeLabelStartupScannerWaitsForLabelRepair(t *testing.T) {

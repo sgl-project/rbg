@@ -18,6 +18,7 @@ package statelessmode
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -143,17 +144,29 @@ func (r *ReconcileInstanceSet) doReconcile(ctx context.Context, request reconcil
 		return reconcile.Result{}, setprogressing.ReportSetDegradedObservationError(ctx, r.Client, set, err)
 	}
 
+	// Revision failures can still publish Degraded, so check instance freshness first.
+	for _, instance := range filteredInstances {
+		if satisfied, elapsed := utils.ResourceVersionExpectations.IsSatisfied(instance); !satisfied {
+			if elapsed >= expectations.ExpectationTimeout {
+				err := fmt.Errorf("timed out waiting for RoleInstance %s resourceVersion to reach the cache", instance.Name)
+				return reconcile.Result{}, setprogressing.ReportSetDegradedObservationError(ctx, r.Client, set, err)
+			}
+			klog.V(4).Infof("Not satisfied resourceVersion for %v, wait for RoleInstance %v updating", request.String(), instance.Name)
+			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - elapsed}, nil
+		}
+	}
+
 	// list all revisions and sort them
 	revisions, err := r.controllerHistory.ListControllerRevisions(set, selector)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, setprogressing.ReportSetRevisionError(ctx, r.Client, r.recorder, set, filteredInstances, err)
 	}
 	history.SortControllerRevisions(revisions)
 
 	// get the current, and update revisions
 	currentRevision, updateRevision, collisionCount, err := r.getActiveRevisions(set, revisions)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, setprogressing.ReportSetRevisionError(ctx, r.Client, r.recorder, set, filteredInstances, err)
 	}
 
 	// If resourceVersion expectations have not satisfied yet, just skip this reconcile
@@ -165,17 +178,6 @@ func (r *ReconcileInstanceSet) doReconcile(ctx context.Context, request reconcil
 		}
 		klog.Warningf("Expectation unsatisfied overtime for %v, wait for updateRevision %v updating, timeout=%v", request.String(), updateRevision.Name, unsatisfiedDuration)
 		utils.ResourceVersionExpectations.Delete(updateRevision)
-	}
-	for _, instance := range filteredInstances {
-		utils.ResourceVersionExpectations.Observe(instance)
-		if isSatisfied, unsatisfiedDuration := utils.ResourceVersionExpectations.IsSatisfied(instance); !isSatisfied {
-			if unsatisfiedDuration >= expectations.ExpectationTimeout {
-				klog.Warningf("Expectation unsatisfied overtime for %v, wait for InstanceSet %v updating, timeout=%v", request.String(), instance.Name, unsatisfiedDuration)
-				return reconcile.Result{}, nil
-			}
-			klog.V(4).Infof("Not satisfied resourceVersion for %v, wait for InstanceSet %v updating", request.String(), instance.Name)
-			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
-		}
 	}
 
 	newStatus := workloadsv1alpha2.RoleInstanceSetStatus{

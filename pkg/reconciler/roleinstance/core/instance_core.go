@@ -19,6 +19,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 
 	v1 "k8s.io/api/core/v1"
@@ -62,8 +63,14 @@ func New(instance *workloadsv1alpha2.RoleInstance) Control {
 	}
 }
 
+// NewForUpdate uses the selected revision even before status observes it.
+func NewForUpdate(instance *workloadsv1alpha2.RoleInstance, target string) Control {
+	return &commonControl{RoleInstance: instance, targetRevision: target}
+}
+
 type commonControl struct {
 	*workloadsv1alpha2.RoleInstance
+	targetRevision string
 }
 
 func (c *commonControl) SetRevisionTemplate(revisionSpec map[string]interface{}, componentTemplates []interface{}) {
@@ -124,6 +131,7 @@ func (c *commonControl) NewUpdatePods(updateVersion string, componentName string
 		}
 	}
 	instance := c.RoleInstance
+	leaderAddress := c.leaderAddress()
 	newPods := make([]*v1.Pod, 0, len(availableIDs))
 	for _, id := range availableIDs {
 		pod, _ := kubecontroller.GetPodFromTemplate(&component.Template, instance,
@@ -146,6 +154,9 @@ func (c *commonControl) NewUpdatePods(updateVersion string, componentName string
 
 		// 4. init pod identity for service discovery
 		c.setComponentPodIdentity(component, pod)
+		if leaderAddress != "" {
+			injectLeaderAddress(pod, leaderAddress)
+		}
 
 		// 5. init pod readiness gates
 		inplaceupdatepod.InjectInPlaceReadinessGate(pod)
@@ -163,10 +174,40 @@ func (c *commonControl) setComponentPodIdentity(component *workloadsv1alpha2.Rol
 	pod.Spec.Subdomain = component.ServiceName
 }
 
+func (c *commonControl) leaderAddress() string {
+	if c.GetRoleTemplateType() != constants.LeaderWorkerSetTemplateType {
+		return ""
+	}
+	for i := range c.Spec.Components {
+		component := &c.Spec.Components[i]
+		if component.Name == string(constants.LeaderComponentType) && component.ServiceName != "" {
+			name := instanceutil.FormatComponentPodName(c.Name, component.Name, 0, constants.LeaderWorkerSetTemplateType)
+			return fmt.Sprintf("%s.%s.%s", name, component.ServiceName, c.Namespace)
+		}
+	}
+	return ""
+}
+
+func injectLeaderAddress(pod *v1.Pod, address string) {
+	leader := v1.EnvVar{Name: constants.EnvRBGLeaderAddress, Value: address}
+	for i := range pod.Spec.Containers {
+		container := &pod.Spec.Containers[i]
+		// Replace legacy placeholders and put the address before any user references.
+		env := slices.DeleteFunc(container.Env, func(v v1.EnvVar) bool { return v.Name == leader.Name })
+		container.Env = slices.Insert(env, 0, leader)
+	}
+}
+
 func (c *commonControl) GetUpdateOptions() *podinplaceupdate.UpdateOptions {
 	opts := &podinplaceupdate.UpdateOptions{}
 	podinplaceupdate.SetOptionsDefaults(opts)
-	if v, ok := c.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey]; ok {
+	policy := c.Spec.GetUpdatePolicy()
+	opts.ForceRecreate = policy.RecreatesPods()
+	opts.TargetRevision = c.targetRevision
+	opts.RoleTemplateType = c.GetRoleTemplateType()
+	if seconds := policy.GetInPlaceUpdateGracePeriodSeconds(); seconds > 0 {
+		opts.GracePeriodSeconds = seconds
+	} else if v, ok := c.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey]; ok {
 		if seconds, err := strconv.Atoi(v); err == nil {
 			opts.GracePeriodSeconds = int32(seconds)
 		}

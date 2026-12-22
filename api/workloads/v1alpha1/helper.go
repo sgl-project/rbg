@@ -177,14 +177,6 @@ func (p *PodGroupPolicy) IsKubeGangScheduling() bool {
 	return p != nil && p.KubeScheduling != nil
 }
 
-func (instance *Instance) GetInstancePattern() InstancePatternType {
-	return InstancePatternType(instance.Annotations[RBGInstancePatternAnnotationKey])
-}
-
-func (instance *Instance) GetRoleTemplateType() RBGRoleTemplateType {
-	return RBGRoleTemplateType(instance.Labels[RBGRoleTemplateTypeLabelKey])
-}
-
 // FindRoleTemplate finds a RoleTemplate by name in the RoleBasedGroup's spec.
 // Returns a deep copy of the template if found, or an error if not found.
 func (rbg *RoleBasedGroup) FindRoleTemplate(name string) (*RoleTemplate, error) {

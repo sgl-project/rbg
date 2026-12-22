@@ -33,6 +33,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
 )
@@ -89,6 +90,12 @@ func (rc *realControl) Scale(
 
 		klog.V(3).Infof("InstanceSet %s begin to scale out %d instances including %d (current rev)",
 			controllerKey, expectedCreations, expectedCurrentCreations)
+
+		if diffRes.useSurge > 0 {
+			if err := validateSurgePorts(currentSet, updateSet, expectedCreations, expectedCurrentCreations); err != nil {
+				return false, err
+			}
+		}
 
 		// available instanceutil-id come from free pvc
 		availableIDs := getOrGenAvailableIDs(expectedCreations, instances)
@@ -161,11 +168,23 @@ func (rc *realControl) Scale(
 	return false, nil
 }
 
+// A surge can displace a serving member via scale-in without passing through
+// updateInstance. Check only revisions from which this batch creates members.
+func validateSurgePorts(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, total, current int) error {
+	if current > 0 {
+		if err := portallocator.ValidateReplacementPorts(currentSet); err != nil {
+			return err
+		}
+	}
+	if total > current {
+		return portallocator.ValidateReplacementPorts(updateSet)
+	}
+	return nil
+}
+
 func (rc *realControl) managePreparingDelete(set *workloadsv1alpha2.RoleInstanceSet, instances, instancesInPreDelete []*workloadsv1alpha2.RoleInstance, numToDelete int) (bool, error) {
-	//  We do not allow regret once the instance enter PreparingDelete state if MarkNotReady is set.
-	// Actually, there is a bug cased by this transformation from PreparingDelete to Normal,
-	// i.e., Lifecycle Updated Hook may be lost if the instance was transformed from Updating state
-	// to PreparingDelete.
+	// Do not cancel a drain while the configured lifecycle still requires MarkNotReady.
+	// Returning directly to Normal can skip the Updated hook if deletion interrupted an update.
 	if lifecycle.IsLifecycleMarkRoleInstanceNotReady(set.Spec.Lifecycle) {
 		return false, nil
 	}
@@ -182,7 +201,8 @@ func (rc *realControl) managePreparingDelete(set *workloadsv1alpha2.RoleInstance
 
 		klog.V(3).Infof("InstanceSet %s patch instance %s lifecycle from PreparingDelete to Normal",
 			utils.GetControllerKey(set), instance.Name)
-		if updated, gotInstance, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, false); err != nil {
+		// Clear any preDeleteHook hold before dropping the label that identifies it.
+		if updated, gotInstance, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, true); err != nil {
 			return modified, err
 		} else if updated {
 			modified = true

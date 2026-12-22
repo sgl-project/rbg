@@ -45,11 +45,9 @@ import (
 )
 
 // SetupDeprecationGateTestEnv boots a webhook-enabled envtest environment whose
-// validating webhook configurations are NOT yet installed. Tests can seed the
-// pre-upgrade state (for example a RoleBasedGroupSet whose template still uses a
-// deprecated workload type) through the plain API server, then call
-// InstallDeprecationGateWebhooks to switch the 0.9.0 admission gate on and exercise
-// the writes an upgraded controller or user would make.
+// validating webhook configurations are NOT yet installed. Tests seed a legacy
+// object through the plain API server, then install the v0.10.0 cutoff webhooks
+// and exercise writes an upgraded controller or user would make.
 func SetupDeprecationGateTestEnv() {
 	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
 
@@ -97,12 +95,12 @@ func SetupDeprecationGateTestEnv() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 
-	// Register the production validators with the compatibility flag enabled,
-	// exactly as cmd/rbgs/main.go does for a 0.9.0 default upgrade.
-	if err = (&workloadsv1alpha2.RoleBasedGroup{}).SetupWebhookWithManager(TestMgr, true); err != nil {
+	// Register the production validators exactly as cmd/rbgs/main.go does for
+	// the v0.10.0 cutoff.
+	if err = (&workloadsv1alpha2.RoleBasedGroup{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleBasedGroup admission webhook: " + err.Error())
 	}
-	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(TestMgr, true); err != nil {
+	if err = (&workloadsv1alpha2.RoleBasedGroupSet{}).SetupWebhookWithManager(TestMgr); err != nil {
 		Fail("unable to create RoleBasedGroupSet admission webhook: " + err.Error())
 	}
 
@@ -131,7 +129,7 @@ func SetupDeprecationGateTestEnv() {
 	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 }
 
-// InstallDeprecationGateWebhooks installs the 0.9.0 compatibility-mode validating
+// InstallDeprecationGateWebhooks installs the v0.10.0 cutoff validating
 // webhooks against the already-running test webhook server. matchPolicy stays
 // unset (Equivalent) so the rules match the production v1alpha2 validators.
 func InstallDeprecationGateWebhooks() {
@@ -192,7 +190,7 @@ func InstallDeprecationGateWebhooks() {
 	waitForDeprecationGate()
 }
 
-// waitForDeprecationGate blocks until both installed validators reject a new
+// waitForDeprecationGate blocks until both installed validators reject a
 // deprecated workload use. The API server's admission dispatcher observes new
 // webhook configurations asynchronously, so a fixed sleep cannot prove the gate
 // is active: the exemption spec could pass before the gate is installed, and the
@@ -201,7 +199,7 @@ func InstallDeprecationGateWebhooks() {
 // persisting anything.
 func waitForDeprecationGate() {
 	gateRejected := func(err error) bool {
-		return err != nil && strings.Contains(err.Error(), "new uses are not accepted")
+		return err != nil && strings.Contains(err.Error(), "deprecated workload types were removed in v0.10.0")
 	}
 	probeRole := workloadsv1alpha2.RoleSpec{
 		Name:        "worker",

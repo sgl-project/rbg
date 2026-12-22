@@ -113,10 +113,11 @@ Controller 自动向每个 Pod 注入以下环境变量，供推理引擎在运�
 #### LeaderWorkerPattern 特有变量
 | 变量 | 值 | 说明 |
 | --- | --- | --- |
-| `RBG_LWP_LEADER_ADDRESS` | Leader Pod 的 FQDN | 计算值：`$(RBG_ROLE_INSTANCE_NAME)-0.{svcName}.{namespace}` |
+| `RBG_LWP_LEADER_ADDRESS` | Leader Pod 的 DNS 地址 | RI 控制器在创建 Pod 时写入 `{instanceName}-0.{leaderServiceName}.{namespace}` |
 | `RBG_LWP_WORKER_INDEX` | 当前 Worker 的索引 | Downward API（`component-index` label） |
 | `RBG_LWP_GROUP_SIZE` | 组内总 Pod 数 | Downward API（`component-size` label） |
 
+Leader 和 Worker 都使用 Leader 组件的 Service 名称。新建的 RoleInstanceSet 模板不再包含 `RBG_LWP_LEADER_ADDRESS`。升级时，已有模板保留原占位符，避免触发滚动更新。新建和重建的 Pod 都会收到完整地址，运行中的 Pod 保留原有环境变量。回退到旧版控制器时，旧版可能会为新模板补上占位符并触发滚动更新。
 
 > **说明**：Size 相关的环境变量（如 `RBG_LWP_GROUP_SIZE`）在扩缩容时会变化，但 Controller 有意不将这些变量注入到非 LWP 场景中，避免因副本数变化触发 Pod 重建。
 >
@@ -407,6 +408,9 @@ controller:
 | `PodScoped` | 每个 Pod 分配独立的端口值 | 同一组件的多个 Pod 需要不同端口（hostNetwork 场景） |
 | `RoleScoped` | 角色内所有 Pod 共享同一个端口值 | 角色对外暴露统一端口（组件间通信） |
 
+端口在创建 Pod 时注入。新的 `RoleScoped` 值只有在重建 Pod 后才会生效。
+
+使用 `RecreatePod` 时，修改端口分配注解会替换 RoleInstance 及其 Pod。配置不变时，如果 RoleInstance 上的端口分配记录缺失或无效，影响 Pod 的规格原地更新会暂停，直到分配记录修复。使用 `InPlaceIfPossible` 时，仅修改端口分配注解不会强制替换 RoleInstance，也不会触发上述端口复用检查。
 
 ### 配置端口分配
 

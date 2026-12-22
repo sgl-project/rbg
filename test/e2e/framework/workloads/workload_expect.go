@@ -47,8 +47,6 @@ func NewWorkloadEqualChecker(
 		return NewStatefulSetEqualChecker(ctx, client), nil
 	case v1alpha1.LeaderWorkerSetWorkloadType:
 		return NewLeaderWorkerSetEqualChecker(ctx, client), nil
-	case v1alpha1.InstanceSetWorkloadType:
-		return NewInstanceSetChecker(ctx, client), nil
 	case constants.RoleInstanceSetWorkloadType:
 		return NewRoleInstanceSetCompatChecker(ctx, client), nil
 	default:

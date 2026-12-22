@@ -39,7 +39,7 @@ spec:
 ### Features
 
 - Each replica creates exactly one pod
-- Pods are managed as StatefulSet or Deployment based on configuration
+- Pods are managed by the RoleInstanceSet workload
 - Supports in-place updates when configured
 
 ## leaderWorkerPattern
@@ -226,16 +226,24 @@ The per-component annotation **`rolebasedgroup.workloads.x-k8s.io/component-depe
 
 | Field | Description |
 |-------|-------------|
-| `startAfter` | Component names that must have `ReadyReplicas >= Size` before this component starts |
+| `startAfter` | Components that must satisfy the [start order](#start-order) check before this component starts |
 | `deleteAfter` | Component names that must be fully deleted before this component is removed |
 
 #### Start Order
 
-A component listed in `startAfter` is considered ready when its entry in `RoleInstance.Status.ComponentStatuses` satisfies:
+By default, a component listed in `startAfter` is considered ready when its entry in `RoleInstance.Status.ComponentStatuses` satisfies:
 
 ```text
 ReadyReplicas >= Size  &&  Size > 0
 ```
+
+When a RoleInstance carries the `RecreatePod` policy, including on initial
+creation in stateful mode, the controller counts only Pods at the target
+revision and checks against the desired component size. A runtime-ready Pod
+also counts if the instance controller's `InstanceReady` hold is the only
+reason it is not Ready. This lets dependent components start before the
+whole instance is ready. Other readiness gates still apply, and this check
+does not make the Pod a Ready service endpoint.
 
 Components without `startAfter` constraints start immediately in parallel.
 
@@ -276,6 +284,15 @@ customComponentsPattern:
 
 **Start order**: leader/worker (parallel) → router  
 **Delete order**: router first → leader/worker (parallel)  
+When gang scheduling requires a full rebuild, the controller selects all
+members for deletion together, bypassing per-component deletion ordering.
+With `RecreatePod`, it waits for terminating members in the desired topology
+to disappear before creating replacements. Startup dependencies still apply.
+
+A policy-only change keeps member Pods running under
+`InPlaceIfPossible` and under `RecreatePod` without `spec.lifecycle`.
+With `RecreatePod` and legacy `spec.lifecycle`, even a policy-only revision
+replaces the RoleInstance and its Pods so that deletion hooks run.
 
 *This annotation is only meaningful within `CustomComponentsPattern` roles. It is ignored on `StandalonePattern` and `LeaderWorkerPattern`.*
 
@@ -420,7 +437,7 @@ Each instance creates 6 pods (1 leader + 4 workers + 1 router) with ordered star
 | Pods per instance | 1 | 1 + N (leader+workers) | Multiple heterogeneous |
 | Pod types | Same | Same with patches | Different |
 | Use case | Simple services | TP inference | Disaggregated |
-| Backend workload | StatefulSet/Deployment | RoleInstanceSet (or external LeaderWorkerSet) | RoleInstanceSet |
+| Backend workload | RoleInstanceSet | RoleInstanceSet | RoleInstanceSet |
 
 ## Examples
 

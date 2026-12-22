@@ -62,7 +62,7 @@ func TestRoleBasedGroupDefaulterDiscoveryConfigVersion(t *testing.T) {
 		assert.Equal(t, "v1alpha1", rbg.Annotations["rbg.workloads.x-k8s.io/discovery-config-version"])
 	})
 
-	t.Run("CREATE defaults a deprecated stateful role to v1alpha1", func(t *testing.T) {
+	t.Run("CREATE does not downgrade a deprecated role before validation rejects it", func(t *testing.T) {
 		rbg := &RoleBasedGroup{
 			Spec: RoleBasedGroupSpec{
 				Roles: []RoleSpec{{
@@ -74,7 +74,7 @@ func TestRoleBasedGroupDefaulterDiscoveryConfigVersion(t *testing.T) {
 			},
 		}
 		require.NoError(t, (&RoleBasedGroupDefaulter{}).Default(defaultingContext(t, admissionv1.Create), rbg))
-		assert.Equal(t, "v1alpha1", rbg.Annotations["rbg.workloads.x-k8s.io/discovery-config-version"])
+		assert.Equal(t, "v1", rbg.Annotations["rbg.workloads.x-k8s.io/discovery-config-version"])
 	})
 
 	t.Run("UPDATE never defaults a missing annotation", func(t *testing.T) {
@@ -244,7 +244,7 @@ func TestRoleBasedGroupSetDefaulterDiscoveryConfigVersion(t *testing.T) {
 		)
 	})
 
-	t.Run("CREATE defaults a deprecated stateful template role to v1alpha1", func(t *testing.T) {
+	t.Run("CREATE does not downgrade a deprecated template role before validation rejects it", func(t *testing.T) {
 		rbgset := &RoleBasedGroupSet{
 			Spec: RoleBasedGroupSetSpec{
 				GroupTemplate: RoleBasedGroupTemplateSpec{
@@ -262,7 +262,7 @@ func TestRoleBasedGroupSetDefaulterDiscoveryConfigVersion(t *testing.T) {
 		require.NoError(t, (&RoleBasedGroupSetDefaulter{}).Default(defaultingContext(t, admissionv1.Create), rbgset))
 		assert.Equal(
 			t,
-			"v1alpha1",
+			"v1",
 			rbgset.Spec.GroupTemplate.Annotations["rbg.workloads.x-k8s.io/discovery-config-version"],
 		)
 	})

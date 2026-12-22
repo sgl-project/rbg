@@ -23,6 +23,7 @@ import (
 	"time"
 
 	toolscache "k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -59,6 +60,8 @@ type engineRuntimeLabelStartupScanner struct {
 	cache      cache.Cache
 	retryAfter time.Duration
 	drift      chan struct{}
+
+	nextMismatchLog time.Time // only accessed by the scan loop
 }
 
 // SetEngineRuntimeLabelConverged records whether the has-engine-runtimes
@@ -147,7 +150,7 @@ func (s *engineRuntimeLabelStartupScanner) Start(ctx context.Context) error {
 			continue
 		}
 		epoch := BeginEngineRuntimeLabelScan()
-		converged, err := scanEngineRuntimeLabelState(ctx, s.reader)
+		converged, err := s.scan(ctx)
 		if err == nil {
 			if converged {
 				CompleteEngineRuntimeLabelScan(epoch)
@@ -258,29 +261,41 @@ func (s *engineRuntimeLabelStartupScanner) NeedLeaderElection() bool {
 	return false
 }
 
-// scanEngineRuntimeLabelState reports whether every live RoleBasedGroup and
+// scan reports whether every live RoleBasedGroup and
 // RoleBasedGroupSet carries the label state implied by its spec.
-func scanEngineRuntimeLabelState(ctx context.Context, reader client.Reader) (bool, error) {
+func (s *engineRuntimeLabelStartupScanner) scan(ctx context.Context) (bool, error) {
 	rbgList := &RoleBasedGroupList{}
-	if err := reader.List(ctx, rbgList); err != nil {
+	if err := s.reader.List(ctx, rbgList); err != nil {
 		return false, fmt.Errorf("list rolebasedgroups for engine runtime label convergence: %w", err)
 	}
 	for i := range rbgList.Items {
 		if !EngineRuntimeLabelMatchesSpec(rbgList.Items[i].Labels, &rbgList.Items[i].Spec) {
+			s.logMismatch(ctx, roleBasedGroupKind, &rbgList.Items[i])
 			return false, nil
 		}
 	}
 
 	rbgsList := &RoleBasedGroupSetList{}
-	if err := reader.List(ctx, rbgsList); err != nil {
+	if err := s.reader.List(ctx, rbgsList); err != nil {
 		return false, fmt.Errorf("list rolebasedgroupsets for engine runtime label convergence: %w", err)
 	}
 	for i := range rbgsList.Items {
 		if !EngineRuntimeLabelMatchesSpec(rbgsList.Items[i].Labels, &rbgsList.Items[i].Spec.GroupTemplate.Spec) {
+			s.logMismatch(ctx, roleBasedGroupSetKind, &rbgsList.Items[i])
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func (s *engineRuntimeLabelStartupScanner) logMismatch(ctx context.Context, kind string, obj client.Object) {
+	now := time.Now()
+	if now.Before(s.nextMismatchLog) {
+		return
+	}
+	s.nextMismatchLog = now.Add(s.retryAfter)
+	klog.FromContext(ctx).Info("Engine runtime label mismatch keeps profile lookups unscoped",
+		"kind", kind, "object", client.ObjectKeyFromObject(obj).String())
 }
 
 // EngineRuntimeLabelMatchesSpec reports whether an object's top-level label
@@ -322,14 +337,20 @@ func (r EngineRuntimeProfileReference) String() string {
 // the admission webhook cannot trust informer cache freshness when
 // deciding whether a profile is frozen (KEP-531 Profile Mutability).
 //
-// The Lists are scoped to objects carrying the has-engine-runtimes label,
-// so a non-zero result's cost scales with the number of referencing
-// objects rather than the size of the cluster. The admission caller confirms
-// a zero result with the unscoped variant, which retains the cluster-wide
-// cost. The label is maintained on every RoleBasedGroup and
-// RoleBasedGroupSet write by the admission defaulters and backfilled by the
-// profile controller for objects that predate it; see
-// ListAllEngineRuntimeProfileReferences for the unscoped variant.
+// The Lists are scoped to objects carrying the has-engine-runtimes label.
+// The label bounds the response to objects labeled as using any engine
+// runtime profile, not the work kube-apiserver does to find them: it still
+// matches the selector against every RoleBasedGroup and RoleBasedGroupSet,
+// in memory from its watch cache or by reading every object from etcd,
+// depending on the Kubernetes and etcd versions (KEP-531 Profile
+// Mutability). The entries naming profileName are picked out locally. The
+// admission caller confirms a zero result with the unscoped variant, which
+// goes through every object again and returns them all, so a write to an
+// unreferenced profile costs more than the unscoped lookup alone. The label
+// is maintained on every RoleBasedGroup and RoleBasedGroupSet write by the
+// admission defaulters and backfilled by the profile controller for objects
+// that predate it; see ListAllEngineRuntimeProfileReferences for the
+// unscoped variant.
 func ListEngineRuntimeProfileReferences(
 	ctx context.Context,
 	reader client.Reader,

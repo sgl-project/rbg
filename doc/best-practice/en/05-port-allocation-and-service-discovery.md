@@ -115,10 +115,11 @@ Controller automatically injects the following environment variables into each P
 #### LeaderWorkerPattern-Specific Variables
 | Variable | Value | Description |
 | --- | --- | --- |
-| `RBG_LWP_LEADER_ADDRESS` | Leader Pod FQDN | Computed value: `$(RBG_ROLE_INSTANCE_NAME)-0.{svcName}.{namespace}` |
+| `RBG_LWP_LEADER_ADDRESS` | Leader Pod DNS address | The RoleInstance controller sets `{instanceName}-0.{leaderServiceName}.{namespace}` at Pod creation |
 | `RBG_LWP_WORKER_INDEX` | Current Worker index | Downward API (`component-index` label) |
 | `RBG_LWP_GROUP_SIZE` | Total Pods in group | Downward API (`component-size` label) |
 
+Leader and worker Pods both use the leader's Service name. New RoleInstanceSet templates omit `RBG_LWP_LEADER_ADDRESS`. Existing templates retain their placeholder on upgrade to avoid a rollout. New and replacement Pods receive the literal address. Running Pods keep their existing environment. Downgrading may trigger a rollout if the older controller adds the placeholder to new templates.
 
 > **Note**: Size-related environment variables (such as `RBG_LWP_GROUP_SIZE`) change during scaling, but Controller intentionally does not inject these variables in non-LWP scenarios to avoid triggering Pod recreation when replica counts change.
 >
@@ -411,6 +412,9 @@ Port allocation supports two scopes, controlled by the `scope` parameter:
 | `PodScoped` | Each Pod receives an independent port value | Multiple Pods of the same component need different ports (hostNetwork scenarios) |
 | `RoleScoped` | All Pods within a role share the same port value | Role exposes a unified port externally (inter-component communication) |
 
+Ports are injected when Pods are created. A new `RoleScoped` value reaches existing workloads only when Pods are rebuilt.
+
+With `RecreatePod`, changing the port allocator annotation replaces the RoleInstance and its Pods. When the configuration is unchanged, a missing or invalid assignment on the RoleInstance blocks a Pod-affecting spec move until corrected. Under `InPlaceIfPossible`, an allocator edit alone does not force replacement or trigger this reuse check.
 
 ### Configuring Port Allocation
 

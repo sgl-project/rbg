@@ -131,6 +131,11 @@ func (c *commonControl) IsInstanceUpdatePaused(instance *workloadsv1alpha2.RoleI
 }
 
 func (c *commonControl) IsInstanceUpdateReady(instance *workloadsv1alpha2.RoleInstance, minReadySeconds int32) bool {
+	// A concurrent status retry can restore both Ready conditions from
+	// before a RecreatePod move. Keep the slot occupied until RI catches up.
+	if inplaceupdate.RecreatePodUpdatePending(instance) {
+		return false
+	}
 	if !utils.IsRunningAndAvailable(instance, minReadySeconds) {
 		return false
 	}
@@ -209,6 +214,12 @@ func GenInstanceFromTemplate(template *workloadsv1alpha2.RoleInstanceTemplate, s
 		instance.OwnerReferences = append(instance.OwnerReferences, *controllerRef)
 	}
 	instance.Spec = *template.RoleInstanceSpec.DeepCopy()
+	// spec.updatePolicy is a controller-owned snapshot rendered from the
+	// set-level update strategy; the set controller stamps it on the
+	// identity-preserving RecreatePod move and on propagated in-place spec
+	// moves. A value copied from the user-editable template must not silently
+	// control the rollout, so it is stripped here.
+	instance.Spec.UpdatePolicy = nil
 	// Propagate selected role-level annotations from RoleInstanceSet to RoleInstance so that
 	// instance-level controllers can act on them without access to the parent RBG.
 	annotationsToCopy := []string{

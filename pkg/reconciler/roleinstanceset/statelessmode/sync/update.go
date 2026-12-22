@@ -30,7 +30,10 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
+	"sigs.k8s.io/rbgs/pkg/inplace/instance/readiness"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/specifieddelete"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
 )
@@ -73,9 +76,17 @@ func (rc *realControl) Update(
 	}
 
 	// 3. find all matched instances can update
-	targetRevision := updateRevision
+	targetRevision, targetSet := updateRevision, set
 	if diffRes.updateNum < 0 {
 		targetRevision = currentRevision
+		// Raising partition can replace a newer member with the old template.
+		// Check the ports that template needs against the live set annotations.
+		template, err := inplaceupdate.GetTemplateFromRevision(currentRevision)
+		if err != nil {
+			return err
+		}
+		targetSet = set.DeepCopy()
+		targetSet.Spec.RoleInstanceTemplate = *template
 	}
 	var waitUpdateIndexes []int
 	for i, instance := range instances {
@@ -116,7 +127,7 @@ func (rc *realControl) Update(
 	// 6. update instances
 	for _, idx := range waitUpdateIndexes {
 		instance := instances[idx]
-		duration, err := rc.updateInstance(set, coreControl, targetRevision, revisions, instance)
+		duration, err := rc.updateInstance(targetSet, coreControl, targetRevision, revisions, instance)
 		if duration > 0 {
 			utils.DurationStore.Push(key, duration)
 		}
@@ -141,6 +152,10 @@ func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSe
 
 	var state constants.RoleInstanceLifecycleStateType
 	switch lifecycle.GetRoleInstanceLifecycleState(instance) {
+	case "", constants.RoleInstanceLifecycleStateNormal:
+		if msg, ok := lifecycle.PendingHookHold(gs, instance); ok && !isSpecifiedDelete(gs, instance) && opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
+			return true, res.DelayDuration, rc.lifecycleControl.ReleaseHookHold(instance, msg)
+		}
 	case constants.RoleInstanceLifecycleStateUpdating:
 		if opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
 			if gs.Spec.Lifecycle != nil && !lifecycle.IsRoleInstanceHooked(gs.Spec.Lifecycle.InPlaceUpdate, instance) {
@@ -161,6 +176,9 @@ func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSe
 		var markNotReady bool
 		if gs.Spec.Lifecycle != nil && gs.Spec.Lifecycle.InPlaceUpdate != nil {
 			markNotReady = gs.Spec.Lifecycle.InPlaceUpdate.MarkNotReady
+		} else if gs.Spec.Lifecycle == nil && instance.Spec.GetUpdatePolicy().RecreatesPods() {
+			// Release a removed hook only when the active revision has completed.
+			markNotReady = lifecycle.HasPreparingUpdateNotReadyKey(instance)
 		}
 		if updated, gotInstance, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, state, markNotReady); err != nil {
 			return false, 0, err
@@ -179,7 +197,23 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 	instance *workloadsv1alpha2.RoleInstance,
 ) (time.Duration, error) {
 
-	if set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType {
+	canReuse := instancepolicy.CanReuseForUpdate(set, instance)
+	if canReuse && set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType {
+		// RecreatePod without the legacy lifecycle protocol keeps the instance
+		// identity: move the spec to the new revision and stamp the
+		// controller-owned update policy so the RoleInstance controller
+		// rebuilds the member Pods. Sets with spec.lifecycle keep the
+		// specified-delete replacement so their deletion hooks keep firing;
+		// revisions that change the component shape cannot move in place and
+		// fall back to replacement below.
+		moved, err := rc.moveInstanceSpecForRecreatePod(set, coreControl, updateRevision, revisions, instance)
+		if err != nil {
+			return 0, err
+		}
+		if moved {
+			return 0, nil
+		}
+	} else if canReuse {
 		var oldRevision *apps.ControllerRevision
 		for _, r := range revisions {
 			if utils.EqualToRevisionHash("", instance, r.Name) {
@@ -228,6 +262,13 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 
 			opts := coreControl.GetUpdateOptions()
 			opts.AdditionalFuncs = append(opts.AdditionalFuncs, lifecycle.SetRoleInstanceLifecycle(constants.RoleInstanceLifecycleStateUpdating))
+			// The revision template embeds the user-editable RoleInstanceSpec,
+			// so a template-provided spec.updatePolicy would be restored by the
+			// spec replacement. The controller-owned snapshot is re-stamped from
+			// the set-level strategy, so a template value cannot silently
+			// change the rollout behavior. A default strategy still renders nil
+			// (upgrading does not rewrite existing objects).
+			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 			res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 			if res.InPlaceUpdate {
 				if res.UpdateErr == nil {
@@ -243,6 +284,9 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 		klog.Warningf("InstanceSet %s/%s can not update instance %s in-place, so it will back off to ReCreate", set.Namespace, set.Name, instance.Name)
 	}
 
+	if err := portallocator.ValidateReplacementPorts(set); err != nil {
+		return 0, err
+	}
 	klog.V(2).Infof("InstanceSet %s/%s start to patch instance %s specified-delete for update %s", set.Namespace, set.Name, instance.Name, updateRevision.Name)
 
 	if patched, err := specifieddelete.PatchRoleInstanceSpecifiedDelete(rc.Client, instance, "true"); err != nil {
@@ -256,6 +300,94 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 	rc.recorder.Eventf(set, v1.EventTypeNormal, "SuccessfulUpdateInstanceReCreate",
 		"successfully patch instance %s specified-delete for update(revision %s)", instance.Name, updateRevision.Name)
 	return 0, nil
+}
+
+// rescueStalePreparingUpdate releases a preUpdateHook left behind when a
+// selected instance's set dropped lifecycle, including partial readiness writes.
+func (rc *realControl) rescueStalePreparingUpdate(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) (bool, error) {
+	if set.Spec.Lifecycle != nil {
+		return false, nil
+	}
+	state := lifecycle.GetRoleInstanceLifecycleState(instance)
+	// A PreparingDelete label is left to its own rescue path: the Normal
+	// transition would remove the preDeleteHook key instead of the stale
+	// preUpdateHook key, and would prematurely flip a hook-held deletion.
+	if state == constants.RoleInstanceLifecycleStatePreparingDelete {
+		return false, nil
+	}
+	// A corrective revision can supersede an update stuck on Pod admission
+	// or restart budget exhaustion. Keep Updating and its readiness gate until
+	// refreshInstanceState observes completion of the new revision.
+	if state == constants.RoleInstanceLifecycleStateUpdating {
+		return false, nil
+	}
+	keyPresent := lifecycle.HasPreparingUpdateNotReadyKey(instance)
+	if state != constants.RoleInstanceLifecycleStatePreparingUpdate && !keyPresent {
+		return false, nil
+	}
+	// A Normal instance with no readiness gate cannot change. Reporting a
+	// successful transition in that case would stall every subsequent move.
+	if state == constants.RoleInstanceLifecycleStateNormal && !readiness.ContainsReadinessGate(instance) {
+		return false, nil
+	}
+	updated, got, err := rc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStateNormal, true)
+	if err != nil {
+		return false, err
+	}
+	if updated && got != nil {
+		utils.ResourceVersionExpectations.Expect(got)
+	}
+	// Removing only the readiness key does not count as a label update.
+	return true, nil
+}
+
+// moveInstanceSpecForRecreatePod moves a stateless instance's spec to the
+// update revision. Return false only when the caller should replace the
+// instance. Lifecycle recovery and transient errors defer the move.
+func (rc *realControl) moveInstanceSpecForRecreatePod(
+	set *workloadsv1alpha2.RoleInstanceSet,
+	coreControl core.Control,
+	updateRevision *apps.ControllerRevision,
+	revisions []*apps.ControllerRevision,
+	instance *workloadsv1alpha2.RoleInstance,
+) (bool, error) {
+	var oldRevision *apps.ControllerRevision
+	for _, r := range revisions {
+		if utils.EqualToRevisionHash("", instance, r.Name) {
+			oldRevision = r
+			break
+		}
+	}
+
+	opts := coreControl.GetUpdateOptions()
+	opts.RecreatePod = true
+	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
+	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
+		return false, nil
+	}
+	// Only recover lifecycle state for a selected, reusable RecreatePod target.
+	// Wait for the refreshed object before writing its new spec.
+	if rescued, err := rc.rescueStalePreparingUpdate(set, instance); err != nil || rescued {
+		return rescued, err
+	}
+	res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
+	if res.InPlaceUpdate {
+		if res.UpdateErr == nil {
+			// The spec moved without replacing the object; when the revision
+			// changes Pod-affecting fields the stamped policy makes the
+			// RoleInstance controller rebuild the member Pods. Use a distinct
+			// reason so operators can distinguish the spec move from a
+			// non-disruptive in-place update, without claiming a restart for
+			// controller-side-only revisions.
+			rc.recorder.Eventf(set, v1.EventTypeNormal, "SuccessfulMoveInstanceSpec",
+				"successfully move instance %s spec to revision %v; member Pods are rebuilt when the revision changes Pod-affecting fields",
+				instance.Name, updateRevision.Name)
+			utils.ResourceVersionExpectations.Expect(&metav1.ObjectMeta{UID: instance.UID, ResourceVersion: res.NewResourceVersion})
+			return true, nil
+		}
+		return false, fmt.Errorf("move instance %s to revision %s: %w", instance.Name, updateRevision.Name, res.UpdateErr)
+	}
+	return false, nil
 }
 
 // SortUpdateIndexes sorts the given oldRevisionIndexes of Instances to update according to the InstanceSet strategy.

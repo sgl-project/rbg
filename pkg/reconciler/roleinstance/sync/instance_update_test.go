@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	apps "k8s.io/api/apps/v1"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	podinplaceupdate "sigs.k8s.io/rbgs/pkg/inplace/pod/inplaceupdate"
@@ -214,6 +216,57 @@ func TestUpdatePod(t *testing.T) {
 			}
 			if podDeleted != tt.expectPodDeleted {
 				t.Errorf("expected pod deleted=%v, got deleted=%v (err=%v)", tt.expectPodDeleted, podDeleted, getErr)
+			}
+		})
+	}
+}
+
+func TestFallbackDeletePreconditions(t *testing.T) {
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "worker-0", Namespace: "default", UID: "old-uid",
+		Labels: map[string]string{apps.ControllerRevisionHashLabelKey: "old"},
+	}}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new"}}
+	for _, tc := range []struct {
+		name      string
+		revisions []*apps.ControllerRevision
+	}{
+		{"missing revision", nil},
+		{"cannot update in place", []*apps.ControllerRevision{old}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleteErr := apierrors.NewConflict(v1.Resource("pods"), pod.Name, errors.New("UID mismatch"))
+			cli := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(_ context.Context, _ client.WithWatch, _ client.Object, opts ...client.DeleteOption) error {
+					pre := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+					if pre == nil || pre.UID == nil || *pre.UID != pod.UID {
+						t.Fatal("fallback DELETE must require the observed Pod UID")
+					}
+					return deleteErr
+				},
+			}).Build()
+			ctrl := &realControl{Client: cli, recorder: record.NewFakeRecorder(10), inplaceControl: &fakeInplaceControl{}}
+			ri := &workloadsv1alpha2.RoleInstance{}
+			ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				pod.Name: {"main": {ImageID: "old"}},
+			})
+			update := func() error {
+				_, err := ctrl.updatePod(context.Background(), ri, &ri.Status, target, tc.revisions, pod)
+				return err
+			}
+			if err := update(); !apierrors.IsConflict(err) || ri.Status.GetRestartContainerBaselines()[pod.Name] == nil {
+				t.Fatalf("conflict must preserve the baseline, got %v", err)
+			}
+			deleteErr = apierrors.NewNotFound(v1.Resource("pods"), pod.Name)
+			if err := update(); err != nil || ri.Status.GetRestartContainerBaselines()[pod.Name] != nil {
+				t.Fatalf("NotFound must complete deletion and clear the baseline, got %v", err)
+			}
+			ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				pod.Name: {"main": {PodUID: "replacement"}},
+			})
+			if err := update(); err != nil || ri.Status.GetRestartContainerBaselines()[pod.Name]["main"].PodUID != "replacement" {
+				t.Fatalf("stale NotFound must preserve the replacement baseline, got %v", err)
 			}
 		})
 	}

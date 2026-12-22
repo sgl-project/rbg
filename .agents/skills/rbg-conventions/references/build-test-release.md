@@ -46,8 +46,7 @@ kustomize (`config/`), and `deploy/kubectl/manifests.yaml`.
   served the new webhook entries.
 - **Validate the chart:**
   - `make test-chart` renders the chart with `helm template`, without a cluster, and checks the
-    deprecated-workload-types toggle, the Pod cache settings, and the manager's probes and preStop
-    drain.
+    deprecated-workload-types toggle, the Pod cache settings, and the manager's probes.
   - It needs helm 3.10 or later (`--set-json`; CI pins 3.11.1). Without helm it **skips** instead
     of failing, so a local pass without helm proves nothing.
   - Since #642 it parses only helm's stdout, so warnings on stderr, such as one about kubeconfig
@@ -63,8 +62,8 @@ kustomize (`config/`), and `deploy/kubectl/manifests.yaml`.
 | `make fmt vet lint` | gofmt, go vet, golangci-lint (incl. `gocyclo`) | every PR (Project Check) |
 | `make test` | unit tests; runs `manifests generate fmt vet` first | every PR (Project Check) |
 | `make test-envtest` | real API server: CRD validation, defaulting, conversion, webhooks, SSA | PRs touching relevant paths (Envtest runs the equivalent `go test`) |
-| `make test-e2e` | Kind e2e; narrow with `E2E_LABEL_FILTER` (default `!volcano && !scheduler-plugins`) | PRs touching relevant paths (E2E Test) |
-| `make test-e2e-deprecated-disabled` | `test/e2e/apicompat`, run with deprecated workload types disabled in the chart | PRs touching relevant paths (E2E Test) |
+| `make test-e2e` | Kind e2e; narrow with `E2E_LABEL_FILTER` (default `!volcano && !scheduler-plugins && !v1alpha1`) | PRs touching relevant paths (E2E Test) |
+| `make test-e2e-cutoff` | `test/e2e/apicompat`, run against a v0.10.0 chart install that no longer serves v1alpha1 | PRs touching relevant paths (E2E Test) |
 | `make test-chart` | renders the chart without a cluster | every PR (Project Check) |
 | `make test-e2e-matrix-coverage` | checks that the E2E matrix slices cover the default suite, without a cluster | every PR (Project Check) |
 | `make test-e2e-upgrade` | upgrade from v0.7.0/v0.8.0 without disturbing running Pods (see `upgrade-compatibility.md`) | only on `/release-test` |
@@ -121,10 +120,11 @@ Envtest defaults to Kubernetes 1.31 (`ENVTEST_K8S_VERSION`).
 - **`/release-test` covers release plumbing, not unreleased controller code.**
   - Only repository owners, organization members and collaborators can start it, and its results
     are informational, not required checks. Re-run it after new pushes.
-  - It runs `main`'s workflow on the PR head. The helm and manifest jobs and the published-target
-    upgrade legs install the chart's published images, so they test the PR's chart, manifests and
-    e2e specs against the released controller. Only the `pod-cache` upgrade leg builds the PR's
-    controller and CRD upgrader.
-  - It matters for release manifests, chart changes and image bumps. A new e2e spec that needs the
-    PR's controller fails there until a release ships it (#588). Controller changes are covered by
-    E2E Test, which builds the images from source, and by a run on a real cluster.
+  - It runs `main`'s workflow on the PR head. The helm and manifest jobs install the chart's
+    published images, so they test the PR's chart, manifests and e2e specs against the released
+    controller. The source and pod-cache upgrade legs build the controller and CRD
+    upgrader from the PR. The published upgrade leg uses the chart defaults.
+  - It matters for release manifests, chart changes and image bumps. A new upgrade e2e spec that
+    needs published images (no `RBGS_TO_TAG` override) fails there until a release ships them
+    (#588). Controller changes are covered by E2E Test, which builds the images from source, and
+    by a run on a real cluster.

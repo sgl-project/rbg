@@ -86,3 +86,56 @@ func TestReturningToNormalRestoresLifecycleReadiness(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateRoleInstanceLifecycleWithHandlerFinalizers(t *testing.T) {
+	const hookFinalizer = "example.com/hook"
+
+	for _, test := range []struct {
+		name     string
+		existing []string
+		hook     *workloadsv1alpha2.RoleInstanceSetLifecycleHook
+		want     []string
+	}{
+		{
+			name:     "labels only hook keeps the finalizers already there",
+			existing: []string{constants.GroupRestartBudgetCleanupFinalizer, "example.com/protect"},
+			hook:     &workloadsv1alpha2.RoleInstanceSetLifecycleHook{LabelsHandler: map[string]string{"example.com/hooked": "true"}},
+			want:     []string{constants.GroupRestartBudgetCleanupFinalizer, "example.com/protect"},
+		},
+		{
+			name: "finalizer hook adds its finalizer",
+			hook: &workloadsv1alpha2.RoleInstanceSetLifecycleHook{FinalizersHandler: []string{hookFinalizer}},
+			want: []string{hookFinalizer},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			instance := &workloadsv1alpha2.RoleInstance{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:  metav1.NamespaceDefault,
+					Name:       "instance",
+					Labels:     map[string]string{constants.RoleInstanceSetLifecycleStateKey: string(constants.RoleInstanceLifecycleStateUpdated)},
+					Finalizers: test.existing,
+				},
+			}
+			scheme := runtime.NewScheme()
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build()
+			ctx := context.Background()
+			key := client.ObjectKeyFromObject(instance)
+			require.NoError(t, c.Get(ctx, key, instance))
+
+			updated, _, err := New(c).UpdateRoleInstanceLifecycleWithHandler(
+				instance, constants.RoleInstanceLifecycleStatePreparingUpdate, test.hook)
+			require.NoError(t, err)
+			require.True(t, updated)
+
+			got := &workloadsv1alpha2.RoleInstance{}
+			require.NoError(t, c.Get(ctx, key, got))
+			require.Equal(t, constants.RoleInstanceLifecycleStatePreparingUpdate, GetRoleInstanceLifecycleState(got))
+			require.Equal(t, test.want, got.Finalizers)
+			for k, v := range test.hook.LabelsHandler {
+				require.Equal(t, v, got.Labels[k])
+			}
+		})
+	}
+}

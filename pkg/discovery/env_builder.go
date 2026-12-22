@@ -47,12 +47,8 @@ func (g *EnvBuilder) Build() []corev1.EnvVar {
 	return envVars
 }
 
-func (b *EnvBuilder) BuildLwsEnv(svcName string) []corev1.EnvVar {
-	envVars := []corev1.EnvVar{
-		{
-			Name:  constants.EnvRBGLeaderAddress,
-			Value: fmt.Sprintf("$(%s)-0.%s.%s", constants.EnvRBGRoleInstanceName, svcName, b.rbg.Namespace),
-		},
+func buildLwpEnv() []corev1.EnvVar {
+	return []corev1.EnvVar{
 		{
 			Name: constants.EnvRBGIndex,
 			ValueFrom: &corev1.EnvVarSource{
@@ -70,7 +66,6 @@ func (b *EnvBuilder) BuildLwsEnv(svcName string) []corev1.EnvVar {
 			},
 		},
 	}
-	return envVars
 }
 
 func (g *EnvBuilder) buildLocalRoleVars() []corev1.EnvVar {
@@ -100,42 +95,38 @@ func (g *EnvBuilder) buildLocalRoleVars() []corev1.EnvVar {
 			})
 	}
 
-	if g.role.GetWorkloadSpec().Kind == "RoleInstanceSet" {
-		envVars = append(envVars,
-			corev1.EnvVar{
-				Name: constants.EnvRBGRoleInstanceName,
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{
-						FieldPath: fmt.Sprintf("metadata.labels['%s']", constants.RoleInstanceNameLabelKey),
-					},
+	envVars = append(envVars,
+		corev1.EnvVar{
+			Name: constants.EnvRBGRoleInstanceName,
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{
+					FieldPath: fmt.Sprintf("metadata.labels['%s']", constants.RoleInstanceNameLabelKey),
 				},
 			},
-			corev1.EnvVar{
-				Name: constants.EnvRBGComponentName,
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{
-						FieldPath: fmt.Sprintf("metadata.labels['%s']", constants.ComponentNameLabelKey),
-					},
+		},
+		corev1.EnvVar{
+			Name: constants.EnvRBGComponentName,
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{
+					FieldPath: fmt.Sprintf("metadata.labels['%s']", constants.ComponentNameLabelKey),
 				},
 			},
-			corev1.EnvVar{
-				Name: constants.EnvRBGComponentIndex,
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{
-						FieldPath: fmt.Sprintf("metadata.labels['%s']", constants.ComponentIDLabelKey),
-					},
+		},
+		corev1.EnvVar{
+			Name: constants.EnvRBGComponentIndex,
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{
+					FieldPath: fmt.Sprintf("metadata.labels['%s']", constants.ComponentIDLabelKey),
 				},
 			},
-		)
-	}
+		},
+	)
 
 	return envVars
 }
 
+// roleIndexFieldPath is the field path for RBG_ROLE_INDEX. RoleInstanceSet
+// stamps the role ordinal on RoleInstanceIndexLabelKey.
 func (g *EnvBuilder) roleIndexFieldPath() string {
-	if g.role != nil && g.role.GetWorkloadType() == constants.RoleInstanceSetWorkloadType {
-		return fmt.Sprintf("metadata.labels['%s']", constants.RoleInstanceIndexLabelKey)
-	}
-
-	return "metadata.labels['apps.kubernetes.io/pod-index']"
+	return fmt.Sprintf("metadata.labels['%s']", constants.RoleInstanceIndexLabelKey)
 }

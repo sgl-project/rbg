@@ -28,7 +28,6 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -74,22 +73,42 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 			return readRIS(g).Spec.RoleInstanceTemplate.Components[0].Template.Spec.Affinity
 		}
 		Eventually(affinity, timeout, interval).Should(BeNil())
-		// Wait for the child's status workflow to converge. Reading a fixed
-		// resourceVersion is flaky under load: unrelated status writes can still
-		// be in flight after observedGeneration has caught up.
-		Eventually(func(g Gomega) {
-			ris := readRIS(g)
-			var progressing *workloadsv1alpha2.RoleInstanceSetCondition
+		findSetCondition := func(ris *workloadsv1alpha2.RoleInstanceSet, typ workloadsv1alpha2.RoleInstanceSetConditionType) *workloadsv1alpha2.RoleInstanceSetCondition {
 			for i := range ris.Status.Conditions {
-				if ris.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceSetProgressing {
-					progressing = &ris.Status.Conditions[i]
-					break
+				if ris.Status.Conditions[i].Type == typ {
+					return &ris.Status.Conditions[i]
 				}
 			}
-			g.Expect(progressing).NotTo(BeNil())
-			g.Expect(progressing.Status).To(Equal(corev1.ConditionFalse))
-			g.Expect(progressing.Reason).To(Equal(constants.ProgressingReasonConverged))
+			return nil
+		}
+		Eventually(func(g Gomega) error {
+			ris := readRIS(g)
+			progressing := findSetCondition(ris, workloadsv1alpha2.RoleInstanceSetProgressing)
+			if progressing == nil || progressing.Status != corev1.ConditionFalse ||
+				progressing.Reason != constants.ProgressingReasonConverged ||
+				progressing.ObservedGeneration != ris.Generation {
+				return fmt.Errorf("RoleInstanceSet %s has not converged: %+v", ris.Name, progressing)
+			}
+			return nil
 		}, timeout, interval).Should(Succeed())
+		// Wait for the initial status writes to settle before taking the baseline.
+		lastVersion := ""
+		stableReads := 0
+		Eventually(func(g Gomega) bool {
+			version := readRIS(g).ResourceVersion
+			if version == lastVersion {
+				stableReads++
+			} else {
+				lastVersion = version
+				stableReads = 0
+			}
+			return stableReads >= 8
+		}, timeout, interval).Should(BeTrue())
+		// Drain the initial child events before testing the annotation-only watch.
+		initialVersion := readRIS(Default).ResourceVersion
+		Consistently(func(g Gomega) string {
+			return readRIS(g).ResourceVersion
+		}, 2*time.Second, interval).Should(Equal(initialVersion))
 		setTopology := func(topologyKey string) {
 			latest := &workloadsv1alpha2.RoleBasedGroup{}
 			Expect(testutil.K8sClient.Get(testutil.Ctx, rbgKey, latest)).To(Succeed())
@@ -122,55 +141,6 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 	})
 
 	Context("When creating a RoleBasedGroup", func() {
-		It("Should create child Deployment for each role", func() {
-			rbgName := "test-rbg-basic"
-
-			rbg := &workloadsv1alpha1.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      rbgName,
-					Namespace: testNs,
-				},
-				Spec: workloadsv1alpha1.RoleBasedGroupSpec{
-					Roles: []workloadsv1alpha1.RoleSpec{
-						{
-							Name:     "worker",
-							Replicas: ptr.To(int32(1)),
-							Workload: workloadsv1alpha1.WorkloadSpec{
-								APIVersion: "apps/v1",
-								Kind:       "Deployment",
-							},
-							TemplateSource: workloadsv1alpha1.TemplateSource{
-								Template: ptr.To(corev1.PodTemplateSpec{
-									Spec: corev1.PodSpec{
-										Containers: []corev1.Container{
-											{
-												Name:  "nginx",
-												Image: "nginx:latest",
-											},
-										},
-									},
-								}),
-							},
-						},
-					},
-				},
-			}
-
-			// Create RoleBasedGroup
-			Expect(testutil.K8sClient.Create(testutil.Ctx, rbg)).Should(Succeed())
-
-			// Verify RoleBasedGroup is created
-			rbgLookupKey := types.NamespacedName{Name: rbgName, Namespace: testNs}
-			createdRBG := &workloadsv1alpha1.RoleBasedGroup{}
-
-			Eventually(func() error {
-				return testutil.K8sClient.Get(testutil.Ctx, rbgLookupKey, createdRBG)
-			}, timeout, interval).Should(Succeed())
-
-			Expect(createdRBG.Spec.Roles).To(HaveLen(1))
-			Expect(createdRBG.Spec.Roles[0].Name).To(Equal("worker"))
-		})
-
 		It("Should reject v1alpha2 custom components with duplicate names", func() {
 			rbg := &workloadsv1alpha2.RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{
@@ -194,35 +164,6 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 											Template: nginxPodTemplate(),
 										},
 									},
-								},
-							},
-						},
-					},
-				},
-			}
-
-			expectInvalidCreate(rbg)
-		})
-
-		It("Should reject v1alpha1 components with duplicate names", func() {
-			rbg := &workloadsv1alpha1.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "duplicate-v1alpha1-components",
-					Namespace: testNs,
-				},
-				Spec: workloadsv1alpha1.RoleBasedGroupSpec{
-					Roles: []workloadsv1alpha1.RoleSpec{
-						{
-							Name:     "worker",
-							Replicas: ptr.To(int32(1)),
-							Components: []workloadsv1alpha1.InstanceComponent{
-								{
-									Name:     "worker",
-									Template: nginxPodTemplate(),
-								},
-								{
-									Name:     "worker",
-									Template: nginxPodTemplate(),
 								},
 							},
 						},
@@ -448,7 +389,7 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 	Context("When the RoleBasedGroup was converted from v1alpha1", func() {
 		// The envtest control plane runs no conversion webhook, so the hub object the
 		// webhook would have stored is produced by calling ConvertTo directly.
-		It("Should apply a named CoordinatedPolicy and still create the role workloads", func() {
+		It("Should create the role workloads from the converted object without policy migration", func() {
 			const rbgName = "coord-main"
 			roleNames := []string{"prefill", "decode"}
 
@@ -488,22 +429,11 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 			Expect(src.ConvertTo(hub)).To(Succeed())
 			Expect(testutil.K8sClient.Create(testutil.Ctx, hub)).To(Succeed())
 
-			// spec.policies is an associative list keyed by name, so the server-side apply
-			// is rejected outright unless every rule carries one. The fake client does not
-			// enforce list keys, which is why this is asserted against a real apiserver.
-			policy := &workloadsv1alpha2.CoordinatedPolicy{}
-			Eventually(func() error {
-				return testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{Name: rbgName, Namespace: testNs}, policy)
-			}, timeout, interval).Should(Succeed())
-
-			Expect(policy.Spec.Policies).To(HaveLen(1))
-			Expect(policy.Spec.Policies[0].Name).To(Equal("pd-ratio"))
-			Expect(policy.Spec.Policies[0].Roles).To(Equal(roleNames))
-			Expect(policy.Spec.Policies[0].Strategy.RollingUpdate).NotTo(BeNil())
-			Expect(policy.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew).
-				To(Equal(ptr.To(intstr.FromString("50%"))))
-			Expect(policy.OwnerReferences).To(HaveLen(1))
-			Expect(policy.OwnerReferences[0].Name).To(Equal(rbgName))
+			// v0.10.0 removed the migration writer that materialized the annotation
+			// into a CoordinatedPolicy on every reconcile. The annotation still
+			// reaches the stored object, but the policy is no longer created here.
+			Expect(hub.Annotations).To(HaveKeyWithValue(
+				"conversion.workloads.x-k8s.io/v1alpha1-coordination", ContainSubstring("pd-ratio")))
 
 			// The rejected apply used to abort the reconcile before any workload was created.
 			for i := range hub.Spec.Roles {

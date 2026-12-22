@@ -395,8 +395,9 @@ func convertRoleV2ToV1alpha1(src *v2.RoleSpec, dst *RoleSpec) error {
 	dst.ScalingAdapter = convertScalingAdapterV2ToV1alpha1(src.ScalingAdapter)
 	dst.EngineRuntimes = convertEngineRuntimesV2ToV1alpha1(src.EngineRuntimes)
 
-	// Workload – restore from annotation if present, otherwise default from the
-	// v1alpha2 role so v1alpha1 always has workload apiVersion/kind populated.
+	// Workload – restore from the annotation if it is a canonical selector,
+	// otherwise resolve the v1alpha2 role's workload. A malformed selector
+	// resolves to an empty workload here too; the conversion tests pin that.
 	workloadSet := false
 	if src.Annotations != nil {
 		workloadType := src.Annotations[constants.RoleWorkloadTypeAnnotationKey]

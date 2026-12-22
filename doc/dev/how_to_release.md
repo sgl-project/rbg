@@ -4,7 +4,7 @@
 
 ### Helm Chart Version Updater  
 
-**Script Path:** `rbg/tools/release/version-update.sh`  
+**Script Path:** `tools/release/update-release.sh`  
 **Purpose:** Automatically updates Helm chart versions and image tags based on Git branch names.  
 
 ---
@@ -20,7 +20,7 @@
 2. **Run the script**:  
 
    ```bash
-   ./rbg/tools/release/version-update.sh
+   ./tools/release/update-release.sh
    ```
 
 ---
@@ -67,7 +67,7 @@ ls deploy/helm/rbgs/Chart.yaml
 
 ```bash
 # Run with detailed output
-bash -x rbg/tools/release/version-update.sh
+bash -x tools/release/update-release.sh
 ```
 
 ---

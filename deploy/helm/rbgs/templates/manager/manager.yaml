@@ -1,3 +1,10 @@
+{{- /* Container fields override the Pod even when explicitly set to 0 or false. */}}
+{{- $pod := .Values.controller.podSecurityContext | default dict }}
+{{- $container := .Values.controller.securityContext | default dict }}
+{{- $effective := mustMergeOverwrite (dict) (pick $pod "runAsUser" "runAsNonRoot") (pick $container "runAsUser" "runAsNonRoot") }}
+{{- if and $effective.runAsNonRoot (eq (toString $effective.runAsUser) "0") }}
+{{- fail "Effective runAsUser=0 conflicts with runAsNonRoot=true. Set controller.securityContext.runAsUser to a non-zero UID or explicitly set controller.securityContext.runAsNonRoot=false if running as root is intentional." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -24,10 +31,6 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: rbgs-controller-sa
-      # The preStop sleep delays SIGTERM by 5s, so the webhooks keep serving
-      # while the Pod leaves the webhook Service's endpoints. The grace period
-      # covers that sleep plus the manager's 30s graceful shutdown (5 + 30).
-      terminationGracePeriodSeconds: 35
       securityContext:
         {{- toYaml .Values.controller.podSecurityContext | nindent 8 }}
       containers:
@@ -69,13 +72,6 @@ spec:
             {{- with $gangScheduling.schedulerProfileName }}
             - --scheduler-profile-name={{ . }}
             {{- end }}
-            {{- $deprecatedWorkloadTypes := .Values.controller.deprecatedWorkloadTypes | default dict }}
-            {{- $deprecatedEnabled := or (not (hasKey $deprecatedWorkloadTypes "enabled")) $deprecatedWorkloadTypes.enabled }}
-            {{- if $deprecatedEnabled }}
-            - --enable-deprecated-workload-types=true
-            {{- else }}
-            - --enable-deprecated-workload-types=false
-            {{- end }}
             {{- if $pprof.enabled }}
             - --enable-pprof=true
             - --pprof-bind-address={{ $pprof.bindAddress | default ":6060" }}
@@ -91,18 +87,15 @@ spec:
             {{- toYaml .Values.controller.securityContext | nindent 12 }}
           image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.controller.image.pullPolicy | default "IfNotPresent" }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           {{- if $pprof.enabled }}
           ports:
             - name: pprof
               containerPort: {{ $pprof.containerPort | default 6060 }}
               protocol: TCP
           {{- end }}
-          lifecycle:
-            # Needs /bin/sleep in the image. Switch to preStop.sleep once
-            # Kubernetes 1.30 is the minimum.
-            preStop:
-              exec:
-                command: ["/bin/sleep", "5"]
           livenessProbe:
             httpGet:
               path: /healthz
@@ -117,6 +110,11 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
+      # The manager writes webhook TLS certificates under /tmp, so the
+      # container's root filesystem can stay read-only.
+      volumes:
+        - name: tmp
+          emptyDir: {}
       {{- with .Values.controller.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

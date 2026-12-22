@@ -30,6 +30,7 @@ import (
 	"k8s.io/utils/lru"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	instancepolicy "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
 )
@@ -93,6 +94,7 @@ func (c *realControl) getPatch(set *workloadsv1alpha2.RoleInstanceSet, coreContr
 	spec := raw["spec"].(map[string]interface{})
 	template := spec["roleInstanceTemplate"].(map[string]interface{})
 
+	instancepolicy.StripTemplateUpdatePolicy(template)
 	coreControl.SetRevisionTemplate(specCopy, template)
 	objCopy["spec"] = specCopy
 	patch, err := json.Marshal(objCopy)

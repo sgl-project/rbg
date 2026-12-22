@@ -18,6 +18,7 @@ package inplaceupdate
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	apps "k8s.io/api/apps/v1"
@@ -26,6 +27,7 @@ import (
 	inplaceapi "sigs.k8s.io/rbgs/api/workloads/pub/inplace_update"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 )
 
 // fakeClientAdapter implements clientdapter.Adapter for testing
@@ -72,6 +74,46 @@ func (f *fakeRevisionAdapter) EqualToRevisionHash(controllerKey string, obj meta
 func (f *fakeRevisionAdapter) WriteRevisionHash(obj metav1.Object, hash string) {
 	if f.writeRevisionHashFunc != nil {
 		f.writeRevisionHashFunc(obj, hash)
+	}
+}
+
+func TestAbortWritesToReplacedOrDeletingInstance(t *testing.T) {
+	original := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", UID: "old"}}
+	for _, state := range []string{"replaced", "deleting"} {
+		t.Run(state, func(t *testing.T) {
+			current := original.DeepCopy()
+			if state == "replaced" {
+				current.UID = "new"
+			} else {
+				now := metav1.Now()
+				current.DeletionTimestamp = &now
+			}
+			control := &realControl{clientAdapter: &fakeClientAdapter{
+				getRoleInstanceFunc: func(_, _ string) (*workloadsv1alpha2.RoleInstance, error) {
+					return current.DeepCopy(), nil
+				},
+				updateRoleInstanceStatusFunc: func(*workloadsv1alpha2.RoleInstance) error {
+					t.Fatal("unexpected status write")
+					return nil
+				},
+				updateRoleInstanceFunc: func(*workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+					t.Fatal("unexpected spec write")
+					return nil, nil
+				},
+			}}
+			if state == "deleting" {
+				InjectRoleInstanceReadinessGate(current)
+				if res := control.Refresh(current, nil); res.RefreshErr != nil {
+					t.Fatalf("terminating instance must not block sibling refresh: %v", res.RefreshErr)
+				}
+			}
+			if err := control.updateCondition(original, workloadsv1alpha2.RoleInstanceCondition{Status: corev1.ConditionFalse}, nil); err == nil {
+				t.Fatal("expected status update to abort")
+			}
+			if _, err := control.updateRoleInstanceInPlace(original, &UpdateSpec{}, SetOptionsDefaults(&UpdateOptions{})); err == nil {
+				t.Fatal("expected spec update to abort")
+			}
+		})
 	}
 }
 
@@ -445,7 +487,7 @@ func TestRealControlUpdateCondition(t *testing.T) {
 				revisionAdapter: &fakeRevisionAdapter{},
 			}
 
-			err := control.updateCondition(tt.instance, tt.condition)
+			err := control.updateCondition(tt.instance, tt.condition, nil)
 
 			if tt.expected {
 				if err != nil {
@@ -623,5 +665,60 @@ func TestUpdateResult(t *testing.T) {
 				t.Errorf("UpdateResult success = %v, want %v", success, tt.expected)
 			}
 		})
+	}
+}
+
+func TestPortReuseBeforeRevisionWrite(t *testing.T) {
+	size := int32(2)
+	old := &workloadsv1alpha2.RoleInstanceTemplate{}
+	old.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: &size}}
+	template := &old.Components[0].Template
+	template.Annotations = map[string]string{portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"http","env":"HTTP"},{"name":"rpc","scope":"RoleScoped","env":"RPC"}]}`}
+	template.Spec.Containers = []corev1.Container{{Name: "main", Image: "v1"}}
+	target := old.DeepCopy()
+	target.Components[0].Template.Spec.Containers[0].Image = "v2"
+	spec := &UpdateSpec{OldTemplate: old, NewTemplate: target}
+	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Name: "ri"}}
+	instance.Spec.ReadinessGates = []workloadsv1alpha2.RoleInstanceReadinessGate{{ConditionType: workloadsv1alpha2.RoleInstanceInPlaceUpdateReady}}
+	fresh := instance.DeepCopy()
+	control := &realControl{clientAdapter: &fakeClientAdapter{
+		getRoleInstanceFunc: func(_, _ string) (*workloadsv1alpha2.RoleInstance, error) { return fresh.DeepCopy(), nil },
+		updateRoleInstanceStatusFunc: func(*workloadsv1alpha2.RoleInstance) error {
+			t.Fatal("invalid allocation changed readiness")
+			return nil
+		},
+		updateRoleInstanceFunc: func(*workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+			t.Fatal("invalid allocation committed the revision")
+			return nil, nil
+		},
+	}, revisionAdapter: &fakeRevisionAdapter{}}
+	opts := &UpdateOptions{RecreatePod: true, CalculateSpec: func(_, _ *apps.ControllerRevision, _ *UpdateOptions) *UpdateSpec { return spec }}
+	for _, annotations := range []map[string]string{
+		nil,
+		{"worker.rpc": "31000", "ri-worker-0.http": "31001"},
+		{"worker.rpc": "0", "ri-worker-0.http": "31001", "ri-worker-1.http": "31002"},
+	} {
+		fresh.Annotations = annotations
+		result := control.Update(instance, nil, nil, opts)
+		if !result.InPlaceUpdate || result.UpdateErr == nil || !strings.Contains(result.UpdateErr.Error(), "port") {
+			t.Fatalf("unsafe update must return a retryable error, got %+v", result)
+		}
+	}
+	instance.Annotations = map[string]string{"worker.rpc": "31000", "ri-worker-0.http": "31001", "ri-worker-1.http": "31002"}
+	if err := validateReusablePorts(instance, spec); err != nil {
+		t.Fatal(err)
+	}
+	if len(target.Components[0].Template.Spec.Containers[0].Ports) != 0 {
+		t.Fatal("validation mutated the target template")
+	}
+	// The cached instance still has ports, but the fresh object lost them.
+	fresh.Annotations = nil
+	instance.Spec.ReadinessGates = nil
+	if result := control.Update(instance, nil, nil, opts); result.UpdateErr == nil {
+		t.Fatal("the write must recheck current assignments")
+	}
+	spec.NewTemplate = old.DeepCopy()
+	if err := validateReusablePorts(fresh, spec); err != nil {
+		t.Fatalf("policy-only update should not require Pod creation: %v", err)
 	}
 }

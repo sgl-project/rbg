@@ -225,8 +225,79 @@ func TestRoleInstanceSetReconciler_LeaderWorkerPattern_WithTemplateRef(t *testin
 			assert.NoError(t, err)
 			assert.Equal(t, expectedRevisionHash, ris.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)])
 
-			// Verify RoleInstanceTemplate
-			assert.NotNil(t, ris.Spec.RoleInstanceTemplate)
+			require.Len(t, ris.Spec.RoleInstanceTemplate.Components, 2)
+			for _, component := range ris.Spec.RoleInstanceTemplate.Components {
+				require.NotEmpty(t, component.Template.Spec.Containers)
+				for _, env := range component.Template.Spec.Containers[0].Env {
+					assert.NotEqual(t, constants.EnvRBGLeaderAddress, env.Name)
+				}
+			}
+		})
+	}
+}
+
+func TestRoleInstanceSetReconciler_LeaderWorkerEnvPatchIndices(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	add := func(path, name string) workloadsv1alpha2.ContainerPatch {
+		return workloadsv1alpha2.ContainerPatch{JSONPatch: &workloadsv1alpha2.ContainerJSONPatch{
+			Op: "add", Path: path, Value: *buildRawExtension(t, map[string]interface{}{"name": name, "value": "ok"}),
+		}}
+	}
+	profile := &workloadsv1alpha2.ClusterEngineRuntimeProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "runtime"},
+		Spec: workloadsv1alpha2.ClusterEngineRuntimeProfileSpec{
+			UpdateStrategy: "NoUpdate",
+			ContainerPatches: []workloadsv1alpha2.ContainerPatch{
+				add("/env/9", "PROFILE_TAIL"), add("/env/0", "PROFILE_HEAD"),
+			},
+		},
+	}
+	role := wrappersv2.BuildLeaderWorkerRole("inference").Obj()
+	container := role.LeaderWorkerPattern.Template.Spec.Containers[0].Name
+	role.EngineRuntimes = []workloadsv1alpha2.EngineRuntime{{
+		ProfileName: profile.Name, Component: "worker",
+		TargetContainers: []workloadsv1alpha2.EngineRuntimeTargetContainer{{
+			Name: container,
+			ExtraPatches: []workloadsv1alpha2.ContainerPatch{
+				add("/env/11", "ROLE_TAIL"), add("/env/9", "BEFORE_SIZE"),
+			},
+		}},
+	}}
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
+	reconciler := NewRoleInstanceSetReconciler(scheme, fake.NewClientBuilder().WithScheme(scheme).WithObjects(profile).Build())
+
+	legacy := corev1.EnvVar{Name: constants.EnvRBGLeaderAddress, Value: "$(RBG_ROLE_INSTANCE_NAME)-0.s-test-rbg-inference.default"}
+	stored := &workloadsv1alpha2.RoleInstanceSet{}
+	stored.Labels = map[string]string{constants.RoleTypeLabelKey: string(constants.LeaderWorkerSetTemplateType)}
+	stored.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "worker", Template: wrappersv2.BuildBasicPodTemplateSpec(),
+	}}
+	stored.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Env = []corev1.EnvVar{legacy}
+
+	for name, old := range map[string]*workloadsv1alpha2.RoleInstanceSet{"new": nil, "upgraded": stored} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := reconciler.constructRoleInstanceSetApplyConfiguration(t.Context(), rbg, &role, nil, expectedRevisionHash, old)
+			require.NoError(t, err)
+			components := cfg.Spec.RoleInstanceTemplate.Components
+			require.Len(t, components, 2)
+			require.Equal(t, "worker", *components[1].Name)
+			env := components[1].Template.Spec.Containers[0].Env
+			names := make([]string, len(env))
+			for i, v := range env {
+				names[i] = *v.Name
+				if names[i] == legacy.Name {
+					require.Equal(t, &legacy.Value, v.Value)
+				}
+			}
+			want := []string{"PROFILE_HEAD", constants.EnvRBGComponentIndex, constants.EnvRBGComponentName,
+				constants.EnvRBGGroupName, constants.EnvRBGRoleIndex, constants.EnvRBGRoleInstanceName, constants.EnvRBGRoleName}
+			if old != nil {
+				want = append(want, legacy.Name)
+			}
+			want = append(want, constants.EnvRBGIndex, "BEFORE_SIZE", constants.EnvRBGSize, "PROFILE_TAIL", "ROLE_TAIL")
+			require.Equal(t, want, names)
 		})
 	}
 }
@@ -622,13 +693,6 @@ func TestRoleInstanceSetReconciler_ValidateRoleTemplateReferences(t *testing.T) 
 			useTemplateRef:   true,
 			useTemplatePatch: false,
 			expectError:      false,
-		},
-		{
-			name:           "LeaderWorkerSet with templateRef should fail",
-			workloadKind:   "LeaderWorkerSet",
-			useTemplateRef: true,
-			expectError:    true,
-			errorMsg:       "not supported for LeaderWorkerSet workloads",
 		},
 		{
 			name:           "RoleInstanceSet with inline template should succeed",

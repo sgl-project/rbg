@@ -34,7 +34,9 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/ordinals"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
+	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	instancepolicy "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
@@ -152,6 +154,12 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 		// template in this reconcile, and the highest ordinal would win.
 		Spec: *setToUse.Spec.RoleInstanceTemplate.RoleInstanceSpec.DeepCopy(),
 	}
+
+	// The update policy is a snapshot of the set-level update strategy, not part
+	// of the revision template: changing the strategy must not cut a new
+	// ControllerRevision. It is stamped only when it changes Pod behavior, so
+	// default-strategy sets render exactly as before.
+	instance.Spec.UpdatePolicy = instancepolicy.RenderUpdatePolicy(&setToUse.Spec.UpdateStrategy)
 
 	// Set basic identity
 	instance.Name = getInstanceName(currentSet, ordinal)
@@ -443,9 +451,8 @@ func (t *topology) materializeSurge(skips, exclusions ordinals.Ranges, existing 
 // allBaseAtUpdateRevHealthy reports whether every ord in [partition, replicas)
 // is fully done with respect to updateRevision: an instance exists, is at
 // updateRev, isCreated + isHealthy + !isTerminating, and its
-// ObservedGeneration has caught up to its Generation. Used as a "rollout
-// effectively complete" signal for surge sticky-floor and (combined with a
-// partition==0 guard) for advancing CurrentRevision.
+// ObservedGeneration has caught up to its Generation. RecreatePod also
+// requires all target members before releasing surge capacity.
 func allBaseAtUpdateRevHealthy(
 	instances []*workloadsv1alpha2.RoleInstance,
 	partition, replicas int,
@@ -470,7 +477,7 @@ func allBaseAtUpdateRevHealthy(
 		if !isCreated(inst) || !isHealthy(inst) || isTerminating(inst) {
 			return false
 		}
-		if inst.Status.ObservedGeneration < inst.Generation {
+		if inst.Status.ObservedGeneration < inst.Generation || instanceinplace.RecreatePodUpdatePending(inst) {
 			return false
 		}
 		seen.Insert(ord)
@@ -527,11 +534,12 @@ func nextSurgeOrdinal(skips, exclusions ordinals.Ranges, start int) (int, error)
 }
 
 // rolloutReplacementStateActive conservatively checks the whole current update
-// range while replacement intent for this revision is persisted. The recorded
-// positional bounds cannot identify the original members after gap filling:
-// a saved position may now refer to a different, healthy instance. Keeping the
-// current range protected can retain surge longer, but cannot release it while
-// a desired replacement is missing or unready. No new status fields are needed.
+// range while the rollout transition intent for this revision is persisted. The
+// recorded positional bounds cannot identify the original members after gap
+// filling: a saved position may now refer to a different, healthy instance.
+// Keeping the current range protected can retain surge longer, but cannot
+// release it while a desired transition is missing or unready. No new status
+// fields are needed.
 // This function does not mutate the informer snapshot or status.
 func rolloutReplacementStateActive(
 	set *workloadsv1alpha2.RoleInstanceSet,

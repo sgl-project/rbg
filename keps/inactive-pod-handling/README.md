@@ -109,15 +109,17 @@ Compatibility notes:
   and rollout; it does not promise unchanged runtime behavior.
 - Explicitly setting or changing `activateAfter` changes the serialized RoleInstance
   template and can roll the role, even when setting `Ready` where previously omitted.
-  `RecreatePod` can rebuild every RoleInstance and all its Pods; `InPlaceIfPossible` updates
-  RoleInstance specs in place without Pod restarts for a policy-only change.
+  `RecreatePod` with legacy `spec.lifecycle` replaces the RoleInstance and
+  its Pods even for a policy-only change. Without that protocol, a policy-only
+  change moves the spec without restarting Pods, as with `InPlaceIfPossible`.
 - Both served APIs accept the existing policy, but only v1alpha2 can express `activateAfter`.
   A v1alpha1 GET omits it from the response without changing persisted configuration or
   running behavior. A v1alpha1 read-modify-write drops it and resolves to `Ready`, just as it
   already drops backoff delays. An older writer, including a rolled-back controller, may
   drop the field when writing an object/template; the rollback alone does not rewrite stored
-  objects. Losing the serialized field on a write can roll the role again, rebuilding all
-  Pods with `RecreatePod`. See the [upgrade review](https://github.com/sgl-project/rbg/pull/559#issuecomment-6769631451).
+  objects. When the new controller handles a write that drops only this field, the
+  policy-only rules above apply. A rolled-back controller handling the same write
+  under `RecreatePod` replaces the RoleInstance and its Pods in either backend. See the [upgrade review](https://github.com/sgl-project/rbg/pull/559#issuecomment-6769631451).
 - LeaderWorkerSet-backed roles keep the policy they had. They are not offered
   `activateAfter` because their behavior is already ungated (LWS's
   `RecreateGroupOnPodRestart` fires on `ContainerRestarted(pod) || PodDeleted(pod)`
@@ -217,8 +219,8 @@ wave's own Terminating triggers until its original Pod UIDs disappear.
 Acquire the RI's `rbg.workloads.x-k8s.io/group-restart-budget-cleanup` finalizer
 before persisting exhaustion and before any Pod retention/deletion. Healthy
 budgeted RIs do not acquire it. Then persist `restartBudgetExhausted=true`, set RI
-`Degraded=True` with reason `GroupRestartBudgetExceeded`, and force
-`RoleInstanceReady=False`. Suppress all replacement creation and updates. Add
+`Degraded=True` and `Progressing=True` with reason `GroupRestartBudgetExceeded`, and
+force `RoleInstanceReady=False`. Suppress all replacement creation and updates. Add
 the same finalizer to the COMPLETE owned group's Pods that can still receive it,
 before requesting deletion of any of them. Already terminating Pods cannot gain
 finalizers. Use owner-UID validation, optimistic
@@ -267,8 +269,8 @@ While explicit recovery or an exhausted topology-revision change waits, keep
 the remaining old owned Pod-object count from the authoritative list after drain
 attempts. Update that message only when the count changes; do not include elapsed
 time or refresh it on retry polls. Preserve the waiting message through the
-generic status reader/computation/writer path. `RoleInstanceReady=False` keeps
-reason `GroupRestartBudgetExceeded`. No new API field or condition is needed.
+generic status reader/computation/writer path. `RoleInstanceReady=False` and
+`Progressing=True` keep reason `GroupRestartBudgetExceeded`. No new API field is needed.
 
 Only then commit the status reset, clearing suppression/count and backoff tracking,
 then remove the RI budget finalizer and consume the annotation. A changed

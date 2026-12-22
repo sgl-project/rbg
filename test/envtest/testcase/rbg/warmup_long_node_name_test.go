@@ -34,8 +34,8 @@ import (
 )
 
 // A Node name may be up to 253 characters, but a label value at most 63. The API
-// server must accept the warmup Pod for such a Node: the tracking label carries a
-// label-safe form of the name, the annotation the full name, and the Pod is pinned
+// server must accept the warmup Pod for such a Node: the node-name label is left unset, the annotation holds
+// the full name, and the Pod is pinned
 // with a metadata.name matchFields affinity, which the API server validates as a
 // Node name. The fake client checks none of this.
 var _ = Describe("RoleBasedGroupWarmup on a Node with a long name", func() {
@@ -64,7 +64,7 @@ var _ = Describe("RoleBasedGroupWarmup on a Node with a long name", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
-	It("creates the warmup Pod with a hashed label and the full name in the annotation", func() {
+	It("creates the warmup Pod with no node-name label and the full name in the annotation", func() {
 		warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
 			ObjectMeta: metav1.ObjectMeta{Name: "long-node", Namespace: testNs},
 			Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
@@ -90,9 +90,7 @@ var _ = Describe("RoleBasedGroupWarmup on a Node with a long name", func() {
 		}, timeout, interval).Should(Succeed())
 
 		pod := pods.Items[0]
-		label := pod.Labels[workloadscontroller.LabelNodeName]
-		Expect(validation.IsValidLabelValue(label)).To(BeEmpty())
-		Expect(label).NotTo(Equal(node.Name))
+		Expect(pod.Labels).NotTo(HaveKey(workloadscontroller.LabelNodeName))
 		Expect(pod.Annotations[workloadscontroller.AnnotationNodeName]).To(Equal(node.Name))
 		Expect(pod.Spec.NodeSelector).NotTo(HaveKey(corev1.LabelHostname))
 		Expect(pod.Spec.Affinity).NotTo(BeNil())
