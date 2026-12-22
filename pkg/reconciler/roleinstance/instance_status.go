@@ -780,17 +780,21 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 			clone.Status.RestartCount = liveBudget.RestartCount
 			clone.Status.LastRestartTime = liveBudget.LastRestartTime
 		}
-		// Carry our own status write into the optimistic hook cleanup. Never
-		// adopt a newer version across a concurrent acknowledgement or spec edit.
-		sameVersion := clone.ResourceVersion == instance.ResourceVersion
-		if err := r.Status().Update(ctx, clone); err != nil {
-			return err
-		}
-		if sameVersion && instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
-			instance.ResourceVersion = clone.ResourceVersion
-		}
-		return nil
+		return r.writeInstanceStatus(ctx, instance, clone)
 	})
+}
+
+func (r *realStatusUpdater) writeInstanceStatus(ctx context.Context, instance, clone *workloadsv1alpha2.RoleInstance) error {
+	// Carry our own status write into the optimistic hook cleanup. Never
+	// adopt a newer version across a concurrent acknowledgement or spec edit.
+	sameVersion := clone.ResourceVersion == instance.ResourceVersion
+	if err := r.Status().Update(ctx, clone); err != nil {
+		return err
+	}
+	if sameVersion && instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
+		instance.ResourceVersion = clone.ResourceVersion
+	}
+	return nil
 }
 
 // preserveReadyStatus keeps a newer committed Ready generation and its baselines.
