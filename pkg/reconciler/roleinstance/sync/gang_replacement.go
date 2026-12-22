@@ -208,6 +208,12 @@ func gangWaveStarted(instance, fresh *workloadsv1alpha2.RoleInstance) bool {
 	return tracked || isInstanceRestarting(instance) || (fresh != nil && isInstanceRestarting(fresh))
 }
 
+// InPlaceIfPossible also replaces the whole gang when an update cannot
+// run in place. Ordinary in-place scaling retains its existing behavior.
+func requiresGangDrain(instance *workloadsv1alpha2.RoleInstance) bool {
+	return isGangSchedulingEnabled(instance) || instance.Spec.GetUpdatePolicy().RecreatesPods() || instance.Annotations[gangReplacementKey] != ""
+}
+
 func (c *realControl) waitBeforeGangCreate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
 	active, inactive []*v1.Pod) (bool, time.Duration, error) {
@@ -220,7 +226,7 @@ func (c *realControl) waitBeforeGangCreate(ctx context.Context, instance *worklo
 	}
 	// A reused RI still owns the draining Pods. On rollback even a Pod
 	// at the target revision may be draining.
-	if isGangSchedulingEnabled(instance) || instance.Spec.GetUpdatePolicy().RecreatesPods() {
+	if requiresGangDrain(instance) {
 		for _, pod := range inactive {
 			if pod.DeletionTimestamp != nil && IsDesiredMember(instance, pod) {
 				delay := restartWaveDrainRequeueAfter
@@ -273,7 +279,7 @@ func (c *realControl) gangMembersObserved(ctx context.Context, instance *workloa
 		}
 		// The ADD can be visible before the deletion timestamp. Wait for
 		// the inactive Pod guard to take over on the next watch event.
-		if instance.Spec.GetUpdatePolicy().RecreatesPods() && pod.DeletionTimestamp != nil && cached.DeletionTimestamp == nil {
+		if requiresGangDrain(instance) && pod.DeletionTimestamp != nil && cached.DeletionTimestamp == nil {
 			return false, nil
 		}
 	}
