@@ -143,9 +143,6 @@ func RunLeaderWorkerRoleInstanceSetTestCases(f *framework.Framework) {
 				fmt.Sprintf("pod %s/%s does not have expected GROUP_SIZE", pod.Namespace, pod.Name))
 
 			address := fmt.Sprintf("%s-0.%s.%s", pod.Labels[constants.RoleInstanceNameLabelKey], rbg.GetServiceName(&role), pod.Namespace)
-			gomega.Expect(pod.Spec.Containers[0].Env).To(gomega.ContainElement(corev1.EnvVar{
-				Name: constants.EnvRBGLeaderAddress, Value: address,
-			}))
 			gomega.Expect(logs).To(gomega.ContainSubstring("CHECK_LEADER_ADDRESS=" + address + "\n"))
 
 			if componentName == "leader" {

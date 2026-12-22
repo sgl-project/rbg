@@ -206,8 +206,9 @@ func (r *PodReconciler) ConstructPodTemplateSpecApplyConfiguration(
 			return nil, fmt.Errorf("failed to inject env vars: %w", err)
 		}
 	}
-	if utils.ContainsString(r.injectObjects, lwpEnvInjector) {
-		discovery.InjectLeaderWorkerPatternEnv(&podTemplateSpec, r.legacyLeaderAddresses)
+	injectLWP := utils.ContainsString(r.injectObjects, lwpEnvInjector)
+	if injectLWP {
+		discovery.PrepareLeaderWorkerPatternEnv(&podTemplateSpec, r.legacyLeaderAddresses)
 	}
 	if r.engineRuntimePlan != nil {
 		// KEP-531 render pipeline: the patch passes run after the full
@@ -250,6 +251,10 @@ func (r *PodReconciler) ConstructPodTemplateSpecApplyConfiguration(
 		if len(shadowed) > 0 && r.recorder != nil {
 			r.emitWrapShadowedWarning(rbg, role.Name, shadowed)
 		}
+	}
+
+	if injectLWP {
+		discovery.RemoveTemporaryLeaderAddresses(&podTemplateSpec)
 	}
 
 	// Set Exclusive topology

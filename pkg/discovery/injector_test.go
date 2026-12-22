@@ -568,7 +568,8 @@ func TestInjectLeaderWorkerPatternEnv(t *testing.T) {
 	if err := injector.InjectEnv(context.Background(), podSpec, rbg, role); err != nil {
 		t.Fatalf("InjectEnv() error = %v", err)
 	}
-	InjectLeaderWorkerPatternEnv(podSpec, nil)
+	PrepareLeaderWorkerPatternEnv(podSpec, nil)
+	RemoveTemporaryLeaderAddresses(podSpec)
 
 	expectedEnvVars := []corev1.EnvVar{
 		{
@@ -642,7 +643,8 @@ func TestLeaderAddressPlaceholderStaysWithExistingContainer(t *testing.T) {
 	template := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{
 		{Name: "new-sidecar"}, {Name: "main"},
 	}}}
-	InjectLeaderWorkerPatternEnv(template, map[string]corev1.EnvVar{"main": legacy})
+	PrepareLeaderWorkerPatternEnv(template, map[string]corev1.EnvVar{"main": legacy})
+	RemoveTemporaryLeaderAddresses(template)
 
 	vars := buildLwsEnv()
 	if diff := cmp.Diff(vars, template.Spec.Containers[0].Env); diff != "" {

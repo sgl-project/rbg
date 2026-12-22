@@ -128,20 +128,26 @@ func (i *DefaultInjector) InjectEnv(
 	return nil
 }
 
-// InjectLeaderWorkerPatternEnv preserves stored address placeholders only for matching containers.
-func InjectLeaderWorkerPatternEnv(podSpec *corev1.PodTemplateSpec, legacyAddresses map[string]corev1.EnvVar) {
+// PrepareLeaderWorkerPatternEnv reserves the original address slot for indexed env patches.
+func PrepareLeaderWorkerPatternEnv(podSpec *corev1.PodTemplateSpec, legacyAddresses map[string]corev1.EnvVar) {
 	envVars := buildLwsEnv()
 	for idx := range podSpec.Spec.Containers {
 		container := &podSpec.Spec.Containers[idx]
-		// The RI owns this name, even when a user provided an override.
-		container.Env = slices.DeleteFunc(container.Env, func(v corev1.EnvVar) bool {
-			return v.Name == constants.EnvRBGLeaderAddress
-		})
-		injected := envVars
-		if address, ok := legacyAddresses[container.Name]; ok {
-			injected = append([]corev1.EnvVar{address}, envVars...)
+		address, ok := legacyAddresses[container.Name]
+		if !ok {
+			address = corev1.EnvVar{Name: constants.EnvRBGLeaderAddress}
 		}
-		container.Env = mergeEnvVars(container.Env, injected)
+		container.Env = mergeEnvVars(container.Env, append([]corev1.EnvVar{address}, envVars...))
+	}
+}
+
+// RemoveTemporaryLeaderAddresses keeps stored placeholders so upgrades preserve the revision.
+func RemoveTemporaryLeaderAddresses(podSpec *corev1.PodTemplateSpec) {
+	for idx := range podSpec.Spec.Containers {
+		container := &podSpec.Spec.Containers[idx]
+		container.Env = slices.DeleteFunc(container.Env, func(v corev1.EnvVar) bool {
+			return v.Name == constants.EnvRBGLeaderAddress && v.Value == ""
+		})
 	}
 }
 

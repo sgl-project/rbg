@@ -150,20 +150,25 @@ func TestSyncOwnerUIDLabel(t *testing.T) {
 	}
 }
 
-func TestCanReuseForRecreatePod(t *testing.T) {
+func TestCanReuseForUpdate(t *testing.T) {
 	set := &workloadsv1alpha2.RoleInstanceSet{}
 	instance := &workloadsv1alpha2.RoleInstance{}
 	instance.Labels = map[string]string{constants.RoleTypeLabelKey: string(constants.ComponentsTemplateType)}
-	if !CanReuseForRecreatePod(set, instance) {
+	if !CanReuseForUpdate(set, instance) {
 		t.Fatal("an absent role type defaults to Components")
 	}
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
 	set.Labels = map[string]string{constants.RoleTypeLabelKey: string(constants.PodTemplateTemplateType)}
-	if CanReuseForRecreatePod(set, instance) {
+	if CanReuseForUpdate(set, instance) {
 		t.Fatal("a different Pod naming scheme requires replacement even for one worker")
 	}
 	instance.Labels = set.Labels
 	set.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceSetLifecycle{}
-	if CanReuseForRecreatePod(set, instance) {
-		t.Fatal("lifecycle hooks require replacement")
+	if CanReuseForUpdate(set, instance) {
+		t.Fatal("RecreatePod with lifecycle hooks requires replacement")
+	}
+	set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+	if !CanReuseForUpdate(set, instance) {
+		t.Fatal("InPlaceIfPossible supports lifecycle hooks")
 	}
 }

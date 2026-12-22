@@ -977,7 +977,7 @@ func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(
 	}
 	var inplacing bool
 	var err error
-	if set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType || instancepolicy.CanReuseForRecreatePod(set, target) {
+	if instancepolicy.CanReuseForUpdate(set, target) {
 		inplacing, err = ssc.inPlaceUpdateInstance(set, target, updateRevision, revisions)
 		if err != nil {
 			return false, err
