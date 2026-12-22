@@ -701,7 +701,10 @@ func startsUnbudgetedWave(instance *workloadsv1alpha2.RoleInstance, next *worklo
 // The next reconcile may only see the replacement and cannot reconstruct
 // the old Pod's identity. Retry transient rejections while we still have it.
 func retryRestartStatus(err error, restartEffects bool) bool {
-	return apierrors.IsConflict(err) || restartEffects && (apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err) || apierrors.IsServerTimeout(err))
+	// A timeout can follow a successful PUT. Each attempt reads fresh status
+	// and merges the same operation results without repeating Pod deletions.
+	return apierrors.IsConflict(err) || restartEffects && (apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsTooManyRequests(err) || apierrors.IsServerTimeout(err) || apierrors.IsTimeout(err))
 }
 
 func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,

@@ -2119,6 +2119,9 @@ func TestLegacyBaselineAfterFallback(t *testing.T) {
 	t.Run("transient status rejections", func(t *testing.T) {
 		testFallbackRestart(t, true, false, apierrors.NewServiceUnavailable("unavailable"), apierrors.NewTooManyRequests("busy", 0))
 	})
+	t.Run("uncommitted status timeout", func(t *testing.T) {
+		testFallbackRestart(t, true, false, apierrors.NewTimeoutError("before update", 0))
+	})
 	t.Run("server timeout", func(t *testing.T) {
 		testFallbackRestart(t, true, false, apierrors.NewServerTimeout(workloadsv1alpha2.SchemeGroupVersion.WithResource("roleinstances").GroupResource(), "update", 0))
 	})
@@ -2150,7 +2153,12 @@ func writeAcrossSpecChange(t *testing.T, c client.WithWatch, ri *workloadsv1alph
 					require.NoError(t, inner.Status().Update(ctx, live))
 				}
 			}
-			return inner.SubResource(sub).Update(ctx, obj, opts...)
+			err := inner.SubResource(sub).Update(ctx, obj, opts...)
+			if enableBudget && writes == 2 && err == nil {
+				// The retry committed the wave but the response was lost.
+				return apierrors.NewTimeoutError("after update", 0)
+			}
+			return err
 		},
 	})
 	updater := &realStatusUpdater{Client: cli, apiReader: c}
@@ -2426,9 +2434,16 @@ func TestLegacyBaselineRemovalRetriesAgainstLiveStatus(t *testing.T) {
 		"router":  {"main": {ImageID: "v1", PodUID: "b"}, "keep": {PodUID: "b"}},
 		"sibling": {"main": {ImageID: "v2", PodUID: "s"}},
 	}
-	attempts := 0
+	reads, attempts := 0, 0
 	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri).
 		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				reads++
+				if reads == 1 {
+					return apierrors.NewTimeoutError("before live read", 0)
+				}
+				return inner.Get(ctx, key, obj, opts...)
+			},
 			SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				attempts++
 				if attempts == 1 {
@@ -2445,6 +2460,7 @@ func TestLegacyBaselineRemovalRetriesAgainstLiveStatus(t *testing.T) {
 		}).Build()
 	updater := &realStatusUpdater{Client: c, apiReader: c}
 	require.NoError(t, updater.updateStatus(ctx, ri, next, instanceConditionInputs{}))
+	require.Equal(t, 3, reads)
 	require.Equal(t, 2, attempts)
 	stale := ri.DeepCopy()
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
