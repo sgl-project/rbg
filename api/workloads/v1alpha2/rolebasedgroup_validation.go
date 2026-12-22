@@ -61,6 +61,23 @@ func ValidateRollingUpdate(rbg *RoleBasedGroup) error {
 	return utilerrors.NewAggregate(allErrs)
 }
 
+// ValidateTemplateWorkloadTypes reports the roles in a set's group template whose workload type
+// v0.10.0 removed, or that no reconciler can build. A RoleBasedGroupSet copies its template onto
+// every child it creates, so a template the child controller rejects fails at each child's
+// creation; the set controller checks it here so the failure lands on the object that carries the
+// template. The field path is the template's, matching the admission messages for the same roles.
+func ValidateTemplateWorkloadTypes(roles []RoleSpec) error {
+	const fieldPath = "spec.groupTemplate.spec.roles"
+	var allErrs []error
+	if err := validateNoUnsupportedWorkloadTypes(fieldPath, roles); err != nil {
+		allErrs = append(allErrs, err)
+	}
+	if err := validateNoDeprecatedWorkloadTypes(fieldPath, roles); err != nil {
+		allErrs = append(allErrs, err)
+	}
+	return utilerrors.NewAggregate(allErrs)
+}
+
 // ValidateRestartPolicyWorkloadCompatibility rejects policies that the backing
 // workload cannot implement faithfully.
 func ValidateRestartPolicyWorkloadCompatibility(fieldPath string, roles []RoleSpec) error {

@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 
+	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -83,9 +84,8 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if !rbgset.DeletionTimestamp.IsZero() {
-		logger.Info("rbgset is deleting, skip reconcile")
-		return ctrl.Result{}, nil
+	if stop, err := r.stopBeforeChildren(ctx, rbgset); stop {
+		return ctrl.Result{}, err
 	}
 	if rbgset.Spec.RolloutStrategy != nil {
 		return r.reconcileRollingGroupSet(ctx, req.NamespacedName)
@@ -395,7 +395,7 @@ func (r *RoleBasedGroupSetReconciler) updateStatus(
 			LastTransitionTime: metav1.Now(),
 		}
 	}
-	// Use apimeta.SetStatusCondition to safely set or update the condition. It correctly handles the LastTransitionTime.
+	// Use meta.SetStatusCondition to safely set or update the condition. It correctly handles the LastTransitionTime.
 	meta.SetStatusCondition(&newStatus.Conditions, condition)
 
 	// Only update the status if it has changed to avoid unnecessary API calls.
@@ -427,6 +427,69 @@ func (r *RoleBasedGroupSetReconciler) updateStatus(
 			return err
 		},
 	)
+}
+
+// stopBeforeChildren reports whether this reconcile has to return before it touches children, and the
+// error to return with it. A set being deleted is left to the deletion path, which keeps working
+// while the template is frozen. A template that names a workload type this release cannot render is
+// rejected by the child controller for every child the set creates, so the failure belongs on the
+// object that carries the template: it is recorded there and the reconcile stops before the rollout
+// branch, which leaves through reconcileRollingGroupSet and would otherwise skip the check.
+func (r *RoleBasedGroupSetReconciler) stopBeforeChildren(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
+) (bool, error) {
+	if !rbgset.DeletionTimestamp.IsZero() {
+		log.FromContext(ctx).Info("rbgset is deleting, skip reconcile")
+		return true, nil
+	}
+	if err := workloadsv1alpha2.ValidateTemplateWorkloadTypes(rbgset.Spec.GroupTemplate.Spec.Roles); err != nil {
+		return true, r.reportInvalidTemplate(ctx, rbgset, err)
+	}
+	return false, nil
+}
+
+// invalidTemplateReason is the Ready reason a set carries while its group template names a workload
+// type this release cannot render. It mirrors the RBG side's InvalidSpec blocker: the object is not
+// progressing, the reason names the spec, and the message is the admission text for the same roles.
+const invalidTemplateReason = "InvalidSpec"
+
+// reportInvalidTemplate records the blocker on the set and stops the reconcile for this generation.
+// It mirrors reportRBGProgressingBlocker: the condition is written together with observedGeneration so
+// a frozen object cannot look healthy to a reader, and the warning is edge-triggered on the
+// generation, because a permanently invalid template returns an error from every reconcile and an
+// ungated event would repeat the same warning on each retry.
+func (r *RoleBasedGroupSetReconciler) reportInvalidTemplate(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, cause error,
+) error {
+	logger := log.FromContext(ctx)
+	previous := meta.FindStatusCondition(rbgset.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+	if r.recorder != nil && (previous == nil || previous.Reason != invalidTemplateReason ||
+		previous.ObservedGeneration != rbgset.Generation) {
+		r.recorder.Eventf(rbgset, corev1.EventTypeWarning, invalidTemplateReason, "%s", cause.Error())
+	}
+
+	newStatus := *rbgset.Status.DeepCopy()
+	newStatus.ObservedGeneration = rbgset.Generation
+	meta.SetStatusCondition(&newStatus.Conditions, metav1.Condition{
+		Type:               string(workloadsv1alpha2.RoleBasedGroupSetReady),
+		Status:             metav1.ConditionFalse,
+		Reason:             invalidTemplateReason,
+		Message:            cause.Error(),
+		ObservedGeneration: rbgset.Generation,
+		LastTransitionTime: metav1.Now(),
+	})
+	if reflect.DeepEqual(rbgset.Status, newStatus) {
+		return nil
+	}
+	if err := r.client.Status().Update(ctx, func() *workloadsv1alpha2.RoleBasedGroupSet {
+		latest := rbgset.DeepCopy()
+		latest.Status = newStatus
+		return latest
+	}()); err != nil {
+		logger.Error(err, "Failed to record the invalid-template blocker on the set")
+		return err
+	}
+	return nil
 }
 
 // rolesEqual compares two role slices by sorting them by name first.

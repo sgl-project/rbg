@@ -31,10 +31,14 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // TestRoleBasedGroupSetReconciler_scaleUp tests the scaleUp function.
@@ -1896,4 +1900,105 @@ func TestRoleBasedGroupSetReconciler_EngineRuntimeLabelNotDivergence(t *testing.
 	r.syncRBGMetadata(rbgset, rbg)
 	assert.Equal(t, constants.HasEngineRuntimesLabelValue, rbg.Labels[constants.HasEngineRuntimesLabelKey],
 		"syncRBGMetadata must derive the reserved label from the child spec")
+}
+
+// A set whose group template still names a workload type v0.10.0 removed is frozen on the set itself.
+// Every child it would create is rejected by the child controller, so the failure belongs on the
+// object that carries the template: the blocker carries the observed generation, the warning is
+// emitted once per generation rather than on every retry, no child is created for that generation,
+// and a set being deleted still reconciles through the deletion path.
+func TestRoleBasedGroupSetReconciler_FreezesOnRemovedWorkloadType(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+
+	removedTemplate := func() *workloadsv1alpha2.RoleBasedGroupSet {
+		return &workloadsv1alpha2.RoleBasedGroupSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "frozen", Namespace: "default", UID: "set-uid", Generation: 3},
+			Spec: workloadsv1alpha2.RoleBasedGroupSetSpec{
+				Replicas: ptr.To(int32(2)),
+				GroupTemplate: workloadsv1alpha2.RoleBasedGroupTemplateSpec{
+					Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{{
+						Name: "worker",
+						Annotations: map[string]string{
+							constants.RoleWorkloadTypeAnnotationKey: constants.DeploymentWorkloadType,
+						},
+					}}},
+				},
+			},
+		}
+	}
+
+	t.Run(
+		"records the blocker once per generation and creates no children", func(t *testing.T) {
+			set := removedTemplate()
+			cli := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(set).
+				WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroupSet{}).
+				Build()
+			recorder := record.NewFakeRecorder(10)
+			r := &RoleBasedGroupSetReconciler{client: cli, apiReader: cli, scheme: scheme, recorder: recorder}
+
+			for round := 1; round <= 2; round++ {
+				_, err := r.Reconcile(context.Background(), reconcile.Request{
+					NamespacedName: types.NamespacedName{Name: set.Name, Namespace: set.Namespace},
+				})
+				require.NoError(t, err, "round %d: a frozen set reports its blocker without an error", round)
+			}
+
+			live := &workloadsv1alpha2.RoleBasedGroupSet{}
+			require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Name: set.Name, Namespace: set.Namespace}, live))
+			condition := meta.FindStatusCondition(live.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady))
+			require.NotNil(t, condition, "the set carries a Ready condition")
+			assert.Equal(t, metav1.ConditionFalse, condition.Status)
+			assert.Equal(t, "InvalidSpec", condition.Reason)
+			assert.Equal(t, live.Generation, condition.ObservedGeneration,
+				"the blocker is written together with the generation it describes")
+			assert.Equal(t, live.Generation, live.Status.ObservedGeneration)
+			assert.Contains(t, condition.Message, "was removed in v0.10.0")
+
+			// No child was created for the frozen generation.
+			children := &workloadsv1alpha2.RoleBasedGroupList{}
+			require.NoError(t, cli.List(context.Background(), children))
+			assert.Empty(t, children.Items, "a frozen set creates no children")
+
+			// One warning for two reconciles of the same generation.
+			events := 0
+			for {
+				select {
+				case <-recorder.Events:
+					events++
+					continue
+				default:
+				}
+				break
+			}
+			assert.Equal(t, 1, events, "the warning is edge-triggered on the generation, not repeated on every retry")
+		},
+	)
+
+	t.Run(
+		"a set being deleted still reconciles through the deletion path", func(t *testing.T) {
+			set := removedTemplate()
+			set.DeletionTimestamp = ptr.To(metav1.Now())
+			set.Finalizers = []string{"test/finalizer"}
+			cli := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(set).
+				WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroupSet{}).
+				Build()
+			r := &RoleBasedGroupSetReconciler{client: cli, apiReader: cli, scheme: scheme, recorder: record.NewFakeRecorder(10)}
+
+			_, err := r.Reconcile(context.Background(), reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: set.Name, Namespace: set.Namespace},
+			})
+			require.NoError(t, err, "deletion is not blocked by the template blocker")
+
+			live := &workloadsv1alpha2.RoleBasedGroupSet{}
+			require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Name: set.Name, Namespace: set.Namespace}, live))
+			assert.Nil(t, meta.FindStatusCondition(live.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetReady)),
+				"the deletion path does not write the blocker")
+		},
+	)
 }
