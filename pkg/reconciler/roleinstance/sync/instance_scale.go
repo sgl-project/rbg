@@ -431,10 +431,13 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 			return &expectationDiff{toDeleteNum: len(livePods), toDeletePod: livePods, waveStarted: true}, nil
 		}
 		if isGangSchedulingEnabled(instance) {
-			if confirmed, err := c.confirmGangRestart(ctx, instance); err != nil || !confirmed {
+			live, confirmed, err := c.confirmGangRestart(ctx, instance)
+			if err != nil || !confirmed {
 				klog.V(4).InfoS("Waiting for gang restart observations to agree", "roleInstance", klog.KObj(instance), "requeueAfter", restartWaveDrainRequeueAfter)
 				return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, err
 			}
+			// Record and delete the same group that confirmed the failure.
+			allPods = live
 		}
 		// Name the trigger before the wave marks the instance as restarting, which
 		// disarms the missing-member check.

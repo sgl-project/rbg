@@ -2547,6 +2547,7 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 func TestGangReplacementReconcile(t *testing.T) {
 	for _, scenario := range []string{
 		"stale instance", "in-place fallback", "stale instance without limit", "delayed add",
+		"loss before add", "rollback before add",
 		"loss before plan", "failure before plan", "cached predecessor", "uncached replacement",
 		"retirement conflict", "transient retirement error", "lost after create", "failed after create",
 	} {
@@ -2558,9 +2559,9 @@ func TestGangReplacementReconcile(t *testing.T) {
 			switch scenario {
 			case "in-place fallback":
 				ri.Spec.UpdatePolicy.Type = workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible
-			case "stale instance without limit", "delayed add":
+			case "stale instance without limit", "delayed add", "loss before add":
 				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
-			case "stale instance":
+			case "stale instance", "rollback before add":
 				ri.Spec.RestartPolicyConfig = nil
 			default:
 				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0)}
@@ -2621,7 +2622,7 @@ func TestGangReplacementReconcile(t *testing.T) {
 					if _, ok := o.(*v1.Pod); !ok {
 						return b.Create(ctx, o, opts...)
 					}
-					if attempts.Add(1) == 2 {
+					if attempts.Add(1) == 2 && scenario != "loss before add" {
 						return injected
 					}
 					o.SetUID(types.UID("new-" + o.GetName()))
@@ -2709,6 +2710,32 @@ func TestGangReplacementReconcile(t *testing.T) {
 				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), router))
 				require.Equal(t, types.UID("replacement"), router.UID)
 				require.NoError(t, live.Delete(ctx, router))
+			case "loss before add":
+				run(nil)
+				require.Empty(t, plan(run(nil)))
+				pods := list()
+				require.Len(t, pods, 2)
+				require.NoError(t, live.Delete(ctx, &pods[0]))
+				cached = &v1.PodList{}
+				require.EqualValues(t, 1, run(nil).Status.RestartCount)
+				require.Empty(t, list(), "restart must delete the surviving member before its ADD arrives")
+				return
+			case "rollback before add":
+				run(nil)
+				got := run(injected)
+				got.Spec = prev.Spec
+				got.Generation++
+				require.NoError(t, live.Update(ctx, got))
+				cached = &v1.PodList{}
+				run(nil)
+				require.EqualValues(t, 1, creates.Load(), "wait for the first replacement before refilling")
+				cached = nil
+				require.Len(t, plan(run(nil)), 2)
+				run(nil)
+				require.Empty(t, list())
+				run(nil)
+				require.Len(t, list(), 2)
+				return
 			default:
 				run(nil) // Drain both selected UIDs.
 				conflict = scenario == "transient retirement error"
