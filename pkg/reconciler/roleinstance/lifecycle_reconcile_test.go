@@ -468,7 +468,9 @@ func TestPreUpdateCancelledOnRevertBeforePodMutation(t *testing.T) {
 	instance.Status.ObservedGeneration = 2
 	instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseUpdating
 	instance.Status.CurrentRevision = "v1"
+	instance.Status.UpdateRevision = "v2"
 	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PostReady: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/register": "yes"}},
 		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/update": "yes"}},
 	}
 	pod := lifecycleTestPod(instance)
@@ -485,6 +487,9 @@ func TestPreUpdateCancelledOnRevertBeforePodMutation(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, result.blocked)
 	require.False(t, result.operation)
+	status.CurrentRevision = "v1"
+	require.NoError(t, r.finishLifecycleOperation(ctx, instance, status,
+		roleInstancePhaseFacts{podsPresent: true, readySatisfied: true}, result.operation))
 	require.NoError(t, r.hookControl.SyncAfterStatus(ctx, instance, instance.Spec.Lifecycle, pods))
 	live := requireLifecycleInstance(t, c, instance)
 	require.Empty(t, roleinstancelifecycle.HookState(live))
@@ -960,44 +965,60 @@ func TestRecoverySurvivesLostPhaseWriteWithoutPreRecover(t *testing.T) {
 }
 
 func TestPreDeleteWaitsForPodFinalizers(t *testing.T) {
-	ctx := context.Background()
-	instance := newReadinessTestInstance()
-	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
-		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	for _, drift := range []string{"before observation", "during deletion"} {
+		t.Run(drift, func(t *testing.T) {
+			ctx := context.Background()
+			instance := newReadinessTestInstance()
+			instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+				PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+			}
+			instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer, "test.rbg.io/hold"}
+			instance.DeletionTimestamp = ptr.To(metav1.Now())
+			pod := lifecycleTestPod(instance)
+			if drift == "before observation" {
+				delete(pod.Labels, constants.RoleInstanceNameLabelKey)
+			}
+			pod.Finalizers = []string{"test.rbg.io/hold"}
+			c := interceptor.NewClient(newLifecycleTestClient(t, instance, pod), interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if drift == "during deletion" {
+						live := &v1.Pod{}
+						require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(obj), live))
+						delete(live.Labels, constants.RoleInstanceNameLabelKey)
+						require.NoError(t, cl.Update(ctx, live))
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+			})
+			r := newLifecycleTestReconciler(t, c)
+			for i := 0; i < 2; i++ {
+				blocked, err := r.reconcileLifecycleDeletion(ctx, instance)
+				require.NoError(t, err)
+				require.True(t, blocked)
+				instance = requireLifecycleInstance(t, c, instance)
+				require.Equal(t, constants.RoleInstanceHookStatePreDelete, roleinstancelifecycle.HookState(instance))
+				require.Equal(t, "yes", instance.Labels["example.org/drain"])
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+				require.Nil(t, pod.DeletionTimestamp)
+			}
+			delete(instance.Labels, "example.org/drain")
+			require.NoError(t, c.Update(ctx, instance))
+			blocked, err := r.reconcileLifecycleDeletion(ctx, instance)
+			require.NoError(t, err)
+			require.True(t, blocked)
+			live := requireLifecycleInstance(t, c, instance)
+			require.Contains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+			require.Equal(t, constants.RoleInstanceHookStateTerminating, roleinstancelifecycle.HookState(live))
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+			require.NotNil(t, pod.DeletionTimestamp)
+			pod.Finalizers = nil
+			require.NoError(t, c.Update(ctx, pod))
+			blocked, err = r.reconcileLifecycleDeletion(ctx, live)
+			require.NoError(t, err)
+			require.False(t, blocked)
+			require.NotContains(t, requireLifecycleInstance(t, c, instance).Finalizers, constants.RoleInstancePreDeleteFinalizer)
+		})
 	}
-	instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer, "test.rbg.io/hold"}
-	instance.DeletionTimestamp = ptr.To(metav1.Now())
-	pod := lifecycleTestPod(instance)
-	delete(pod.Labels, constants.RoleInstanceNameLabelKey)
-	pod.Finalizers = []string{"test.rbg.io/hold"}
-	c := newLifecycleTestClient(t, instance, pod)
-	r := newLifecycleTestReconciler(t, c)
-	for i := 0; i < 2; i++ {
-		blocked, err := r.reconcileLifecycleDeletion(ctx, instance)
-		require.NoError(t, err)
-		require.True(t, blocked)
-		instance = requireLifecycleInstance(t, c, instance)
-		require.Equal(t, constants.RoleInstanceHookStatePreDelete, roleinstancelifecycle.HookState(instance))
-		require.Equal(t, "yes", instance.Labels["example.org/drain"])
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
-		require.Nil(t, pod.DeletionTimestamp)
-	}
-	delete(instance.Labels, "example.org/drain")
-	require.NoError(t, c.Update(ctx, instance))
-	blocked, err := r.reconcileLifecycleDeletion(ctx, instance)
-	require.NoError(t, err)
-	require.True(t, blocked)
-	live := requireLifecycleInstance(t, c, instance)
-	require.Contains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
-	require.Equal(t, constants.RoleInstanceHookStateTerminating, roleinstancelifecycle.HookState(live))
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
-	require.NotNil(t, pod.DeletionTimestamp)
-	pod.Finalizers = nil
-	require.NoError(t, c.Update(ctx, pod))
-	blocked, err = r.reconcileLifecycleDeletion(ctx, live)
-	require.NoError(t, err)
-	require.False(t, blocked)
-	require.NotContains(t, requireLifecycleInstance(t, c, instance).Finalizers, constants.RoleInstancePreDeleteFinalizer)
 }
 
 func TestRejectUnknownHookStateBeforePodWork(t *testing.T) {
@@ -1059,7 +1080,7 @@ func TestPreDeleteReleasesRestartBudgetRetentionAfterGrant(t *testing.T) {
 }
 
 func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
-	for _, scenario := range []string{"initial snapshot", "corrected initial target", "mirror denied", "missing previous revision", "update completed", "recovery completed", "lost Running write"} {
+	for _, scenario := range []string{"initial snapshot", "corrected initial target", "mirror denied", "missing previous revision", "update completed", "late postReady", "completed generation", "already running", "recovery completed", "lost Running write"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			ri := newReadinessTestInstance()
@@ -1080,13 +1101,26 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 				if scenario == "initial snapshot" {
 					ri.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "1:2"}
 				}
-			case "update completed", "recovery completed", "missing previous revision", "mirror denied":
+			case "update completed", "late postReady", "completed generation", "already running", "recovery completed", "missing previous revision", "mirror denied":
 				ri.Generation = 2
 				ri.Status.ObservedGeneration = 2
 				ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
 				ri.Status.LastPhaseCompleteGeneration = 1
 				ri.Status.Phase = workloadsv1alpha2.RoleInstancePhaseUpdating
 				ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateUpdating)}
+				if scenario == "late postReady" || scenario == "already running" || scenario == "completed generation" {
+					if scenario == "completed generation" {
+						ri.Status.LastPhaseCompleteGeneration = 2
+					}
+					if scenario == "already running" {
+						ri.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+						ri.Status.LastPhaseCompleteGeneration = 2
+					}
+					ri.Labels = nil
+					ri.Generation = 3
+					ri.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "2:3"}
+					ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PostReady: hook("example.org/register")}
+				}
 				if scenario == "recovery completed" {
 					ri.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
 					ri.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(constants.RoleInstanceHookStateRecovering)
@@ -1161,9 +1195,16 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 			case "initial snapshot", "corrected initial target":
 				require.Equal(t, workloadsv1alpha2.RoleInstancePhaseCreating, live.Status.Phase)
 				require.Empty(t, roleinstancelifecycle.HookState(step()))
-			case "update completed", "recovery completed":
+			case "already running", "completed generation":
+				require.NotContains(t, live.Labels, "example.org/register")
+				require.NotContains(t, step().Labels, "example.org/register")
+			case "update completed", "late postReady", "recovery completed":
 				require.Equal(t, "yes", live.Labels["example.org/register"])
 				require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRunning, live.Status.Phase)
+				delete(live.Labels, "example.org/register")
+				require.NoError(t, c.Update(ctx, live))
+				require.NotContains(t, step().Labels, "example.org/register")
+				require.NotContains(t, step().Labels, "example.org/register")
 			case "missing previous revision":
 				key := client.ObjectKeyFromObject(lifecycleTestPod(ri))
 				for i := 0; i < 2; i++ {

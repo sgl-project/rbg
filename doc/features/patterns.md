@@ -469,6 +469,8 @@ during an update does not invoke `preDelete`. A component size change can replac
 entire RoleInstance. To drain the old instance, configure `preDelete` and run an executor
 that stays available independently of the instance being deleted.
 The asynchronous `postReady` notification follows creation, update or recovery.
+Enabling it before an update reaches workload readiness covers that update.
+Enabling it after the instance enters `Running` does not replay a completed operation.
 Choose dedicated keys that do not overlap selectors, identity labels or application labels.
 
 Rolling back a RoleBasedGroup preserves live hooks by role name. Before rolling back
@@ -482,7 +484,8 @@ because revisions do not store lifecycle configuration. Keep the role in the tem
 until you no longer need its hooks on replacement children.
 
 An executor watches the RoleInstance phase, the `rbg.workloads.x-k8s.io/role-instance-hook-state`
-label and the matching signals. After successful work, remove only the executor's signal labels
+label and the matching signals. Phase alone does not authorize an operation.
+After successful work, remove only the executor's signal labels
 on the RoleInstance using a conditional patch that checks the UID, resource version and hook state.
 Re-read and re-evaluate the hook after a conflict. A matching pre-operation signal holds the action
 until released. Pods mirror only the signals. Do not acknowledge a hook on a Pod.
