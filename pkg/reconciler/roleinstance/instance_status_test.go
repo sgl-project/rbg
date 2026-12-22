@@ -2544,6 +2544,91 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 	}
 }
 
+func TestGangRollbackWithFailedDelete(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	revisions := revisioncontrol.NewRevisionControl()
+	a, err := revisions.NewRevision(ri, 1, new(int32))
+	require.NoError(t, err)
+	a.Namespace = ri.Namespace
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
+	ri.Status.ObservedGeneration = 1
+	ri.Generation = 2
+	ri.Spec.Components[0].Template.Annotations = map[string]string{"version": "B"}
+	objects := make([]client.Object, 0, 2+len(ri.Spec.Components))
+	objects = append(objects, ri, a)
+	for _, component := range ri.Spec.Components {
+		p := newReadinessTestPod(ri, component.Name)
+		p.UID = types.UID(component.Name)
+		p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: component.Name, constants.ComponentIDLabelKey: "0"}
+		p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+		instanceutil.WriteRevisionHash(p, a.Name)
+		objects = append(objects, p)
+	}
+	scheme := readinessTestScheme(t)
+	require.NoError(t, apps.AddToScheme(scheme))
+	live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
+		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+	injected := stderrors.New("first DELETE failed")
+	c := interceptor.NewClient(live, interceptor.Funcs{
+		Delete: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*v1.Pod); ok {
+				return injected
+			}
+			return base.Delete(ctx, obj, opts...)
+		},
+	})
+	recorder := record.NewFakeRecorder(50)
+	r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil),
+		revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+	key := client.ObjectKeyFromObject(ri)
+	run := func(wantErr error) *workloadsv1alpha2.RoleInstance {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.ErrorIs(t, err, wantErr)
+		got := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, live.Get(ctx, key, got))
+		return got
+	}
+	run(nil) // Persist the A -> B plan.
+	rollback := run(injected)
+	rollback.Spec.Components[0].Template.Annotations = nil
+	rollback.Generation++
+	require.NoError(t, live.Update(ctx, rollback))
+	// The original A Pods still serve traffic but will be deleted on retry.
+	for i := 0; i < 2; i++ {
+		got := run(injected)
+		require.Equal(t, a.Name, got.Status.UpdateRevision)
+		require.NotEqual(t, a.Name, got.Status.CurrentRevision)
+		require.Len(t, got.Status.ComponentStatuses, 2)
+		for _, component := range got.Status.ComponentStatuses {
+			require.EqualValues(t, 1, component.ReadyReplicas)
+			require.Zero(t, component.UpdatedReplicas)
+			require.Zero(t, component.UpdatedReadyReplicas)
+		}
+	}
+
+	// A same-name replacement at A can complete the rollback even before
+	// the informer observes the removal of the plan.
+	pods := &v1.PodList{}
+	require.NoError(t, live.List(ctx, pods))
+	require.Len(t, pods.Items, 2)
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		require.NoError(t, live.Delete(ctx, p))
+		p.UID = "new-" + p.UID
+		p.ResourceVersion = ""
+		require.NoError(t, live.Create(ctx, p))
+	}
+	done := run(nil)
+	require.Equal(t, a.Name, done.Status.CurrentRevision)
+	for _, component := range done.Status.ComponentStatuses {
+		require.EqualValues(t, 1, component.UpdatedReplicas)
+		require.EqualValues(t, 1, component.UpdatedReadyReplicas)
+	}
+}
+
 func TestRecreatePodRollbackRechecksDelayedMembers(t *testing.T) {
 	for _, ordered := range []bool{false, true} {
 		name := "parallel delayed ADD"

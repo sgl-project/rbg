@@ -1373,7 +1373,7 @@ func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 			return "", false
 		}
 	}
-	planned, _ := gangReplacementMembers(instance)
+	planned, _ := GangReplacementMembers(instance)
 	present := make(map[string]sets.Set[int32], len(instance.Spec.Components))
 	for _, p := range pods {
 		name := instanceutil.GetPodComponentName(p)

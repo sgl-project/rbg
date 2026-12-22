@@ -157,22 +157,32 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 	operations []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) instanceConditionInputs {
 	coreControl := instancecore.New(instance)
 	componentStatuses := make(map[string]workloadsv1alpha2.RoleInstanceComponentStatus)
+	planned, planErr := synccontrol.GangReplacementMembers(instance)
+	// On rollback the target can already be current. Require the counts
+	// below to confirm completion while a replacement plan is outstanding.
+	if (len(planned) > 0 || planErr != nil) && newStatus.CurrentRevision == newStatus.UpdateRevision {
+		newStatus.CurrentRevision = ""
+	}
 
 	for _, pod := range pods {
 		componentStatus := componentStatuses[instanceutils.GetPodComponentName(pod)]
 		componentStatus.Size++
-		if coreControl.IsPodUpdateReady(pod, 0) {
+		ready := coreControl.IsPodUpdateReady(pod, 0)
+		if ready {
 			componentStatus.ReadyReplicas++
 			componentStatus.AvailableReplicas++
 		}
 		if instanceutils.IsPodScheduled(pod) {
 			componentStatus.ScheduledReplicas++
 		}
-		if instanceutils.EqualToRevisionHash("", pod, newStatus.UpdateRevision) {
+		// Old members can still serve traffic after a failed DELETE, but
+		// they must not release rollout capacity even at the target revision.
+		oldUID, selected := planned[pod.Name]
+		if planErr == nil && (!selected || oldUID != pod.UID) && instanceutils.EqualToRevisionHash("", pod, newStatus.UpdateRevision) {
 			componentStatus.UpdatedReplicas++
-		}
-		if instanceutils.EqualToRevisionHash("", pod, newStatus.UpdateRevision) && coreControl.IsPodUpdateReady(pod, 0) {
-			componentStatus.UpdatedReadyReplicas++
+			if ready {
+				componentStatus.UpdatedReadyReplicas++
+			}
 		}
 		componentStatuses[instanceutils.GetPodComponentName(pod)] = componentStatus
 	}
