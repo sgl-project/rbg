@@ -199,19 +199,65 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 	if len(remaining) != len(members) || len(members) == 0 {
 		return true, c.writeGangReplacement(ctx, fresh, remaining)
 	}
-	// A partial refill can be rolled back before the Pod watch reports its
-	// first CREATE. Let the revision decision see that member before filling
-	// the remaining slots at a potentially different revision.
-	live, err := c.listBudgetPods(ctx, fresh)
-	if err != nil {
-		return true, err
-	}
-	for _, pod := range live {
-		if IsDesiredMember(fresh, pod) && observed[pod.Name] != pod.UID {
-			return true, nil
+	return false, nil
+}
+
+func gangWaveStarted(instance, fresh *workloadsv1alpha2.RoleInstance) bool {
+	_, tracked := restartingCache.Load(instanceKey(instance))
+	return tracked || isInstanceRestarting(instance) || (fresh != nil && isInstanceRestarting(fresh))
+}
+
+func (c *realControl) waitBeforeGangCreate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, active, inactive []*v1.Pod) (bool, time.Duration, error) {
+	// In-place updates can also fall back to a gang replacement.
+	if instance.Annotations[gangReplacementKey] == "" {
+		fresh, err := c.readBudgetInstance(ctx, instance)
+		if err != nil || fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != "" {
+			return waitForGang(instance, "Waiting for gang replacement plan cache", err)
 		}
 	}
-	return false, nil
+	// A reused RI still owns the draining Pods. On rollback even a Pod
+	// at the target revision may be draining.
+	if instance.Spec.GetUpdatePolicy().RecreatesPods() {
+		for _, pod := range inactive {
+			if pod.DeletionTimestamp != nil && IsDesiredMember(instance, pod) {
+				klog.V(4).InfoS("Waiting for terminating gang member before creating Pods",
+					"roleInstance", klog.KObj(instance), "pod", klog.KObj(pod), "requeueAfter", restartWaveDrainRequeueAfter)
+				return false, restartWaveDrainRequeueAfter, nil
+			}
+		}
+	}
+	if observed, err := c.gangMembersObserved(ctx, instance, slices.Concat(active, inactive)); err != nil || !observed {
+		return waitForGang(instance, "Waiting for gang members in Pod cache", err)
+	}
+	return false, 0, nil
+}
+
+// A live restart decision or a rollback can precede the Pod ADD. Even
+// after retirement of the last exemption, an unseen sibling can still
+// be draining or require replacement at a different revision.
+func (c *realControl) gangMembersObserved(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (bool, error) {
+	live, err := c.listBudgetPods(ctx, instance)
+	if err != nil {
+		return false, err
+	}
+	// A replacement can also disappear or fail before its watch event.
+	// Do not fill another planned slot while a new failure is hidden.
+	if instance.Annotations[gangReplacementKey] != "" {
+		baselines := instance.Status.GetRestartContainerBaselines()
+		if shouldRecreateInstance(instance, live, baselines) && !shouldRecreateInstance(instance, pods, baselines) {
+			return false, nil
+		}
+	}
+	observed := make(map[string]types.UID, len(pods))
+	for _, pod := range pods {
+		observed[pod.Name] = pod.UID
+	}
+	for _, pod := range live {
+		if IsDesiredMember(instance, pod) && observed[pod.Name] != pod.UID {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1alpha2.RoleInstance, members, observed, desired map[string]types.UID) (bool, error) {

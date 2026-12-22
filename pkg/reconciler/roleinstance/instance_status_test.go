@@ -2715,10 +2715,21 @@ func TestGangReplacementReconcile(t *testing.T) {
 				require.Empty(t, plan(run(nil)))
 				pods := list()
 				require.Len(t, pods, 2)
+				pods[1].Finalizers = []string{"test.rbg.io/hold"}
+				require.NoError(t, live.Update(ctx, &pods[1]))
 				require.NoError(t, live.Delete(ctx, &pods[0]))
 				cached = &v1.PodList{}
 				require.EqualValues(t, 1, run(nil).Status.RestartCount)
-				require.Empty(t, list(), "restart must delete the surviving member before its ADD arrives")
+				held := list()
+				require.Len(t, held, 1)
+				require.NotNil(t, held[0].DeletionTimestamp)
+				run(nil)
+				require.EqualValues(t, 2, attempts.Load(), "wait for the unseen survivor to drain")
+				held[0].Finalizers = nil
+				require.NoError(t, live.Update(ctx, &held[0]))
+				cached = nil
+				run(nil)
+				require.Len(t, list(), 2)
 				return
 			case "rollback before add":
 				run(nil)
@@ -2754,8 +2765,12 @@ func TestGangReplacementReconcile(t *testing.T) {
 					return
 				}
 				if scenario == "failed after create" {
+					cached = &v1.PodList{Items: list()}
 					pods[0].Status.Phase = v1.PodFailed
 					require.NoError(t, live.Status().Update(ctx, &pods[0]))
+					run(nil)
+					require.EqualValues(t, 1, creates.Load(), "a stale healthy snapshot must not authorize refill")
+					cached = nil
 				} else {
 					require.NoError(t, live.Delete(ctx, &pods[0]))
 				}
