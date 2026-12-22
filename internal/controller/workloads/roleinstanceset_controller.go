@@ -18,6 +18,7 @@ package workloads
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -166,6 +167,7 @@ func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context
 	if set.DeletionTimestamp != nil {
 		return instanceList.Items, nil
 	}
+	var failures []error
 	for i := range instanceList.Items {
 		instance := &instanceList.Items[i]
 		if !metav1.IsControlledBy(instance, set) {
@@ -177,8 +179,13 @@ func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context
 		// A set-wide change also applies to instances already held by
 		// the reserved finalizer while the set is still active.
 		if err := r.patchLifecycleSnapshot(ctx, instance, desired); err != nil {
-			return nil, err
+			failures = append(failures, err)
 		}
+	}
+	// Allow independent snapshots to progress, but never dispatch a rollout
+	// on a partially synchronized set.
+	if err := errors.Join(failures...); err != nil {
+		return nil, err
 	}
 	return instanceList.Items, nil
 }
@@ -344,6 +351,7 @@ func (r *RoleInstanceSetReconciler) drainPreDeleteInstances(ctx context.Context,
 	); err != nil {
 		return err
 	}
+	var failures []error
 	background := metav1.DeletePropagationBackground
 	for i := range instanceList.Items {
 		instance := &instanceList.Items[i]
@@ -359,10 +367,10 @@ func (r *RoleInstanceSetReconciler) drainPreDeleteInstances(ctx context.Context,
 				PropagationPolicy: &background,
 				Preconditions:     &metav1.Preconditions{UID: &instance.UID},
 			}); err != nil && !apierrors.IsNotFound(err) {
-			return err
+			failures = append(failures, err)
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // cleanupStaleInstances keeps pattern dispatch paused while old instances

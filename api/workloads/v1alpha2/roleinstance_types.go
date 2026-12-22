@@ -77,7 +77,8 @@ type RoleInstanceLifecycle struct {
 	// +optional
 	PreUpdate *RoleInstanceLifecycleHook `json:"preUpdate,omitempty"`
 
-	// PreRecover runs before restoring missing or failed Pods.
+	// PreRecover runs before restoring missing or failed Pods or rebuilding
+	// the instance after a container restart, even if all Pods are present.
 	// +optional
 	PreRecover *RoleInstanceLifecycleHook `json:"preRecover,omitempty"`
 

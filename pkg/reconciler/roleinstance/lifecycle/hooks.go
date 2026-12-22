@@ -19,6 +19,7 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -304,6 +305,8 @@ func (c *HookControl) mirrorSignalLabels(
 			remaining[key] = struct{}{}
 		}
 	}
+	// A denied member must not prevent writable peers from seeing the signal.
+	var failures []error
 	for _, pod := range pods {
 		if pod == nil {
 			continue
@@ -341,7 +344,8 @@ func (c *HookControl) mirrorSignalLabels(
 		// Patch decodes a fresh object. Keep the status and revision snapshot
 		// used for the hook decision intact until Scale and Update finish.
 		if err := c.Patch(ctx, pod.DeepCopy(), client.RawPatch(types.MergePatchType, data)); err != nil {
-			return err
+			failures = append(failures, err)
+			continue
 		}
 		for key := range labels {
 			if value, exists := instance.Labels[key]; exists {
@@ -355,6 +359,10 @@ func (c *HookControl) mirrorSignalLabels(
 		}
 	}
 
+	// Keep the complete record until all mirrors are clean.
+	if err := errors.Join(failures...); err != nil {
+		return err
+	}
 	if len(remaining) == len(recorded) {
 		return nil
 	}

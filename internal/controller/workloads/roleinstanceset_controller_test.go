@@ -1224,3 +1224,64 @@ func TestSyncRoleInstanceLifecycleSnapshotsRejectsInvalidLifecycle(t *testing.T)
 		t.Fatalf("an invalid lifecycle must not propagate to RoleInstances, got %+v", live.Spec.Lifecycle)
 	}
 }
+
+func TestLifecycleInstanceFailureIsolation(t *testing.T) {
+	for _, operation := range []string{"snapshot", "drain"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := context.Background()
+			selector := map[string]string{"app": "test"}
+			set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "set", Namespace: "default", UID: "set-id"}}
+			set.Spec.Selector = &metav1.LabelSelector{MatchLabels: selector}
+			set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+				PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+			}
+			if operation == "drain" {
+				set.DeletionTimestamp = ptr.To(metav1.Now())
+				set.Finalizers = []string{metav1.FinalizerDeleteDependents}
+			}
+			attempts := 0
+			failure := errors.New("denied first member")
+			builder := fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(set)
+			for _, name := range []string{"set-0", "set-1"} {
+				builder.WithObjects(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+					Name: name, Namespace: set.Namespace, UID: types.UID(name),
+					Labels:     selector,
+					Finalizers: []string{constants.RoleInstancePreDeleteFinalizer},
+					OwnerReferences: []metav1.OwnerReference{
+						*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+					},
+				}})
+			}
+			c := builder.WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok {
+						attempts++
+						if attempts == 1 {
+							return failure
+						}
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					attempts++
+					if attempts == 1 {
+						return failure
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+			reconcileMembers := func() error {
+				if operation == "drain" {
+					return r.drainPreDeleteInstances(ctx, set)
+				}
+				_, err := r.listAndSyncRoleInstances(ctx, set)
+				return err
+			}
+			require.ErrorIs(t, reconcileMembers(), failure)
+			require.Equal(t, 2, attempts)
+			require.NoError(t, reconcileMembers())
+			require.Equal(t, 3, attempts, "retry only the failed member")
+		})
+	}
+}

@@ -557,6 +557,26 @@ func TestGroupSetLifecycleIsLiveAcrossRevisions(t *testing.T) {
 	require.NotContains(t, removed.Annotations, constants.RolloutRequestAnnotationKey)
 }
 
+func TestGroupSetRemovedRoleHasNoLiveHooksForReplacement(t *testing.T) {
+	ctx := context.Background()
+	set := revisionTestRollingSet(1, &groupSetRevision{template: revisionTestTemplate(nil)})
+	set.Spec.GroupTemplate.Spec.Roles[0].Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	set.Spec.GroupTemplate.Spec.Roles = append(set.Spec.GroupTemplate.Spec.Roles, workloadsv1alpha2.RoleSpec{Name: "gateway", Replicas: ptr.To(int32(1))})
+	r, _ := revisionTestRollingReconciler(t, set)
+	current, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	held := newRBGForSetRevision(set, 0, current)
+	require.NotNil(t, held.Spec.Roles[1].Lifecycle)
+	set.Spec.GroupTemplate.Spec.Roles = set.Spec.GroupTemplate.Spec.Roles[1:]
+	require.False(t, syncGroupSetLifecycles(set, held))
+	require.NotNil(t, held.Spec.Roles[1].Lifecycle)
+	replacement := newRBGForSetRevision(set, 0, current)
+	require.Equal(t, "worker", replacement.Spec.Roles[1].Name)
+	require.Nil(t, replacement.Spec.Roles[1].Lifecycle)
+}
+
 func TestGroupSetLifecycleWithWorkloadUpdateRespectsBudget(t *testing.T) {
 	ctx := context.Background()
 	set := revisionTestRollingSet(2, &groupSetRevision{template: revisionTestTemplate(nil)})

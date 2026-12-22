@@ -468,6 +468,12 @@ The RoleInstance controller waits for `preUpdate` before changing an existing wo
 The asynchronous `postReady` notification follows creation, update or recovery.
 Choose dedicated keys that do not overlap selectors, identity labels or application labels.
 
+For a partitioned RoleBasedGroupSet, hooks follow the current template by role name.
+If you remove a role, existing children held at the old revision keep that role's hooks.
+A replacement child can still have the old role, but it has no hooks for that role
+because revisions do not store lifecycle configuration. Keep the role in the template
+until you no longer need its hooks on replacement children.
+
 An executor watches the RoleInstance phase, the `rbg.workloads.x-k8s.io/role-instance-hook-state`
 label and the matching signals. After successful work, remove only the executor's signal labels
 on the RoleInstance using a conditional patch that checks the UID, resource version and hook state.
