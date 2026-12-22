@@ -109,6 +109,42 @@ var _ = Describe("CoordinatedPolicy admission", func() {
 		Expect(err.Error()).NotTo(ContainSubstring("spec.policies[name=scaling]"))
 	})
 
+	It("rejects unreadable rolling update values at create", func() {
+		quoted, word, negative := intstr.FromString("1"), intstr.FromString("ten"), intstr.FromInt32(-1)
+		for field, rollingUpdate := range map[string]workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+			"maxUnavailable": {MaxUnavailable: &quoted},
+			"partition":      {Partition: &word},
+			"maxSkew":        {MaxSkew: &negative},
+		} {
+			err := testutil.K8sClient.Create(testutil.Ctx, buildRollingUpdatePolicy("bad-rolling-update", namespace, rollingUpdate))
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "%s: %v", field, err)
+			Expect(err.Error()).To(ContainSubstring("spec.policies[name=rolling-update].strategy.rollingUpdate." + field))
+		}
+	})
+
+	It("admits a label-only update of a stored rolling update violation and rejects a new one", func() {
+		// A policy written before this webhook validated rolling update values.
+		quoted := intstr.FromString("1")
+		seedStoredPolicy(buildRollingUpdatePolicy("stored-rolling-update-violation", namespace,
+			workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxUnavailable: &quoted}))
+
+		relabelled := getCoordinatedPolicy("stored-rolling-update-violation", namespace)
+		relabelled.Labels = map[string]string{"team": "inference"}
+		Expect(testutil.K8sClient.Update(testutil.Ctx, relabelled)).To(Succeed())
+
+		introduced := getCoordinatedPolicy("stored-rolling-update-violation", namespace)
+		introduced.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew = &quoted
+		err := testutil.K8sClient.Update(testutil.Ctx, introduced)
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("rollingUpdate.maxSkew"))
+		Expect(err.Error()).NotTo(ContainSubstring("rollingUpdate.maxUnavailable"))
+
+		repaired := getCoordinatedPolicy("stored-rolling-update-violation", namespace)
+		one := intstr.FromInt32(1)
+		repaired.Spec.Policies[0].Strategy.RollingUpdate.MaxUnavailable = &one
+		Expect(testutil.K8sClient.Update(testutil.Ctx, repaired)).To(Succeed())
+	})
+
 	It("admits a stored gang violation on a label-only update and rejects a new one", func() {
 		// A policy whose per-role gang minimum names a role its rule does not list:
 		// the check is in the webhook, not the schema, so such a policy can predate
@@ -274,6 +310,24 @@ func buildCoordinatedPolicy(
 					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
 						Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{MaxSkew: &maxSkew},
 					},
+				},
+			},
+		},
+	}
+}
+
+func buildRollingUpdatePolicy(
+	name, namespace string,
+	rollingUpdate workloadsv1alpha2.RollingUpdateCoordinationStrategy,
+) *workloadsv1alpha2.CoordinatedPolicy {
+	return &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: workloadsv1alpha2.CoordinatedPolicySpec{
+			Policies: []workloadsv1alpha2.CoordinatedPolicyRule{
+				{
+					Name:     "rolling-update",
+					Roles:    []string{"prefill", "decode"},
+					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{RollingUpdate: &rollingUpdate},
 				},
 			},
 		},
