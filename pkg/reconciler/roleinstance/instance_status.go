@@ -688,6 +688,12 @@ func replaceConditionFrom(
 	}
 }
 
+// The next reconcile may only see the replacement and cannot reconstruct
+// the old Pod's identity. Retry transient rejections while we still have it.
+func retryRestartStatus(err error, retiringLegacy bool) bool {
+	return apierrors.IsConflict(err) || retiringLegacy && (apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err))
+}
+
 func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	observed instanceConditionInputs) error {
 	ownedTypes := controllerOwnedConditionTypes()
@@ -697,7 +703,10 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 		operations = newStatus
 	}
 	retiringLegacy := removesLegacyBaseline(&instance.Status, operations)
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	retriable := func(err error) bool {
+		return retryRestartStatus(err, retiringLegacy)
+	}
+	return retry.OnError(retry.DefaultBackoff, retriable, func() error {
 		clone := &workloadsv1alpha2.RoleInstance{}
 		reader := client.Reader(r.Client)
 		if (budgetManaged || retiringLegacy) && r.apiReader != nil {

@@ -2079,6 +2079,9 @@ func TestLegacyBaselineBudgetEnabledDuringCleanup(t *testing.T) {
 
 func TestLegacyBaselineAfterFallback(t *testing.T) {
 	t.Run("confirmed conflict", func(t *testing.T) { testFallbackRestart(t, true, false) })
+	t.Run("transient status rejections", func(t *testing.T) {
+		testFallbackRestart(t, true, false, apierrors.NewServiceUnavailable("unavailable"), apierrors.NewTooManyRequests("busy", 0))
+	})
 	t.Run("successful delete across spec change", func(t *testing.T) { testFallbackRestart(t, false, false) })
 	t.Run("concurrent UID and sibling edits", func(t *testing.T) { testFallbackRestart(t, true, true) })
 }
@@ -2130,7 +2133,7 @@ func writeAcrossSpecChange(t *testing.T, c client.WithWatch, ri *workloadsv1alph
 	*ri = *live
 }
 
-func testFallbackRestart(t *testing.T, conflict, concurrentUpdate bool) {
+func testFallbackRestart(t *testing.T, conflict, concurrentUpdate bool, rejections ...error) {
 	ctx := context.Background()
 	ri := newReadinessTestInstance()
 	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
@@ -2169,14 +2172,37 @@ func testFallbackRestart(t *testing.T, conflict, concurrentUpdate bool) {
 			return inner.Delete(ctx, obj, opts...)
 		},
 	}).Build()
-	control := synccontrol.New(c, c, record.NewFakeRecorder(20), nil)
+	// The informer still sees A when the direct reader can already verify B.
+	behind := true
+	cached := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if pod, ok := obj.(*v1.Pod); ok && behind && key == client.ObjectKeyFromObject(a) {
+				a.DeepCopyInto(pod)
+				return nil
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+	})
+	control := synccontrol.New(cached, c, record.NewFakeRecorder(20), nil)
 	t.Cleanup(func() { control.ClearRestarting(ri) })
 	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, statusUpdater: newStatusUpdater(c)}
 	stale := ri.Status.DeepCopy()
 	_, err = control.Update(ctx, ri, stale, target, target, nil, []*v1.Pod{a, sibling})
+	behind = false
 	if conflict {
 		require.True(t, apierrors.IsConflict(err), "got %v", err)
-		require.NoError(t, r.statusUpdater.UpdateInstanceStatus(ctx, ri, stale, []*v1.Pod{a, sibling}))
+		writer := interceptor.NewClient(c, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok && len(rejections) > 0 {
+					err := rejections[0]
+					rejections = rejections[1:]
+					return err
+				}
+				return inner.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+		require.NoError(t, newStatusUpdater(writer, c).UpdateInstanceStatus(ctx, ri, stale, []*v1.Pod{a, sibling}))
+		require.Empty(t, rejections)
 	} else {
 		require.NoError(t, err)
 		writeAcrossSpecChange(t, c, ri, stale)
