@@ -1415,3 +1415,30 @@ func TestGrantedDeleteDoesNotDependOnPodPatch(t *testing.T) {
 	require.NotContains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
 	require.NotContains(t, live.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
 }
+
+func TestStaleTerminatingRetryPreservesReplacement(t *testing.T) {
+	replacement := newReadinessTestInstance()
+	replacement.ResourceVersion = "20"
+	replacement.UID = "new"
+	replacement.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	replacement.Status.Phase = workloadsv1alpha2.RoleInstancePhaseCreating
+	replacement.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+	c := newLifecycleTestClient(t, replacement)
+	r := newLifecycleTestReconciler(t, c)
+
+	// The API has replaced the RI while the cache still holds the old grant
+	// and its Terminating status write has not succeeded.
+	stale := replacement.DeepCopy()
+	stale.UID = "old"
+	stale.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+	stale.ResourceVersion = "10"
+	stale.DeletionTimestamp = ptr.To(metav1.Now())
+	stale.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateTerminating)}
+	_, err := r.reconcileLifecycleDeletion(context.Background(), stale)
+	live := requireLifecycleInstance(t, c, replacement)
+	require.Equal(t, workloadsv1alpha2.RoleInstancePhaseCreating, live.Status.Phase)
+	require.Contains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+	require.True(t, apierrors.IsConflict(err), "%v", err)
+}

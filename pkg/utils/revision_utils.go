@@ -209,7 +209,10 @@ func ApplyRevision(
 			restoredRbg.Spec.Roles[i].Replicas = ptr.To(int32(1))
 		}
 		if lifecycle, exists := currentLifecycle[role.Name]; exists {
-			restoredRbg.Spec.Roles[i].Lifecycle = lifecycle.DeepCopy()
+			if workloadsv1alpha2.HasRoleInstanceLifecycleHooks(lifecycle) && !workloadsv1alpha2.IsStatefulRole(role) {
+				return nil, fmt.Errorf("cannot restore Stateless role %q with live lifecycle hooks, remove its hooks explicitly before rollback", role.Name)
+			}
+			role.Lifecycle = lifecycle.DeepCopy()
 		}
 	}
 
