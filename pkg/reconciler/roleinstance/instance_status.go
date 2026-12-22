@@ -30,11 +30,13 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	inplace "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
 	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
@@ -688,10 +690,18 @@ func replaceConditionFrom(
 	}
 }
 
+// A first crash after cleanup can start a wave with no baselines left.
+// Its Pod deletions still need to survive a concurrent spec update.
+func startsUnbudgetedWave(instance *workloadsv1alpha2.RoleInstance, next *workloadsv1alpha2.RoleInstanceStatus) bool {
+	return !synccontrol.HasRestartBudgetLifecycle(instance) &&
+		hasConditionTrue(next.Conditions, workloadsv1alpha2.RoleInstanceRestarting) &&
+		restartTrackingChanged(next.LastRestartTime, instance.Status.LastRestartTime, nil)
+}
+
 // The next reconcile may only see the replacement and cannot reconstruct
 // the old Pod's identity. Retry transient rejections while we still have it.
-func retryRestartStatus(err error, retiringLegacy bool) bool {
-	return apierrors.IsConflict(err) || retiringLegacy && (apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err))
+func retryRestartStatus(err error, restartEffects bool) bool {
+	return apierrors.IsConflict(err) || restartEffects && (apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err) || apierrors.IsServerTimeout(err))
 }
 
 func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
@@ -702,14 +712,14 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 	if operations == nil {
 		operations = newStatus
 	}
-	retiringLegacy := removesLegacyBaseline(&instance.Status, operations)
+	restartEffects := startsUnbudgetedWave(instance, operations) || removesLegacyBaseline(&instance.Status, operations)
 	retriable := func(err error) bool {
-		return retryRestartStatus(err, retiringLegacy)
+		return retryRestartStatus(err, restartEffects)
 	}
 	return retry.OnError(retry.DefaultBackoff, retriable, func() error {
 		clone := &workloadsv1alpha2.RoleInstance{}
 		reader := client.Reader(r.Client)
-		if (budgetManaged || retiringLegacy) && r.apiReader != nil {
+		if (budgetManaged || restartEffects) && r.apiReader != nil {
 			reader = r.apiReader
 		}
 		if err := reader.Get(ctx, types.NamespacedName{Namespace: instance.Namespace, Name: instance.Name}, clone); err != nil {
@@ -722,8 +732,8 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 		// The informer snapshot may predate the first budget configuration.
 		// Discover budget ownership from the fetched object as well.
 		budgetManaged = budgetManaged || synccontrol.HasRestartBudgetLifecycle(clone)
-		if budgetManaged || retiringLegacy {
-			if handled, err := r.handleStaleRestartStatus(ctx, instance, clone, operations, retiringLegacy); handled {
+		if budgetManaged || restartEffects {
+			if handled, err := r.handleStaleRestartStatus(ctx, instance, clone, operations, restartEffects); handled {
 				return err
 			}
 		}
@@ -807,16 +817,30 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 	})
 }
 
+// External writers can close a gate before changing the spec, or update
+// the custom blocker message without changing the condition status.
+func readinessGatesChanged(cached, live *workloadsv1alpha2.RoleInstance) bool {
+	for _, typ := range []workloadsv1alpha2.RoleInstanceConditionType{
+		workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, workloadsv1alpha2.RoleInstanceCustomReady,
+	} {
+		if !ptr.Equal(inplace.GetRoleInstanceCondition(cached, typ), inplace.GetRoleInstanceCondition(live, typ)) {
+			return true
+		}
+	}
+	return false
+}
+
 // Only a current observation can replace the full status.
 func (r *realStatusUpdater) handleStaleRestartStatus(ctx context.Context, instance, live *workloadsv1alpha2.RoleInstance,
-	next *workloadsv1alpha2.RoleInstanceStatus, retiringLegacy bool) (bool, error) {
+	next *workloadsv1alpha2.RoleInstanceStatus, restartEffects bool) (bool, error) {
 	if live.UID != instance.UID || live.DeletionTimestamp != nil {
 		return true, nil
 	}
-	if live.Generation == instance.Generation && live.Status.ObservedGeneration <= next.ObservedGeneration {
+	if live.Generation == instance.Generation && live.Status.ObservedGeneration <= next.ObservedGeneration &&
+		(!restartEffects || !readinessGatesChanged(instance, live)) {
 		return false, nil
 	}
-	if !retiringLegacy || !mergeRestartEffects(instance, next, &live.Status) {
+	if !restartEffects || !mergeRestartEffects(instance, next, &live.Status) {
 		return true, nil
 	}
 	return true, r.Status().Update(ctx, live)
@@ -834,8 +858,7 @@ func mergeRestartEffects(instance *workloadsv1alpha2.RoleInstance, next, live *w
 	}
 	// Budgeted waves commit tracking separately. A spec edit may enable a
 	// budget after an unbudgeted wave has already issued its deletions.
-	if synccontrol.HasRestartBudgetLifecycle(instance) || !hasConditionTrue(next.Conditions, workloadsv1alpha2.RoleInstanceRestarting) ||
-		!restartTrackingChanged(next.LastRestartTime, cached.LastRestartTime, live.LastRestartTime) {
+	if !startsUnbudgetedWave(instance, next) || next.LastRestartTime.Equal(live.LastRestartTime) {
 		return changed
 	}
 	// API timestamps have second precision. Never reopen a completed wave.

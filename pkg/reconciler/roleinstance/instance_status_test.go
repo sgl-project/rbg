@@ -2033,6 +2033,43 @@ func TestCalculateStatusPrunesStaleBaselinesOnPodRecreation(t *testing.T) {
 	require.Equal(t, expectedPruned, status.InPlaceUpdateContainerBaselines, "legacy baseline mirror must be pruned in sync")
 }
 
+func TestRestartCleanupPreservesLiveReadiness(t *testing.T) {
+	ctx := context.Background()
+	for _, gate := range []workloadsv1alpha2.RoleInstanceConditionType{workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, workloadsv1alpha2.RoleInstanceCustomReady} {
+		t.Run(string(gate), func(t *testing.T) {
+			ri := newReadinessTestInstance()
+			ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{"old": {"main": {ImageID: "v1"}}})
+			ri.Status.Conditions = append(ri.Status.Conditions,
+				workloadsv1alpha2.RoleInstanceCondition{Type: workloadsv1alpha2.RoleInstanceReady, Status: v1.ConditionTrue},
+				workloadsv1alpha2.RoleInstanceCondition{Type: workloadsv1alpha2.RoleInstanceCustomReady, Status: v1.ConditionFalse, Message: "previous"},
+			)
+			live := ri.DeepCopy()
+			for i := range live.Status.Conditions {
+				cond := &live.Status.Conditions[i]
+				if cond.Type == gate {
+					cond.Status = v1.ConditionFalse
+					cond.Message = "new blocker"
+				}
+				if cond.Type == workloadsv1alpha2.RoleInstanceReady && gate == workloadsv1alpha2.RoleInstanceInPlaceUpdateReady {
+					cond.Status = v1.ConditionFalse
+				}
+			}
+			c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(live).Build()
+			next := ri.Status.DeepCopy()
+			next.SetRestartContainerBaselines(nil)
+			next.LastReadyGeneration = ri.Generation
+			updater := &realStatusUpdater{Client: c, apiReader: c}
+			require.NoError(t, updater.updateStatus(ctx, ri, next, instanceConditionInputs{}))
+			got := &workloadsv1alpha2.RoleInstance{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), got))
+			require.Empty(t, got.Status.RestartContainerBaselines)
+			require.Empty(t, got.Status.InPlaceUpdateContainerBaselines)
+			require.Equal(t, live.Status.Conditions, got.Status.Conditions)
+			require.Zero(t, got.Status.LastReadyGeneration)
+		})
+	}
+}
+
 func TestLegacyBaselineMixedUpdate(t *testing.T) {
 	ri := newReadinessTestInstance()
 	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
@@ -2045,7 +2082,7 @@ func TestLegacyBaselineMixedUpdate(t *testing.T) {
 	next.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
 		"sibling": {"main": {PodUID: "s", ImageID: "v1"}},
 	})
-	writeAcrossSpecChange(t, c, ri, next)
+	writeAcrossSpecChange(t, c, ri, next, false)
 }
 
 func TestLegacyBaselineBudgetEnabledDuringCleanup(t *testing.T) {
@@ -2082,13 +2119,16 @@ func TestLegacyBaselineAfterFallback(t *testing.T) {
 	t.Run("transient status rejections", func(t *testing.T) {
 		testFallbackRestart(t, true, false, apierrors.NewServiceUnavailable("unavailable"), apierrors.NewTooManyRequests("busy", 0))
 	})
+	t.Run("server timeout", func(t *testing.T) {
+		testFallbackRestart(t, true, false, apierrors.NewServerTimeout(workloadsv1alpha2.SchemeGroupVersion.WithResource("roleinstances").GroupResource(), "update", 0))
+	})
 	t.Run("successful delete across spec change", func(t *testing.T) { testFallbackRestart(t, false, false) })
 	t.Run("concurrent UID and sibling edits", func(t *testing.T) { testFallbackRestart(t, true, true) })
 }
 
 // Advance the backoff configuration between the status GET and PUT.
 // The fake client requires an explicit generation bump.
-func writeAcrossSpecChange(t *testing.T, c client.WithWatch, ri *workloadsv1alpha2.RoleInstance, next *workloadsv1alpha2.RoleInstanceStatus) {
+func writeAcrossSpecChange(t *testing.T, c client.WithWatch, ri *workloadsv1alpha2.RoleInstance, next *workloadsv1alpha2.RoleInstanceStatus, enableBudget bool) {
 	t.Helper()
 	ctx := context.Background()
 	writes := 0
@@ -2100,8 +2140,15 @@ func writeAcrossSpecChange(t *testing.T, c client.WithWatch, ri *workloadsv1alph
 				live := &workloadsv1alpha2.RoleInstance{}
 				require.NoError(t, inner.Get(ctx, key, live))
 				live.Spec.RestartPolicyConfig.BaseDelaySeconds = ptr.To(live.Spec.GetBaseDelaySeconds() + 15)
+				if enableBudget {
+					live.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](2)
+				}
 				live.Generation++
 				require.NoError(t, inner.Update(ctx, live))
+				if enableBudget {
+					live.Status.GroupRestartCount = 1
+					require.NoError(t, inner.Status().Update(ctx, live))
+				}
 			}
 			return inner.SubResource(sub).Update(ctx, obj, opts...)
 		},
@@ -2129,6 +2176,10 @@ func writeAcrossSpecChange(t *testing.T, c client.WithWatch, ri *workloadsv1alph
 	if next.LastRestartTime != nil {
 		require.NotNil(t, live.Status.LastRestartTime)
 		require.Equal(t, next.LastRestartTime.Unix(), live.Status.LastRestartTime.Unix())
+	}
+	if enableBudget {
+		require.EqualValues(t, 1, live.Status.GroupRestartCount)
+		require.EqualValues(t, 2, *live.Spec.RestartPolicyConfig.MaxGroupRestarts)
 	}
 	*ri = *live
 }
@@ -2205,7 +2256,7 @@ func testFallbackRestart(t *testing.T, conflict, concurrentUpdate bool, rejectio
 		require.Empty(t, rejections)
 	} else {
 		require.NoError(t, err)
-		writeAcrossSpecChange(t, c, ri, stale)
+		writeAcrossSpecChange(t, c, ri, stale, false)
 		require.NoError(t, c.Create(ctx, b))
 	}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
@@ -2252,12 +2303,13 @@ func testFallbackRestart(t *testing.T, conflict, concurrentUpdate bool, rejectio
 	wave := reconcilePods()
 	require.EqualValues(t, 1, wave.RestartCount, "B's first crash must trigger instance recreation")
 	require.NotNil(t, wave.LastRestartTime)
-	if concurrentUpdate {
-		for _, pod := range pods {
-			require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})))
-		}
-		writeAcrossSpecChange(t, c, ri, wave)
+	if !concurrentUpdate {
+		require.Empty(t, ri.Status.GetRestartContainerBaselines())
 	}
+	for _, pod := range pods {
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})))
+	}
+	writeAcrossSpecChange(t, c, ri, wave, !concurrentUpdate)
 }
 
 func TestLegacyBaselineWaveRecovery(t *testing.T) {
@@ -2300,7 +2352,7 @@ func TestLegacyBaselineWaveRecovery(t *testing.T) {
 	require.ErrorContains(t, res.err, "delete failed")
 	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{})))
 	require.EqualValues(t, 1, next.RestartCount)
-	writeAcrossSpecChange(t, c, ri, next)
+	writeAcrossSpecChange(t, c, ri, next, false)
 
 	// Lose the in-memory wave marker. The persisted guard must drain B before replacing A.
 	control.ClearRestarting(ri)
