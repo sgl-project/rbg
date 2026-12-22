@@ -136,9 +136,13 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		if isGangSchedulingEnabled(updateInstance) {
 			for _, pod := range inactivePods {
 				if pod.DeletionTimestamp != nil && IsDesiredMember(updateInstance, pod) {
+					delay, err := c.refreshDuringGangDrain(ctx, updateInstance, updateRevision.Name, pods)
+					if err != nil {
+						return true, 0, err
+					}
 					klog.V(4).InfoS("Waiting for terminating gang member before creating Pods",
-						"roleInstance", klog.KObj(updateInstance), "pod", klog.KObj(pod), "requeueAfter", restartWaveDrainRequeueAfter)
-					return false, restartWaveDrainRequeueAfter, nil
+						"roleInstance", klog.KObj(updateInstance), "pod", klog.KObj(pod), "requeueAfter", delay)
+					return false, delay, nil
 				}
 			}
 		}
@@ -146,6 +150,26 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return scaled, 0, scaleErr
 	}
 	return false, 0, nil
+}
+
+// A positive Scale delay skips Update. Finish grace and readiness on active
+// target members without starting updates or replacing any Pod during the drain.
+func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, target string, pods []*v1.Pod) (time.Duration, error) {
+	delay := restartWaveDrainRequeueAfter
+	control := instancecore.NewForUpdate(instance, target)
+	for _, pod := range pods {
+		if !instanceutil.EqualToRevisionHash("", pod, target) {
+			continue
+		}
+		result := c.inplaceControl.Refresh(ctx, pod, control.GetUpdateOptions())
+		if result.RefreshErr != nil {
+			return 0, fmt.Errorf("refresh gang member %s: %w", pod.Name, result.RefreshErr)
+		}
+		if result.DelayDuration > 0 {
+			delay = min(delay, result.DelayDuration)
+		}
+	}
+	return delay, nil
 }
 
 type expectationDiff struct {

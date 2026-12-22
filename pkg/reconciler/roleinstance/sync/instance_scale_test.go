@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/inplaceupdate"
 )
 
 // TestShouldRecreateInstance tests the shouldRecreateInstance function
@@ -3589,6 +3590,112 @@ func restartScaleClient(t *testing.T, instance *workloadsv1alpha2.RoleInstance, 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(instance).
 		WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
 	return c, &realControl{Client: c, apiReader: c, recorder: record.NewFakeRecorder(10)}
+}
+
+func gangWorkerRevision(name, command string) *apps.ControllerRevision {
+	return &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Data:       runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{"spec":{"components":[{"name":"worker","template":{"spec":{"containers":[{"name":"main","image":"nginx:2.0","command":[%q]}]}}}]}}`, command))},
+	}
+}
+
+func TestScaleGangCommandChangeWaitsForLastMember(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	defer waveDeletesIssued.Delete(instanceKey(instance))
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.Components[0].Template.Spec.Containers = []corev1.Container{{Name: "main", Image: "nginx:2.0", Command: []string{"new"}}}
+	old, target := gangWorkerRevision("revision-1", "old"), gangWorkerRevision("revision-2", "new")
+	for _, pod := range pods {
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+	}
+	pods[1].Finalizers = []string{"test.rbg.io/hold"}
+	c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+	control.inplaceControl = inplaceupdate.New(c)
+	scaled, _, err := control.Scale(ctx, instance, old, target, nil, pods, nil)
+	require.NoError(t, err)
+	require.True(t, scaled)
+	held := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), held))
+	require.NotNil(t, held.DeletionTimestamp)
+	require.Equal(t, pods[1].UID, held.UID)
+	scaled, delay, err := control.Scale(ctx, instance, old, target, nil, nil, []*corev1.Pod{held})
+	require.NoError(t, err)
+	require.False(t, scaled)
+	require.Positive(t, delay)
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})))
+
+	held.Finalizers = nil
+	require.NoError(t, c.Update(ctx, held))
+	scaled, delay, err = control.Scale(ctx, instance, old, target, nil, nil, nil)
+	require.NoError(t, err)
+	require.True(t, scaled)
+	require.Zero(t, delay)
+	for _, pod := range pods {
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+		require.Equal(t, []string{"new"}, got.Spec.Containers[0].Command)
+	}
+}
+
+func TestScaleRefreshesSurvivorDuringGangDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		grace   bool
+		pending bool
+	}{
+		{name: "pending grace", grace: true, pending: true},
+		{name: "expired grace", grace: true},
+		{name: "image already applied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			instance, pods := restartScaleFixture()
+			instance.Spec.RestartPolicyConfig = nil
+			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			rev := gangWorkerRevision("revision-1", "run")
+			active, held := pods[0], pods[1]
+			held.DeletionTimestamp = ptr.To(metav1.Now())
+			held.Finalizers = []string{"test.rbg.io/hold"}
+			active.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+			active.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+			active.Status.Conditions = []corev1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: corev1.ConditionFalse}}
+			start := time.Now().Add(-time.Minute)
+			if tc.pending {
+				start = time.Now()
+			}
+			active.Annotations = map[string]string{
+				constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-1","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"old"}}}`, start.UTC().Format(time.RFC3339)),
+			}
+			image := "nginx:2.0"
+			if tc.grace {
+				image = "nginx:1.0"
+				active.Annotations[constants.InPlaceUpdateGraceKey] = `{"revision":"revision-1","containerImages":{"main":"nginx:2.0"},"graceSeconds":10}`
+			}
+			active.Spec.Containers = []corev1.Container{{Name: "main", Image: image}}
+			active.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: image, ImageID: image}}
+			c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+			control.inplaceControl = inplaceupdate.New(c)
+			scaled, delay, err := control.Scale(ctx, instance, rev, rev, nil, pods[:1], pods[1:])
+			require.NoError(t, err)
+			require.False(t, scaled)
+			require.Positive(t, delay)
+			got := &corev1.Pod{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
+			if tc.pending {
+				require.LessOrEqual(t, delay, 10*time.Second)
+				require.Equal(t, "nginx:1.0", got.Spec.Containers[0].Image)
+				require.Contains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+				return
+			}
+			require.Equal(t, "nginx:2.0", got.Spec.Containers[0].Image)
+			require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+			if !tc.grace {
+				require.Equal(t, corev1.ConditionTrue, got.Status.Conditions[0].Status)
+			}
+		})
+	}
 }
 
 func TestScaleWaitsForDrainingGang(t *testing.T) {
