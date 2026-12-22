@@ -2545,18 +2545,29 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 }
 
 func TestGangReplacementReconcile(t *testing.T) {
-	for _, scenario := range []string{"stale instance", "loss before plan", "cached predecessor", "uncached replacement", "retirement conflict", "lost after create", "failed after create"} {
+	for _, scenario := range []string{
+		"stale instance", "in-place fallback", "stale instance without limit", "delayed add",
+		"loss before plan", "failure before plan", "cached predecessor", "uncached replacement",
+		"retirement conflict", "transient retirement error", "lost after create", "failed after create",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			ri := newReadinessTestInstance()
 			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
 			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
-			if scenario != "stale instance" {
+			switch scenario {
+			case "in-place fallback":
+				ri.Spec.UpdatePolicy.Type = workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible
+			case "stale instance without limit", "delayed add":
+				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+			case "stale instance":
+				ri.Spec.RestartPolicyConfig = nil
+			default:
 				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0)}
 			}
 			revisions := revisioncontrol.NewRevisionControl()
 			prev := ri.DeepCopy()
-			prev.Spec.Components[0].Template.Annotations = map[string]string{"version": "old"}
+			prev.Spec.Components[0].Template.Spec.NodeName = "previous-node"
 			old, err := revisions.NewRevision(prev, 1, new(int32))
 			require.NoError(t, err)
 			target, err := revisions.NewRevision(ri, 2, new(int32))
@@ -2599,6 +2610,9 @@ func TestGangReplacementReconcile(t *testing.T) {
 				Patch: func(ctx context.Context, b client.WithWatch, o client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					if conflict {
 						conflict = false
+						if scenario == "transient retirement error" {
+							return apierrors.NewServiceUnavailable("temporary outage")
+						}
 						return apierrors.NewConflict(schema.GroupResource{Resource: "roleinstances"}, ri.Name, stderrors.New("concurrent write"))
 					}
 					return b.Patch(ctx, o, patch, opts...)
@@ -2621,6 +2635,7 @@ func TestGangReplacementReconcile(t *testing.T) {
 			rec := record.NewFakeRecorder(100)
 			r := &reconciler{Client: c, scheme: scheme, recorder: rec, syncControl: synccontrol.New(c, live, rec, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
 			key := client.ObjectKeyFromObject(ri)
+			t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
 			list := func() []v1.Pod {
 				l := &v1.PodList{}
 				require.NoError(t, live.List(ctx, l))
@@ -2638,9 +2653,15 @@ func TestGangReplacementReconcile(t *testing.T) {
 				require.NoError(t, err)
 				return members
 			}
-			if scenario == "loss before plan" {
+			if scenario == "loss before plan" || scenario == "failure before plan" {
 				cached = &v1.PodList{Items: list()}
-				require.NoError(t, live.Delete(ctx, router))
+				if scenario == "failure before plan" {
+					require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), router))
+					router.Status.Phase = v1.PodFailed
+					require.NoError(t, live.Status().Update(ctx, router))
+				} else {
+					require.NoError(t, live.Delete(ctx, router))
+				}
 				got := run(nil)
 				require.Empty(t, plan(got))
 				require.True(t, got.Status.RestartBudgetExhausted)
@@ -2649,13 +2670,13 @@ func TestGangReplacementReconcile(t *testing.T) {
 			}
 			require.Len(t, plan(run(nil)), 2)
 			switch scenario {
-			case "stale instance":
+			case "stale instance", "in-place fallback", "stale instance without limit":
 				require.NoError(t, live.Delete(ctx, router))
 				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(sidecar), sidecar))
 				instanceutil.WriteRevisionHash(sidecar, target.Name)
 				require.NoError(t, live.Update(ctx, sidecar))
 				stale = true
-				run(nil)
+				require.Zero(t, run(nil).Status.RestartCount)
 				require.False(t, stale)
 				require.Zero(t, attempts.Load())
 				run(nil)
@@ -2690,11 +2711,21 @@ func TestGangReplacementReconcile(t *testing.T) {
 				require.NoError(t, live.Delete(ctx, router))
 			default:
 				run(nil) // Drain both selected UIDs.
+				conflict = scenario == "transient retirement error"
 				got := run(injected)
 				require.Equal(t, target.Name, got.Status.CurrentRevision)
 				pods := list()
 				require.Len(t, pods, 1)
 				require.NotContains(t, plan(got), pods[0].Name)
+				if scenario == "delayed add" {
+					cached = &v1.PodList{}
+					require.Zero(t, run(nil).Status.RestartCount)
+					require.Len(t, list(), 1)
+					cached = nil
+					require.NoError(t, live.Delete(ctx, &pods[0]))
+					require.EqualValues(t, 1, run(nil).Status.RestartCount)
+					return
+				}
 				if scenario == "failed after create" {
 					pods[0].Status.Phase = v1.PodFailed
 					require.NoError(t, live.Status().Update(ctx, &pods[0]))

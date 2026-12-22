@@ -96,7 +96,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
 	if updateInstance.Annotations[gangReplacementKey] != "" {
 		if hold, err := c.resumeGangReplacement(ctx, updateInstance, pods, inactivePods); hold || err != nil {
-			return true, restartWaveDrainRequeueAfter, err
+			return waitForGang(updateInstance, "Waiting for planned gang members to drain", err)
 		}
 	}
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
@@ -121,7 +121,8 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	if diffRes.gangReplacement {
 		// Always stop here, even on a failed write. Update must never fall
 		// through to individual Pod deletion for this batch.
-		return true, restartWaveDrainRequeueAfter, c.startGangReplacement(ctx, updateInstance, diffRes.toDeletePod, selectedControllerRevision(updateRevision))
+		err := c.startGangReplacement(ctx, updateInstance, diffRes.toDeletePod, selectedControllerRevision(updateRevision))
+		return waitForGang(updateInstance, "Waiting for gang replacement plan", err)
 	}
 	if diffRes.toDeleteNum > 0 {
 		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
@@ -142,14 +143,14 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// A reused RI still owns the draining Pods, so the foreign-owner
 		// check in createPods cannot prevent a partial gang replacement.
 		// On rollback even a Pod at the target revision may be draining.
-		if isGangSchedulingEnabled(updateInstance) && updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
-			// The Pod watch can report a gap before the RI watch reports the plan.
-			if updateInstance.Annotations[gangReplacementKey] == "" {
-				fresh, err := c.readBudgetInstance(ctx, updateInstance)
-				if err != nil || fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != "" {
-					return true, restartWaveDrainRequeueAfter, err
-				}
+		// In-place updates can also fall back to a gang replacement.
+		if isGangSchedulingEnabled(updateInstance) && updateInstance.Annotations[gangReplacementKey] == "" {
+			fresh, err := c.readBudgetInstance(ctx, updateInstance)
+			if err != nil || fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != "" {
+				return waitForGang(updateInstance, "Waiting for gang replacement plan cache", err)
 			}
+		}
+		if isGangSchedulingEnabled(updateInstance) && updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
 			for _, pod := range inactivePods {
 				if pod.DeletionTimestamp != nil && IsDesiredMember(updateInstance, pod) {
 					klog.V(4).InfoS("Waiting for terminating gang member before creating Pods",
@@ -428,6 +429,12 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 				return &expectationDiff{requeueAfter: RestartBudgetRequeueAfter}, nil
 			}
 			return &expectationDiff{toDeleteNum: len(livePods), toDeletePod: livePods, waveStarted: true}, nil
+		}
+		if isGangSchedulingEnabled(instance) {
+			if confirmed, err := c.confirmGangRestart(ctx, instance); err != nil || !confirmed {
+				klog.V(4).InfoS("Waiting for gang restart observations to agree", "roleInstance", klog.KObj(instance), "requeueAfter", restartWaveDrainRequeueAfter)
+				return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, err
+			}
 		}
 		// Name the trigger before the wave marks the instance as restarting, which
 		// disarms the missing-member check.
@@ -1381,6 +1388,7 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 //     and it stays (False, RestartCompleted) until the replacement group becomes
 //     Ready, so replacements that are still being created never look lost.
 //
+// Planned gang gaps are exempt until a replacement is confirmed.
 // The caller's generation and revision guards still apply. While a backoff is
 // pending the slot stays empty, and the instance is recreated once it expires.
 func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (string, bool) {
