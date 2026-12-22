@@ -26,6 +26,7 @@ import (
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/lru"
@@ -104,30 +105,8 @@ func HookReleased(instance *workloadsv1alpha2.RoleInstance, hook *workloadsv1alp
 	return len(PendingSignals(instance, hook)) == 0
 }
 
-// EnterHook writes the hook state, signal labels, and the durable key record
-// in one RoleInstance metadata write, then propagates the labels to Pods.
-func (c *HookControl) EnterHook(
-	ctx context.Context,
-	instance *workloadsv1alpha2.RoleInstance,
-	state constants.RoleInstanceLifecycleHookStateType,
-	hook *workloadsv1alpha2.RoleInstanceLifecycleHook,
-	pods []*v1.Pod,
-) error {
-	if instance == nil {
-		return nil
-	}
-	if hook == nil {
-		return c.SetHookState(ctx, instance, state, pods)
-	}
-
-	if err := c.PublishHook(ctx, instance, state, hook); err != nil {
-		return err
-	}
-	return c.mirrorSignalLabels(ctx, instance, pods)
-}
-
 // PublishHook persists a hook on its authoritative RI. The caller must sync
-// the Pod mirrors, which can be delayed until after status for postReady.
+// the Pod mirrors separately after publishing the phase.
 func (c *HookControl) PublishHook(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
@@ -164,7 +143,6 @@ func (c *HookControl) SetHookState(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
 	state constants.RoleInstanceLifecycleHookStateType,
-	pods []*v1.Pod,
 ) error {
 	if instance == nil {
 		return nil
@@ -188,17 +166,7 @@ func (c *HookControl) SetHookState(
 	for key := range recorded {
 		delete(instance.Labels, key)
 	}
-	if err := c.Patch(ctx, instance,
-		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-		return err
-	}
-	// Once granted, retry any superseded signals after the workload and
-	// status have progressed, just like the original asynchronous postReady.
-	retiredPostReady := state == "" && HookState(base) == constants.RoleInstanceHookStatePostReady && instance.DeletionTimestamp == nil
-	if retiredPostReady || state == constants.RoleInstanceHookStateUpdating || state == constants.RoleInstanceHookStateRecovering {
-		return nil
-	}
-	return c.mirrorSignalLabels(ctx, instance, pods)
+	return c.Patch(ctx, instance, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 // EnsurePreDeleteFinalizer adds the reserved finalizer before deletion can begin.
@@ -345,7 +313,10 @@ func (c *HookControl) mirrorSignalLabels(
 		// Patch decodes a fresh object. Keep the status and revision snapshot
 		// used for the hook decision intact until Scale and Update finish.
 		if err := c.Patch(ctx, pod.DeepCopy(), client.RawPatch(types.MergePatchType, data)); err != nil {
-			failures = append(failures, err)
+			// An authorized update may already have removed this member.
+			if !apierrors.IsNotFound(err) {
+				failures = append(failures, err)
+			}
 			continue
 		}
 		for key := range labels {
@@ -389,7 +360,7 @@ func (c *HookControl) SyncAfterStatus(
 	lifecycle *workloadsv1alpha2.RoleInstanceLifecycle,
 	pods []*v1.Pod,
 ) error {
-	if instance == nil || !MirrorsAfterStatus(instance) {
+	if instance == nil {
 		return nil
 	}
 	if err := c.SyncRuntimeLabels(ctx, instance, lifecycle, pods); err != nil {
@@ -398,7 +369,7 @@ func (c *HookControl) SyncAfterStatus(
 	if HookState(instance) != constants.RoleInstanceHookStatePostReady || lifecycle == nil || !HookReleased(instance, lifecycle.PostReady) {
 		return nil
 	}
-	return c.SetHookState(ctx, instance, "", pods)
+	return c.SetHookState(ctx, instance, "")
 }
 
 func activeSignals(state constants.RoleInstanceLifecycleHookStateType, cfg *workloadsv1alpha2.RoleInstanceLifecycle) map[string]string {
@@ -435,18 +406,6 @@ func transitionKeys(previous *workloadsv1alpha2.RoleInstance) map[string]struct{
 		}
 	}
 	return keys
-}
-
-// MirrorsAfterStatus identifies operations whose Pod mirrors must never
-// gate workload progress. Pending barriers still synchronize before release.
-func MirrorsAfterStatus(instance *workloadsv1alpha2.RoleInstance) bool {
-	state := HookState(instance)
-	if state == "" {
-		// A retired postReady has no state, but its cleanup record survives
-		// configuration removal until every remaining mirror is clean.
-		return instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != ""
-	}
-	return state == constants.RoleInstanceHookStatePostReady || state == constants.RoleInstanceHookStateUpdating || state == constants.RoleInstanceHookStateRecovering
 }
 
 func recordedSignalKeys(instance *workloadsv1alpha2.RoleInstance) map[string]struct{} {

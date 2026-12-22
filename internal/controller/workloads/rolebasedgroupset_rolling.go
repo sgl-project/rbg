@@ -110,6 +110,11 @@ func groupSetNameOrdinal(set *workloadsv1alpha2.RoleBasedGroupSet, child *worklo
 	return index, err == nil && index >= 0 && strconv.Itoa(index) == suffix
 }
 
+func pendingLifecycleGeneration(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	return !groupSetChildReady(child) && child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) &&
+		(child.Status.ObservedGeneration < child.Generation || meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)))
+}
+
 func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
 	if !child.DeletionTimestamp.IsZero() || child.Status.ObservedGeneration < child.Generation ||
 		!meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) {
@@ -343,7 +348,9 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 		// Changing lifecycle advances the child's generation. An outdated
 		// rollout target must receive it in the budgeted spec write below,
 		// or every target would look unavailable on the next pass.
-		if matches || (valid && index < limits.partition) {
+		// A protected child may be waiting for a hook the new template
+		// removed. Keep its hooks live without advancing its workload.
+		if matches || (valid && index < limits.partition) || pendingLifecycleGeneration(child) {
 			if syncGroupSetLifecycles(set, updated) {
 				// A second template edit can arrive before the child observes
 				// this write. Its stale generation is not a free repair slot.
@@ -604,8 +611,7 @@ func (r *RoleBasedGroupSetReconciler) rolloutGroupSetChildren(
 		isReady := groupSetChildReady(child)
 		// A hook-only change can be observed before downstream rollout status
 		// settles. A still-serving child is not a free repair in that window.
-		if !isReady && child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) &&
-			(child.Status.ObservedGeneration < child.Generation || meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))) {
+		if pendingLifecycleGeneration(child) {
 			continue
 		}
 		if isReady && ready <= minimumReady {

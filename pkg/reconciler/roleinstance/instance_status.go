@@ -780,7 +780,16 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 			clone.Status.RestartCount = liveBudget.RestartCount
 			clone.Status.LastRestartTime = liveBudget.LastRestartTime
 		}
-		return r.Status().Update(ctx, clone)
+		// Carry our own status write into the optimistic hook cleanup. Never
+		// adopt a newer version across a concurrent acknowledgement or spec edit.
+		sameVersion := clone.ResourceVersion == instance.ResourceVersion
+		if err := r.Status().Update(ctx, clone); err != nil {
+			return err
+		}
+		if sameVersion && instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
+			instance.ResourceVersion = clone.ResourceVersion
+		}
+		return nil
 	})
 }
 

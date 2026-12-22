@@ -65,8 +65,11 @@ func TestHookControlEnterAndCleanup(t *testing.T) {
 	lifecycle := &workloadsv1alpha2.RoleInstanceLifecycle{PreUpdate: hook}
 
 	stale := pod.DeepCopy()
-	if err := control.EnterHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook, []*corev1.Pod{pod}); err != nil {
-		t.Fatalf("EnterHook() error = %v", err)
+	if err := control.PublishHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.mirrorSignalLabels(ctx, instance, []*corev1.Pod{pod}); err != nil {
+		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(instance), instance); err != nil {
 		t.Fatal(err)
@@ -296,9 +299,11 @@ func TestHookControlMirrorsEmptyValuedSignal(t *testing.T) {
 		SignalLabels: map[string]string{"example.com/drain": ""},
 	}
 	control := NewHookControl(c)
-	if err := control.EnterHook(
-		ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook, []*corev1.Pod{pod}); err != nil {
-		t.Fatalf("EnterHook() error = %v", err)
+	if err := control.PublishHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.mirrorSignalLabels(ctx, instance, []*corev1.Pod{pod}); err != nil {
+		t.Fatal(err)
 	}
 
 	storedPod := &corev1.Pod{}
@@ -360,9 +365,8 @@ func TestHookControlSyncAfterStatus(t *testing.T) {
 	lifecycle := &workloadsv1alpha2.RoleInstanceLifecycle{PostReady: hook}
 
 	// The signal label is still present: the executor has not acknowledged.
-	if err := control.EnterHook(
-		ctx, instance, constants.RoleInstanceHookStatePostReady, hook, []*corev1.Pod{}); err != nil {
-		t.Fatalf("EnterHook() error = %v", err)
+	if err := control.PublishHook(ctx, instance, constants.RoleInstanceHookStatePostReady, hook); err != nil {
+		t.Fatal(err)
 	}
 	if err := control.SyncAfterStatus(ctx, instance, lifecycle, []*corev1.Pod{pod}); err != nil {
 		t.Fatalf("SyncAfterStatus() error = %v", err)
