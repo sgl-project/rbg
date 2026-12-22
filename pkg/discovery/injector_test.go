@@ -646,7 +646,7 @@ func TestLeaderAddressPlaceholderStaysWithExistingContainer(t *testing.T) {
 	PrepareLeaderWorkerPatternEnv(template, map[string]corev1.EnvVar{"main": legacy})
 	RemoveTemporaryLeaderAddresses(template)
 
-	vars := buildLwsEnv()
+	vars := buildLwpEnv()
 	if diff := cmp.Diff(vars, template.Spec.Containers[0].Env); diff != "" {
 		t.Fatalf("new container inherited a placeholder (-want +got):\n%s", diff)
 	}

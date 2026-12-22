@@ -47,7 +47,7 @@ func (g *EnvBuilder) Build() []corev1.EnvVar {
 	return envVars
 }
 
-func buildLwsEnv() []corev1.EnvVar {
+func buildLwpEnv() []corev1.EnvVar {
 	return []corev1.EnvVar{
 		{
 			Name: constants.EnvRBGIndex,

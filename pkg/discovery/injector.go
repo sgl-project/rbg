@@ -130,7 +130,7 @@ func (i *DefaultInjector) InjectEnv(
 
 // PrepareLeaderWorkerPatternEnv reserves the original address slot for indexed env patches.
 func PrepareLeaderWorkerPatternEnv(podSpec *corev1.PodTemplateSpec, legacyAddresses map[string]corev1.EnvVar) {
-	envVars := buildLwsEnv()
+	envVars := buildLwpEnv()
 	for idx := range podSpec.Spec.Containers {
 		container := &podSpec.Spec.Containers[idx]
 		address, ok := legacyAddresses[container.Name]
