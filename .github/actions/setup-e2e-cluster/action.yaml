@@ -32,7 +32,7 @@ inputs:
   go_version:
     description: Go version used by the composite action
     required: false
-    default: "1.26.6"
+    default: "1.26.12"
   kubernetes_version:
     description: kindest/node image tag
     required: false
@@ -85,7 +85,7 @@ runs:
     - name: Set up Go
       uses: actions/setup-go@v5.5.0
       with:
-        go-version: 1.26.6
+        go-version: 1.26.12
         cache: true
 
     - name: Install Kind
