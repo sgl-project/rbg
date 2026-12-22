@@ -44,6 +44,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/inplaceupdate"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
+	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 )
 
 func TestGangRevisionDecision(t *testing.T) {
@@ -99,6 +100,32 @@ func TestGangRevisionDecision(t *testing.T) {
 		_, err := control.updatePod(ctx, instance, &instance.Status, target, history, pods[1])
 		require.ErrorContains(t, err, "in-place update declined")
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), &corev1.Pod{}))
+	})
+	t.Run("malformed member ID respects deletion order", func(t *testing.T) {
+		instance, pods := fixture(t)
+		instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+		pods[1].Labels[constants.ComponentIDLabelKey] = "bad"
+		c, _ := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+		control := New(c, c, record.NewFakeRecorder(10), nil).(*realControl)
+		check := func(active []*corev1.Pod, want *corev1.Pod) {
+			t.Helper()
+			diff, err := control.calculateDiffsWithExpectation(ctx, instance, old, target, history, active, nil)
+			require.NoError(t, err)
+			require.Equal(t, 1, diff.toDeleteNum)
+			require.Equal(t, []*corev1.Pod{want}, diff.toDeletePod)
+		}
+		check(pods, pods[1])
+
+		side := workloadsv1alpha2.RoleInstanceComponent{Name: "side", Size: ptr.To[int32](1)}
+		side.Template.Annotations = map[string]string{componentdiscovery.ComponentDependsOnAnnotationKey: `{"deleteAfter":["worker"]}`}
+		instance.Spec.Components = append(instance.Spec.Components, side)
+		excess := pods[0].DeepCopy()
+		excess.Name = "restart-scale-side-1"
+		excess.UID = "side-1"
+		excess.Labels[constants.ComponentNameLabelKey] = "side"
+		excess.Labels[constants.ComponentIDLabelKey] = "1"
+		check([]*corev1.Pod{pods[0], pods[1], excess}, pods[1])
+		check([]*corev1.Pod{pods[0], excess}, excess)
 	})
 	t.Run("scale in a removed component", func(t *testing.T) {
 		instance, pods := fixture(t)
