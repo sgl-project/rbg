@@ -766,3 +766,34 @@ func TestUpdatedInstancePositions_ReadsTheChildLayout(t *testing.T) {
 	require.Equal(t, map[int32]bool{1: true, 2: true}, positions,
 		"ordinals 2 and 3 are positions 1 and 2 in a membership that skips ordinal 1")
 }
+
+// A scale-up keeps the positions the child reported: the members it has are still the same members at
+// the same positions, with the new ones appended. Dropping them because the replica count moved falls
+// back to counting, which credits the updated instance to the boundary and lets the new members update
+// on top of it.
+func TestInvariant_PartitionKeepsPositionsAcrossAScaleUp(t *testing.T) {
+	// Paused stateful role at eight replicas, position 3 updated, partition 7, scaled to nine with a
+	// band target of two.
+	scaled := partitionInput{
+		rendered:  9,
+		stateful:  true,
+		target:    2,
+		hasTarget: true,
+		observed: roleProgressAtTargetRevision{
+			known:            true,
+			updated:          1,
+			heldPartition:    ptr.To(intstr.FromInt32(7)),
+			replicas:         8,
+			updatedPositions: map[int32]bool{3: true},
+		},
+	}
+	assert.Equal(t, int32(8), partitionFor(scaled),
+		"the retained position counts against the target, so the boundary holds at 8")
+
+	// The same state without positions is the counting reading the reviewer reports: it grants 7 and
+	// lets positions 7 and 8 update alongside position 3.
+	withoutPositions := scaled
+	withoutPositions.observed.updatedPositions = nil
+	assert.Equal(t, int32(7), partitionFor(withoutPositions),
+		"the count alone grants 7, which is the over-grant the positions prevent")
+}

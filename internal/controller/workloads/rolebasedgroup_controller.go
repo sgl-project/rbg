@@ -3227,7 +3227,12 @@ func partitionFor(in partitionInput) int32 {
 	// they are only used when that layout is the one this derivation measures against and they agree
 	// with the count the child reports; otherwise the counting reading below stands.
 	exactPositions := in.observed.updatedPositions
-	if exactPositions != nil && (in.observed.replicas != rendered || int32(len(exactPositions)) != updated) {
+	// A scale-up appends members at the end of the layout, so the positions the child reported keep
+	// their meaning: dropping them because the replica count moved falls back to counting, which reads
+	// the updated instance as the one the old partition created and grants a boundary that lets the
+	// new members update on top of it. A scale-down is not covered: positions there can move, and the
+	// count is the only reading the merge can stand behind.
+	if exactPositions != nil && (in.observed.replicas > rendered || int32(len(exactPositions)) != updated) {
 		exactPositions = nil
 	}
 	updatedBelow := func(boundary int32) int32 {
