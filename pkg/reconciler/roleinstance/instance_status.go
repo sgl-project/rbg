@@ -63,7 +63,9 @@ type realStatusUpdater struct {
 }
 
 func (r *realStatusUpdater) UpdateInstanceStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) error {
+	operations := *newStatus
 	observed := r.calculateStatus(instance, newStatus, newStatus.Conditions, pods)
+	observed.operations = &operations
 	for _, pod := range pods {
 		// Only desired members attribute the Ready snapshot to a group, as in the
 		// wave drain checks: a scale-in surplus Pod that predates the completion
@@ -142,6 +144,9 @@ func controllerFailureConditionTypes() sets.Set[workloadsv1alpha2.RoleInstanceCo
 // Pod and operation observations stay fixed across status-write retries. The
 // budget and in-place readiness gate come from the RoleInstance being written.
 type instanceConditionInputs struct {
+	// Status calculation replaces baseline maps. Keep the operation results
+	// separate from pruning and first-Ready snapshots on stale writes.
+	operations            *workloadsv1alpha2.RoleInstanceStatus
 	pods                  []*v1.Pod
 	podsReady             *workloadsv1alpha2.RoleInstanceCondition
 	operationConditions   []workloadsv1alpha2.RoleInstanceCondition
@@ -687,7 +692,11 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 	observed instanceConditionInputs) error {
 	ownedTypes := controllerOwnedConditionTypes()
 	budgetManaged := synccontrol.HasRestartBudgetLifecycle(instance)
-	retiringLegacy := removesLegacyBaseline(&instance.Status, newStatus)
+	operations := observed.operations
+	if operations == nil {
+		operations = newStatus
+	}
+	retiringLegacy := removesLegacyBaseline(&instance.Status, operations)
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		clone := &workloadsv1alpha2.RoleInstance{}
 		reader := client.Reader(r.Client)
@@ -705,7 +714,7 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 		// Discover budget ownership from the fetched object as well.
 		budgetManaged = budgetManaged || synccontrol.HasRestartBudgetLifecycle(clone)
 		if budgetManaged || retiringLegacy {
-			if handled, err := r.handleStaleRestartStatus(ctx, instance, clone, newStatus, budgetManaged); handled {
+			if handled, err := r.handleStaleRestartStatus(ctx, instance, clone, operations, retiringLegacy); handled {
 				return err
 			}
 		}
@@ -760,7 +769,7 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 			}
 		}
 		restartTrackingModified := restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveBudget.LastRestartTime)
-		preserveReadyStatus(&instance.Status, &liveBudget, computed, restartTrackingModified)
+		preserveReadyStatus(&instance.Status, &liveBudget, computed, operations, restartTrackingModified)
 		// A stale cleanup can conflict with a replacement's startup baseline.
 		// Snapshot after merging only if this write first arms the live generation.
 		// On retry, an already committed Ready must not absorb a later crash.
@@ -791,14 +800,14 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 
 // Only a current observation can replace the full status.
 func (r *realStatusUpdater) handleStaleRestartStatus(ctx context.Context, instance, live *workloadsv1alpha2.RoleInstance,
-	next *workloadsv1alpha2.RoleInstanceStatus, budgetManaged bool) (bool, error) {
+	next *workloadsv1alpha2.RoleInstanceStatus, retiringLegacy bool) (bool, error) {
 	if live.UID != instance.UID || live.DeletionTimestamp != nil {
 		return true, nil
 	}
 	if live.Generation == instance.Generation && live.Status.ObservedGeneration <= next.ObservedGeneration {
 		return false, nil
 	}
-	if budgetManaged || !mergeRestartEffects(&instance.Status, next, &live.Status) {
+	if !retiringLegacy || !mergeRestartEffects(instance, next, &live.Status) {
 		return true, nil
 	}
 	return true, r.Status().Update(ctx, live)
@@ -806,15 +815,28 @@ func (r *realStatusUpdater) handleStaleRestartStatus(ctx context.Context, instan
 
 // A spec change cannot undo Pod deletions. Keep the effects of an accepted
 // unbudgeted wave without publishing conditions or revisions for an old spec.
-func mergeRestartEffects(cached, next, live *workloadsv1alpha2.RoleInstanceStatus) bool {
-	changed := applyBaselineRemovals(cached, next, live)
-	// metav1.Time round-trips through the API at second precision.
-	if !restartTrackingChanged(next.LastRestartTime, cached.LastRestartTime, live.LastRestartTime) ||
-		(live.LastRestartTime != nil && live.LastRestartTime.Unix() >= next.LastRestartTime.Unix()) {
+func mergeRestartEffects(instance *workloadsv1alpha2.RoleInstance, next, live *workloadsv1alpha2.RoleInstanceStatus) bool {
+	cached := &instance.Status
+	merged := *next
+	mergeRestartBaselines(cached, live, &merged)
+	changed := inconsistentBaselines(live.GetRestartContainerBaselines(), merged.GetRestartContainerBaselines())
+	if changed {
+		live.SetRestartContainerBaselines(merged.GetRestartContainerBaselines())
+	}
+	// Budgeted waves commit tracking separately. A spec edit may enable a
+	// budget after an unbudgeted wave has already issued its deletions.
+	if synccontrol.HasRestartBudgetLifecycle(instance) || !hasConditionTrue(next.Conditions, workloadsv1alpha2.RoleInstanceRestarting) ||
+		!restartTrackingChanged(next.LastRestartTime, cached.LastRestartTime, live.LastRestartTime) {
+		return changed
+	}
+	// API timestamps have second precision. Never reopen a completed wave.
+	if live.LastRestartTime != nil && (live.LastRestartTime.Unix() > next.LastRestartTime.Unix() ||
+		(live.LastRestartTime.Unix() == next.LastRestartTime.Unix() && live.RestartCount >= next.RestartCount)) {
 		return changed
 	}
 	live.RestartCount = next.RestartCount
 	live.LastRestartTime = next.LastRestartTime
+	replaceConditionFrom(&live.Conditions, next.Conditions, workloadsv1alpha2.RoleInstanceRestarting, nil)
 	return true
 }
 
@@ -829,42 +851,19 @@ func removesLegacyBaseline(cached, next *workloadsv1alpha2.RoleInstanceStatus) b
 	return false
 }
 
-// Apply only removals whose original values are still present. A newer
-// Ready snapshot or spec generation must not inherit other stale edits.
-func applyBaselineRemovals(cached, next, live *workloadsv1alpha2.RoleInstanceStatus) bool {
-	current := live.GetRestartContainerBaselines()
-	merged := deepCopyBaselines(current)
-	changed := false
-	for pod, entries := range cached.GetRestartContainerBaselines() {
-		for name, old := range entries {
-			if _, kept := next.GetRestartContainerBaselines()[pod][name]; kept {
-				continue
-			}
-			if entry, ok := current[pod][name]; ok && entry == old {
-				delete(merged[pod], name)
-				changed = true
-			}
-		}
-	}
-	if changed {
-		live.SetRestartContainerBaselines(merged)
-	}
-	return changed
-}
-
 // preserveReadyStatus keeps a newer committed Ready generation and its baselines.
 // calculateStatus may already have advanced a stale snapshot to the same generation;
 // its repeated baseline snapshot must not absorb post-Ready crashes. Concurrent
 // baseline changes are merged per container on each status write attempt.
-func preserveReadyStatus(cachedStatus, liveStatus, newStatus *workloadsv1alpha2.RoleInstanceStatus, restartTrackingModified bool) {
+func preserveReadyStatus(cachedStatus, liveStatus, newStatus, operations *workloadsv1alpha2.RoleInstanceStatus, restartTrackingModified bool) {
 	liveReadyAhead := liveStatus.LastReadyGeneration > newStatus.LastReadyGeneration ||
 		(liveStatus.LastReadyGeneration == newStatus.LastReadyGeneration && liveStatus.LastReadyGeneration > cachedStatus.LastReadyGeneration)
 	if liveReadyAhead {
 		newStatus.LastReadyGeneration = liveStatus.LastReadyGeneration
 		if !restartTrackingModified {
-			if removesLegacyBaseline(cachedStatus, newStatus) {
-				snapshot := *liveStatus
-				applyBaselineRemovals(cachedStatus, newStatus, &snapshot)
+			if removesLegacyBaseline(cachedStatus, operations) {
+				snapshot := *operations
+				mergeRestartBaselines(cachedStatus, liveStatus, &snapshot)
 				newStatus.SetRestartContainerBaselines(snapshot.GetRestartContainerBaselines())
 			} else {
 				newStatus.SetRestartContainerBaselines(liveStatus.GetRestartContainerBaselines())

@@ -2033,6 +2033,50 @@ func TestCalculateStatusPrunesStaleBaselinesOnPodRecreation(t *testing.T) {
 	require.Equal(t, expectedPruned, status.InPlaceUpdateContainerBaselines, "legacy baseline mirror must be pruned in sync")
 }
 
+func TestLegacyBaselineMixedUpdate(t *testing.T) {
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"deleted": {"main": {ImageID: "v1"}},
+	})
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri).Build()
+	// One fallback deletion and one successful in-place update share a status PUT.
+	next := ri.Status.DeepCopy()
+	next.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"sibling": {"main": {PodUID: "s", ImageID: "v1"}},
+	})
+	writeAcrossSpecChange(t, c, ri, next)
+}
+
+func TestLegacyBaselineBudgetEnabledDuringCleanup(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"deleted": {"main": {ImageID: "v1"}},
+	})
+	live := ri.DeepCopy()
+	live.Generation++
+	live.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](2)
+	live.Status.GroupRestartCount = 1
+	next := ri.Status.DeepCopy()
+	next.SetRestartContainerBaselines(nil)
+	next.CurrentRevision, next.UpdateRevision = "target", "target"
+	pods := []*v1.Pod{newReadinessTestPod(ri, "router"), newReadinessTestPod(ri, "sidecar")}
+	for i, pod := range pods {
+		pod.UID = types.UID(pod.Name)
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: ri.Spec.Components[i].Name}
+		instanceutil.WriteRevisionHash(pod, "target")
+		pod.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", RestartCount: 1}}
+	}
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(live, pods[0], pods[1]).Build()
+	require.NoError(t, newStatusUpdater(c).UpdateInstanceStatus(ctx, ri, next, pods))
+	require.NotEmpty(t, next.GetRestartContainerBaselines(), "the stale Ready snapshot must not be replayed")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), live))
+	require.Empty(t, live.Status.GetRestartContainerBaselines())
+	require.EqualValues(t, 1, live.Status.GroupRestartCount)
+}
+
 func TestLegacyBaselineAfterFallback(t *testing.T) {
 	t.Run("confirmed conflict", func(t *testing.T) { testFallbackRestart(t, true, false) })
 	t.Run("successful delete across spec change", func(t *testing.T) { testFallbackRestart(t, false, false) })
@@ -2067,9 +2111,17 @@ func writeAcrossSpecChange(t *testing.T, c client.WithWatch, ri *workloadsv1alph
 	live := &workloadsv1alpha2.RoleInstance{}
 	require.NoError(t, c.Get(ctx, key, live))
 	require.Equal(t, ri.Status.CurrentRevision, live.Status.CurrentRevision)
-	require.Equal(t, ri.Status.Conditions, live.Status.Conditions)
-	require.Empty(t, live.Status.RestartContainerBaselines)
-	require.Empty(t, live.Status.InPlaceUpdateContainerBaselines)
+	wantConditions := slices.Clone(ri.Status.Conditions)
+	if hasConditionTrue(next.Conditions, workloadsv1alpha2.RoleInstanceRestarting) {
+		replaceConditionFrom(&wantConditions, next.Conditions, workloadsv1alpha2.RoleInstanceRestarting, nil)
+	}
+	wantJSON, err := json.Marshal(wantConditions)
+	require.NoError(t, err)
+	gotJSON, err := json.Marshal(live.Status.Conditions)
+	require.NoError(t, err)
+	require.JSONEq(t, string(wantJSON), string(gotJSON))
+	require.Equal(t, next.GetRestartContainerBaselines(), live.Status.RestartContainerBaselines)
+	require.Equal(t, next.GetRestartContainerBaselines(), live.Status.InPlaceUpdateContainerBaselines)
 	require.Equal(t, next.RestartCount, live.Status.RestartCount)
 	if next.LastRestartTime != nil {
 		require.NotNil(t, live.Status.LastRestartTime)
@@ -2182,6 +2234,59 @@ func testFallbackRestart(t *testing.T, conflict, concurrentUpdate bool) {
 	}
 }
 
+func TestLegacyBaselineWaveRecovery(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+	}
+	ri.Status.ObservedGeneration = ri.Generation
+	revisions := revisioncontrol.NewRevisionControl()
+	rev, err := revisions.NewRevision(ri, 1, new(int32))
+	require.NoError(t, err)
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
+	a, b := newReadinessTestPod(ri, "router"), newReadinessTestPod(ri, "sidecar")
+	for i, pod := range []*v1.Pod{a, b} {
+		pod.UID = types.UID(pod.Name)
+		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: ri.Spec.Components[i].Name, constants.ComponentIDLabelKey: "0"}
+		instanceutil.WriteRevisionHash(pod, rev.Name)
+	}
+	a.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", RestartCount: 1}}
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		b.Name: {"main": {ImageID: "v1"}},
+	})
+	fail := true
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri, a, b).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if fail && obj.GetUID() == b.UID {
+					return stderrors.New("delete failed")
+				}
+				return inner.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	control := synccontrol.New(c, c, record.NewFakeRecorder(20), nil)
+	t.Cleanup(func() { control.ClearRestarting(ri) })
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: record.NewFakeRecorder(20)}
+	next := ri.Status.DeepCopy()
+	res := r.syncInstance(ctx, ri, next, rev, rev, []*apps.ControllerRevision{rev}, []*v1.Pod{a, b}, nil)
+	require.ErrorContains(t, res.err, "delete failed")
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{})))
+	require.EqualValues(t, 1, next.RestartCount)
+	writeAcrossSpecChange(t, c, ri, next)
+
+	// Lose the in-memory wave marker. The persisted guard must drain B before replacing A.
+	control.ClearRestarting(ri)
+	fail = false
+	_, _, err = control.Scale(ctx, ri, rev, rev, nil, []*v1.Pod{b}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+	for _, pod := range []*v1.Pod{a, b} {
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})))
+	}
+}
+
 func TestFallbackFailurePreservesLegacyBaseline(t *testing.T) {
 	ri := newReadinessTestInstance()
 	a := newReadinessTestPod(ri, "router")
@@ -2198,6 +2303,7 @@ func TestFallbackFailurePreservesLegacyBaseline(t *testing.T) {
 		err   error
 	}{
 		{"same pod", a.UID, ri.UID, conflict},
+		{"read failed", "b", ri.UID, conflict},
 		{"different owner", "b", "other", conflict},
 		{"ordinary failure", "b", ri.UID, stderrors.New("unavailable")},
 	} {
@@ -2206,6 +2312,12 @@ func TestFallbackFailurePreservesLegacyBaseline(t *testing.T) {
 			live.UID, live.OwnerReferences[0].UID = tc.uid, tc.owner
 			c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithObjects(live).
 				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if tc.name == "read failed" {
+							return context.DeadlineExceeded
+						}
+						return inner.Get(ctx, key, obj, opts...)
+					},
 					Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
 						return tc.err
 					},
@@ -2214,7 +2326,8 @@ func TestFallbackFailurePreservesLegacyBaseline(t *testing.T) {
 			next := ri.Status.DeepCopy()
 			_, err := control.Update(context.Background(), ri, next, target, target, nil, []*v1.Pod{a})
 			require.ErrorIs(t, err, tc.err)
-			require.Equal(t, ri.Status.GetRestartContainerBaselines(), next.GetRestartContainerBaselines())
+			require.Equal(t, ri.Status.RestartContainerBaselines, next.RestartContainerBaselines)
+			require.Equal(t, ri.Status.InPlaceUpdateContainerBaselines, next.InPlaceUpdateContainerBaselines)
 		})
 	}
 }
@@ -2339,7 +2452,7 @@ func TestFallbackCleanupOnlyRemovesUnchangedBaselines(t *testing.T) {
 		"b": {"main": {PodUID: "b"}},
 		"c": {"sidecar": {PodUID: "c"}},
 	})
-	preserveReadyStatus(cached, live, computed, false)
+	preserveReadyStatus(cached, live, computed, computed, false)
 	want := deepCopyBaselines(live.GetRestartContainerBaselines())
 	delete(want["b"], "sidecar")
 	want["c"]["sidecar"] = baseline{PodUID: "c"}
