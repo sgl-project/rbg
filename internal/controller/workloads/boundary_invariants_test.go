@@ -797,3 +797,73 @@ func TestInvariant_PartitionKeepsPositionsAcrossAScaleUp(t *testing.T) {
 	assert.Equal(t, int32(7), partitionFor(withoutPositions),
 		"the count alone grants 7, which is the over-grant the positions prevent")
 }
+
+// I9 - a frozen band pins the stateful role at its full count when the instances say the updated ones
+// sit below the boundary. The count-based hold assumes they occupy the highest positions: three
+// updated at positions 3, 4 and 5 under partition 7 read as a hold of five, which leaves position 7
+// eligible and raises the progress the freeze exists to stop as soon as the role resumes.
+func TestInvariant_UnreachableBandPinsThePositionsAtTheFullCount(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(1)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(8)},
+		{Name: "b", Replicas: replicas(1)},
+	}, rule)
+
+	childA := heldRoleInstanceSet(rbg, "a", "target", 3)
+	childA.Spec.Replicas = replicas(8)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(7))
+	childA.Status.Replicas = 8
+	childA.Status.UpdateRevision = "rev-2"
+	childB := heldRoleInstanceSet(rbg, "b", "target", 1)
+	childB.Spec.Replicas = replicas(1)
+	childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(0))
+
+	// a's updated instances sit at positions 3, 4 and 5, all below the partition it renders with.
+	objects := []client.Object{childA, childB}
+	for position := int32(0); position < 8; position++ {
+		revision := "rev-2-previous"
+		if position >= 3 && position <= 5 {
+			revision = "rev-2"
+		}
+		objects = append(objects, &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("%s-%d", childA.Name, position),
+				Namespace: childA.Namespace,
+				Labels: map[string]string{
+					appsv1.ControllerRevisionHashLabelKey: revision,
+					constants.RoleInstanceIndexLabelKey:   strconv.Itoa(int(position)),
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: workloadsv1alpha2.GroupVersion.String(),
+					Kind:       "RoleInstanceSet",
+					Name:       childA.Name,
+					UID:        childA.UID,
+					Controller: ptr.To(true),
+				}},
+			},
+		})
+	}
+	r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(objects...).Build()
+	r.apiReader = r.client
+
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 8, UpdatedReplicas: 3, ReadyReplicas: 8},
+		{Name: "b", Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, nil,
+		map[string]string{"a": "target", "b": "target"}, nil,
+	)
+	require.Error(t, err, "the band is unreachable and is reported")
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Equal(t, int32(8), strategies["a"].Partition.IntVal,
+		"the rule cannot advance, so the stateful role is pinned at its full count rather than at the count-based hold of five")
+}

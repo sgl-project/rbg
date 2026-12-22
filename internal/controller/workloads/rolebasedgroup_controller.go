@@ -3382,6 +3382,23 @@ func withMergedPin(strategy workloadsv1alpha2.RollingUpdate, pin int32) workload
 	return strategy
 }
 
+// updatedPositionsBelow reports how many of the role's updated instances sit below the boundary the
+// child renders with, and whether the positions were read at all. The count alone cannot say this,
+// and the hold that keeps a rule frozen depends on it: an updated instance below the boundary is one
+// the count-based hold leaves room to update again.
+func updatedPositionsBelow(positions map[int32]bool, boundary int32) (int32, bool) {
+	if positions == nil {
+		return 0, false
+	}
+	below := int32(0)
+	for position := range positions {
+		if position < boundary {
+			below++
+		}
+	}
+	return below, true
+}
+
 // holdPartition returns the partition that freezes a role where it is. Pinning a role at
 // its full replica count does not pause a partially updated rollout, it reverses it: the
 // stateless RoleInstanceSet sync compares the old and new revision counts against
@@ -3747,6 +3764,19 @@ func keepFailedBandHolds(
 				// unless the child already renders a tighter partition than the rule computed.
 				if entry.heldPartition == nil {
 					continue
+				}
+				// The count-based hold assumes the updated instances occupy the highest positions, and
+				// the child's own instances say when they do not: three updated at positions 3, 4 and 5
+				// under partition 7 read as a hold of five, which leaves position 7 eligible and raises
+				// the progress this freeze exists to stop as soon as the role resumes. The rule cannot
+				// advance at all here, so the stateful role is pinned at its full rendered count.
+				if childPartition, err := resolvedPartition(entry.heldPartition, entry.replicas); err == nil {
+					if below, known := updatedPositionsBelow(entry.updatedPositions, childPartition); known && below > 0 {
+						held = rendered
+						strategy.Partition = ptr.To(intstr.FromInt32(held))
+						strategies[roleName] = strategy
+						continue
+					}
 				}
 				computed, err := resolvedPartition(strategy.Partition, rendered)
 				if err != nil {
