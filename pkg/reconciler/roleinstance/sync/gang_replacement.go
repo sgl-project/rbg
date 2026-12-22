@@ -19,6 +19,7 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -26,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
@@ -62,7 +64,7 @@ func (c *realControl) writeGangReplacement(ctx context.Context, fresh *workloads
 	return c.Patch(ctx, fresh, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
-func (c *realControl) startGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) error {
+func (c *realControl) startGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod, revision string) error {
 	fresh, err := c.readBudgetInstance(ctx, instance)
 	if err != nil {
 		return err
@@ -84,10 +86,45 @@ func (c *realControl) startGangReplacement(ctx context.Context, instance *worklo
 		if pod.UID == "" || !metav1.IsControlledBy(pod, fresh) {
 			return fmt.Errorf("cannot establish gang member identity for %s", pod.Name)
 		}
+		live := &v1.Pod{}
+		err := c.apiReader.Get(ctx, client.ObjectKeyFromObject(pod), live)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err != nil || live.UID != pod.UID || live.DeletionTimestamp != nil || !metav1.IsControlledBy(live, fresh) {
+			// A loss before intent was recorded must pass the ordinary budget check.
+			_, err = c.reconcileRestartBudget(ctx, instance, revision)
+			return err
+		}
 		members[pod.Name] = pod.UID
 	}
 	// Wait for the RI informer to observe this write before the first DELETE.
 	return c.writeGangReplacement(ctx, fresh, members)
+}
+
+// Retry the observation itself: the replacement may disappear before a retry.
+// A newer selection for the same name must retain its own exemption.
+func (c *realControl) retireGangMembers(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, retired map[string]types.UID) error {
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		fresh, err := c.readBudgetInstance(ctx, instance)
+		if err != nil || fresh.DeletionTimestamp != nil {
+			return err
+		}
+		members, err := GangReplacementMembers(fresh)
+		if err != nil {
+			return err
+		}
+		before := len(members)
+		for name, uid := range retired {
+			if members[name] == uid {
+				delete(members, name)
+			}
+		}
+		if len(members) == before {
+			return nil
+		}
+		return c.writeGangReplacement(ctx, fresh, members)
+	})
 }
 
 // resumeGangReplacement runs before failure detection. Once the old UIDs
@@ -105,21 +142,10 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 	if err != nil {
 		return true, err
 	}
-	// Persist replacements from the owned snapshot before a sibling GET
-	// can fail. A later loss must count even while other members drain.
-	originalSize := len(members)
+	// A different cached UID may predate the selected Pod.
 	observed := make(map[string]types.UID, len(active)+len(inactive))
 	for _, p := range slices.Concat(active, inactive) {
 		observed[p.Name] = p.UID
-		if uid := members[p.Name]; uid != "" && p.UID != "" && p.UID != uid && metav1.IsControlledBy(p, fresh) {
-			delete(members, p.Name)
-		}
-	}
-	retired := len(members) != originalSize
-	if retired {
-		if err := c.writeGangReplacement(ctx, fresh, members); err != nil {
-			return true, err
-		}
 	}
 	remaining := make(map[string]types.UID)
 	for _, component := range instance.Spec.Components {
@@ -134,7 +160,7 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 		}
 	}
 	// Delete all selected UIDs, but only desired slots gate creation.
-	if draining, err := c.drainGangMembers(ctx, fresh, members, observed, remaining); draining || err != nil || retired {
+	if draining, err := c.drainGangMembers(ctx, fresh, members, observed, remaining); draining || err != nil {
 		return true, err
 	}
 	if len(remaining) != len(members) || len(members) == 0 {
@@ -145,6 +171,8 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 
 func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1alpha2.RoleInstance, members, observed, desired map[string]types.UID) (bool, error) {
 	var pending []*v1.Pod
+	var readErr error
+	retired := make(map[string]types.UID)
 	draining := false
 	for name, uid := range members {
 		if uid == "" {
@@ -153,7 +181,8 @@ func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1al
 		pod := &v1.Pod{}
 		err := c.apiReader.Get(ctx, client.ObjectKey{Namespace: fresh.Namespace, Name: name}, pod)
 		if err != nil && !apierrors.IsNotFound(err) {
-			return true, err
+			readErr = errors.Join(readErr, err)
+			continue
 		}
 		// Wait for stale informer entries too, so neither restart detection
 		// nor a second replacement decision can act on the retired UID.
@@ -161,10 +190,14 @@ func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1al
 			draining = true
 		}
 		if err != nil || pod.UID != uid {
+			if err == nil && pod.UID != "" && metav1.IsControlledBy(pod, fresh) {
+				retired[name] = uid
+			}
 			continue
 		}
 		if !metav1.IsControlledBy(pod, fresh) {
-			return true, fmt.Errorf("gang member %s changed owner", name)
+			readErr = errors.Join(readErr, fmt.Errorf("gang member %s changed owner", name))
+			continue
 		}
 		if desired[name] == uid {
 			draining = true
@@ -172,6 +205,15 @@ func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1al
 		if pod.DeletionTimestamp == nil {
 			pending = append(pending, pod)
 		}
+	}
+	if len(retired) > 0 {
+		draining = true
+		if err := c.retireGangMembers(ctx, fresh, retired); err != nil {
+			return true, errors.Join(readErr, err)
+		}
+	}
+	if readErr != nil {
+		return true, readErr
 	}
 	if len(pending) > 0 {
 		// Rebuild the in-memory bindings from live members after a restart.

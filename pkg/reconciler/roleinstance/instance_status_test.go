@@ -2544,6 +2544,172 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 	}
 }
 
+func TestGangReplacementReconcile(t *testing.T) {
+	for _, scenario := range []string{"stale instance", "loss before plan", "cached predecessor", "uncached replacement", "retirement conflict", "lost after create", "failed after create"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			if scenario != "stale instance" {
+				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0)}
+			}
+			revisions := revisioncontrol.NewRevisionControl()
+			prev := ri.DeepCopy()
+			prev.Spec.Components[0].Template.Annotations = map[string]string{"version": "old"}
+			old, err := revisions.NewRevision(prev, 1, new(int32))
+			require.NoError(t, err)
+			target, err := revisions.NewRevision(ri, 2, new(int32))
+			require.NoError(t, err)
+			old.Namespace, target.Namespace = ri.Namespace, ri.Namespace
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
+			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration = ri.Generation, ri.Generation
+			pod := func(name, revision string) *v1.Pod {
+				p := newReadinessTestPod(ri, name)
+				p.UID = types.UID(name)
+				p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: name, constants.ComponentIDLabelKey: "0"}
+				instanceutil.WriteRevisionHash(p, revision)
+				return p
+			}
+			router, sidecar := pod("router", target.Name), pod("sidecar", old.Name)
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(ri, old, target, router, sidecar).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+			var stale, conflict bool
+			var cached *v1.PodList
+			var creates, attempts atomic.Int32
+			injected := stderrors.New("second CREATE failed")
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				Get: func(ctx context.Context, b client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+					if x, ok := o.(*workloadsv1alpha2.RoleInstance); ok && stale {
+						stale = false // Let status retries read the current resource version.
+						ri.DeepCopyInto(x)
+						return nil
+					}
+					return b.Get(ctx, k, o, opts...)
+				},
+				List: func(ctx context.Context, b client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+					if x, ok := l.(*v1.PodList); ok && cached != nil {
+						cached.DeepCopyInto(x)
+						return nil
+					}
+					return b.List(ctx, l, opts...)
+				},
+				Patch: func(ctx context.Context, b client.WithWatch, o client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if conflict {
+						conflict = false
+						return apierrors.NewConflict(schema.GroupResource{Resource: "roleinstances"}, ri.Name, stderrors.New("concurrent write"))
+					}
+					return b.Patch(ctx, o, patch, opts...)
+				},
+				Create: func(ctx context.Context, b client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+					if _, ok := o.(*v1.Pod); !ok {
+						return b.Create(ctx, o, opts...)
+					}
+					if attempts.Add(1) == 2 {
+						return injected
+					}
+					o.SetUID(types.UID("new-" + o.GetName()))
+					if err := b.Create(ctx, o, opts...); err != nil {
+						return err
+					}
+					creates.Add(1)
+					return nil
+				},
+			})
+			rec := record.NewFakeRecorder(100)
+			r := &reconciler{Client: c, scheme: scheme, recorder: rec, syncControl: synccontrol.New(c, live, rec, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			list := func() []v1.Pod {
+				l := &v1.PodList{}
+				require.NoError(t, live.List(ctx, l))
+				return l.Items
+			}
+			run := func(wantErr error) *workloadsv1alpha2.RoleInstance {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.ErrorIs(t, err, wantErr)
+				got := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, live.Get(ctx, key, got))
+				return got
+			}
+			plan := func(got *workloadsv1alpha2.RoleInstance) map[string]types.UID {
+				members, err := synccontrol.GangReplacementMembers(got)
+				require.NoError(t, err)
+				return members
+			}
+			if scenario == "loss before plan" {
+				cached = &v1.PodList{Items: list()}
+				require.NoError(t, live.Delete(ctx, router))
+				got := run(nil)
+				require.Empty(t, plan(got))
+				require.True(t, got.Status.RestartBudgetExhausted)
+				require.Zero(t, attempts.Load())
+				return
+			}
+			require.Len(t, plan(run(nil)), 2)
+			switch scenario {
+			case "stale instance":
+				require.NoError(t, live.Delete(ctx, router))
+				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(sidecar), sidecar))
+				instanceutil.WriteRevisionHash(sidecar, target.Name)
+				require.NoError(t, live.Update(ctx, sidecar))
+				stale = true
+				run(nil)
+				require.False(t, stale)
+				require.Zero(t, attempts.Load())
+				run(nil)
+				require.Empty(t, list())
+				return
+			case "cached predecessor":
+				cached = &v1.PodList{Items: list()}
+				for i := range cached.Items {
+					if cached.Items[i].Name == router.Name {
+						cached.Items[i].UID = "predecessor"
+					}
+				}
+				run(nil)
+				require.Empty(t, list())
+				require.Zero(t, attempts.Load())
+				return
+			case "uncached replacement", "retirement conflict":
+				require.NoError(t, live.Delete(ctx, router))
+				router.UID = "replacement"
+				router.ResourceVersion = ""
+				require.NoError(t, live.Create(ctx, router))
+				if scenario == "uncached replacement" {
+					cached = &v1.PodList{Items: []v1.Pod{*sidecar}}
+				} else {
+					conflict = true
+				}
+				require.NotContains(t, plan(run(nil)), router.Name)
+				require.False(t, conflict)
+				cached = nil
+				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), router))
+				require.Equal(t, types.UID("replacement"), router.UID)
+				require.NoError(t, live.Delete(ctx, router))
+			default:
+				run(nil) // Drain both selected UIDs.
+				got := run(injected)
+				require.Equal(t, target.Name, got.Status.CurrentRevision)
+				pods := list()
+				require.Len(t, pods, 1)
+				require.NotContains(t, plan(got), pods[0].Name)
+				if scenario == "failed after create" {
+					pods[0].Status.Phase = v1.PodFailed
+					require.NoError(t, live.Status().Update(ctx, &pods[0]))
+				} else {
+					require.NoError(t, live.Delete(ctx, &pods[0]))
+				}
+			}
+			before := creates.Load()
+			require.True(t, run(nil).Status.RestartBudgetExhausted)
+			require.True(t, run(nil).Status.RestartBudgetExhausted)
+			require.Equal(t, before, creates.Load())
+		})
+	}
+}
+
 func TestGangRollbackWithFailedDelete(t *testing.T) {
 	ctx := context.Background()
 	ri := newReadinessTestInstance()

@@ -121,7 +121,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	if diffRes.gangReplacement {
 		// Always stop here, even on a failed write. Update must never fall
 		// through to individual Pod deletion for this batch.
-		return true, restartWaveDrainRequeueAfter, c.startGangReplacement(ctx, updateInstance, diffRes.toDeletePod)
+		return true, restartWaveDrainRequeueAfter, c.startGangReplacement(ctx, updateInstance, diffRes.toDeletePod, selectedControllerRevision(updateRevision))
 	}
 	if diffRes.toDeleteNum > 0 {
 		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
@@ -143,6 +143,13 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// check in createPods cannot prevent a partial gang replacement.
 		// On rollback even a Pod at the target revision may be draining.
 		if isGangSchedulingEnabled(updateInstance) && updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
+			// The Pod watch can report a gap before the RI watch reports the plan.
+			if updateInstance.Annotations[gangReplacementKey] == "" {
+				fresh, err := c.readBudgetInstance(ctx, updateInstance)
+				if err != nil || fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != "" {
+					return true, restartWaveDrainRequeueAfter, err
+				}
+			}
 			for _, pod := range inactivePods {
 				if pod.DeletionTimestamp != nil && IsDesiredMember(updateInstance, pod) {
 					klog.V(4).InfoS("Waiting for terminating gang member before creating Pods",
@@ -635,15 +642,32 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 		toCreatePodNum++
 		podsCreationChan <- p
 	}
+	planned, err := GangReplacementMembers(updateInstance)
+	if err != nil {
+		return false, err
+	}
+	var retiredMu sync.Mutex
+	retired := make(map[string]types.UID)
 	var created int64
-	_, err := instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
+	_, err = instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
 		pod := <-podsCreationChan
 		if createErr := c.createOnePod(ctx, updateInstance, pod); createErr != nil {
 			return createErr
 		}
 		atomic.AddInt64(&created, 1)
+		if uid := planned[pod.Name]; uid != "" && pod.UID != uid {
+			retiredMu.Lock()
+			retired[pod.Name] = uid
+			retiredMu.Unlock()
+		}
 		return nil
 	})
+	// A successful CREATE may be the only observation before another loss.
+	if len(retired) > 0 {
+		if retireErr := c.retireGangMembers(ctx, updateInstance, retired); retireErr != nil {
+			err = errors.Join(err, retireErr)
+		}
+	}
 	if len(foreignPodErrs) > 0 {
 		errs := append([]error{}, foreignPodErrs...)
 		if err != nil {

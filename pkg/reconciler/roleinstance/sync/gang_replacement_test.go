@@ -114,7 +114,6 @@ func TestPlannedGangRecovery(t *testing.T) {
 				require.NoError(t, c.Update(ctx, held[0]))
 			}
 			require.NoError(t, step())
-			require.NoError(t, step())
 			current, err = helper.listBudgetPods(ctx, instance)
 			require.NoError(t, err)
 			require.Len(t, current, 2)
