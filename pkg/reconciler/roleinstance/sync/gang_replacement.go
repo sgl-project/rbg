@@ -143,16 +143,16 @@ func (c *realControl) retireGangMembers(ctx context.Context, instance *workloads
 
 // The RI watch can report retirement before the Pod watch reports CREATE.
 // Budgeted restarts already verify the trigger against live Pods.
-func (c *realControl) confirmGangRestart(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (bool, error) {
+func (c *realControl) confirmGangRestart(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) ([]*v1.Pod, bool, error) {
 	fresh, err := c.readBudgetInstance(ctx, instance)
 	if err != nil || fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != instance.Annotations[gangReplacementKey] {
-		return false, err
+		return nil, false, err
 	}
 	live, err := c.listBudgetPods(ctx, fresh)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	return shouldRecreateInstance(fresh, live, fresh.Status.GetRestartContainerBaselines()), nil
+	return live, shouldRecreateInstance(fresh, live, fresh.Status.GetRestartContainerBaselines()), nil
 }
 
 func waitForGang(instance *workloadsv1alpha2.RoleInstance, reason string, err error) (bool, time.Duration, error) {
@@ -198,6 +198,18 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 	}
 	if len(remaining) != len(members) || len(members) == 0 {
 		return true, c.writeGangReplacement(ctx, fresh, remaining)
+	}
+	// A partial refill can be rolled back before the Pod watch reports its
+	// first CREATE. Let the revision decision see that member before filling
+	// the remaining slots at a potentially different revision.
+	live, err := c.listBudgetPods(ctx, fresh)
+	if err != nil {
+		return true, err
+	}
+	for _, pod := range live {
+		if IsDesiredMember(fresh, pod) && observed[pod.Name] != pod.UID {
+			return true, nil
+		}
 	}
 	return false, nil
 }
