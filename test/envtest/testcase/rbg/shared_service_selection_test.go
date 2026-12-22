@@ -167,6 +167,24 @@ var _ = Describe("SharedServiceSelection", func() {
 			Expect(leader.Spec.Hostname).Should(Equal(leader.Name))
 			Expect(leader.Spec.Subdomain).Should(Equal(rbg.GetServiceName(&rbg.Spec.Roles[0])))
 			Expect(pods[string(constants.WorkerComponentType)].Spec.Subdomain).Should(BeEmpty())
+
+			By("checking that both Pods carry the literal leader address even without a worker subdomain")
+			address := fmt.Sprintf("%s.%s.%s", leader.Name, leader.Spec.Subdomain, testNs)
+			for _, pod := range pods {
+				Expect(pod.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{
+					Name: constants.EnvRBGLeaderAddress, Value: address,
+				}))
+			}
+
+			By("checking that the address is absent from the RoleInstance template")
+			instance := &workloadsv1alpha2.RoleInstance{}
+			Expect(testutil.K8sClient.Get(testutil.Ctx, client.ObjectKey{
+				Namespace: testNs, Name: leader.Labels[constants.RoleInstanceNameLabelKey],
+			}, instance)).To(Succeed())
+			for _, component := range instance.Spec.Components {
+				_, found := envValue(&component.Template.Spec.Containers[0], constants.EnvRBGLeaderAddress)
+				Expect(found).To(BeFalse())
+			}
 		})
 	})
 

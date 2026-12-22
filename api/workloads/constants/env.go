@@ -54,7 +54,7 @@ const (
 // Multi-node distributed environment variables (LWS replacement)
 const (
 	// EnvRBGLeaderAddress is the DNS address of the Leader component
-	// Source: Computed as $(INSTANCE_NAME)-0.{svcName}.{namespace}
+	// The RoleInstance controller sets the literal address when creating each Pod.
 	EnvRBGLeaderAddress = "RBG_LWP_LEADER_ADDRESS"
 
 	// EnvRBGIndex is the Component index within the Instance

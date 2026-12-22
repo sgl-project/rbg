@@ -197,7 +197,8 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 	instance *workloadsv1alpha2.RoleInstance,
 ) (time.Duration, error) {
 
-	if set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType && instancepolicy.CanReuseForRecreatePod(set, instance) {
+	canReuse := instancepolicy.CanReuseForUpdate(set, instance)
+	if canReuse && set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType {
 		// RecreatePod without the legacy lifecycle protocol keeps the instance
 		// identity: move the spec to the new revision and stamp the
 		// controller-owned update policy so the RoleInstance controller
@@ -212,7 +213,7 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 		if moved {
 			return 0, nil
 		}
-	} else if set.Spec.UpdateStrategy.Type != workloadsv1alpha2.RecreatePodUpdateStrategyType {
+	} else if canReuse {
 		var oldRevision *apps.ControllerRevision
 		for _, r := range revisions {
 			if utils.EqualToRevisionHash("", instance, r.Name) {

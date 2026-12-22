@@ -711,6 +711,35 @@ func TestApplyTargetUpdateShapeChangeFallsBackToReplacement(t *testing.T) {
 	assert.Contains(t, objectManager.deleted, target.Name, "the target must be replaced through the delete path")
 }
 
+func TestApplyTargetUpdateReplacesInstanceOnRoleTypeChange(t *testing.T) {
+	for _, tt := range []struct{ from, to constants.RoleTemplateType }{
+		{constants.ComponentsTemplateType, constants.LeaderWorkerSetTemplateType},
+		{constants.LeaderWorkerSetTemplateType, constants.ComponentsTemplateType},
+	} {
+		t.Run(string(tt.from)+"To"+string(tt.to), func(t *testing.T) {
+			set := buildSet("role-change", 1, nil, nil)
+			set.Labels = map[string]string{constants.RoleTypeLabelKey: string(tt.to)}
+			set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+			target := buildInst(set.Name, 0, testOldRev, true, true)
+			target.Labels[constants.RoleTypeLabelKey] = string(tt.from)
+			old, next := newStatefulRevision(testOldRev, 1), newStatefulRevision(testUpdateRev, 2)
+
+			// Both patterns can have one leader and one worker, so the shape check would pass.
+			move := &fakeInplaceControl{canUpdateInPlace: true}
+			manager := &fakeInstanceObjectManager{}
+			control := &defaultStatefulInstanceSetControl{
+				instanceControl: NewStatefulInstanceControlFromManager(manager, record.NewFakeRecorder(10)),
+				inplaceControl:  move,
+			}
+			_, err := control.applyTargetUpdate(t.Context(), set, &workloadsv1alpha2.RoleInstanceSetStatus{},
+				target, old, next, []*apps.ControllerRevision{old, next}, false, false)
+			require.NoError(t, err)
+			assert.Zero(t, move.updateCalls)
+			assert.Equal(t, []string{target.Name}, manager.deleted)
+		})
+	}
+}
+
 func TestApplyTargetUpdateRecreatePodMovesSpecInPlace(t *testing.T) {
 	// A unique set name keeps updateExpectations isolated from other tests
 	// that reuse the "s" key.

@@ -657,6 +657,40 @@ func TestUpdateInstanceRecreatePodMoveErrorKeepsInstance(t *testing.T) {
 	}
 }
 
+func TestUpdateInstanceReplacesInstanceOnRoleTypeChange(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ from, to constants.RoleTemplateType }{
+		{constants.ComponentsTemplateType, constants.LeaderWorkerSetTemplateType},
+		{constants.LeaderWorkerSetTemplateType, constants.ComponentsTemplateType},
+	} {
+		t.Run(string(tt.from)+"To"+string(tt.to), func(t *testing.T) {
+			set := &workloadsv1alpha2.RoleInstanceSet{}
+			set.Labels = map[string]string{constants.RoleTypeLabelKey: string(tt.to)}
+			set.Spec.UpdateStrategy.Type = workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType
+			old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "old"}}
+			next := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "new"}}
+			ri := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+				Name: "role-change", Namespace: "default", UID: "role-change",
+				Labels: map[string]string{apps.ControllerRevisionHashLabelKey: old.Name, constants.RoleTypeLabelKey: string(tt.from)},
+			}}
+			move := &fakeStatelessInplaceControl{canUpdateInPlace: true}
+			rc := &realControl{
+				Client:         fake.NewClientBuilder().WithScheme(scheme).WithObjects(ri).Build(),
+				inplaceControl: move, recorder: record.NewFakeRecorder(10),
+			}
+			if _, err := rc.updateInstance(set, core.New(set), next, []*apps.ControllerRevision{old, next}, ri); err != nil {
+				t.Fatal(err)
+			}
+			if move.updateCalls != 0 || ri.Labels[constants.RoleInstanceDeleteLabelKey] != "true" {
+				t.Fatalf("expected replacement, got %d spec moves and labels %v", move.updateCalls, ri.Labels)
+			}
+		})
+	}
+}
+
 func TestUpdateInstanceRecreatePodWithLifecycleKeepsReplacement(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = workloadsv1alpha2.AddToScheme(scheme)

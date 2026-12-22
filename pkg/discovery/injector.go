@@ -18,14 +18,12 @@ package discovery
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
-	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
 type GroupInfoInjector interface {
@@ -39,18 +37,12 @@ type GroupInfoInjector interface {
 	) error
 }
 
-type DefaultInjector struct {
-	scheme *runtime.Scheme
-	client client.Client
-}
+type DefaultInjector struct{}
 
 var _ GroupInfoInjector = &DefaultInjector{}
 
-func NewDefaultInjector(scheme *runtime.Scheme, client client.Client) *DefaultInjector {
-	return &DefaultInjector{
-		client: client,
-		scheme: scheme,
-	}
+func NewDefaultInjector() *DefaultInjector {
+	return &DefaultInjector{}
 }
 
 func (i *DefaultInjector) InjectConfig(
@@ -136,26 +128,27 @@ func (i *DefaultInjector) InjectEnv(
 	return nil
 }
 
-func (i *DefaultInjector) InjectLeaderWorkerSetEnv(ctx context.Context,
-	podSpec *corev1.PodTemplateSpec,
-	rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) error {
-
-	builder := &EnvBuilder{
-		rbg:  rbg,
-		role: role,
-	}
-	svcName, err := utils.GetCompatibleHeadlessServiceName(ctx, i.client, rbg, role)
-	if err != nil {
-		return err
-	}
-
-	envVars := builder.BuildLwsEnv(svcName)
+// PrepareLeaderWorkerPatternEnv reserves the original address slot for indexed env patches.
+func PrepareLeaderWorkerPatternEnv(podSpec *corev1.PodTemplateSpec, legacyAddresses map[string]corev1.EnvVar) {
+	envVars := buildLwpEnv()
 	for idx := range podSpec.Spec.Containers {
 		container := &podSpec.Spec.Containers[idx]
-		container.Env = mergeEnvVars(container.Env, envVars)
+		address, ok := legacyAddresses[container.Name]
+		if !ok {
+			address = corev1.EnvVar{Name: constants.EnvRBGLeaderAddress}
+		}
+		container.Env = mergeEnvVars(container.Env, append([]corev1.EnvVar{address}, envVars...))
 	}
+}
 
-	return nil
+// RemoveTemporaryLeaderAddresses keeps stored placeholders so upgrades preserve the revision.
+func RemoveTemporaryLeaderAddresses(podSpec *corev1.PodTemplateSpec) {
+	for idx := range podSpec.Spec.Containers {
+		container := &podSpec.Spec.Containers[idx]
+		container.Env = slices.DeleteFunc(container.Env, func(v corev1.EnvVar) bool {
+			return v.Name == constants.EnvRBGLeaderAddress && v.Value == ""
+		})
+	}
 }
 
 // mergeEnvVars deduplicates both slices (preserving last occurrence per name),

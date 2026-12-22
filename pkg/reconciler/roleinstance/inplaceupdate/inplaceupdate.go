@@ -113,6 +113,13 @@ func (c *realControl) Update(ctx context.Context, pod *v1.Pod, oldRevision, newR
 	if isComponentExtensionSpecChanged(rvHistory) {
 		return podinplaceupdate.UpdateResult{}
 	}
+	// Workers also depend on the leader's Service through their immutable address env var.
+	if opts != nil && opts.RoleTemplateType == constants.LeaderWorkerSetTemplateType && componentName == string(constants.WorkerComponentType) {
+		leader, found := componentsRvHistory[string(constants.LeaderComponentType)]
+		if !found || isComponentExtensionSpecChanged(leader) {
+			return podinplaceupdate.UpdateResult{}
+		}
+	}
 	oldPodTemplateRevision, newPodTemplateRevision := rvHistory.GetOldPodTemplateRevision(), rvHistory.GetNewPodTemplateRevision()
 	changed, err := c.isPodTemplateChanged(oldPodTemplateRevision, newPodTemplateRevision)
 	if err != nil {
@@ -155,6 +162,9 @@ func (c *realControl) GetUpdatedContainerNames(ctx context.Context, pod *v1.Pod,
 }
 
 func isComponentExtensionSpecChanged(rH revisionHistory) bool {
+	if rH.oldRevision == nil {
+		return true
+	}
 	oldSVCName := rH.oldRevision.componentExtensionSpecRevision["serviceName"]
 	newSVCName := rH.newRevision.componentExtensionSpecRevision["serviceName"]
 	return oldSVCName != newSVCName
