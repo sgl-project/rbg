@@ -22,15 +22,18 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
@@ -51,6 +54,42 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 
 	AfterEach(func() {
 		testutil.DeleteNamespace(testNs)
+	})
+
+	It("protects a same-name replacement during stale fallback deletion", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		instance := &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{Name: "fallback", Namespace: testNs, UID: "owner"},
+			Spec: workloadsv1alpha2.RoleInstanceSpec{
+				Components: []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: ptr.To[int32](1)}},
+			},
+		}
+		template := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "fallback-worker-0", Namespace: testNs,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(instance, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleInstance"))},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "worker", Image: "example:v1"}}},
+		}
+		old, replacement := template.DeepCopy(), template.DeepCopy()
+		Expect(cli.Create(ctx, old)).To(Succeed())
+		Expect(cli.Delete(ctx, old.DeepCopy(), client.GracePeriodSeconds(0))).To(Succeed())
+		Expect(cli.Create(ctx, replacement)).To(Succeed())
+		Expect(replacement.UID).NotTo(Equal(old.UID))
+
+		control := synccontrol.New(cli, cli, record.NewFakeRecorder(10), nil)
+		target := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "target"}}
+		status := &instance.Status
+		status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			old.Name: {"worker": {RestartCount: 1}},
+		})
+		_, err := control.Update(ctx, instance, status, target, target, nil, []*corev1.Pod{old})
+		Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected UID conflict, got %v", err)
+		Expect(status.GetRestartContainerBaselines()).To(HaveKey(old.Name))
+		live := &corev1.Pod{}
+		Expect(cli.Get(ctx, client.ObjectKeyFromObject(old), live)).To(Succeed())
+		Expect(live.UID).To(Equal(replacement.UID))
+		Expect(live.DeletionTimestamp).To(BeNil())
 	})
 
 	// Helper: list pods owned by a specific RBG role
