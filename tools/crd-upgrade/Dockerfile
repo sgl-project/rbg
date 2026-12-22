@@ -29,4 +29,8 @@ RUN ARCH="${TARGETARCH:-amd64}" && \
     chmod +x /usr/local/bin/kubectl && \
     rm kubectl.sha256
 
+# Same non-root user as the controller image. The script only reads /rbgs and
+# calls the API server.
+USER 65532:65532
+
 ENTRYPOINT ["bash", "/rbgs/ensure-crds-up-to-date.sh"]
