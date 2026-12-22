@@ -2322,7 +2322,11 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	// rendered. The status counts updated replicas for whatever revision the child last
 	// rolled, so it is read against the target revision before it is used as progress: a
 	// completed rollout from the previous revision is not progress here.
-	progress := r.progressAtTargetRevision(ctx, rbg, roleStatuses, children, expectedHashes, expectedTemplateHashes)
+	// Only a role a skew-bounded rule paces needs its positions read: that is the derivation that
+	// cannot place an updated instance from the count alone. Every other role paces on its own budget,
+	// where the count is the whole answer, so nothing is listed for it.
+	progress := r.progressAtTargetRevision(ctx, rbg, roleStatuses, children, expectedHashes, expectedTemplateHashes,
+		rolesCoveredBySkewRules(policy.Spec.Policies))
 	targetUpdated := make(map[string]int32, len(progress))
 	// A count that is not confirmed for the revision being rendered must not reach the skew
 	// calculation. A role still reporting its previous generation's updated replicas otherwise
@@ -2846,6 +2850,7 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 	children map[string]*workloadsv1alpha2.RoleInstanceSet,
 	expectedHashes map[string]string,
 	expectedTemplateHashes map[string]string,
+	positionRoles sets.Set[string],
 ) map[string]roleProgressAtTargetRevision {
 	progress := make(map[string]roleProgressAtTargetRevision, len(roleStatuses))
 	if expectedHashes == nil {
@@ -2930,7 +2935,11 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 		// cached observation that can deliberately retain the previous capacity while a generation
 		// catches up, and pairing it with a live updated count derives a looser hold.
 		entry.updated = min(ris.Status.UpdatedReplicas, max(entry.replicas, 0))
-		if workloadsv1alpha2.IsStatefulRole(role) && entry.updated > 0 && entry.updated < entry.replicas {
+		// A child that names no update revision is not mid-rollout, so it has no positions to place:
+		// its count is the only reading there is and it is the one every earlier release used. The
+		// positions decide once the child is rolling, which is the state the count cannot describe.
+		if positionRoles.Has(status.Name) && workloadsv1alpha2.IsStatefulRole(role) &&
+			ris.Status.UpdateRevision != "" && entry.updated > 0 && entry.updated < entry.replicas {
 			// A partially updated stateful child has updated instances both above and below the
 			// partition it renders with, and the count alone cannot say which is which: the same
 			// count reads as "the ordinals this partition created" or as "instances that updated
@@ -2938,9 +2947,18 @@ func (r *RoleBasedGroupReconciler) progressAtTargetRevision(
 			// committed-membership positions rather than ordinals, so the positions are read here
 			// and used when the derivation would otherwise have to guess. The count is only trusted
 			// when it agrees with what the instances show.
-			if positions, ok := r.updatedInstancePositions(ctx, ris); ok && int32(len(positions)) == entry.updated {
-				entry.updatedPositions = positions
+			positions, ok := r.updatedInstancePositions(ctx, ris)
+			if !ok || int32(len(positions)) != entry.updated {
+				// The count alone is the reading that over-grants, so this progress is unknown rather
+				// than counted: the caller keeps the partition the child renders with and the next
+				// reconcile retries the read, instead of granting a boundary the band never allowed on
+				// evidence that could not be gathered.
+				entry.known = false
+				entry.updatedPositions = nil
+				progress[status.Name] = entry
+				continue
 			}
+			entry.updatedPositions = positions
 		}
 		progress[status.Name] = entry
 	}

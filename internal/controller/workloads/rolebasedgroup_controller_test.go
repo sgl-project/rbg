@@ -8079,7 +8079,7 @@ func Test_ProgressAtTargetRevision_LegacyLabelNeedsTheAnnotationEffects(t *testi
 		require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
 		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored, child).Build()
 		r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
-		return r.progressAtTargetRevision(context.Background(), rbg, roleStatuses, nil, expectedHashes, expectedTemplates)["a"]
+		return r.progressAtTargetRevision(context.Background(), rbg, roleStatuses, nil, expectedHashes, expectedTemplates, nil)["a"]
 	}
 
 	annotated := progressWith(true)
@@ -9032,7 +9032,7 @@ func Test_ProgressAtTargetRevision_UnreadableHistoryKeepsTheHold(t *testing.T) {
 	failing := &failingListReader{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(child).Build()}
 	r := &RoleBasedGroupReconciler{client: failing, apiReader: failing, scheme: scheme}
 
-	progress := r.progressAtTargetRevision(context.Background(), rbg, roleStatuses, nil, expectedHashes, expectedTemplates)
+	progress := r.progressAtTargetRevision(context.Background(), rbg, roleStatuses, nil, expectedHashes, expectedTemplates, nil)
 	entry := progress["a"]
 	assert.False(t, entry.known, "an unreadable history cannot establish that the template differs")
 	require.NotNil(t, entry.heldPartition)
@@ -9106,7 +9106,7 @@ func Test_ProgressAtTargetRevision_TopologyKeyChangeIsNotUnknown(t *testing.T) {
 
 	expectedHashes := map[string]string{"a": "target"}
 	expectedTemplates := map[string]string{"a": templates["a"]}
-	progress := r.progressAtTargetRevision(context.Background(), rbg, roleStatuses, nil, expectedHashes, expectedTemplates)
+	progress := r.progressAtTargetRevision(context.Background(), rbg, roleStatuses, nil, expectedHashes, expectedTemplates, nil)
 	entry := progress["a"]
 	assert.True(t, entry.known, "a changed topology key is a confirmed change, not unknown progress")
 	assert.Equal(t, int32(0), entry.updated,
@@ -9127,7 +9127,7 @@ func Test_ProgressAtTargetRevision_TopologyKeyChangeIsNotUnknown(t *testing.T) {
 	}
 	cliRemoved := fake.NewClientBuilder().WithScheme(scheme).WithObjects(revision, removedChild).Build()
 	rRemoved := &RoleBasedGroupReconciler{client: cliRemoved, apiReader: cliRemoved, scheme: scheme}
-	progress = rRemoved.progressAtTargetRevision(context.Background(), plain, roleStatuses, nil, expectedHashes, expectedTemplates)
+	progress = rRemoved.progressAtTargetRevision(context.Background(), plain, roleStatuses, nil, expectedHashes, expectedTemplates, nil)
 	entry = progress["a"]
 	assert.True(t, entry.known, "a removed topology annotation is a confirmed change, not unknown progress")
 	assert.Equal(t, int32(0), entry.updated,
@@ -9201,7 +9201,7 @@ func Test_ProgressAtTargetRevision_EvictedSourceRevisionKeepsTheHold(t *testing.
 
 	expectedHashes := map[string]string{"a": "target"}
 	expectedTemplates := map[string]string{"a": newestTemplates["a"]}
-	progress := r.progressAtTargetRevision(context.Background(), rbg, roleStatuses, nil, expectedHashes, expectedTemplates)
+	progress := r.progressAtTargetRevision(context.Background(), rbg, roleStatuses, nil, expectedHashes, expectedTemplates, nil)
 	entry := progress["a"]
 	assert.False(t, entry.known,
 		"a label the retained history no longer records is not a confirmed template difference")

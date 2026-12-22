@@ -35,6 +35,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	constants "sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -177,16 +178,7 @@ func TestInvariant_SerialRolloutOfTwoStatefulRolesFinishes(t *testing.T) {
 		childB := heldRoleInstanceSet(rbg, "b", hash, updated["b"])
 		childB.Spec.Replicas = replicas(4)
 		childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["b"]))
-		// The children carry the instances their partitions produced: the positions at or above the
-		// partition are at the update revision, the rest are not.
-		for _, child := range []*workloadsv1alpha2.RoleInstanceSet{childA, childB} {
-			child.Status.UpdateRevision = hash
-			child.Status.Replicas = 4
-		}
-		objects := []client.Object{childA, childB}
-		objects = append(objects, simulatedInstances(childA, 4, partition["a"], hash)...)
-		objects = append(objects, simulatedInstances(childB, 4, partition["b"], hash)...)
-		r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(objects...).Build()
+		r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
 		r.apiReader = r.client
 
 		strategies, err := r.CalculateRollingUpdateForAllCoordination(
@@ -514,7 +506,7 @@ func TestInvariant_TemplateFormSwitchKeepsTheCreditedProgress(t *testing.T) {
 	}
 
 	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
-	progress := r.progressAtTargetRevision(ctx, switched, roleStatuses, children, switchedHashes, switchedProjection)
+	progress := r.progressAtTargetRevision(ctx, switched, roleStatuses, children, switchedHashes, switchedProjection, nil)
 	for _, name := range []string{"a", "b"} {
 		require.True(t, progress[name].known, "role %s: the child's status describes what it renders", name)
 		assert.Equal(t, int32(1), progress[name].updated,
@@ -866,4 +858,61 @@ func TestInvariant_UnreachableBandPinsThePositionsAtTheFullCount(t *testing.T) {
 	require.NotNil(t, strategies["a"].Partition)
 	assert.Equal(t, int32(8), strategies["a"].Partition.IntVal,
 		"the rule cannot advance, so the stateful role is pinned at its full count rather than at the count-based hold of five")
+}
+
+// I10 - a position read that fails is unknown progress, not a count. Falling back to the count when
+// the instances cannot be listed is the same over-grant the positions exist to prevent: eight
+// replicas, position 3 updated, partition 7 and a target of two would come back at 6 and let
+// positions 6 and 7 update alongside position 3. The role keeps the partition its child renders with.
+func TestInvariant_UnreadablePositionsHoldTheChildPartition(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(1)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(8)},
+		{Name: "b", Replicas: replicas(1)},
+	}, rule)
+
+	childA := heldRoleInstanceSet(rbg, "a", "target", 1)
+	childA.Spec.Replicas = replicas(8)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(7))
+	childA.Status.Replicas = 8
+	childA.Status.UpdateRevision = "rev-2"
+	childB := heldRoleInstanceSet(rbg, "b", "target", 1)
+	childB.Spec.Replicas = replicas(1)
+	childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(0))
+
+	r.client = fake.NewClientBuilder().
+		WithScheme(r.scheme).
+		WithObjects(childA, childB).
+		WithInterceptorFuncs(interceptor.Funcs{
+			// The child's instances cannot be read at all, which is the case the count must not
+			// quietly stand in for.
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*workloadsv1alpha2.RoleInstanceList); ok {
+					return fmt.Errorf("instances unavailable")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).
+		Build()
+	r.apiReader = r.client
+
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 8, UpdatedReplicas: 1, ReadyReplicas: 8},
+		{Name: "b", Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
+	}
+	strategies, _ := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, nil,
+		map[string]string{"a": "target", "b": "target"}, nil,
+	)
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Equal(t, int32(7), strategies["a"].Partition.IntVal,
+		"the positions could not be read, so the role keeps the partition its child renders with instead of the count-based 6")
 }
