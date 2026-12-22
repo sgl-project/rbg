@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
@@ -42,6 +43,7 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/utils/expectations"
 )
 
 const (
@@ -81,6 +83,8 @@ const (
 type ClusterEngineRuntimeProfileReconciler struct {
 	client.Client
 	Recorder                          record.EventRecorder
+	statusExpectations                expectations.ResourceVersionExpectation
+	pendingStatusUIDs                 sync.Map // profile name -> UID, for cleanup on deletion or replacement
 	warnedEngineRuntimeLabelBackfill  sync.Map
 	engineRuntimeLabelBackfillFailure sync.Map
 	engineRuntimeLabelBackfillFlight  singleflight.Group
@@ -102,10 +106,32 @@ type engineRuntimeLabelBackfillFailureState struct {
 }
 
 func NewClusterEngineRuntimeProfileReconciler(mgr ctrl.Manager) *ClusterEngineRuntimeProfileReconciler {
+	return newProfileReconciler(mgr.GetClient(), mgr.GetEventRecorderFor("clusterengineruntimeprofile-controller"))
+}
+
+func newProfileReconciler(c client.Client, recorder record.EventRecorder) *ClusterEngineRuntimeProfileReconciler {
 	return &ClusterEngineRuntimeProfileReconciler{
-		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("clusterengineruntimeprofile-controller"),
+		Client:             c,
+		Recorder:           recorder,
+		statusExpectations: expectations.NewResourceVersionExpectation(),
 	}
+}
+
+// Only the worker for this name consumes expectations. An informer callback
+// could clear one after Get returned a stale snapshot but before we check it.
+func (r *ClusterEngineRuntimeProfileReconciler) statusCacheRetryAfter(name string, profile *workloadsv1alpha2.ClusterEngineRuntimeProfile) time.Duration {
+	pendingUID, pending := r.pendingStatusUIDs.Load(name)
+	if !pending {
+		return 0
+	}
+	uid := pendingUID.(types.UID)
+	if profile == nil || profile.UID != uid || !profile.DeletionTimestamp.IsZero() {
+		r.statusExpectations.Delete(&metav1.ObjectMeta{UID: uid})
+	} else if satisfied, elapsed := r.statusExpectations.IsSatisfied(profile); !satisfied {
+		return min(time.Second+elapsed, 30*time.Second)
+	}
+	r.pendingStatusUIDs.Delete(name)
+	return 0
 }
 
 // Reconcile recomputes the profile's live reference set and writes status
@@ -118,7 +144,17 @@ func NewClusterEngineRuntimeProfileReconciler(mgr ctrl.Manager) *ClusterEngineRu
 func (r *ClusterEngineRuntimeProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	profile := &workloadsv1alpha2.ClusterEngineRuntimeProfile{}
 	if err := r.Get(ctx, req.NamespacedName, profile); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.statusCacheRetryAfter(req.Name, nil)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	// An RBG or RBGSet event can arrive before our last status write.
+	// Status-only updates are filtered, so retry the original request.
+	if retryAfter := r.statusCacheRetryAfter(req.Name, profile); retryAfter > 0 {
+		log.FromContext(ctx).V(1).Info("Waiting for the profile cache to observe the status write",
+			"profile", req.Name, "resourceVersion", profile.ResourceVersion, "requeueAfter", retryAfter)
+		return ctrl.Result{RequeueAfter: retryAfter}, nil
 	}
 	// A profile mid-deletion is going away; tracking on a terminating
 	// object only races the delete.
@@ -195,6 +231,8 @@ func (r *ClusterEngineRuntimeProfileReconciler) Reconcile(ctx context.Context, r
 		if err := r.Status().Update(ctx, profile); err != nil {
 			return ctrl.Result{}, fmt.Errorf("updating engine runtime profile status: %w", err)
 		}
+		r.statusExpectations.Expect(profile)
+		r.pendingStatusUIDs.Store(profile.Name, profile.UID)
 	}
 
 	if mutatedWhileReferenced {
