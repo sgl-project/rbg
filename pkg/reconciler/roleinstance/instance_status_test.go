@@ -2547,7 +2547,7 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 func TestGangReplacementReconcile(t *testing.T) {
 	for _, scenario := range []string{
 		"stale instance", "in-place fallback", "stale instance without limit", "delayed add",
-		"loss before add", "rollback before add", "delayed termination",
+		"loss before add", "rollback before add", "delayed termination", "delayed termination during fallback",
 		"loss before plan", "failure before plan", "cached predecessor", "uncached replacement",
 		"retirement conflict", "transient retirement error", "lost after create", "failed after create",
 	} {
@@ -2557,7 +2557,7 @@ func TestGangReplacementReconcile(t *testing.T) {
 			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
 			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
 			switch scenario {
-			case "in-place fallback":
+			case "in-place fallback", "delayed termination during fallback":
 				ri.Spec.UpdatePolicy.Type = workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible
 			case "stale instance without limit", "delayed add", "loss before add":
 				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
@@ -2755,7 +2755,7 @@ func TestGangReplacementReconcile(t *testing.T) {
 				pods := list()
 				require.Len(t, pods, 1)
 				require.NotContains(t, plan(got), pods[0].Name)
-				if scenario == "delayed termination" {
+				if scenario == "delayed termination" || scenario == "delayed termination during fallback" {
 					pods[0].Finalizers = []string{"test.rbg.io/hold"}
 					require.NoError(t, live.Update(ctx, &pods[0]))
 					cached = &v1.PodList{Items: list()}
