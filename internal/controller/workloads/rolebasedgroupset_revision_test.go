@@ -157,6 +157,15 @@ func TestLifecycleThenWorkloadBeforeObservation(t *testing.T) {
 	_, children := revisionTestSync(t, r, set, current, recreate)
 	require.Len(t, children.Items, 2, "serving children must not be reclaimed as free repairs")
 	require.Empty(t, *updates)
+	// A serving rollout may itself be waiting for the removed hook.
+	role.Lifecycle = nil
+	revisionTestSync(t, r, set, current, recreate)
+	for i := 0; i < 2; i++ {
+		child := revisionTestGetChild(t, r, set, i)
+		require.Nil(t, child.Spec.Roles[0].Lifecycle)
+		require.Equal(t, current.name, child.Labels[constants.GroupSetRevisionLabelKey])
+	}
+	*updates = nil
 	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.InPlaceUpdateStrategyType
 	role.Annotations = nil
 	for i := 0; i < 2; i++ {

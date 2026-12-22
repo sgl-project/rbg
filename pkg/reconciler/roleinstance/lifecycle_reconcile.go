@@ -25,6 +25,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -134,12 +135,17 @@ func (r *reconciler) reconcileLifecycleDeletion(
 		return true, r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods)
 	}
 
-	if state != constants.RoleInstanceHookStateTerminating || instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
-		if err := r.hookControl.SetHookState(ctx, instance, constants.RoleInstanceHookStateTerminating, pods); err != nil {
+	if state != constants.RoleInstanceHookStateTerminating {
+		if err := r.hookControl.SetHookState(ctx, instance, constants.RoleInstanceHookStateTerminating); err != nil {
 			return true, err
 		}
 	}
 	r.setTerminatingPhase(ctx, instance)
+	// A denied mirror must not veto an authorized DELETE. Retained members
+	// keep the RI finalizer and retry cleanup on the next pass.
+	if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods); err != nil {
+		klog.FromContext(ctx).Error(err, "Failed to clear terminating Pod signals", "instance", klog.KObj(instance))
+	}
 	return r.deleteLifecycleMembers(ctx, instance, pods)
 }
 
@@ -191,6 +197,10 @@ func (r *reconciler) deleteLifecycleMembers(ctx context.Context, instance *workl
 			return true, nil
 		}
 	}
+	// No members remain, so retire any outstanding mirror record.
+	if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, nil); err != nil {
+		return true, err
+	}
 	if _, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance); err != nil {
 		return true, err
 	}
@@ -230,14 +240,7 @@ func (r *reconciler) prepareLifecycleOperation(
 	if (state == constants.RoleInstanceHookStatePreUpdate && lifecycleConfig.PreUpdate == nil) ||
 		(state == constants.RoleInstanceHookStatePreRecover && lifecycleConfig.PreRecover == nil) ||
 		(state == constants.RoleInstanceHookStatePostReady && lifecycleConfig.PostReady == nil) {
-		if err := r.hookControl.SetHookState(ctx, instance, "", pods); err != nil {
-			return lifecycleOperationResult{}, err
-		}
-	}
-	// Pending postReady mirrors are asynchronous. Retry them after status
-	// so Pod patch failures cannot stall readiness or superseding operations.
-	if !lifecycle.MirrorsAfterStatus(instance) {
-		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, lifecycleConfig, pods); err != nil {
+		if err := r.hookControl.SetHookState(ctx, instance, ""); err != nil {
 			return lifecycleOperationResult{}, err
 		}
 	}
@@ -265,7 +268,7 @@ func (r *reconciler) prepareLifecycleOperation(
 	update := facts.updateActive && newStatus.UpdateRevision != newStatus.CurrentRevision &&
 		newStatus.UpdateRevision != instance.Status.CurrentRevision
 	if state == constants.RoleInstanceHookStatePreUpdate && !update {
-		if err := r.hookControl.SetHookState(ctx, instance, "", pods); err != nil {
+		if err := r.hookControl.SetHookState(ctx, instance, ""); err != nil {
 			return lifecycleOperationResult{}, err
 		}
 	} else if state == constants.RoleInstanceHookStateUpdating {
@@ -275,17 +278,17 @@ func (r *reconciler) prepareLifecycleOperation(
 	}
 
 	if update {
-		return r.preparePodOperation(ctx, instance, pods, lifecycleConfig.PreUpdate,
+		return r.preparePodOperation(ctx, instance, lifecycleConfig.PreUpdate,
 			constants.RoleInstanceHookStatePreUpdate, constants.RoleInstanceHookStateUpdating)
 	}
 	if facts.needsRecovery() {
-		return r.preparePodOperation(ctx, instance, pods, lifecycleConfig.PreRecover,
+		return r.preparePodOperation(ctx, instance, lifecycleConfig.PreRecover,
 			constants.RoleInstanceHookStatePreRecover, constants.RoleInstanceHookStateRecovering)
 	}
 	if state == constants.RoleInstanceHookStatePreRecover {
 		// The trigger disappeared before release. A later independent
 		// failure must receive a new barrier.
-		return lifecycleOperationResult{}, r.hookControl.SetHookState(ctx, instance, "", pods)
+		return lifecycleOperationResult{}, r.hookControl.SetHookState(ctx, instance, "")
 	}
 	return lifecycleOperationResult{operation: instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering}, nil
 }
@@ -295,7 +298,6 @@ func (r *reconciler) prepareLifecycleOperation(
 func (r *reconciler) preparePodOperation(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
-	pods []*v1.Pod,
 	hook *workloadsv1alpha2.RoleInstanceLifecycleHook,
 	pending, granted constants.RoleInstanceLifecycleHookStateType,
 ) (lifecycleOperationResult, error) {
@@ -307,9 +309,9 @@ func (r *reconciler) preparePodOperation(
 	case hook == nil:
 		// Record the actual operation before mutating Pods even without a
 		// barrier. A phase write can fail after the Pod has been recreated.
-		return result, r.hookControl.SetHookState(ctx, instance, granted, pods)
+		return result, r.hookControl.SetHookState(ctx, instance, granted)
 	case state != pending:
-		if err := r.hookControl.EnterHook(ctx, instance, pending, hook, pods); err != nil {
+		if err := r.hookControl.PublishHook(ctx, instance, pending, hook); err != nil {
 			return lifecycleOperationResult{}, err
 		}
 		r.recorder.Eventf(instance, v1.EventTypeNormal, "LifecycleHookEntered",
@@ -318,7 +320,7 @@ func (r *reconciler) preparePodOperation(
 	case !lifecycle.HookReleased(instance, hook):
 		result.blocked = true
 	default:
-		return result, r.hookControl.SetHookState(ctx, instance, granted, pods)
+		return result, r.hookControl.SetHookState(ctx, instance, granted)
 	}
 	return result, nil
 }
@@ -337,7 +339,7 @@ func (r *reconciler) cleanupStaleLifecycle(
 		return nil
 	}
 	if lifecycle.HookState(instance) != "" {
-		if err := r.hookControl.SetHookState(ctx, instance, "", pods); err != nil {
+		if err := r.hookControl.SetHookState(ctx, instance, ""); err != nil {
 			return err
 		}
 	}
@@ -390,7 +392,6 @@ func (r *reconciler) finishLifecycleOperation(
 	newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	facts roleInstancePhaseFacts,
 	operation bool,
-	pods []*v1.Pod,
 ) error {
 	if !r.lifecycleEnabled(instance) || !phaseCompletionSatisfied(facts, newStatus) {
 		return nil
@@ -416,7 +417,7 @@ func (r *reconciler) finishLifecycleOperation(
 	if state == constants.RoleInstanceHookStateUpdating ||
 		state == constants.RoleInstanceHookStateRecovering ||
 		state == constants.RoleInstanceHookStatePostReady {
-		return r.hookControl.SetHookState(ctx, instance, "", pods)
+		return r.hookControl.SetHookState(ctx, instance, "")
 	}
 	return nil
 }

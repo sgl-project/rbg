@@ -199,7 +199,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		// active after the controller-observed work has converged.
 		newStatus.LastPhaseCompleteGeneration = instance.Generation
 	}
-	if err := r.finishLifecycleOperation(ctx, instance, &newStatus, phaseFacts, lifecycleResult.operation, filteredPods); err != nil {
+	if err := r.finishLifecycleOperation(ctx, instance, &newStatus, phaseFacts, lifecycleResult.operation); err != nil {
 		return reconcile.Result{}, err
 	}
 
