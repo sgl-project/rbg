@@ -18,6 +18,7 @@ package roleinstance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -145,6 +146,7 @@ func (r *reconciler) reconcileLifecycleDeletion(
 		}
 	}
 	r.setTerminatingPhase(ctx, instance)
+	var failures []error
 	for _, pod := range pods {
 		if pod == nil || pod.DeletionTimestamp != nil {
 			continue
@@ -156,8 +158,11 @@ func (r *reconciler) reconcileLifecycleDeletion(
 			deleteOptions.Preconditions = &metav1.Preconditions{UID: &pod.UID}
 		}
 		if err := r.Delete(ctx, pod, deleteOptions); err != nil && !apierrors.IsNotFound(err) {
-			return true, err
+			failures = append(failures, err)
 		}
+	}
+	if err := errors.Join(failures...); err != nil {
+		return true, err
 	}
 	// A successful DELETE can leave a terminating Pod behind. Check the
 	// apiserver before releasing the RI, including when its cache is empty.

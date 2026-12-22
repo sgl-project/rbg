@@ -34016,8 +34016,9 @@ spec:
                                   - signalLabels
                                   type: object
                                 preRecover:
-                                  description: PreRecover runs before restoring missing
-                                    or failed Pods.
+                                  description: |-
+                                    PreRecover runs before restoring missing or failed Pods or rebuilding
+                                    the instance after a container restart, even if all Pods are present.
                                   properties:
                                     signalLabels:
                                       additionalProperties:

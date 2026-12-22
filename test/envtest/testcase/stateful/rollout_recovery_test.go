@@ -56,6 +56,41 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
+	It("holds the original Pod until preDelete is released during scale-down", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		const drain = "example.org/drain"
+		set := newRolloutRecoverySet("drain", testNs)
+		set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{drain: "yes"}},
+		}
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		key := client.ObjectKeyFromObject(set)
+		initial := awaitRolloutInstance(key, 0, "", "nginx:1.0")
+		makeRolloutPodReady(initial)
+		riKey, podKey := client.ObjectKeyFromObject(initial.RoleInstance), client.ObjectKeyFromObject(initial.pod)
+		updateRolloutSpec(key, func(set *workloadsv1alpha2.RoleInstanceSet) { set.Spec.Replicas = ptr.To(int32(0)) })
+		waiting := func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+			g.Expect(ri.UID).To(Equal(initial.UID))
+			g.Expect(ri.DeletionTimestamp).NotTo(BeNil())
+			g.Expect(ri.Finalizers).To(ContainElement(constants.RoleInstancePreDeleteFinalizer))
+			g.Expect(ri.Labels).To(HaveKeyWithValue(drain, "yes"))
+			var pod corev1.Pod
+			g.Expect(cli.Get(ctx, podKey, &pod)).To(Succeed())
+			g.Expect(pod.UID).To(Equal(initial.pod.UID))
+			g.Expect(pod.DeletionTimestamp).To(BeNil())
+			g.Expect(pod.Labels).To(HaveKeyWithValue(drain, "yes"))
+		}
+		Eventually(waiting, timeout, interval).Should(Succeed())
+		Consistently(waiting, time.Second, interval).Should(Succeed())
+		releaseLifecycleSignal(riKey, drain)
+		Eventually(func(g Gomega) {
+			g.Expect(apierrors.IsNotFound(cli.Get(ctx, podKey, &corev1.Pod{}))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(cli.Get(ctx, riKey, &workloadsv1alpha2.RoleInstance{}))).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+	})
+
 	It("requires preUpdate after a policy-only edit on an unready Pod", func() {
 		ctx, cli := testutil.Ctx, testutil.K8sClient
 		const drain = "example.org/drain"

@@ -1277,3 +1277,76 @@ func TestRecoveryCanSupersedeFailedPostReadyMirror(t *testing.T) {
 	require.NotContains(t, pod.Labels, "example.org/ready")
 	require.NotContains(t, ri.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
 }
+
+func TestLifecyclePodFailureIsolation(t *testing.T) {
+	for _, operation := range []string{"mirror", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+				PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+			}
+			ri.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer, "test.rbg.io/hold"}
+			ri.DeletionTimestamp = ptr.To(metav1.Now())
+			if operation == "delete" {
+				ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateTerminating)}
+			}
+			a, b := lifecycleTestPod(ri), lifecycleTestPod(ri)
+			b.Name += "-second"
+			a.UID, b.UID = "first", "second"
+			attempts := 0
+			rejectFirst := func(obj client.Object) error {
+				attempts++
+				if attempts == 1 {
+					return apierrors.NewForbidden(v1.Resource("pods"), obj.GetName(), nil)
+				}
+				return nil
+			}
+			c := interceptor.NewClient(newLifecycleTestClient(t, ri, a, b), interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*v1.Pod); ok {
+						if err := rejectFirst(obj); err != nil {
+							return err
+						}
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if err := rejectFirst(obj); err != nil {
+						return err
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+			})
+			r := newLifecycleTestReconciler(t, c)
+			ri = requireLifecycleInstance(t, c, ri)
+			blocked, err := r.reconcileLifecycleDeletion(ctx, ri)
+			require.Error(t, err)
+			require.True(t, blocked)
+			require.Equal(t, 2, attempts)
+			live := requireLifecycleInstance(t, c, ri)
+			require.Contains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+			var pods v1.PodList
+			require.NoError(t, c.List(ctx, &pods))
+			if operation == "mirror" {
+				require.NotEmpty(t, live.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys])
+				require.Len(t, pods.Items, 2)
+				require.NotEqual(t, pods.Items[0].Labels["example.org/drain"], pods.Items[1].Labels["example.org/drain"])
+			} else {
+				require.Len(t, pods.Items, 1)
+			}
+			blocked, err = r.reconcileLifecycleDeletion(ctx, live)
+			require.NoError(t, err)
+			require.Equal(t, operation == "mirror", blocked)
+			require.NoError(t, c.List(ctx, &pods))
+			if operation == "mirror" {
+				require.Len(t, pods.Items, 2)
+				for _, pod := range pods.Items {
+					require.Equal(t, "yes", pod.Labels["example.org/drain"])
+				}
+			} else {
+				require.Empty(t, pods.Items)
+			}
+		})
+	}
+}
