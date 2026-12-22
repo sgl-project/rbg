@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/openkruise/kruise/pkg/util/expectations"
@@ -481,30 +482,36 @@ func normalizeGangSlots(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod
 		// Recover the ordinal from the name alone. Validate the complete
 		// name, including the component, before trusting the suffix.
 		index := instanceutil.GetPodComponentID(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name}})
-		for _, component := range instance.Spec.Components {
-			ordinal := index
-			switch template {
-			case constants.LeaderWorkerSetTemplateType:
-				if component.Name == "worker" {
-					ordinal--
-				} else if index != 0 {
-					continue
-				}
-			case constants.PodTemplateTemplateType:
-				ordinal = 0
+		ordinal := index
+		switch template {
+		case constants.ComponentsTemplateType:
+			// A removed component can still have a stale label pointing to
+			// a retained slot. Recover even names outside the new topology.
+			name = strings.TrimSuffix(strings.TrimPrefix(pod.Name, instance.Name+"-"), "-"+strconv.Itoa(int(index)))
+		case constants.LeaderWorkerSetTemplateType:
+			name = string(constants.LeaderComponentType)
+			if index > 0 {
+				name = string(constants.WorkerComponentType)
+				ordinal--
 			}
-			if ordinal < 0 || pod.Name != instanceutil.FormatComponentPodName(instance.Name, component.Name, ordinal, template) {
+		case constants.PodTemplateTemplateType:
+			if len(instance.Spec.Components) != 1 {
 				continue
 			}
-			observed := pod.DeepCopy()
-			if observed.Labels == nil {
-				observed.Labels = make(map[string]string)
-			}
-			observed.Labels[constants.ComponentNameLabelKey] = component.Name
-			observed.Labels[constants.ComponentIDLabelKey] = strconv.Itoa(int(ordinal))
-			pods[i] = observed
-			break
+			name, ordinal = instance.Spec.Components[0].Name, 0
+		default:
+			continue
 		}
+		if name == "" || ordinal < 0 || pod.Name != instanceutil.FormatComponentPodName(instance.Name, name, ordinal, template) {
+			continue
+		}
+		observed := pod.DeepCopy()
+		if observed.Labels == nil {
+			observed.Labels = make(map[string]string)
+		}
+		observed.Labels[constants.ComponentNameLabelKey] = name
+		observed.Labels[constants.ComponentIDLabelKey] = strconv.Itoa(int(ordinal))
+		pods[i] = observed
 	}
 }
 

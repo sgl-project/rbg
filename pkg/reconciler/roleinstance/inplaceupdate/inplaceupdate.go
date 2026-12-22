@@ -117,7 +117,7 @@ func (c *realControl) Update(ctx context.Context, pod *v1.Pod, oldRevision, newR
 	if !ok {
 		return podinplaceupdate.UpdateResult{UpdateErr: fmt.Errorf("find new type component %s pod", componentName)}
 	}
-	if isComponentExtensionSpecChanged(rvHistory) {
+	if rvHistory.oldRevision == nil || isComponentExtensionSpecChanged(rvHistory) {
 		return podinplaceupdate.UpdateResult{}
 	}
 	// Workers also depend on the leader's Service through their immutable address env var.
@@ -149,7 +149,7 @@ func (c *realControl) GetUpdatedContainerNames(ctx context.Context, pod *v1.Pod,
 	}
 	componentName := instanceutil.GetPodComponentName(pod)
 	rvHistory, ok := componentsRvHistory[componentName]
-	if !ok {
+	if !ok || rvHistory.oldRevision == nil {
 		return nil
 	}
 	oldPodTemplateRevision := rvHistory.GetOldPodTemplateRevision()

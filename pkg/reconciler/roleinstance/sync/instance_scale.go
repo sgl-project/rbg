@@ -96,8 +96,10 @@ func previousIncarnationPod(pod *v1.Pod, instance *workloadsv1alpha2.RoleInstanc
 
 func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
+	allPods := append(slices.Clone(pods), inactivePods...)
+	observeGangReplacements(updateInstance, allPods)
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
-	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
+	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), allPods); blocked || err != nil {
 		if err != nil {
 			return true, 0, err
 		}
@@ -116,7 +118,14 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return false, diffRes.requeueAfter, nil
 	}
 	if diffRes.toDeleteNum > 0 {
-		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
+		handled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
+		if diffRes.gangRebuild && handled > 0 {
+			rememberGangDeletes(updateInstance, diffRes.toDeletePod[:handled])
+			if scaleErr == nil {
+				trigger := diffRes.toDeletePod[handled-1]
+				c.recorder.Eventf(updateInstance, v1.EventTypeNormal, "ReCreateInstance", "Rebuilding gang because Pod %s cannot be updated in place", trigger.Name)
+			}
+		}
 		// A started wave counts as handled even when its first DELETE fails: the
 		// reconciler must propagate the restart tracking (RestartCount /
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
@@ -124,7 +133,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// marker-less fallback key on the old values.
 		// A failed first DELETE must not let Update relabel unchanged
 		// siblings and erase the gang rebuild decision before retry.
-		return scaled || diffRes.waveStarted || diffRes.gangRebuild, 0, scaleErr
+		return handled > 0 || diffRes.waveStarted || diffRes.gangRebuild, 0, scaleErr
 	}
 	if diffRes.waveStarted {
 		// Every member was already gone, so the wave has nothing to delete. It is
@@ -137,7 +146,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// check in createPods cannot prevent a partial gang replacement.
 		// On rollback even a Pod at the target revision may be draining.
 		// In-place updates can also fall back to group recreation.
-		if isGangSchedulingEnabled(updateInstance) {
+		if IsGangSchedulingEnabled(updateInstance) {
 			for _, pod := range inactivePods {
 				if pod.DeletionTimestamp != nil && IsDesiredMember(updateInstance, pod) {
 					delay, err := c.refreshDuringGangDrain(ctx, updateInstance, updateRevision, revisions, pods)
@@ -203,7 +212,7 @@ func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *work
 // hasSupersededGrace reports whether a gang member holds a pending grace patch
 // for a revision the update target has already moved past.
 func hasSupersededGrace(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod, target string) bool {
-	if !isGangSchedulingEnabled(instance) {
+	if !IsGangSchedulingEnabled(instance) {
 		return false
 	}
 	_, pending := pod.Annotations[constants.InPlaceUpdateGraceKey]
@@ -455,8 +464,6 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			}
 			oldRevision := podRevision(pods[i], revisions)
 			if oldRevision == nil || !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
-				c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't inplace updated, "+
-					"recreate all pods of instance: %v", instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
 				// deletePods stops at the first error. Keep the trigger observable
 				// for the next reconcile if a sibling deletion fails.
 				ordered := slices.Concat(pods[:i], pods[i+1:], pods[i:i+1])
@@ -885,18 +892,18 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 	return created > 0, err
 }
 
-// deletePods removes the given member Pods. Terminating and NotFound members count
+// deletePods returns the length of the handled prefix. Terminating and NotFound members count
 // as handled so the caller persists restart bookkeeping and skips the update path.
-func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod) (bool, error) {
-	var modified bool
+func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod) (int, error) {
+	var handled int
 
 	for _, pod := range podsToDelete {
 		if instance.UID != "" && !metav1.IsControlledBy(pod, instance) {
-			return modified, fmt.Errorf("refusing to delete foreign pod %s", pod.Name)
+			return handled, fmt.Errorf("refusing to delete foreign pod %s", pod.Name)
 		}
 		if pod.DeletionTimestamp != nil {
 			markWaveDeleteIssued(instance, pod)
-			modified = true
+			handled++
 			continue
 		}
 		// Only the UID precondition: it pins the Pod incarnation, which is what the
@@ -913,17 +920,17 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 		if err := c.Delete(ctx, pod, opts); err != nil {
 			if apierrors.IsNotFound(err) {
 				markWaveDeleteIssued(instance, pod)
-				modified = true
+				handled++
 				continue
 			}
 			c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedDelete", "failed to delete pod %s: %v", pod.Name, err)
-			return modified, err
+			return handled, err
 		}
 		markWaveDeleteIssued(instance, pod)
-		modified = true
+		handled++
 		c.recorder.Event(instance, v1.EventTypeNormal, "SuccessfulDelete", fmt.Sprintf("succeed to delete pod %s", pod.Name))
 	}
-	return modified, nil
+	return handled, nil
 }
 
 // markWaveDeleteIssued records that the Pod's deletion was accepted, so the
@@ -1482,7 +1489,7 @@ func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.
 			continue
 		}
 		if p.DeletionTimestamp != nil {
-			if !IsDesiredMember(instance, p) {
+			if !IsDesiredMember(instance, p) || plannedGangLoss(instance, p.Name, p.UID) {
 				continue
 			}
 			return "MemberTerminating", p.Name
@@ -1552,7 +1559,7 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		// ordinals are not desired members. A member that is already gone is
 		// handled by missingDesiredMember below.
 		if p.DeletionTimestamp != nil {
-			if !IsDesiredMember(instance, p) {
+			if !IsDesiredMember(instance, p) || plannedGangLoss(instance, p.Name, p.UID) {
 				continue
 			}
 			return true
@@ -1626,7 +1633,10 @@ func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 		}
 		for id := int32(0); id < *component.Size; id++ {
 			if !present[component.Name].Has(id) {
-				return instanceutil.FormatComponentPodName(instance.Name, component.Name, id, instance.GetRoleTemplateType()), true
+				name := instanceutil.FormatComponentPodName(instance.Name, component.Name, id, instance.GetRoleTemplateType())
+				if !plannedGangLoss(instance, name, "") {
+					return name, true
+				}
 			}
 		}
 	}
@@ -1848,8 +1858,71 @@ func updateRestartTracking(instance *workloadsv1alpha2.RoleInstance) {
 	instance.Status.LastRestartTime = &now
 }
 
+// A Ready snapshot can outlive the DELETEs it triggered. Track only handled
+// members, separately from restart waves, until their replacements appear.
+// Like delete expectations, this evidence is local to the controller process.
+type gangDeletes struct {
+	owner      types.UID
+	generation int64
+	pods       map[string]types.UID
+}
+
+// Reconciles for a given namespace/name are serialized by the work queue.
+var plannedGangDeletes sync.Map
+
+func gangDeletesFor(instance *workloadsv1alpha2.RoleInstance) *gangDeletes {
+	v, _ := plannedGangDeletes.Load(instanceKey(instance))
+	d, _ := v.(*gangDeletes)
+	if d == nil || d.owner != instance.UID || d.generation != instance.Generation || !IsGangSchedulingEnabled(instance) {
+		return nil
+	}
+	return d
+}
+
+func rememberGangDeletes(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
+	if instance.Spec.GetRestartPolicy() != workloadsv1alpha2.RecreateRoleInstanceOnPodRestart {
+		return
+	}
+	d := gangDeletesFor(instance)
+	if d == nil {
+		d = &gangDeletes{owner: instance.UID, generation: instance.Generation, pods: make(map[string]types.UID)}
+	}
+	for _, p := range pods {
+		if p.UID != "" && IsDesiredMember(instance, p) {
+			d.pods[p.Name] = p.UID
+		}
+	}
+	if len(d.pods) > 0 {
+		plannedGangDeletes.Store(instanceKey(instance), d)
+	}
+}
+
+func observeGangReplacements(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
+	d := gangDeletesFor(instance)
+	if d == nil {
+		return
+	}
+	for _, p := range pods {
+		if old, found := d.pods[p.Name]; found && old != p.UID {
+			delete(d.pods, p.Name)
+		}
+	}
+	if len(d.pods) == 0 {
+		plannedGangDeletes.Delete(instanceKey(instance))
+	}
+}
+
+func plannedGangLoss(instance *workloadsv1alpha2.RoleInstance, name string, uid types.UID) bool {
+	d := gangDeletesFor(instance)
+	return d != nil && d.pods[name] != "" && (uid == "" || d.pods[name] == uid)
+}
+
 // ClearRestarting removes the instance from the in-memory restarting caches.
 func (c *realControl) ClearRestarting(instance *workloadsv1alpha2.RoleInstance) {
+	// A Ready cache snapshot may still describe the deleted generation.
+	if instance.DeletionTimestamp != nil || instance.UID == "" || gangDeletesFor(instance) == nil {
+		plannedGangDeletes.Delete(instanceKey(instance))
+	}
 	restartingCache.Delete(instanceKey(instance))
 	waveDeletesIssued.Delete(instanceKey(instance))
 	waveDrainStallReported.Delete(instanceKey(instance))
