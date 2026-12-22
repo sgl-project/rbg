@@ -2097,6 +2097,7 @@ func TestFallbackCleanupOnlyRemovesUnchangedBaselines(t *testing.T) {
 	})
 	computed := &workloadsv1alpha2.RoleInstanceStatus{}
 	computed.SetRestartContainerBaselines(map[string]map[string]baseline{
+		"b": {"main": {PodUID: "b"}},
 		"c": {"sidecar": {PodUID: "c"}},
 	})
 	preserveReadyStatus(cached, live, computed, false)
@@ -2190,15 +2191,25 @@ func TestFallbackNotFoundPreservesSiblingRestartBaselineOnRetry(t *testing.T) {
 }
 
 func TestPreReadyRestartBaselineWithRestartBudget(t *testing.T) {
+	t.Run("fresh snapshot", func(t *testing.T) { testPreReadyRestartBudget(t, false, 2) })
+	t.Run("stale replacement", func(t *testing.T) { testPreReadyRestartBudget(t, true, 2) })
+	t.Run("stale replacement with zero budget", func(t *testing.T) { testPreReadyRestartBudget(t, true, 0) })
+}
+
+func testPreReadyRestartBudget(t *testing.T, stale bool, limit int32) {
+	t.Helper()
 	ctx := context.Background()
 	instance := newReadinessTestInstance()
 	instance.Generation = 1
 	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
 		Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
-		MaxGroupRestarts: ptr.To[int32](2),
+		MaxGroupRestarts: ptr.To(limit),
 	}
 	instance.Status.ObservedGeneration = 1
-	instance.Status.LastReadyGeneration = 0
+	if stale {
+		instance.Generation, instance.Status.ObservedGeneration = 2, 2
+		instance.Status.LastReadyGeneration = 1
+	}
 
 	revisions := revisioncontrol.NewRevisionControl()
 	revision, err := revisions.NewRevision(instance, 1, ptr.To[int32](0))
@@ -2233,6 +2244,13 @@ func TestPreReadyRestartBaselineWithRestartBudget(t *testing.T) {
 		statusUpdater:   newStatusUpdater(c),
 	}
 
+	if stale {
+		// Only the informer still has the previous Pod's baseline.
+		instance.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			pods[0].Name: {"main": {PodUID: "previous", ImageID: "sha256:v1"}},
+		})
+	}
+
 	// Reconcile 1: first Ready records pre-Ready baseline without spending budget.
 	status1 := instance.Status.DeepCopy()
 	res1 := r.syncInstance(ctx, instance, status1, revision, revision, []*apps.ControllerRevision{revision}, pods, nil)
@@ -2241,7 +2259,7 @@ func TestPreReadyRestartBaselineWithRestartBudget(t *testing.T) {
 
 	live := &workloadsv1alpha2.RoleInstance{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
-	require.EqualValues(t, 1, live.Status.LastReadyGeneration)
+	require.Equal(t, instance.Generation, live.Status.LastReadyGeneration)
 	require.Zero(t, live.Status.GroupRestartCount)
 	require.Equal(t, map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
 		pods[0].Name: {"main": {RestartCount: 1, ImageID: "sha256:v1", PodUID: pods[0].UID}},
@@ -2256,6 +2274,13 @@ func TestPreReadyRestartBaselineWithRestartBudget(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
 	require.Zero(t, live.Status.GroupRestartCount)
 
+	require.False(t, live.Status.RestartBudgetExhausted)
+	for _, pod := range pods {
+		got := &v1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+		require.Nil(t, got.DeletionTimestamp)
+	}
+
 	// Reconcile 3: post-Ready crash triggers a budgeted restart wave.
 	// acceptBudgetRestart commits LastRestartTime + clears baselines before
 	// UpdateInstanceStatus runs, so baselines must stay nil even when status
@@ -2268,6 +2293,11 @@ func TestPreReadyRestartBaselineWithRestartBudget(t *testing.T) {
 	require.NoError(t, r.statusUpdater.UpdateInstanceStatus(ctx, live, status3, pods))
 
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
+	if limit == 0 {
+		require.True(t, live.Status.RestartBudgetExhausted)
+		require.Zero(t, live.Status.GroupRestartCount)
+		return
+	}
 	require.EqualValues(t, 1, live.Status.GroupRestartCount)
 	require.True(t, hasConditionTrue(live.Status.Conditions, workloadsv1alpha2.RoleInstanceRestarting))
 	require.Nil(t, live.Status.RestartContainerBaselines,

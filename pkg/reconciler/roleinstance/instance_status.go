@@ -658,11 +658,6 @@ func (r *realStatusUpdater) refreshBudgetDependentConditions(live *workloadsv1al
 	status.LastReadyGeneration = max(status.LastReadyGeneration, live.Status.LastReadyGeneration)
 	if isReady && status.UpdateRevision != "" && status.CurrentRevision == status.UpdateRevision {
 		status.LastReadyGeneration = max(status.LastReadyGeneration, live.Generation)
-		// Budget recovery can make this the first Ready observation. Commit its
-		// baseline in the same write, just as calculateStatus does.
-		if shouldRecordReadyRestartBaselines(live, status.Conditions) {
-			recordReadyRestartBaselines(status, observed.pods)
-		}
 	}
 	// Ready was computed using the live in-place gate. Keep that writer's
 	// fact rather than persisting the old snapshot's gate alongside it.
@@ -761,6 +756,15 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 				})
 			}
 		}
+		restartTrackingModified := restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveBudget.LastRestartTime)
+		preserveReadyStatus(&instance.Status, &liveBudget, computed, restartTrackingModified)
+		// A stale cleanup can conflict with a replacement's startup baseline.
+		// Snapshot after merging only if this write first arms the live generation.
+		// On retry, an already committed Ready must not absorb a later crash.
+		if !restartTrackingModified && computed.LastReadyGeneration == clone.Generation &&
+			shouldRecordReadyRestartBaselines(clone, computed.Conditions) {
+			recordReadyRestartBaselines(computed, observed.pods)
+		}
 		clone.Status = *computed
 		// These fields belong only to the budget lifecycle, including when the
 		// informer snapshot does not know that budgeting has been enabled yet.
@@ -768,8 +772,6 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 		clone.Status.GroupRestartRevision = liveBudget.GroupRestartRevision
 		clone.Status.RestartBudgetExhausted = liveBudget.RestartBudgetExhausted
 		clone.Status.Conditions = append(clone.Status.Conditions, liveCustomConditions...)
-		restartTrackingModified := restartTrackingChanged(newStatus.LastRestartTime, instance.Status.LastRestartTime, liveBudget.LastRestartTime)
-		preserveReadyStatus(&instance.Status, &liveBudget, &clone.Status, restartTrackingModified)
 		clone.Status.LastPhaseCompleteGeneration = max(clone.Status.LastPhaseCompleteGeneration, liveBudget.LastPhaseCompleteGeneration)
 		if budgetManaged {
 			synccontrol.EnforceRestartBudgetConditions(clone)
