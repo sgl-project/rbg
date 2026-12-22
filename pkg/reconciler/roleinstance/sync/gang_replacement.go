@@ -22,12 +22,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
@@ -82,19 +84,28 @@ func (c *realControl) startGangReplacement(ctx context.Context, instance *worklo
 	if members == nil {
 		members = make(map[string]types.UID, len(pods))
 	}
+	// Check all candidates at one resource version. A Pod may fail or
+	// restart without changing UID between the informer read and this LIST.
+	live, err := c.listBudgetPods(ctx, fresh)
+	if err != nil {
+		return err
+	}
+	if shouldRecreateInstance(fresh, live, fresh.Status.GetRestartContainerBaselines()) {
+		_, err = c.reconcileRestartBudget(ctx, instance, revision)
+		return err
+	}
+	current := make(map[string]types.UID, len(live))
+	for _, pod := range live {
+		if pod.DeletionTimestamp == nil {
+			current[pod.Name] = pod.UID
+		}
+	}
 	for _, pod := range pods {
 		if pod.UID == "" || !metav1.IsControlledBy(pod, fresh) {
 			return fmt.Errorf("cannot establish gang member identity for %s", pod.Name)
 		}
-		live := &v1.Pod{}
-		err := c.apiReader.Get(ctx, client.ObjectKeyFromObject(pod), live)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-		if err != nil || live.UID != pod.UID || live.DeletionTimestamp != nil || !metav1.IsControlledBy(live, fresh) {
-			// A loss before intent was recorded must pass the ordinary budget check.
-			_, err = c.reconcileRestartBudget(ctx, instance, revision)
-			return err
+		if current[pod.Name] != pod.UID {
+			return nil
 		}
 		members[pod.Name] = pod.UID
 	}
@@ -102,10 +113,13 @@ func (c *realControl) startGangReplacement(ctx context.Context, instance *worklo
 	return c.writeGangReplacement(ctx, fresh, members)
 }
 
-// Retry the observation itself: the replacement may disappear before a retry.
+// Keep observed identities across retries even if the replacement disappears.
 // A newer selection for the same name must retain its own exemption.
 func (c *realControl) retireGangMembers(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, retired map[string]types.UID) error {
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	return retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return apierrors.IsConflict(err) || apierrors.IsServiceUnavailable(err) ||
+			apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsInternalError(err)
+	}, func() error {
 		fresh, err := c.readBudgetInstance(ctx, instance)
 		if err != nil || fresh.DeletionTimestamp != nil {
 			return err
@@ -125,6 +139,25 @@ func (c *realControl) retireGangMembers(ctx context.Context, instance *workloads
 		}
 		return c.writeGangReplacement(ctx, fresh, members)
 	})
+}
+
+// The RI watch can report retirement before the Pod watch reports CREATE.
+// Budgeted restarts already verify the trigger against live Pods.
+func (c *realControl) confirmGangRestart(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (bool, error) {
+	fresh, err := c.readBudgetInstance(ctx, instance)
+	if err != nil || fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != instance.Annotations[gangReplacementKey] {
+		return false, err
+	}
+	live, err := c.listBudgetPods(ctx, fresh)
+	if err != nil {
+		return false, err
+	}
+	return shouldRecreateInstance(fresh, live, fresh.Status.GetRestartContainerBaselines()), nil
+}
+
+func waitForGang(instance *workloadsv1alpha2.RoleInstance, reason string, err error) (bool, time.Duration, error) {
+	klog.V(4).InfoS(reason, "roleInstance", klog.KObj(instance), "requeueAfter", restartWaveDrainRequeueAfter)
+	return true, restartWaveDrainRequeueAfter, err
 }
 
 // resumeGangReplacement runs before failure detection. Once the old UIDs
