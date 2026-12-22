@@ -193,10 +193,11 @@ func (r *reconciler) deleteLifecycleMembers(ctx context.Context, instance *workl
 			return true, nil
 		}
 	}
-	// The owner index also includes members whose identity label drifted.
-	// Check only those names directly, without listing all namespace Pods.
+	// A member can lose its identity label after the cache read, including
+	// while DELETE is in flight. Once the selector finds no members, verify
+	// every known name before releasing the owner.
 	for _, pod := range pods {
-		if pod == nil || pod.Labels[constants.RoleInstanceNameLabelKey] == instance.Name {
+		if pod == nil {
 			continue
 		}
 		var live v1.Pod
@@ -418,11 +419,24 @@ func (r *reconciler) finishLifecycleOperation(
 		case constants.RoleInstanceHookStateUpdating, constants.RoleInstanceHookStateRecovering:
 			operation = true
 		}
-		if !operation {
+		// Hooks can be enabled after the new Pods have adopted the target
+		// revision but before they become ready. Require a lifecycle snapshot
+		// over unfinished work. A canceled update can leave Updating in status
+		// for one more pass even after the serving generation was confirmed.
+		workloadGeneration := instanceutil.WorkloadGeneration(instance)
+		completedUpdate := instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseUpdating &&
+			workloadGeneration < instance.Generation && lastConfirmedPhaseGeneration(instance) < workloadGeneration &&
+			instance.Status.CurrentRevision == newStatus.UpdateRevision &&
+			instance.Status.UpdateRevision == newStatus.UpdateRevision
+		if !operation && !completedUpdate {
 			return nil
 		}
-		return r.hookControl.PublishHook(
-			ctx, instance, constants.RoleInstanceHookStatePostReady, instance.Spec.Lifecycle.PostReady)
+		if err := r.hookControl.PublishHook(
+			ctx, instance, constants.RoleInstanceHookStatePostReady, instance.Spec.Lifecycle.PostReady); err != nil {
+			return err
+		}
+		newStatus.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+		return nil
 	}
 
 	if state == constants.RoleInstanceHookStateUpdating ||
