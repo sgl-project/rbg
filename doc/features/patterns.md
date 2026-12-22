@@ -471,6 +471,10 @@ that stays available independently of the instance being deleted.
 The asynchronous `postReady` notification follows creation, update or recovery.
 Choose dedicated keys that do not overlap selectors, identity labels or application labels.
 
+Rolling back a RoleBasedGroup preserves live hooks by role name. Before rolling back
+to a Stateless role, verify that its hooks are no longer needed and remove them explicitly.
+Switching patterns can delete all instances of that role at once.
+
 For a partitioned RoleBasedGroupSet, hooks follow the current template by role name.
 If you remove a role, existing children held at the old revision keep that role's hooks.
 A replacement child can still have the old role, but it has no hooks for that role

@@ -213,7 +213,9 @@ func (r *reconciler) setTerminatingPhase(ctx context.Context, instance *workload
 	}
 	base := instance.DeepCopy()
 	instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseTerminating
-	if err := r.Status().Patch(ctx, instance, client.MergeFrom(base)); err != nil {
+	// A stale deletion retry must not adopt a same-name replacement from
+	// the patch response and release its finalizer under the old grant.
+	if err := r.Status().Patch(ctx, instance, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		// A failed status write must not bypass the deletion barrier. The hook
 		// label remains authoritative, and the next reconcile retries the write.
 		*instance = *base

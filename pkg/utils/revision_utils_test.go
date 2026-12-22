@@ -487,6 +487,18 @@ func TestGetPatchAndRestore(t *testing.T) {
 	assert.Equal(t, v2.Spec.Roles[0].Replicas, restoreV1.Spec.Roles[0].Replicas)
 	v1.Spec.Roles[0].Replicas = ptr.To(int32(2))
 	assert.True(t, reflect.DeepEqual(v1.Spec.Roles, restoreV1.Spec.Roles))
+
+	// A rollback must not implicitly discard live deletion protection or
+	// attach it to a Stateless role, even if admission is disabled.
+	v1.Spec.Roles[0].Annotations = map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}
+	patchV1ControllerRevision.Data.Raw, err = getRBGPatch(v1)
+	assert.NoError(t, err)
+	_, err = ApplyRevision(v2, patchV1ControllerRevision)
+	assert.ErrorContains(t, err, "role-sts")
+	v2.Spec.Roles[0].Lifecycle = nil
+	restored, err := ApplyRevision(v2, patchV1ControllerRevision)
+	assert.NoError(t, err)
+	assert.False(t, workloadsv1alpha2.IsStatefulRole(&restored.Spec.Roles[0]))
 }
 
 func TestCleanExpiredRevision(t *testing.T) {
