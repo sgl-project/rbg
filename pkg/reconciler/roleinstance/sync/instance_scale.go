@@ -448,7 +448,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// already deleting the whole pre-restart generation, and a delete-all diff
 	// here would bypass the issued/terminating filter and the drain requeue
 	// below. The decision is re-evaluated once the wave releases.
-	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) {
+	if holdCreations == 0 && IsGangSchedulingEnabled(updateInstance) {
 		for i := range pods {
 			if !IsDesiredMember(updateInstance, pods[i]) || instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
 				continue
@@ -488,7 +488,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	}
 	// The topology only covers declared components. Gang Update cannot
 	// recreate individual Pods, so scale in removed components here.
-	if isGangSchedulingEnabled(updateInstance) {
+	if IsGangSchedulingEnabled(updateInstance) {
 		for _, pod := range pods {
 			if !prt.Components.Has(instanceutil.GetPodComponentName(pod)) {
 				toDeletePods = append(toDeletePods, pod)
@@ -545,7 +545,7 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 	toScaleRoleIDS = make(map[string]sets.Set[int32])
 	// Gang Update cannot recreate individual Pods. Include malformed members
 	// that have a Pod to delete but no parseable ID, including in deletion gates.
-	gang := isGangSchedulingEnabled(instance)
+	gang := IsGangSchedulingEnabled(instance)
 	scaleInCount := func(group *instancecore.ComponentPodGroup) int {
 		if gang {
 			return len(group.ToDeletePod)
@@ -836,7 +836,7 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 				// Gang scheduling requires all Pods to be created together. For
 				// ordinary instances, preserve non-colliding sibling creation and
 				// return the collision after those Pods have been created.
-				if isGangSchedulingEnabled(updateInstance) {
+				if IsGangSchedulingEnabled(updateInstance) {
 					return false, err
 				}
 				foreignPodErrs = append(foreignPodErrs, err)
@@ -929,6 +929,12 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 // markWaveDeleteIssued records that the Pod's deletion was accepted, so the
 // wave deletion retry does not re-issue it while the pod informer lags.
 func markWaveDeleteIssued(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) {
+	// Legacy allowances without a UID would protect a same-name replacement.
+	// Retire them only after deletion is accepted or observed.
+	if IsGangSchedulingEnabled(instance) {
+		delete(instance.Status.RestartContainerBaselines, pod.Name)
+		delete(instance.Status.InPlaceUpdateContainerBaselines, pod.Name)
+	}
 	v, _ := waveDeletesIssued.LoadOrStore(instanceKey(instance), sets.New[string]())
 	if issued, ok := v.(sets.Set[string]); ok {
 		issued.Insert(restartWavePodKey(pod))
@@ -1854,10 +1860,10 @@ func instanceKey(instance *workloadsv1alpha2.RoleInstance) string {
 	return instance.Namespace + "/" + instance.Name
 }
 
-// isGangSchedulingEnabled reports whether gang-scheduling constraints are active for the
+// IsGangSchedulingEnabled reports whether gang-scheduling constraints are active for the
 // given RoleInstance. The annotation is derived from the parent RBG's gang-scheduling
 // annotation during RoleInstanceSet reconciliation, or set directly via role.Annotations.
-func isGangSchedulingEnabled(instance *workloadsv1alpha2.RoleInstance) bool {
+func IsGangSchedulingEnabled(instance *workloadsv1alpha2.RoleInstance) bool {
 	return instance.Annotations[constants.RoleInstanceGangSchedulingAnnotationKey] == "true"
 }
 
