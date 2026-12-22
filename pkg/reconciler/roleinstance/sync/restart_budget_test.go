@@ -1948,3 +1948,26 @@ func TestPreRecoverBudgetWaitsForObservedTrigger(t *testing.T) {
 	require.True(t, blocked)
 	require.True(t, liveBudgetInstance(t, c, ri).Status.RestartBudgetExhausted)
 }
+
+func TestRestartBudgetDefersToPendingPreDelete(t *testing.T) {
+	ctx := context.Background()
+	c, ri, pods := budgetFixture(t, ptr.To[int32](0))
+	revision := budgetTemplateRevision(t, ri)
+	_, err := c.reconcileRestartBudget(ctx, ri, revision)
+	require.NoError(t, err)
+	cached := liveBudgetInstance(t, c, ri)
+	require.True(t, cached.Status.RestartBudgetExhausted)
+	cached.Finalizers = append(cached.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+	require.NoError(t, c.Client.Update(ctx, cached))
+	require.NoError(t, c.Delete(ctx, cached.DeepCopy()))
+	// A live budget read can observe deletion before the RI informer does.
+	blocked, err := c.reconcileRestartBudget(ctx, cached, revision)
+	require.NoError(t, err)
+	require.True(t, blocked)
+	require.Contains(t, liveBudgetInstance(t, c, ri).Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+	for _, pod := range pods {
+		live := &v1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), live))
+		require.Contains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+	}
+}

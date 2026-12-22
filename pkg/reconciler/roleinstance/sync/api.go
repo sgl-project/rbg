@@ -40,7 +40,7 @@ type Interface interface {
 	// or when it is deleted.
 	ClearRestarting(instance *workloadsv1alpha2.RoleInstance)
 	// CleanupRestartBudget releases retained Pod objects during RI teardown.
-	CleanupRestartBudget(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) error
+	CleanupRestartBudget(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, known ...*v1.Pod) error
 }
 
 type budgetObservationKey struct{}

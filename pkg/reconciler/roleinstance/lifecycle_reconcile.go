@@ -87,15 +87,20 @@ func (r *reconciler) reconcileLifecycleDeletion(
 	if !r.lifecycleEnabled(instance) || instance.Spec.Lifecycle.PreDelete == nil {
 		// Removing the hook while deletion is held must retire its signals
 		// even if another finalizer keeps this instance around.
-		if lifecycle.HookState(instance) != "" || instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
+		var members []*v1.Pod
+		if lifecycle.HookState(instance) != "" || instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" ||
+			containsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) ||
+			containsFinalizer(instance, constants.GroupRestartBudgetCleanupFinalizer) {
 			pods, inactive, err := r.getOwnedPods(ctx, instance)
 			if err != nil {
 				return true, err
 			}
-			return false, r.cleanupStaleLifecycle(ctx, instance, append(pods, inactive...))
+			members = append(pods, inactive...)
 		}
-		_, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance)
-		return false, err
+		if err := r.cleanupStaleLifecycle(ctx, instance, members); err != nil {
+			return true, err
+		}
+		return false, r.syncControl.CleanupRestartBudget(ctx, instance, members...)
 	}
 
 	if !containsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
@@ -106,7 +111,7 @@ func (r *reconciler) reconcileLifecycleDeletion(
 			r.lifecycleWarnings.Observe(r.recorder, instance, "PreDeleteFinalizerMissing",
 				"RoleInstance has preDelete configuration but deletion began before the reserved finalizer was added")
 		}
-		return false, nil
+		return false, r.syncControl.CleanupRestartBudget(ctx, instance)
 	}
 
 	// Inactive Pods may still be held by a finalizer and carry old signals.
@@ -141,12 +146,20 @@ func (r *reconciler) reconcileLifecycleDeletion(
 		}
 	}
 	r.setTerminatingPhase(ctx, instance)
-	// A denied mirror must not veto an authorized DELETE. Retained members
-	// keep the RI finalizer and retry cleanup on the next pass.
+	r.clearDeletingPodSignals(ctx, instance, pods)
+	// Authorization is durable. A failed DELETE must not strand peers
+	// waiting for their restart-budget finalizers to be removed.
+	blocked, deleteErr := r.deleteLifecycleMembers(ctx, instance, pods)
+	budgetErr := r.syncControl.CleanupRestartBudget(ctx, instance, pods...)
+	return blocked, errors.Join(deleteErr, budgetErr)
+}
+
+// Once the RI signal is retired, a denied Pod mirror cannot veto deletion.
+// The signal record remains available for retries while the RI exists.
+func (r *reconciler) clearDeletingPodSignals(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
 	if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods); err != nil {
 		klog.FromContext(ctx).Error(err, "Failed to clear terminating Pod signals", "instance", klog.KObj(instance))
 	}
-	return r.deleteLifecycleMembers(ctx, instance, pods)
 }
 
 func (r *reconciler) deleteLifecycleMembers(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (bool, error) {
@@ -345,12 +358,8 @@ func (r *reconciler) cleanupStaleLifecycle(
 			return err
 		}
 	}
-	// Live instances retry retired signals after status. Deletion has no
-	// later sync pass, so it must finish the cleanup here.
 	if instance.DeletionTimestamp != nil {
-		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods); err != nil {
-			return err
-		}
+		r.clearDeletingPodSignals(ctx, instance, pods)
 	}
 	_, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance)
 	return err
