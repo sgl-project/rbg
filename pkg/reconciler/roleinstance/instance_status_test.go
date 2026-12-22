@@ -2296,6 +2296,39 @@ func TestLegacyBaselineStatusConverges(t *testing.T) {
 	require.True(t, r.inconsistentStatus(instance, next), "intentional clears still require a write")
 }
 
+func TestGangDrainRefreshReportsUpdateForbidden(t *testing.T) {
+	instance := newReadinessTestInstance()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	revisions := revisioncontrol.NewRevisionControl()
+	target, err := revisions.NewRevision(instance, 1, new(int32))
+	require.NoError(t, err)
+	active := newReadinessTestPod(instance, "router")
+	held := newReadinessTestPod(instance, "sidecar")
+	for i, pod := range []*v1.Pod{active, held} {
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: instance.Spec.Components[i].Name, constants.ComponentIDLabelKey: "0"}
+		instanceutil.WriteRevisionHash(pod, target.Name)
+	}
+	active.Spec.ReadinessGates = []v1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+	held.DeletionTimestamp = ptr.To(metav1.Now())
+	held.Finalizers = []string{"test.rbg.io/hold"}
+	denied := apierrors.NewForbidden(v1.Resource("pods/status"), active.Name, stderrors.New(`User "controller" cannot update resource "pods/status"`))
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).
+		WithObjects(instance, active, held).WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceUpdate: func(_ context.Context, _ client.Client, sub string, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+			require.Equal(t, "status", sub)
+			require.Equal(t, active.Name, obj.GetName())
+			return denied
+		},
+	}).Build()
+	recorder := record.NewFakeRecorder(10)
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: synccontrol.New(c, c, recorder, nil), recorder: recorder}
+	status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: target.Name}
+	result := r.syncInstance(context.Background(), instance, status, target, target, []*apps.ControllerRevision{target}, []*v1.Pod{active}, []*v1.Pod{held})
+	require.ErrorIs(t, result.err, denied)
+	require.Len(t, status.Conditions, 1)
+	require.Equal(t, workloadsv1alpha2.ReasonPodUpdateForbidden, status.Conditions[0].Reason)
+}
+
 func TestRecreatePodSupersedesOldMembers(t *testing.T) {
 	for _, scenario := range []string{"completed", "current completion", "obsolete grace", "current grace"} {
 		t.Run(scenario, func(t *testing.T) {

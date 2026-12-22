@@ -3592,10 +3592,10 @@ func restartScaleClient(t *testing.T, instance *workloadsv1alpha2.RoleInstance, 
 	return c, &realControl{Client: c, apiReader: c, recorder: record.NewFakeRecorder(10)}
 }
 
-func gangWorkerRevision(name, command string) *apps.ControllerRevision {
+func gangWorkerRevision(name, image, command string) *apps.ControllerRevision {
 	return &apps.ControllerRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Data:       runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{"spec":{"components":[{"name":"worker","template":{"spec":{"containers":[{"name":"main","image":"nginx:2.0","command":[%q]}]}}}]}}`, command))},
+		Data:       runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{"spec":{"components":[{"name":"worker","template":{"spec":{"containers":[{"name":"main","image":%q,"command":[%q]}]}}}]}}`, image, command))},
 	}
 }
 
@@ -3606,7 +3606,8 @@ func TestScaleGangCommandChangeWaitsForLastMember(t *testing.T) {
 	instance.Spec.RestartPolicyConfig = nil
 	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
 	instance.Spec.Components[0].Template.Spec.Containers = []corev1.Container{{Name: "main", Image: "nginx:2.0", Command: []string{"new"}}}
-	old, target := gangWorkerRevision("revision-1", "old"), gangWorkerRevision("revision-2", "new")
+	old := gangWorkerRevision("revision-1", "nginx:2.0", "old")
+	target := gangWorkerRevision("revision-2", "nginx:2.0", "new")
 	for _, pod := range pods {
 		pod.Labels[apps.ControllerRevisionHashLabelKey] = "1"
 	}
@@ -3641,20 +3642,27 @@ func TestScaleGangCommandChangeWaitsForLastMember(t *testing.T) {
 
 func TestScaleRefreshesSurvivorDuringGangDrain(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		grace   bool
-		pending bool
+		name       string
+		grace      bool
+		pending    bool
+		superseded bool
 	}{
 		{name: "pending grace", grace: true, pending: true},
 		{name: "expired grace", grace: true},
 		{name: "image already applied"},
+		{name: "new target after image applied", superseded: true},
+		{name: "new target before grace applied", superseded: true, grace: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			instance, pods := restartScaleFixture()
 			instance.Spec.RestartPolicyConfig = nil
 			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
-			rev := gangWorkerRevision("revision-1", "run")
+			rev := gangWorkerRevision("revision-1", "nginx:2.0", "run")
+			target := rev
+			if tc.superseded {
+				target = gangWorkerRevision("revision-2", "nginx:3.0", "run")
+			}
 			active, held := pods[0], pods[1]
 			held.DeletionTimestamp = ptr.To(metav1.Now())
 			held.Finalizers = []string{"test.rbg.io/hold"}
@@ -3677,7 +3685,7 @@ func TestScaleRefreshesSurvivorDuringGangDrain(t *testing.T) {
 			active.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: image, ImageID: image}}
 			c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
 			control.inplaceControl = inplaceupdate.New(c)
-			scaled, delay, err := control.Scale(ctx, instance, rev, rev, nil, pods[:1], pods[1:])
+			scaled, delay, err := control.Scale(ctx, instance, rev, target, []*apps.ControllerRevision{rev, target}, pods[:1], pods[1:])
 			require.NoError(t, err)
 			require.False(t, scaled)
 			require.Positive(t, delay)
@@ -3685,6 +3693,8 @@ func TestScaleRefreshesSurvivorDuringGangDrain(t *testing.T) {
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
 			if tc.pending {
 				require.LessOrEqual(t, delay, 10*time.Second)
+			}
+			if tc.pending || (tc.superseded && tc.grace) {
 				require.Equal(t, "nginx:1.0", got.Spec.Containers[0].Image)
 				require.Contains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
 				return

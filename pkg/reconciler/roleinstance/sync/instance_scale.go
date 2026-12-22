@@ -152,18 +152,32 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	return false, 0, nil
 }
 
-// A positive Scale delay skips Update. Finish grace and readiness on active
-// target members without starting updates or replacing any Pod during the drain.
+// PodRefreshError distinguishes an in-place update failure from creation errors
+// returned by Scale while a gang drains.
+type PodRefreshError struct {
+	Pod string
+	Err error
+}
+
+func (e *PodRefreshError) Error() string {
+	return fmt.Sprintf("refresh gang member %s: %v", e.Pod, e.Err)
+}
+func (e *PodRefreshError) Unwrap() error { return e.Err }
+
+// A positive Scale delay skips Update. Finish existing work without starting
+// updates or replacing any Pod during the drain.
 func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, target string, pods []*v1.Pod) (time.Duration, error) {
 	delay := restartWaveDrainRequeueAfter
 	control := instancecore.NewForUpdate(instance, target)
 	for _, pod := range pods {
-		if !instanceutil.EqualToRevisionHash("", pod, target) {
+		// A newer target can arrive after the image changed but before its
+		// readiness gate recovered. Never apply a superseded grace patch.
+		if _, pending := pod.Annotations[constants.InPlaceUpdateGraceKey]; pending && !instanceutil.EqualToRevisionHash("", pod, target) {
 			continue
 		}
 		result := c.inplaceControl.Refresh(ctx, pod, control.GetUpdateOptions())
 		if result.RefreshErr != nil {
-			return 0, fmt.Errorf("refresh gang member %s: %w", pod.Name, result.RefreshErr)
+			return 0, &PodRefreshError{Pod: pod.Name, Err: result.RefreshErr}
 		}
 		if result.DelayDuration > 0 {
 			delay = min(delay, result.DelayDuration)
