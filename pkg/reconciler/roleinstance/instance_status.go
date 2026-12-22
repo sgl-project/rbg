@@ -160,6 +160,13 @@ type instanceConditionInputs struct {
 	oldestPodCreation *metav1.Time
 }
 
+// A repair of a converged generation must keep restart detection armed.
+func alreadyConvergedAt(instance *workloadsv1alpha2.RoleInstance, target string) bool {
+	previous := &instance.Status
+	return previous.ObservedGeneration == instance.Generation &&
+		previous.CurrentRevision == target && previous.UpdateRevision == target
+}
+
 func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	operations []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) instanceConditionInputs {
 	coreControl := instancecore.New(instance)
@@ -167,7 +174,7 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 	planned, planErr := synccontrol.GangReplacementMembers(instance)
 	// On rollback the target can already be current. Require the counts
 	// below to confirm completion while a replacement plan is outstanding.
-	if (len(planned) > 0 || planErr != nil) && newStatus.CurrentRevision == newStatus.UpdateRevision {
+	if (len(planned) > 0 || planErr != nil) && newStatus.CurrentRevision == newStatus.UpdateRevision && !alreadyConvergedAt(instance, newStatus.UpdateRevision) {
 		newStatus.CurrentRevision = ""
 	}
 
