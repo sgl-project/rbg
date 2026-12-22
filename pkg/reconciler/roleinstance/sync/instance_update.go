@@ -89,14 +89,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 			"revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
 			"no matching revision found for pod %s, falling back to recreate", pod.Name)
-		if err := c.Delete(ctx, pod); err != nil {
-			c.retireReplacedPodBaselines(ctx, instance, newStatus, pod, err)
-			c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate",
-				"failed to delete pod %s for update: %v", pod.Name, err)
-			return 0, err
-		}
-		clearPodRestartBaselines(newStatus, pod.Name)
-		return 0, nil
+		return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
 	}
 	coreControl := instancecore.New(instance)
 	opts := coreControl.GetUpdateOptions()
@@ -119,13 +112,19 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		return res.DelayDuration, res.UpdateErr
 	}
 	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))
-	if err := c.Delete(ctx, pod); err != nil {
+	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
+}
+
+// A replacement can reuse the observed Pod's name before DELETE reaches the API server.
+func (c *realControl) deletePodForUpdate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) error {
+	if err := c.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil && !apierrors.IsNotFound(err) {
 		c.retireReplacedPodBaselines(ctx, instance, newStatus, pod, err)
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate", "failed to delete pod %s for update: %v", pod.Name, err)
-		return 0, err
+		return err
 	}
-	clearPodRestartBaselines(newStatus, pod.Name)
-	return 0, nil
+	clearPodRestartBaselines(newStatus, pod)
+	return nil
 }
 
 // A conflict alone cannot distinguish a replacement from a failed delete of
@@ -162,9 +161,16 @@ func (c *realControl) retireReplacedPodBaselines(ctx context.Context, instance *
 
 // A replacement Pod must not inherit the old Pod's image-change allowance,
 // even when both Pods have a zero restart count.
-func clearPodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, podName string) {
+func clearPodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) {
 	baselines := maps.Clone(status.GetRestartContainerBaselines())
-	delete(baselines, podName)
+	if len(baselines[pod.Name]) == 0 {
+		return
+	}
+	containers := maps.Clone(baselines[pod.Name])
+	maps.DeleteFunc(containers, func(_ string, b workloadsv1alpha2.ContainerUpdateBaseline) bool {
+		return b.PodUID == "" || b.PodUID == pod.UID
+	})
+	baselines[pod.Name] = containers
 	status.SetRestartContainerBaselines(baselines)
 }
 
