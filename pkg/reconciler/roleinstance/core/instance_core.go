@@ -178,7 +178,7 @@ func (c *commonControl) GetUpdateOptions() *podinplaceupdate.UpdateOptions {
 	if seconds := policy.GetInPlaceUpdateGracePeriodSeconds(); seconds > 0 {
 		opts.GracePeriodSeconds = seconds
 	} else if v, ok := c.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey]; ok {
-		if seconds, err := strconv.Atoi(v); err == nil {
+		if seconds, err := strconv.ParseInt(v, 10, 32); err == nil && seconds >= 0 {
 			opts.GracePeriodSeconds = int32(seconds)
 		}
 	}

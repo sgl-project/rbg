@@ -465,11 +465,9 @@ func getRBGPatch(rbg *workloadsv1alpha2.RoleBasedGroup) ([]byte, error) {
 	specCopy := make(map[string]interface{})
 	spec := raw["spec"].(map[string]interface{})
 	roles := spec["roles"].([]interface{})
-	rolesPatch := make([]interface{}, 0, 1+len(roles))
-	rolesPatch = append(rolesPatch, map[string]interface{}{"$patch": replacePatchDirective})
-	rolesPatch = append(rolesPatch, roles...)
-
-	specCopy["roles"] = rolesPatch
+	specCopy["roles"] = append([]interface{}{
+		map[string]interface{}{"$patch": replacePatchDirective},
+	}, roles...)
 
 	roleTemplatesPatch := []interface{}{
 		map[string]interface{}{"$patch": replacePatchDirective},
