@@ -194,7 +194,8 @@ func (c *HookControl) SetHookState(
 	}
 	// Once granted, retry any superseded signals after the workload and
 	// status have progressed, just like the original asynchronous postReady.
-	if MirrorsAfterStatus(state) {
+	retiredPostReady := state == "" && HookState(base) == constants.RoleInstanceHookStatePostReady && instance.DeletionTimestamp == nil
+	if retiredPostReady || state == constants.RoleInstanceHookStateUpdating || state == constants.RoleInstanceHookStateRecovering {
 		return nil
 	}
 	return c.mirrorSignalLabels(ctx, instance, pods)
@@ -388,7 +389,7 @@ func (c *HookControl) SyncAfterStatus(
 	lifecycle *workloadsv1alpha2.RoleInstanceLifecycle,
 	pods []*v1.Pod,
 ) error {
-	if instance == nil || !MirrorsAfterStatus(HookState(instance)) {
+	if instance == nil || !MirrorsAfterStatus(instance) {
 		return nil
 	}
 	if err := c.SyncRuntimeLabels(ctx, instance, lifecycle, pods); err != nil {
@@ -438,7 +439,13 @@ func transitionKeys(previous *workloadsv1alpha2.RoleInstance) map[string]struct{
 
 // MirrorsAfterStatus identifies operations whose Pod mirrors must never
 // gate workload progress. Pending barriers still synchronize before release.
-func MirrorsAfterStatus(state constants.RoleInstanceLifecycleHookStateType) bool {
+func MirrorsAfterStatus(instance *workloadsv1alpha2.RoleInstance) bool {
+	state := HookState(instance)
+	if state == "" {
+		// A retired postReady has no state, but its cleanup record survives
+		// configuration removal until every remaining mirror is clean.
+		return instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != ""
+	}
 	return state == constants.RoleInstanceHookStatePostReady || state == constants.RoleInstanceHookStateUpdating || state == constants.RoleInstanceHookStateRecovering
 }
 

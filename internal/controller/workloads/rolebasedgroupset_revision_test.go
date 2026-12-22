@@ -140,6 +140,25 @@ func TestLifecycleThenWorkloadBeforeObservation(t *testing.T) {
 	require.NoError(t, err)
 	revisionTestSync(t, r, set, current, update)
 	require.Empty(t, *updates, "unobserved lifecycle writes must not create free rollout slots")
+	// The RBG has observed the hook-only write, but its RIS has not.
+	for i := 0; i < 2; i++ {
+		child := revisionTestGetChild(t, r, set, i)
+		child.Status.ObservedGeneration = child.Generation
+		child.Status.Conditions[0].ObservedGeneration = child.Generation
+		child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
+			Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: child.Generation,
+		})
+		require.NoError(t, r.client.Status().Update(ctx, child))
+	}
+	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+	role.Annotations = map[string]string{"example.org/version": "v2"}
+	recreate, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	_, children := revisionTestSync(t, r, set, current, recreate)
+	require.Len(t, children.Items, 2, "serving children must not be reclaimed as free repairs")
+	require.Empty(t, *updates)
+	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.InPlaceUpdateStrategyType
+	role.Annotations = nil
 	for i := 0; i < 2; i++ {
 		revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, i))
 	}
