@@ -4721,7 +4721,7 @@ func TestDeletePodsTreatsGoneAndTerminatingMembersAsHandled(t *testing.T) {
 			})
 			handled, err := control.deletePods(context.Background(), instance, pods[:1])
 			require.NoError(t, err)
-			require.True(t, handled, "already deleting or absent members still count as handled")
+			require.Equal(t, 1, handled, "already deleting or absent members still count as handled")
 			if state == "terminating" {
 				require.Zero(t, deletes, "do not reissue Delete for a terminating member")
 			} else {
@@ -5355,4 +5355,30 @@ func TestScaleRebuildsInstanceWhoseWholeGroupIsGone(t *testing.T) {
 	podList := &corev1.PodList{}
 	require.NoError(t, c.List(ctx, podList, client.InNamespace(instance.Namespace)))
 	require.Len(t, podList.Items, 2)
+}
+
+func TestGangLossScope(t *testing.T) {
+	ri, pods := restartScaleFixture()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	ri.Status.LastReadyGeneration = ri.Generation
+	t.Cleanup(func() { plannedGangDeletes.Delete(instanceKey(ri)) })
+	// The first DELETE succeeded, the second failed.
+	rememberGangDeletes(ri, pods[:1])
+	require.False(t, shouldRecreateInstance(ri, pods[1:], nil))
+	require.True(t, shouldRecreateInstance(ri, nil, nil), "the unhandled sibling is missing")
+	replacement := pods[0].DeepCopy()
+	replacement.UID = "new"
+	now := metav1.Now()
+	replacement.DeletionTimestamp = &now
+	require.True(t, shouldRecreateInstance(ri, []*corev1.Pod{replacement, pods[1]}, nil))
+	other := ri.DeepCopy()
+	other.UID = "other"
+	require.True(t, shouldRecreateInstance(other, pods[1:], nil))
+	other = ri.DeepCopy()
+	other.Generation++
+	other.Status.ObservedGeneration = other.Generation
+	other.Status.LastReadyGeneration = other.Generation
+	require.True(t, shouldRecreateInstance(other, pods[1:], nil))
+	observeGangReplacements(ri, []*corev1.Pod{replacement})
+	require.True(t, shouldRecreateInstance(ri, pods[1:], nil), "a replacement can itself disappear")
 }

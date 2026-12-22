@@ -2524,18 +2524,49 @@ func TestGangDrainRetargetRecordsBaselines(t *testing.T) {
 	require.Equal(t, held.UID, heldStill.UID)
 }
 
+type gangRollbackCase struct {
+	name                                         string
+	label                                        string
+	current, shrink, readError, missing, partial bool
+	restore, removed                             bool
+}
+
+func (tc gangRollbackCase) pod(ri *workloadsv1alpha2.RoleInstance, i int32, old, target *apps.ControllerRevision) *v1.Pod {
+	p := newReadinessTestPod(ri, "router")
+	p.Name = instanceutil.FormatComponentPodName(ri.Name, "router", i, ri.GetRoleTemplateType())
+	if tc.removed && i == 1 {
+		p.Name = ri.Name + "-sidecar-0"
+	}
+	p.UID = types.UID(p.Name)
+	p.Labels = instanceutil.InitComponentPodLabels(ri.Name, "router", i, ri.GetRoleTemplateType())
+	p.Spec = *ri.Spec.Components[0].Template.Spec.DeepCopy()
+	instanceutil.WriteRevisionHash(p, target.Name)
+	if i == 1 {
+		if !tc.current {
+			p.Spec.Containers[0].Image = "test:b"
+			instanceutil.WriteRevisionHash(p, old.Name)
+		}
+		if tc.label != "" {
+			p.Labels[tc.label] = "bad"
+		}
+	}
+	if tc.removed && i == 1 {
+		p.Labels[constants.ComponentIDLabelKey] = "0"
+		instanceutil.WriteRevisionHash(p, "unknown")
+	}
+	return p
+}
+
 func TestGangRollbackObservations(t *testing.T) {
-	for _, tc := range []struct {
-		name                                         string
-		label                                        string
-		current, shrink, readError, missing, partial bool
-	}{
+	for _, tc := range []gangRollbackCase{
 		{name: "bad ordinal", label: constants.ComponentIDLabelKey},
 		{name: "bad component", label: constants.ComponentNameLabelKey},
 		{name: "current ordinal", label: constants.ComponentIDLabelKey, current: true},
 		{name: "current component", label: constants.ComponentNameLabelKey, current: true},
 		{name: "real excess", label: constants.ComponentIDLabelKey, shrink: true},
 		{name: "delayed history"},
+		{name: "restore component", restore: true},
+		{name: "removed component with retained labels", removed: true, shrink: true},
 		{name: "history unavailable", readError: true},
 		{name: "unknown history", missing: true},
 		{name: "partial rebuild", missing: true, partial: true},
@@ -2564,6 +2595,12 @@ func TestGangRollbackObservations(t *testing.T) {
 			require.NoError(t, err)
 			old.Namespace = ri.Namespace
 			component.Template.Spec.Containers[0].Image = "test:a"
+			if tc.restore {
+				side := component.DeepCopy()
+				side.Name = "sidecar"
+				side.Size = ptr.To[int32](1)
+				ri.Spec.Components = append(ri.Spec.Components, *side)
+			}
 			target, err := rc.NewRevision(ri, 2, new(int32))
 			require.NoError(t, err)
 			cached := []*apps.ControllerRevision{target}
@@ -2581,22 +2618,8 @@ func TestGangRollbackObservations(t *testing.T) {
 			legacy := map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{}
 			var names []string
 			for i := int32(0); i < 2; i++ {
-				p := newReadinessTestPod(ri, "router")
-				p.Name = instanceutil.FormatComponentPodName(ri.Name, "router", i, ri.GetRoleTemplateType())
-				p.UID = types.UID(p.Name)
+				p := tc.pod(ri, i, old, target)
 				names = append(names, p.Name)
-				p.Labels = instanceutil.InitComponentPodLabels(ri.Name, "router", i, ri.GetRoleTemplateType())
-				p.Spec = *component.Template.Spec.DeepCopy()
-				instanceutil.WriteRevisionHash(p, target.Name)
-				if i == 1 {
-					if !tc.current {
-						p.Spec.Containers[0].Image = "test:b"
-						instanceutil.WriteRevisionHash(p, old.Name)
-					}
-					if tc.label != "" {
-						p.Labels[tc.label] = "bad"
-					}
-				}
 				legacy[p.Name] = map[string]workloadsv1alpha2.ContainerUpdateBaseline{"main": {ImageID: "previous"}}
 				builder.WithObjects(p)
 			}
@@ -2619,9 +2642,19 @@ func TestGangRollbackObservations(t *testing.T) {
 				},
 			}).Build()
 			recorder := record.NewFakeRecorder(30)
-			control := synccontrol.New(c, c, recorder, nil)
-			t.Cleanup(func() { control.ClearRestarting(ri) })
-			r := &reconciler{Client: c, apiReader: c, revisionControl: rc, syncControl: control, recorder: recorder}
+			cache := interceptor.NewClient(c, interceptor.Funcs{
+				Get: func(ctx context.Context, cc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*apps.ControllerRevision); ok {
+						return fmt.Errorf("revision unavailable in cache")
+					}
+					return cc.Get(ctx, key, obj, opts...)
+				},
+			})
+			control := synccontrol.New(cache, c, recorder, nil)
+			t.Cleanup(func() {
+				control.ClearRestarting(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ri.Namespace, Name: ri.Name}})
+			})
+			r := &reconciler{Client: cache, apiReader: c, revisionControl: rc, syncControl: control, recorder: recorder}
 			run := func() error {
 				pods, inactive, err := r.getOwnedPods(ctx, ri)
 				require.NoError(t, err)
@@ -2642,7 +2675,7 @@ func TestGangRollbackObservations(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			rebuild := tc.missing || (tc.label != "" && !tc.current && !tc.shrink)
+			rebuild := tc.restore || tc.missing || (tc.label != "" && !tc.current && !tc.shrink)
 			switch {
 			case rebuild:
 				require.Equal(t, 2, deletes)
@@ -2654,6 +2687,9 @@ func TestGangRollbackObservations(t *testing.T) {
 				require.Zero(t, deletes)
 			}
 			require.NoError(t, run())
+			if tc.restore {
+				names = append(names, ri.Name+"-sidecar-0")
+			}
 			for i, name := range names {
 				p := &v1.Pod{}
 				err = c.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: name}, p)
@@ -2691,12 +2727,17 @@ func checkGangReplacementRestart(t *testing.T, r *reconciler, ri *workloadsv1alp
 	}
 	status.ObservedGeneration = ri.Generation
 	(&realStatusUpdater{Client: r.Client, apiReader: r.apiReader}).calculateStatus(ri, status, nil, pods)
+	require.True(t, hasConditionTrue(status.Conditions, workloadsv1alpha2.RoleInstanceReady))
 	require.Equal(t, ri.Generation, status.LastReadyGeneration)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(ri), ri))
 	ri.Status = *status
 	require.NoError(t, r.Status().Update(ctx, ri))
-	pods[0].Status.ContainerStatuses[0].RestartCount++
-	require.NoError(t, r.Status().Update(ctx, pods[0]))
+	crashed := pods[0]
+	if instanceutil.GetPodComponentName(crashed) != "router" {
+		crashed = pods[1]
+	}
+	crashed.Status.ContainerStatuses[0].RestartCount++
+	require.NoError(t, r.Status().Update(ctx, crashed))
 	_, _, err = r.syncControl.Scale(ctx, ri, target, target, []*apps.ControllerRevision{target}, pods, nil)
 	require.NoError(t, err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(ri), ri))
@@ -3145,6 +3186,76 @@ func TestRecreatePodRollbackRechecksDelayedMembers(t *testing.T) {
 				require.Equal(t, target.Name, status().CurrentRevision)
 			}
 			require.False(t, status().RestartBudgetExhausted)
+		})
+	}
+}
+
+func TestArmedGangRebuild(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("terminating=%t", held), func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0)}
+			for i := range ri.Spec.Components {
+				ri.Spec.Components[i].Template.Spec.Containers = []v1.Container{{Name: "main", Image: "test:a"}}
+			}
+			ri.Spec.Components[1].Template.Annotations = map[string]string{constants.RestartTriggerPolicyAnnotationKey: constants.RestartTriggerPolicyIgnore}
+			rc := revisioncontrol.NewRevisionControl()
+			target, err := rc.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration = ri.Generation, ri.Generation
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).WithObjects(ri).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} })
+			for i, component := range ri.Spec.Components {
+				p := newReadinessTestPod(ri, component.Name)
+				p.UID = types.UID(p.Name)
+				p.Labels = instanceutil.InitComponentPodLabels(ri.Name, component.Name, 0, ri.GetRoleTemplateType())
+				p.Annotations = component.Template.Annotations
+				p.Spec = *component.Template.Spec.DeepCopy()
+				instanceutil.WriteRevisionHash(p, target.Name)
+				if i == 1 {
+					instanceutil.WriteRevisionHash(p, "unknown")
+				} else if held {
+					p.Finalizers = []string{"test.example/hold"}
+				}
+				builder.WithObjects(p)
+			}
+			c := builder.Build()
+			recorder := record.NewFakeRecorder(40)
+			control := synccontrol.New(c, c, recorder, nil)
+			t.Cleanup(func() {
+				control.ClearRestarting(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ri.Namespace, Name: ri.Name}})
+			})
+			r := &reconciler{Client: c, apiReader: c, revisionControl: rc, syncControl: control, recorder: recorder}
+			status := ri.Status.DeepCopy()
+			run := func() {
+				pods, inactive, err := r.getOwnedPods(ctx, ri)
+				require.NoError(t, err)
+				require.NoError(t, r.syncInstance(ctx, ri, status, target, target, []*apps.ControllerRevision{target}, pods, inactive).err)
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+				require.False(t, ri.Status.RestartBudgetExhausted)
+				require.Zero(t, ri.Status.GroupRestartCount)
+			}
+			run()
+			pods, inactive, err := r.getOwnedPods(ctx, ri)
+			require.NoError(t, err)
+			require.Empty(t, pods)
+			control.ClearRestarting(ri) // The pre-delete snapshot can still report Ready.
+			if held {
+				require.Len(t, inactive, 1)
+				run()
+				inactive[0].Finalizers = nil
+				require.NoError(t, c.Update(ctx, inactive[0]))
+			} else {
+				require.Empty(t, inactive)
+			}
+			run()
+			checkGangReplacementRestart(t, r, ri, status, target)
 		})
 	}
 }
