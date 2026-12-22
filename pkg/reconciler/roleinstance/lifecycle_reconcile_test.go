@@ -1529,8 +1529,10 @@ func TestDeletingInstanceCleanup(t *testing.T) {
 					return cl.Patch(ctx, obj, patch, opts...)
 				}})
 			r := newLifecycleTestReconciler(t, c)
+			var result reconcile.Result
 			step := func() error {
-				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
+				var err error
+				result, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
 				return err
 			}
 			require.NoError(t, step())
@@ -1571,6 +1573,7 @@ func TestDeletingInstanceCleanup(t *testing.T) {
 					require.Contains(t, pod.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
 				case "hook disabled":
 					require.NoError(t, err)
+					require.Equal(t, lifecycleHookRequeue, result.RequeueAfter)
 					require.Empty(t, roleinstancelifecycle.HookState(live))
 					require.NotContains(t, live.Labels, "example.org/drain")
 					require.NotContains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
@@ -1581,6 +1584,7 @@ func TestDeletingInstanceCleanup(t *testing.T) {
 			inject = false
 			require.NoError(t, step())
 			require.NoError(t, step())
+			require.Zero(t, result.RequeueAfter)
 			live = requireLifecycleInstance(t, c, ri)
 			require.NotContains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
 			require.NotContains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)

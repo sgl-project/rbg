@@ -243,12 +243,12 @@ func (r *reconciler) clearRestartingIfReady(instance *workloadsv1alpha2.RoleInst
 
 func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (reconcile.Result, error) {
 	r.syncControl.ClearRestarting(instance)
-	blocked, err := r.reconcileLifecycleDeletion(ctx, instance)
+	requeue, err := r.reconcileLifecycleDeletion(ctx, instance)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	if blocked {
-		klog.FromContext(ctx).V(4).Info("Waiting for preDelete acknowledgement or Pod termination", "instance", klog.KObj(instance), "state", lifecycle.HookState(instance))
+	if requeue {
+		klog.FromContext(ctx).V(4).Info("Retrying lifecycle deletion or signal cleanup", "instance", klog.KObj(instance), "state", lifecycle.HookState(instance))
 		return reconcile.Result{RequeueAfter: lifecycleHookRequeue}, nil
 	}
 	return reconcile.Result{}, nil
