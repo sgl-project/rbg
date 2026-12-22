@@ -463,8 +463,11 @@ lifecycle:
       serving.example.com/register: "true"
 ```
 
-The RoleInstance controller waits for `preUpdate` before changing an existing workload,
-`preRecover` before independent recovery, and `preDelete` before deleting member Pods.
+The RoleInstance controller waits for `preUpdate` before changing Pods within the same
+RoleInstance UID and for `preRecover` before independent recovery. Replacing a Pod
+during an update does not invoke `preDelete`. A component size change can replace the
+entire RoleInstance. To drain the old instance, configure `preDelete` and run an executor
+that stays available independently of the instance being deleted.
 The asynchronous `postReady` notification follows creation, update or recovery.
 Choose dedicated keys that do not overlap selectors, identity labels or application labels.
 

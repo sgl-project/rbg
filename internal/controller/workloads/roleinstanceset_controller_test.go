@@ -948,6 +948,7 @@ func TestForegroundDeletedSetDrainsPreDeleteInstances(t *testing.T) {
 	draining.UID = types.UID("drain-0-uid")
 	pending := owned("drain-1")
 	pending.UID = types.UID("drain-1-uid")
+	pending.Labels = map[string]string{"app": "previous-selector"}
 	alreadyDeleting := owned("drain-2")
 	alreadyDeleting.UID = types.UID("drain-2-uid")
 	alreadyDeleting.DeletionTimestamp = ptr.To(metav1.Now())

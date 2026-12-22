@@ -121,23 +121,17 @@ func (r *reconciler) reconcileLifecycleDeletion(
 	// acknowledgement.
 	if state != constants.RoleInstanceHookStatePreDelete &&
 		state != constants.RoleInstanceHookStateTerminating {
-		if err := r.hookControl.EnterHook(
-			ctx, instance, constants.RoleInstanceHookStatePreDelete, instance.Spec.Lifecycle.PreDelete, pods); err != nil {
+		if err := r.hookControl.PublishHook(ctx, instance, constants.RoleInstanceHookStatePreDelete, instance.Spec.Lifecycle.PreDelete); err != nil {
 			return true, err
 		}
 		r.recorder.Eventf(instance, v1.EventTypeNormal, "LifecycleHookEntered",
 			"preDelete lifecycle hook entered; waiting for signal labels to be removed")
-		r.setTerminatingPhase(ctx, instance)
-		return true, nil
 	}
-
-	if state == constants.RoleInstanceHookStatePreDelete &&
-		!lifecycle.HookReleased(instance, instance.Spec.Lifecycle.PreDelete) {
-		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods); err != nil {
-			return true, err
-		}
+	// Executors inspect both RI phase and signal. Publish both before a
+	// denied Pod mirror can interrupt this pass or a subsequent retry.
+	if state != constants.RoleInstanceHookStateTerminating && !lifecycle.HookReleased(instance, instance.Spec.Lifecycle.PreDelete) {
 		r.setTerminatingPhase(ctx, instance)
-		return true, nil
+		return true, r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods)
 	}
 
 	if state != constants.RoleInstanceHookStateTerminating || instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
@@ -146,6 +140,10 @@ func (r *reconciler) reconcileLifecycleDeletion(
 		}
 	}
 	r.setTerminatingPhase(ctx, instance)
+	return r.deleteLifecycleMembers(ctx, instance, pods)
+}
+
+func (r *reconciler) deleteLifecycleMembers(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (bool, error) {
 	var failures []error
 	for _, pod := range pods {
 		if pod == nil || pod.DeletionTimestamp != nil {
@@ -173,6 +171,23 @@ func (r *reconciler) reconcileLifecycleDeletion(
 	}
 	for i := range members.Items {
 		if metav1.IsControlledBy(&members.Items[i], instance) {
+			return true, nil
+		}
+	}
+	// The owner index also includes members whose identity label drifted.
+	// Check only those names directly, without listing all namespace Pods.
+	for _, pod := range pods {
+		if pod == nil || pod.Labels[constants.RoleInstanceNameLabelKey] == instance.Name {
+			continue
+		}
+		var live v1.Pod
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(pod), &live); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return true, err
+		}
+		if metav1.IsControlledBy(&live, instance) {
 			return true, nil
 		}
 	}
@@ -221,7 +236,7 @@ func (r *reconciler) prepareLifecycleOperation(
 	}
 	// Pending postReady mirrors are asynchronous. Retry them after status
 	// so Pod patch failures cannot stall readiness or superseding operations.
-	if !lifecycle.MirrorsAfterStatus(lifecycle.HookState(instance)) {
+	if !lifecycle.MirrorsAfterStatus(instance) {
 		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, lifecycleConfig, pods); err != nil {
 			return lifecycleOperationResult{}, err
 		}
@@ -326,8 +341,12 @@ func (r *reconciler) cleanupStaleLifecycle(
 			return err
 		}
 	}
-	if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods); err != nil {
-		return err
+	// Live instances retry retired signals after status. Deletion has no
+	// later sync pass, so it must finish the cleanup here.
+	if instance.DeletionTimestamp != nil {
+		if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods); err != nil {
+			return err
+		}
 	}
 	_, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance)
 	return err

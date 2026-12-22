@@ -601,11 +601,13 @@ func (r *RoleBasedGroupSetReconciler) rolloutGroupSetChildren(
 	})
 	changed := false
 	for _, child := range outdated {
-		if child.Status.ObservedGeneration < child.Generation &&
-			child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) {
+		isReady := groupSetChildReady(child)
+		// A hook-only change can be observed before downstream rollout status
+		// settles. A still-serving child is not a free repair in that window.
+		if !isReady && child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) &&
+			(child.Status.ObservedGeneration < child.Generation || meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))) {
 			continue
 		}
-		isReady := groupSetChildReady(child)
 		if isReady && ready <= minimumReady {
 			continue
 		}

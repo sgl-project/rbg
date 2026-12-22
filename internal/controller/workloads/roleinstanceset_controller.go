@@ -340,15 +340,10 @@ func (r *RoleInstanceSetReconciler) drainPreDeleteInstances(ctx context.Context,
 		!controllerutil.ContainsFinalizer(set, metav1.FinalizerDeleteDependents) {
 		return nil
 	}
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		return err
-	}
+	// Foreground GC follows owner references even when the set selector
+	// changed. Only this teardown path needs the namespace-wide cache list.
 	instanceList := &v1alpha2.RoleInstanceList{}
-	if err := r.client.List(ctx, instanceList,
-		client.InNamespace(set.Namespace),
-		client.MatchingLabelsSelector{Selector: selector},
-	); err != nil {
+	if err := r.client.List(ctx, instanceList, client.InNamespace(set.Namespace)); err != nil {
 		return err
 	}
 	var failures []error
