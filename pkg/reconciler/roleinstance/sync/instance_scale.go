@@ -122,7 +122,9 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
 		// persists Restarting=True with stale tracking and backoff plus the
 		// marker-less fallback key on the old values.
-		return scaled || diffRes.waveStarted, 0, scaleErr
+		// A failed first DELETE must not let Update relabel unchanged
+		// siblings and erase the gang rebuild decision before retry.
+		return scaled || diffRes.waveStarted || diffRes.gangRebuild, 0, scaleErr
 	}
 	if diffRes.waveStarted {
 		// Every member was already gone, so the wave has nothing to delete. It is
@@ -387,6 +389,9 @@ type expectationDiff struct {
 	// wave: updateRestartTracking ran, so the restart accounting must be
 	// propagated even when the deletion itself fails.
 	waveStarted bool
+
+	// A revision-driven gang rebuild does not consume restart-policy budget.
+	gangRebuild bool
 }
 
 func (c *realControl) restartTrackingObservation(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.RoleInstance {
@@ -455,7 +460,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 				// deletePods stops at the first error. Keep the trigger observable
 				// for the next reconcile if a sibling deletion fails.
 				ordered := slices.Concat(pods[:i], pods[i+1:], pods[i:i+1])
-				return &expectationDiff{toDeleteNum: len(ordered), toDeletePod: ordered}, nil
+				return &expectationDiff{toDeleteNum: len(ordered), toDeletePod: ordered, gangRebuild: true}, nil
 			}
 		}
 	}
@@ -538,6 +543,15 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instancecore.ComponentsTopology) (
 	toScaleNum int, toScaleRoleIDS map[string]sets.Set[int32], toDeleteNum int, toDeletePods []*v1.Pod, err error) {
 	toScaleRoleIDS = make(map[string]sets.Set[int32])
+	// Gang Update cannot recreate individual Pods. Include malformed members
+	// that have a Pod to delete but no parseable ID, including in deletion gates.
+	gang := isGangSchedulingEnabled(instance)
+	scaleInCount := func(group *instancecore.ComponentPodGroup) int {
+		if gang {
+			return len(group.ToDeletePod)
+		}
+		return group.ToDeleteIDs.Len()
+	}
 	// Build the per-component dependency graphs from template annotations.
 	startDeps, deleteDeps, err := componentdiscovery.ParseAllComponentDependencies(instance.Spec.Components)
 	if err != nil {
@@ -557,10 +571,10 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 		}
 
 		if hasDeps {
-			// Build a name→group index for O(1) lookups (used by deletion gate check).
-			topoMap := make(map[string]*instancecore.ComponentPodGroup, len(prt.Topologies))
+			pendingDeletes := make(map[string]int, len(prt.Topologies))
 			for i := range prt.Topologies {
-				topoMap[prt.Topologies[i].Name] = &prt.Topologies[i]
+				group := &prt.Topologies[i]
+				pendingDeletes[group.Name] = scaleInCount(group)
 			}
 
 			// Scale out: create pods for a component only when all its startAfter dependencies
@@ -577,11 +591,9 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 			// Scale in: delete pods for a component only when every component in its deletion
 			// gates (reverse-of-start ∪ explicit deleteAfter) has no remaining excess pods.
 			for _, rg := range prt.Topologies {
-				if rg.ToDeleteIDs.Len() > 0 {
-					if allDependentsDeleted(deletionGates[rg.Name], topoMap) {
-						toDeleteNum += rg.ToDeleteIDs.Len()
-						toDeletePods = append(toDeletePods, rg.ToDeletePod...)
-					}
+				if count := pendingDeletes[rg.Name]; count > 0 && allDependentsDeleted(deletionGates[rg.Name], pendingDeletes) {
+					toDeleteNum += count
+					toDeletePods = append(toDeletePods, rg.ToDeletePod...)
 				}
 			}
 		}
@@ -590,8 +602,8 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 	if !hasDeps {
 		// Default parallel mode: process all components concurrently.
 		for _, rg := range prt.Topologies {
-			if rg.ToDeleteIDs.Len() > 0 {
-				toDeleteNum += rg.ToDeleteIDs.Len()
+			if count := scaleInCount(&rg); count > 0 {
+				toDeleteNum += count
 				toDeletePods = append(toDeletePods, rg.ToDeletePod...)
 			}
 			if rg.ToScaleIDs.Len() > 0 {
@@ -1877,16 +1889,10 @@ func allNamedComponentsReady(depNames []string, componentStatuses []workloadsv1a
 }
 
 // allDependentsDeleted returns true when every component in dependentNames has no
-// excess pods remaining to delete (ToDeleteIDs is empty), meaning all components
-// that depend on the current one have already been torn down or reached their
-// target size. It is used during scale-in to gate deletion of a dependency's pods.
-func allDependentsDeleted(dependentNames []string, topoMap map[string]*instancecore.ComponentPodGroup) bool {
+// excess pods remaining to delete.
+func allDependentsDeleted(dependentNames []string, pendingDeletes map[string]int) bool {
 	for _, name := range dependentNames {
-		rg, ok := topoMap[name]
-		if !ok {
-			continue
-		}
-		if rg.ToDeleteIDs.Len() > 0 {
+		if pendingDeletes[name] > 0 {
 			return false
 		}
 	}

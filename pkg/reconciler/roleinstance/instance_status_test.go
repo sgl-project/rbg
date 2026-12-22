@@ -2524,6 +2524,64 @@ func TestGangDrainRetargetRecordsBaselines(t *testing.T) {
 	require.Equal(t, held.UID, heldStill.UID)
 }
 
+func TestGangRebuildFirstDeleteFailure(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.Components[0].Size = ptr.To[int32](2)
+	for i := range instance.Spec.Components {
+		instance.Spec.Components[i].Template.Spec.Containers = []v1.Container{{Name: "main", Image: "test:v1"}}
+	}
+	revisions := revisioncontrol.NewRevisionControl()
+	old, err := revisions.NewRevision(instance, 1, new(int32))
+	require.NoError(t, err)
+	// Only the absent sidecar changes. Update could relabel both unchanged
+	// routers if the failed rebuild fell through to individual updates.
+	instance.Spec.Components[1].Template.Spec.Containers[0].Env = []v1.EnvVar{{Name: "VERSION", Value: "new"}}
+	target, err := revisions.NewRevision(instance, 2, new(int32))
+	require.NoError(t, err)
+	history := []*apps.ControllerRevision{old, target}
+	var pods []*v1.Pod
+	for i := int32(0); i < 2; i++ {
+		pod := newReadinessTestPod(instance, "router")
+		pod.Name = instanceutil.FormatComponentPodName(instance.Name, "router", i, instance.GetRoleTemplateType())
+		pod.UID = types.UID(pod.Name)
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: "router", constants.ComponentIDLabelKey: fmt.Sprint(i)}
+		instanceutil.WriteRevisionHash(pod, old.Name)
+		pods = append(pods, pod)
+	}
+	fail := true
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).
+		WithObjects(instance, pods[0], pods[1]).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if fail {
+				fail = false
+				return fmt.Errorf("first DELETE failed")
+			}
+			return cc.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	recorder := record.NewFakeRecorder(20)
+	control := synccontrol.New(c, c, recorder, nil)
+	t.Cleanup(func() { control.ClearRestarting(instance) })
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: recorder}
+	syncOnce := func() error {
+		status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: target.Name}
+		return r.syncInstance(ctx, instance, status, old, target, history, pods, nil).err
+	}
+	require.ErrorContains(t, syncOnce(), "first DELETE failed")
+	for i, pod := range pods {
+		live := &v1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), live))
+		require.True(t, instanceutil.EqualToRevisionHash("", live, old.Name))
+		pods[i] = live
+	}
+	require.NoError(t, syncOnce())
+	var remaining v1.PodList
+	require.NoError(t, c.List(ctx, &remaining))
+	require.Empty(t, remaining.Items)
+}
+
 func TestRecreatePodSupersedesOldMembers(t *testing.T) {
 	for _, scenario := range []string{"completed", "current completion", "obsolete grace", "current grace"} {
 		t.Run(scenario, func(t *testing.T) {
