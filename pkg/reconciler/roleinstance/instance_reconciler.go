@@ -247,13 +247,6 @@ func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *wo
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	// Once preDelete is authorized, retained Pods cannot disappear until
-	// teardown removes their restart-budget finalizers.
-	if !blocked || lifecycle.HookState(instance) == constants.RoleInstanceHookStateTerminating {
-		if err := r.syncControl.CleanupRestartBudget(ctx, instance); err != nil {
-			return reconcile.Result{}, err
-		}
-	}
 	if blocked {
 		klog.FromContext(ctx).V(4).Info("Waiting for preDelete acknowledgement or Pod termination", "instance", klog.KObj(instance), "state", lifecycle.HookState(instance))
 		return reconcile.Result{RequeueAfter: lifecycleHookRequeue}, nil

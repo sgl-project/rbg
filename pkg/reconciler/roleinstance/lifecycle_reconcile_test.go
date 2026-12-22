@@ -66,11 +66,13 @@ func newLifecycleTestClient(t *testing.T, objects ...client.Object) client.WithW
 
 func newLifecycleTestReconciler(t *testing.T, c client.Client) *reconciler {
 	t.Helper()
+	recorder := record.NewFakeRecorder(20)
 	return &reconciler{
+		syncControl: synccontrol.New(c, c, recorder, nil),
 		Client:      c,
 		apiReader:   c,
 		hookControl: roleinstancelifecycle.NewHookControl(c),
-		recorder:    record.NewFakeRecorder(20),
+		recorder:    recorder,
 	}
 }
 
@@ -182,12 +184,7 @@ func TestReconcileLifecycleDeletionDeletesPodsWithUIDPrecondition(t *testing.T) 
 			},
 		}).
 		Build()
-	r := &reconciler{
-		Client:      c,
-		apiReader:   c,
-		hookControl: roleinstancelifecycle.NewHookControl(c),
-		recorder:    record.NewFakeRecorder(20),
-	}
+	r := newLifecycleTestReconciler(t, c)
 
 	blocked, err := r.reconcileLifecycleDeletion(ctx, instance)
 	require.NoError(t, err)
@@ -1039,7 +1036,6 @@ func TestPreDeleteReleasesRestartBudgetRetentionAfterGrant(t *testing.T) {
 	pod.DeletionTimestamp = ptr.To(metav1.Now())
 	c := newLifecycleTestClient(t, instance, pod)
 	r := newLifecycleTestReconciler(t, c)
-	r.syncControl = synccontrol.New(c, c, r.recorder, nil)
 	step := func() *workloadsv1alpha2.RoleInstance {
 		t.Helper()
 		_, err := r.reconcileDeletingInstance(ctx, requireLifecycleInstance(t, c, instance))
@@ -1133,7 +1129,6 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 			}
 			r := newLifecycleTestReconciler(t, c)
 			r.scheme = c.Scheme()
-			r.syncControl = synccontrol.New(c, c, r.recorder, nil)
 			defer r.syncControl.ClearRestarting(ri)
 			r.revisionControl = revisions
 			r.controllerHistory = historyutil.NewHistory(c)
@@ -1441,4 +1436,117 @@ func TestStaleTerminatingRetryPreservesReplacement(t *testing.T) {
 	require.Equal(t, workloadsv1alpha2.RoleInstancePhaseCreating, live.Status.Phase)
 	require.Contains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
 	require.True(t, apierrors.IsConflict(err), "%v", err)
+}
+
+func TestDeletingInstanceCleanup(t *testing.T) {
+	for _, scenario := range []string{"label drift", "delete denied", "grant conflict", "hook disabled", "budget retry"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}}}
+			ri.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer, "test.rbg.io/hold"}
+			ri.DeletionTimestamp = ptr.To(metav1.Now())
+			peer := lifecycleTestPod(ri)
+			peer.UID = "peer"
+			if scenario != "hook disabled" {
+				ri.Status.RestartBudgetExhausted = true
+				ri.Finalizers = append(ri.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+				peer.Finalizers = []string{constants.GroupRestartBudgetCleanupFinalizer}
+			}
+			if scenario == "label drift" || scenario == "budget retry" {
+				delete(peer.Labels, constants.RoleInstanceNameLabelKey)
+				peer.DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			objects := []client.Object{ri, peer}
+			if scenario == "delete denied" {
+				other := peer.DeepCopy()
+				other.Name += "-blocked"
+				other.UID = "blocked"
+				objects = append(objects, other)
+			}
+			inject := false
+			c := interceptor.NewClient(newLifecycleTestClient(t, objects...), interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if inject && obj.GetUID() == "blocked" {
+						return apierrors.NewForbidden(v1.Resource("pods"), obj.GetName(), nil)
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if inject {
+						switch target := obj.(type) {
+						case *v1.Pod:
+							if scenario == "hook disabled" || (scenario == "budget retry" && len(target.Finalizers) == 0) {
+								return apierrors.NewForbidden(v1.Resource("pods"), target.Name, nil)
+							}
+						case *workloadsv1alpha2.RoleInstance:
+							if scenario == "grant conflict" && roleinstancelifecycle.HookState(target) == constants.RoleInstanceHookStateTerminating {
+								return apierrors.NewConflict(v1.Resource("roleinstances"), target.Name, nil)
+							}
+						}
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				}})
+			r := newLifecycleTestReconciler(t, c)
+			step := func() error {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
+				return err
+			}
+			require.NoError(t, step())
+			live := requireLifecycleInstance(t, c, ri)
+			require.Equal(t, "yes", live.Labels["example.org/drain"])
+			if scenario == "hook disabled" || scenario == "budget retry" {
+				live.Spec.Lifecycle = nil
+			} else {
+				delete(live.Labels, "example.org/drain")
+			}
+			require.NoError(t, c.Update(ctx, live))
+			inject = true
+			for i := 0; i < 2; i++ {
+				err := step()
+				live = requireLifecycleInstance(t, c, ri)
+				var pod v1.Pod
+				readErr := c.Get(ctx, client.ObjectKeyFromObject(peer), &pod)
+				switch scenario {
+				case "grant conflict":
+					require.True(t, apierrors.IsConflict(err))
+					require.Equal(t, constants.RoleInstanceHookStatePreDelete, roleinstancelifecycle.HookState(live))
+					require.NoError(t, readErr)
+					require.Nil(t, pod.DeletionTimestamp)
+					require.Contains(t, pod.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+					require.Contains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+				case "delete denied":
+					require.ErrorContains(t, err, "forbidden")
+					require.Contains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+					require.True(t, apierrors.IsNotFound(readErr), "the writable peer must finish deletion")
+				case "label drift":
+					require.NoError(t, err)
+					require.True(t, apierrors.IsNotFound(readErr), "retention must be released despite a missing label")
+				case "budget retry":
+					require.ErrorContains(t, err, "forbidden")
+					require.NotContains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+					require.Contains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+					require.NoError(t, readErr)
+					require.Contains(t, pod.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+				case "hook disabled":
+					require.NoError(t, err)
+					require.Empty(t, roleinstancelifecycle.HookState(live))
+					require.NotContains(t, live.Labels, "example.org/drain")
+					require.NotContains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+					require.NoError(t, readErr)
+					require.Equal(t, "yes", pod.Labels["example.org/drain"])
+				}
+			}
+			inject = false
+			require.NoError(t, step())
+			require.NoError(t, step())
+			live = requireLifecycleInstance(t, c, ri)
+			require.NotContains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+			require.NotContains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+			require.NotContains(t, live.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
+			if scenario == "budget retry" {
+				require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(peer), &v1.Pod{})))
+			}
+		})
+	}
 }
