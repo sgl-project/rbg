@@ -97,10 +97,11 @@ func (r *reconciler) reconcileLifecycleDeletion(
 			}
 			members = append(pods, inactive...)
 		}
-		if err := r.cleanupStaleLifecycle(ctx, instance, members); err != nil {
+		retryMirrors, err := r.cleanupStaleLifecycle(ctx, instance, members)
+		if err != nil {
 			return true, err
 		}
-		return false, r.syncControl.CleanupRestartBudget(ctx, instance, members...)
+		return retryMirrors, r.syncControl.CleanupRestartBudget(ctx, instance, members...)
 	}
 
 	if !containsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
@@ -156,10 +157,12 @@ func (r *reconciler) reconcileLifecycleDeletion(
 
 // Once the RI signal is retired, a denied Pod mirror cannot veto deletion.
 // The signal record remains available for retries while the RI exists.
-func (r *reconciler) clearDeletingPodSignals(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
+func (r *reconciler) clearDeletingPodSignals(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
 	if err := r.hookControl.SyncRuntimeLabels(ctx, instance, instance.Spec.Lifecycle, pods); err != nil {
 		klog.FromContext(ctx).Error(err, "Failed to clear terminating Pod signals", "instance", klog.KObj(instance))
+		return true
 	}
+	return false
 }
 
 func (r *reconciler) deleteLifecycleMembers(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (bool, error) {
@@ -244,7 +247,7 @@ func (r *reconciler) prepareLifecycleOperation(
 	pods []*v1.Pod,
 ) (lifecycleOperationResult, error) {
 	if !r.lifecycleEnabled(instance) {
-		if err := r.cleanupStaleLifecycle(ctx, instance, pods); err != nil {
+		if _, err := r.cleanupStaleLifecycle(ctx, instance, pods); err != nil {
 			return lifecycleOperationResult{}, err
 		}
 		return lifecycleOperationResult{}, nil
@@ -346,24 +349,23 @@ func (r *reconciler) preparePodOperation(
 // label, and the reserved preDelete finalizer. Every operation here is a
 // no-op when no protocol state is present, so instances that never used the
 // feature stay untouched.
+// The boolean requests another attempt at Pod cleanup without holding deletion.
 func (r *reconciler) cleanupStaleLifecycle(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
 	pods []*v1.Pod,
-) error {
+) (bool, error) {
 	if instance == nil {
-		return nil
+		return false, nil
 	}
 	if lifecycle.HookState(instance) != "" {
 		if err := r.hookControl.SetHookState(ctx, instance, ""); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if instance.DeletionTimestamp != nil {
-		r.clearDeletingPodSignals(ctx, instance, pods)
-	}
+	retryMirrors := instance.DeletionTimestamp != nil && r.clearDeletingPodSignals(ctx, instance, pods)
 	_, err := r.hookControl.RemovePreDeleteFinalizer(ctx, instance)
-	return err
+	return retryMirrors, err
 }
 
 func setOperationPhase(instance *workloadsv1alpha2.RoleInstance, status *workloadsv1alpha2.RoleInstanceStatus, facts roleInstancePhaseFacts) {
