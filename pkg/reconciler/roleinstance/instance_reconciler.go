@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/openkruise/kruise/pkg/util/expectations"
@@ -274,6 +275,15 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	if updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
 		filteredPods, inactivePods = prepareRecreatePods(updateInstance, updateRevision.Name, filteredPods, inactivePods)
 	}
+	if synccontrol.IsGangSchedulingEnabled(updateInstance) {
+		// Scale and Update must use the same history even if the revision
+		// watch is behind the Pod watch during rollback.
+		revisions, err = r.completeGangHistory(ctx, updateInstance, updateRevision, revisions, filteredPods)
+		if err != nil {
+			return syncResult{err: err}
+		}
+		updateInstance.Status.SetRestartContainerBaselines(newStatus.GetRestartContainerBaselines())
+	}
 
 	var scaleRequeue time.Duration
 	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
@@ -350,6 +360,9 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 			// baselines so stale pre-restart counts cannot mask crashes on
 			// same-name replacement Pods.
 			newStatus.SetRestartContainerBaselines(nil)
+		} else if synccontrol.IsGangSchedulingEnabled(updateInstance) {
+			// Keep the successful prefix even if a later DELETE failed.
+			newStatus.SetRestartContainerBaselines(updateInstance.Status.GetRestartContainerBaselines())
 		}
 		return syncResult{err: podsScaleErr, requeue: scaleRequeue}
 	}
@@ -409,6 +422,34 @@ func removeStaleRestartingCondition(dst, src *workloadsv1alpha2.RoleInstance) {
 	dst.Status.Conditions = filtered
 }
 
+func (r *reconciler) completeGangHistory(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision,
+	revisions []*apps.ControllerRevision, pods []*v1.Pod) ([]*apps.ControllerRevision, error) {
+	for _, pod := range pods {
+		if !synccontrol.IsDesiredMember(instance, pod) || instanceutil.EqualToRevisionHash("", pod, target.Name) {
+			continue
+		}
+		hash := instanceutil.GetShortHash(pod.Labels[apps.ControllerRevisionHashLabelKey])
+		if hash == "" || slices.ContainsFunc(revisions, func(rev *apps.ControllerRevision) bool {
+			return instanceutil.EqualToRevisionHash("", pod, rev.Name)
+		}) {
+			continue
+		}
+		key := client.ObjectKey{Namespace: instance.Namespace, Name: history.ControllerRevisionName(instance.Name, hash)}
+		live := &apps.ControllerRevision{}
+		if err := r.apiReader.Get(ctx, key, live); err != nil {
+			if apierrors.IsNotFound(err) {
+				break // A genuinely unknown member already requires a rebuild.
+			}
+			return nil, fmt.Errorf("confirm gang revision %s: %w", key, err)
+		}
+		if !metav1.IsControlledBy(live, instance) {
+			break
+		}
+		revisions = append(revisions, live)
+	}
+	return revisions, nil
+}
+
 func (r *reconciler) getOwnedPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) ([]*v1.Pod, []*v1.Pod, error) {
 	opts := &client.ListOptions{
 		Namespace:     instance.Namespace,
@@ -420,7 +461,51 @@ func (r *reconciler) getOwnedPods(ctx context.Context, instance *workloadsv1alph
 	}
 	// The owner UID index includes non-controller references, which are not members.
 	foreign := func(pod *v1.Pod) bool { return !metav1.IsControlledBy(pod, instance) }
-	return slices.DeleteFunc(active, foreign), slices.DeleteFunc(inactive, foreign), nil
+	active, inactive = slices.DeleteFunc(active, foreign), slices.DeleteFunc(inactive, foreign)
+	if synccontrol.IsGangSchedulingEnabled(instance) {
+		normalizeGangSlots(instance, active)
+		normalizeGangSlots(instance, inactive)
+	}
+	return active, inactive, nil
+}
+
+// An owned Pod occupying a required name cannot be scaled in just because
+// its mutable component labels drifted. Correct only the local observation.
+func normalizeGangSlots(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
+	template := instance.GetRoleTemplateType()
+	for i, pod := range pods {
+		name, id := instanceutil.GetPodComponentName(pod), instanceutil.GetPodComponentID(pod)
+		if id >= 0 && synccontrol.IsDesiredMember(instance, pod) && pod.Name == instanceutil.FormatComponentPodName(instance.Name, name, id, template) {
+			continue
+		}
+		// Recover the ordinal from the name alone. Validate the complete
+		// name, including the component, before trusting the suffix.
+		index := instanceutil.GetPodComponentID(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name}})
+		for _, component := range instance.Spec.Components {
+			ordinal := index
+			switch template {
+			case constants.LeaderWorkerSetTemplateType:
+				if component.Name == "worker" {
+					ordinal--
+				} else if index != 0 {
+					continue
+				}
+			case constants.PodTemplateTemplateType:
+				ordinal = 0
+			}
+			if ordinal < 0 || pod.Name != instanceutil.FormatComponentPodName(instance.Name, component.Name, ordinal, template) {
+				continue
+			}
+			observed := pod.DeepCopy()
+			if observed.Labels == nil {
+				observed.Labels = make(map[string]string)
+			}
+			observed.Labels[constants.ComponentNameLabelKey] = component.Name
+			observed.Labels[constants.ComponentIDLabelKey] = strconv.Itoa(int(ordinal))
+			pods[i] = observed
+			break
+		}
+	}
 }
 
 func (r *reconciler) getActiveRevisions(instance *workloadsv1alpha2.RoleInstance, revisions []*apps.ControllerRevision) (

@@ -106,7 +106,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 	logger := log.FromContext(ctx)
 	oldRevision := podRevision(pod, revisions)
 	if oldRevision == nil {
-		if isGangSchedulingEnabled(instance) {
+		if IsGangSchedulingEnabled(instance) {
 			return 0, fmt.Errorf("missing revision for gang member %s, retry group scaling", pod.Name)
 		}
 		logger.Info("No matching ControllerRevision found for pod, falling back to ReCreate",
@@ -148,7 +148,7 @@ func (c *realControl) updatePodWithRevision(ctx context.Context, instance *workl
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodInPlace", "failed to update pod %s in-place: %v", pod.Name, res.UpdateErr)
 		return res.DelayDuration, res.UpdateErr
 	}
-	if isGangSchedulingEnabled(instance) {
+	if IsGangSchedulingEnabled(instance) {
 		return 0, fmt.Errorf("in-place update declined for gang member %s, retry group scaling: %v", pod.Name, res.UpdateErr)
 	}
 	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))

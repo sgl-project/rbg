@@ -101,8 +101,9 @@ func TestGangRevisionDecision(t *testing.T) {
 		require.ErrorContains(t, err, "in-place update declined")
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), &corev1.Pod{}))
 	})
-	t.Run("malformed member ID respects deletion order", func(t *testing.T) {
+	t.Run("malformed excess ID respects deletion order", func(t *testing.T) {
 		instance, pods := fixture(t)
+		instance.Spec.Components[0].Size = ptr.To[int32](1)
 		instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
 		pods[1].Labels[constants.ComponentIDLabelKey] = "bad"
 		c, _ := restartScaleClient(t, instance, pods, interceptor.Funcs{})
