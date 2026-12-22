@@ -149,13 +149,7 @@ func (r *ClusterEngineRuntimeProfileReconciler) Reconcile(ctx context.Context, r
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	// An RBG or RBGSet event can arrive before our last status write.
-	// Status-only updates are filtered, so retry the original request.
-	if retryAfter := r.statusCacheRetryAfter(req.Name, profile); retryAfter > 0 {
-		log.FromContext(ctx).V(1).Info("Waiting for the profile cache to observe the status write",
-			"profile", req.Name, "resourceVersion", profile.ResourceVersion, "requeueAfter", retryAfter)
-		return ctrl.Result{RequeueAfter: retryAfter}, nil
-	}
+	statusRetryAfter := r.statusCacheRetryAfter(req.Name, profile)
 	// A profile mid-deletion is going away; tracking on a terminating
 	// object only races the delete.
 	if !profile.DeletionTimestamp.IsZero() {
@@ -165,13 +159,37 @@ func (r *ClusterEngineRuntimeProfileReconciler) Reconcile(ctx context.Context, r
 	logger := log.FromContext(ctx).WithValues("clusterengineruntimeprofile", profile.Name)
 	ctx = ctrl.LoggerInto(ctx, logger)
 
+	// An RBG or RBGSet event can arrive before our last status write.
+	// Status-only updates are filtered, so retry the original request.
+	if statusRetryAfter > 0 {
+		logger.V(1).Info("Waiting for the profile cache to observe the status write",
+			"resourceVersion", profile.ResourceVersion, "requeueAfter", statusRetryAfter)
+	} else if err := r.reconcileProfileStatus(ctx, profile); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Removing the last reference may enqueue only this profile, which can
+	// disappear before the retry. Repair labels even while status waits.
+	result, err := r.backfillHasEngineRuntimesLabels(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if result.RequeueAfter > 0 {
+		logger.Info("scheduled engine runtime label backfill retry",
+			"requeueAfter", result.RequeueAfter)
+	}
+	result.RequeueAfter = engineRuntimeLabelBackfillNextRetry(result.RequeueAfter, statusRetryAfter)
+	return result, nil
+}
+
+func (r *ClusterEngineRuntimeProfileReconciler) reconcileProfileStatus(ctx context.Context, profile *workloadsv1alpha2.ClusterEngineRuntimeProfile) error {
 	// The controller is the label's authority during convergence: it scans
 	// through the informer cache (no apiserver List cost) and uses the
 	// label-independent variant, so reference counting stays correct while
 	// pre-label objects are being backfilled.
 	refs, err := workloadsv1alpha2.ListAllEngineRuntimeProfileReferences(ctx, r.Client, profile.Name)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("listing engine runtime profile references: %w", err)
+		return fmt.Errorf("listing engine runtime profile references: %w", err)
 	}
 
 	desired := *profile.Status.DeepCopy()
@@ -229,7 +247,7 @@ func (r *ClusterEngineRuntimeProfileReconciler) Reconcile(ctx context.Context, r
 	if changed {
 		profile.Status = desired
 		if err := r.Status().Update(ctx, profile); err != nil {
-			return ctrl.Result{}, fmt.Errorf("updating engine runtime profile status: %w", err)
+			return fmt.Errorf("updating engine runtime profile status: %w", err)
 		}
 		r.statusExpectations.Expect(profile)
 		r.pendingStatusUIDs.Store(profile.Name, profile.UID)
@@ -242,16 +260,7 @@ func (r *ClusterEngineRuntimeProfileReconciler) Reconcile(ctx context.Context, r
 				profile.Name, profile.Generation, desired.ReferencedGeneration))
 	}
 
-	// Backfill after the status write and after the warning: a failed label
-	// patch must not block status tracking or lose the one-shot bypass event.
-	// It still returns an error so the reconcile retries and the admission
-	// webhook keeps its unscoped fallback until the scan has completed cleanly.
-	result, err := r.backfillHasEngineRuntimesLabels(ctx)
-	if err == nil && result.RequeueAfter > 0 {
-		logger.Info("scheduled engine runtime label backfill retry",
-			"requeueAfter", result.RequeueAfter)
-	}
-	return result, err
+	return nil
 }
 
 // backfillHasEngineRuntimesLabels converges the has-engine-runtimes label
