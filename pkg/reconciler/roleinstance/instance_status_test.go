@@ -2544,6 +2544,98 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 	}
 }
 
+func TestGangObservedDeletion(t *testing.T) {
+	for _, scenario := range []string{"gone", "replaced", "delayed termination"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				BaseDelaySeconds: ptr.To[int32](0), MaxDelaySeconds: ptr.To[int32](0),
+				Type:          workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+			}
+			revisions := revisioncontrol.NewRevisionControl()
+			target, err := revisions.NewRevision(ri, 2, new(int32))
+			require.NoError(t, err)
+			target.Namespace = ri.Namespace
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
+			ri.Status.ObservedGeneration = ri.Generation
+			pod := func(name, revision string) *v1.Pod {
+				p := newReadinessTestPod(ri, name)
+				p.UID = types.UID(name)
+				p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: name, constants.ComponentIDLabelKey: "0"}
+				instanceutil.WriteRevisionHash(p, revision)
+				return p
+			}
+			router, sidecar := pod("router", target.Name), pod("sidecar", target.Name)
+
+			router.Status.Conditions = nil
+			if scenario == "delayed termination" {
+				ri.Status.LastReadyGeneration = ri.Generation
+			}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(ri, target, router, sidecar).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+
+			cached := &v1.PodList{Items: []v1.Pod{*router.DeepCopy(), *sidecar.DeepCopy()}}
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				List: func(ctx context.Context, b client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+					if x, ok := l.(*v1.PodList); ok && cached != nil {
+						cached.DeepCopyInto(x)
+						return nil
+					}
+					return b.List(ctx, l, opts...)
+				},
+			})
+			rec := record.NewFakeRecorder(100)
+			r := &reconciler{Client: c, scheme: scheme, recorder: rec, syncControl: synccontrol.New(c, live, rec, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+			list := func() []v1.Pod {
+				l := &v1.PodList{}
+				require.NoError(t, live.List(ctx, l))
+				return l.Items
+			}
+			run := func() *workloadsv1alpha2.RoleInstance {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				got := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, live.Get(ctx, key, got))
+				return got
+			}
+
+			require.NoError(t, live.Delete(ctx, router))
+			if scenario == "delayed termination" {
+				// Both are gone, but the watch reports the second deletion one pass later.
+				require.NoError(t, live.Delete(ctx, sidecar))
+				cached.Items = cached.Items[1:]
+				require.EqualValues(t, 1, run().Status.RestartCount)
+				cached.Items[0].DeletionTimestamp = ptr.To(metav1.Now())
+				require.EqualValues(t, 1, run().Status.RestartCount)
+				return
+			}
+			cached.Items[0].DeletionTimestamp = ptr.To(metav1.Now())
+			if scenario == "replaced" {
+				replacement := pod("router", target.Name)
+				replacement.UID = "replacement"
+				require.NoError(t, live.Create(ctx, replacement))
+				require.Zero(t, run().Status.RestartCount)
+				cached = nil
+				require.Zero(t, run().Status.RestartCount)
+				require.Len(t, list(), 2)
+				return
+			}
+			require.EqualValues(t, 1, run().Status.RestartCount)
+			require.Empty(t, list(), "the surviving sibling must restart")
+			cached = nil
+			require.EqualValues(t, 1, run().Status.RestartCount)
+		})
+	}
+}
+
 func TestGangReplacementReconcile(t *testing.T) {
 	for _, scenario := range []string{
 		"stale instance", "in-place fallback", "stale instance without limit", "delayed add",

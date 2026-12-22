@@ -423,20 +423,24 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 			}
 			return &expectationDiff{toDeleteNum: len(livePods), toDeletePod: livePods, waveStarted: true}, nil
 		}
+		wavePods := allPods
 		if isGangSchedulingEnabled(instance) {
-			live, confirmed, err := c.confirmGangRestart(ctx, instance)
+			live, confirmed, err := c.confirmGangRestart(ctx, instance, allPods)
 			if err != nil || !confirmed {
 				klog.V(4).InfoS("Waiting for gang restart observations to agree", "roleInstance", klog.KObj(instance), "requeueAfter", restartWaveDrainRequeueAfter)
 				return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, err
 			}
-			// Record and delete the same group that confirmed the failure.
+			// The watch may still deliver a termination for a member that
+			// has already disappeared from LIST. Absorb it in this wave,
+			// but only issue deletes against confirmed identities.
+			wavePods = slices.Concat(allPods, live)
 			allPods = live
 		}
 		// Name the trigger before the wave marks the instance as restarting, which
 		// disarms the missing-member check.
 		reason, podName := recreateTriggerReason(instance, allPods, instance.Status.GetRestartContainerBaselines())
 		setRestartingCondition(instance)
-		rememberRestartWave(instance, allPods)
+		rememberRestartWave(instance, wavePods)
 		updateRestartTracking(instance)
 		c.recorder.Event(instance, v1.EventTypeNormal, "ReCreateInstance",
 			fmt.Sprintf("RestartPolicy is %s, recreate all pods of instance: %v (reason=%s, pod=%s, restartCount=%d)",

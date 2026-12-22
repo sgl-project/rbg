@@ -143,7 +143,7 @@ func (c *realControl) retireGangMembers(ctx context.Context, instance *workloads
 
 // The RI watch can report retirement before the Pod watch reports CREATE.
 // Budgeted restarts already verify the trigger against live Pods.
-func (c *realControl) confirmGangRestart(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) ([]*v1.Pod, bool, error) {
+func (c *realControl) confirmGangRestart(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, cached []*v1.Pod) ([]*v1.Pod, bool, error) {
 	fresh, err := c.readBudgetInstance(ctx, instance)
 	if err != nil || fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != instance.Annotations[gangReplacementKey] {
 		return nil, false, err
@@ -151,6 +151,24 @@ func (c *realControl) confirmGangRestart(ctx context.Context, instance *workload
 	live, err := c.listBudgetPods(ctx, fresh)
 	if err != nil {
 		return nil, false, err
+	}
+	// A terminating member can vanish between the watch and LIST. Before
+	// first Ready an observed deletion is a trigger even when a gap alone
+	// is not. Never revive a planned deletion or a superseded identity.
+	planned, err := GangReplacementMembers(fresh)
+	if err != nil {
+		return nil, false, err
+	}
+	present := make(map[string]bool, len(live))
+	for _, p := range live {
+		present[p.Name] = true
+	}
+	for _, p := range cached {
+		if p.DeletionTimestamp != nil && !present[p.Name] && planned[p.Name] == "" && metav1.IsControlledBy(p, fresh) {
+			// deletePods skips terminating members. Keep the UID in the
+			// wave until the informer catches up to avoid a second restart.
+			live = append(live, p)
+		}
 	}
 	return live, shouldRecreateInstance(fresh, live, fresh.Status.GetRestartContainerBaselines()), nil
 }
