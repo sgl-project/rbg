@@ -2547,7 +2547,7 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 func TestGangReplacementReconcile(t *testing.T) {
 	for _, scenario := range []string{
 		"stale instance", "in-place fallback", "stale instance without limit", "delayed add",
-		"loss before add", "rollback before add",
+		"loss before add", "rollback before add", "delayed termination",
 		"loss before plan", "failure before plan", "cached predecessor", "uncached replacement",
 		"retirement conflict", "transient retirement error", "lost after create", "failed after create",
 	} {
@@ -2561,7 +2561,7 @@ func TestGangReplacementReconcile(t *testing.T) {
 				ri.Spec.UpdatePolicy.Type = workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible
 			case "stale instance without limit", "delayed add", "loss before add":
 				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
-			case "stale instance", "rollback before add":
+			case "stale instance", "rollback before add", "delayed termination":
 				ri.Spec.RestartPolicyConfig = nil
 			default:
 				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0)}
@@ -2755,6 +2755,24 @@ func TestGangReplacementReconcile(t *testing.T) {
 				pods := list()
 				require.Len(t, pods, 1)
 				require.NotContains(t, plan(got), pods[0].Name)
+				if scenario == "delayed termination" {
+					pods[0].Finalizers = []string{"test.rbg.io/hold"}
+					require.NoError(t, live.Update(ctx, &pods[0]))
+					cached = &v1.PodList{Items: list()}
+					require.NoError(t, live.Delete(ctx, &pods[0]))
+					run(nil)
+					require.EqualValues(t, 1, creates.Load())
+					cached = nil
+					run(nil)
+					require.EqualValues(t, 1, creates.Load())
+					held := list()
+					require.Len(t, held, 1)
+					held[0].Finalizers = nil
+					require.NoError(t, live.Update(ctx, &held[0]))
+					run(nil)
+					require.Len(t, list(), 2)
+					return
+				}
 				if scenario == "delayed add" {
 					cached = &v1.PodList{}
 					require.Zero(t, run(nil).Status.RestartCount)

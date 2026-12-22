@@ -248,12 +248,21 @@ func (c *realControl) gangMembersObserved(ctx context.Context, instance *workloa
 			return false, nil
 		}
 	}
-	observed := make(map[string]types.UID, len(pods))
+	observed := make(map[string]*v1.Pod, len(pods))
 	for _, pod := range pods {
-		observed[pod.Name] = pod.UID
+		observed[pod.Name] = pod
 	}
 	for _, pod := range live {
-		if IsDesiredMember(instance, pod) && observed[pod.Name] != pod.UID {
+		if !IsDesiredMember(instance, pod) {
+			continue
+		}
+		cached := observed[pod.Name]
+		if cached == nil || cached.UID != pod.UID {
+			return false, nil
+		}
+		// The ADD can be visible before the deletion timestamp. Wait for
+		// the inactive Pod guard to take over on the next watch event.
+		if instance.Spec.GetUpdatePolicy().RecreatesPods() && pod.DeletionTimestamp != nil && cached.DeletionTimestamp == nil {
 			return false, nil
 		}
 	}
