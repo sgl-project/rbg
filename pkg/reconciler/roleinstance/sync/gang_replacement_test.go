@@ -139,7 +139,7 @@ func TestGangReplacementResume(t *testing.T) {
 	ctx := context.Background()
 	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
 	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-	for _, scenario := range []string{"rollback", "loss during drain", "bindings", "stale snapshot"} {
+	for _, scenario := range []string{"rollback", "loss during drain", "failed sibling read", "scale-in", "bindings", "stale snapshot"} {
 		t.Run(scenario, func(t *testing.T) {
 			instance, pods := restartScaleFixture()
 			instance.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](0)
@@ -164,7 +164,12 @@ func TestGangReplacementResume(t *testing.T) {
 			case "rollback":
 				first.UID = "partial-refill"
 				initial = pods[:1]
-			case "loss during drain":
+			case "scale-in":
+				instance.Spec.Components[0].Size = ptr.To[int32](1)
+				instance.Spec.RestartPolicyConfig = nil
+				second.Finalizers = []string{"test.rbg.io/hold"}
+				initial = pods
+			case "loss during drain", "failed sibling read":
 				first.UID = "replacement"
 				second.Finalizers = []string{"test.rbg.io/hold"}
 				initial = pods
@@ -174,7 +179,15 @@ func TestGangReplacementResume(t *testing.T) {
 				first.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
 				initial = pods[:1]
 			}
+			failRead := scenario == "failed sibling read"
+			injected := errors.New("sibling GET failed")
 			c, helper := restartScaleClient(t, instance, initial, interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if failRead && key.Name == second.Name {
+						return injected
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
 				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					obj.SetUID(types.UID("new-" + obj.GetName()))
 					return cl.Create(ctx, obj, opts...)
@@ -189,15 +202,28 @@ func TestGangReplacementResume(t *testing.T) {
 				store := NewNodeBindingStore()
 				control := New(c, c, record.NewFakeRecorder(32), store)
 				live := liveBudgetInstance(t, helper, instance)
-				_, _, err := control.Scale(ctx, live, target, rev, []*apps.ControllerRevision{old, target}, snapshot, nil)
-				require.NoError(t, err)
+				var active, inactive []*v1.Pod
+				for _, p := range snapshot {
+					if p.DeletionTimestamp != nil {
+						inactive = append(inactive, p)
+					} else {
+						active = append(active, p)
+					}
+				}
+				_, _, err := control.Scale(ctx, live, target, rev, []*apps.ControllerRevision{old, target}, active, inactive)
+				if failRead {
+					require.ErrorIs(t, err, injected)
+					failRead = false
+				} else {
+					require.NoError(t, err)
+				}
 				return store
 			}
 			switch scenario {
 			case "rollback":
 				step(target, list())
 				step(old, list())
-				members, err := gangReplacementMembers(liveBudgetInstance(t, helper, instance))
+				members, err := GangReplacementMembers(liveBudgetInstance(t, helper, instance))
 				require.NoError(t, err)
 				require.Equal(t, map[string]types.UID{first.Name: first.UID, second.Name: second.UID}, members)
 				step(old, list())
@@ -207,9 +233,25 @@ func TestGangReplacementResume(t *testing.T) {
 				for _, p := range list() {
 					require.Equal(t, "0", p.Labels[apps.ControllerRevisionHashLabelKey])
 				}
-			case "loss during drain":
+			case "scale-in":
+				step(target, list())
+				held := list()
+				require.Len(t, held, 1)
+				require.Equal(t, second.UID, held[0].UID)
+				require.NotNil(t, held[0].DeletionTimestamp)
+				for i := 0; i < 3; i++ {
+					step(target, list())
+				}
+				replacement := &v1.Pod{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(first), replacement))
+				require.NotEqual(t, first.UID, replacement.UID)
+				require.Empty(t, liveBudgetInstance(t, helper, instance).Annotations[gangReplacementKey])
+			case "loss during drain", "failed sibling read":
 				step(target, list())
 				require.NoError(t, c.Delete(ctx, first))
+				if scenario == "failed sibling read" {
+					step(target, list())
+				}
 				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(second), second))
 				require.NotNil(t, second.DeletionTimestamp)
 				second.Finalizers = nil

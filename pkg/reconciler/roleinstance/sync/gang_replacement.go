@@ -35,7 +35,8 @@ import (
 // Only the RI carries this intent. No Pod template or revision data changes.
 const gangReplacementKey = "rbg.workloads.x-k8s.io/gang-replacement"
 
-func gangReplacementMembers(instance *workloadsv1alpha2.RoleInstance) (map[string]types.UID, error) {
+// GangReplacementMembers returns the old Pod identities selected for deletion.
+func GangReplacementMembers(instance *workloadsv1alpha2.RoleInstance) (map[string]types.UID, error) {
 	raw := instance.Annotations[gangReplacementKey]
 	if raw == "" {
 		return nil, nil
@@ -72,7 +73,7 @@ func (c *realControl) startGangReplacement(ctx context.Context, instance *worklo
 	}
 	// A new target can supersede a partial refill. resumeGangReplacement
 	// already drained the previous UIDs, so preserve only its planned gaps.
-	members, err := gangReplacementMembers(fresh)
+	members, err := GangReplacementMembers(fresh)
 	if err != nil {
 		return err
 	}
@@ -100,16 +101,25 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 	if fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != instance.Annotations[gangReplacementKey] {
 		return true, nil
 	}
-	members, err := gangReplacementMembers(fresh)
+	members, err := GangReplacementMembers(fresh)
 	if err != nil {
 		return true, err
 	}
+	// Persist replacements from the owned snapshot before a sibling GET
+	// can fail. A later loss must count even while other members drain.
+	originalSize := len(members)
 	observed := make(map[string]types.UID, len(active)+len(inactive))
 	for _, p := range slices.Concat(active, inactive) {
 		observed[p.Name] = p.UID
+		if uid := members[p.Name]; uid != "" && p.UID != "" && p.UID != uid && metav1.IsControlledBy(p, fresh) {
+			delete(members, p.Name)
+		}
 	}
-	if draining, err := c.drainGangMembers(ctx, fresh, members, observed); draining || err != nil {
-		return true, err
+	retired := len(members) != originalSize
+	if retired {
+		if err := c.writeGangReplacement(ctx, fresh, members); err != nil {
+			return true, err
+		}
 	}
 	remaining := make(map[string]types.UID)
 	for _, component := range instance.Spec.Components {
@@ -123,16 +133,19 @@ func (c *realControl) resumeGangReplacement(ctx context.Context, instance *workl
 			}
 		}
 	}
+	// Delete all selected UIDs, but only desired slots gate creation.
+	if draining, err := c.drainGangMembers(ctx, fresh, members, observed, remaining); draining || err != nil || retired {
+		return true, err
+	}
 	if len(remaining) != len(members) || len(members) == 0 {
 		return true, c.writeGangReplacement(ctx, fresh, remaining)
 	}
 	return false, nil
 }
 
-func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1alpha2.RoleInstance, members, observed map[string]types.UID) (bool, error) {
+func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1alpha2.RoleInstance, members, observed, desired map[string]types.UID) (bool, error) {
 	var pending []*v1.Pod
 	draining := false
-	originalSize := len(members)
 	for name, uid := range members {
 		if uid == "" {
 			return true, fmt.Errorf("empty UID for gang member %s", name)
@@ -144,32 +157,21 @@ func (c *realControl) drainGangMembers(ctx context.Context, fresh *workloadsv1al
 		}
 		// Wait for stale informer entries too, so neither restart detection
 		// nor a second replacement decision can act on the retired UID.
-		if observed[name] == uid {
+		if desired[name] == uid && observed[name] == uid {
 			draining = true
 		}
 		if err != nil || pod.UID != uid {
-			// Once the informer has seen a replacement, a later loss is
-			// unexpected even if another old member is still terminating.
-			if seen := observed[name]; seen != "" && seen != uid {
-				delete(members, name)
-			}
 			continue
 		}
 		if !metav1.IsControlledBy(pod, fresh) {
 			return true, fmt.Errorf("gang member %s changed owner", name)
 		}
-		draining = true
+		if desired[name] == uid {
+			draining = true
+		}
 		if pod.DeletionTimestamp == nil {
 			pending = append(pending, pod)
 		}
-	}
-	if len(members) != originalSize {
-		// Persist before DELETE so a failed sibling deletion cannot lose
-		// the observation. Wait for the RI cache before failure detection.
-		if err := c.writeGangReplacement(ctx, fresh, members); err != nil {
-			return true, err
-		}
-		draining = true
 	}
 	if len(pending) > 0 {
 		// Rebuild the in-memory bindings from live members after a restart.
