@@ -315,20 +315,13 @@ A cluster that has not, including anything from v0.6.0 or earlier, which has no
 
 Two things are not about a single hop. The target release needs Kubernetes 1.28 or later, as
 `doc/install.md` states, so an older control plane is upgraded first; the compatibility table above
-lists the minimum for the release it names, not for this one. And what a direct v0.10.0 hop
-preserves depends on the strategy the role sets, not on the change alone. Under the default
-`InPlaceIfPossible`, a policy-only revision, such as `readinessGates` or
-`restartPolicyConfig.activateAfter`, updates the RoleInstance in place and leaves its Pods running,
-and a Pod-template change, such as the worker `serviceName` above, rebuilds the member Pods while
-the RoleInstance keeps its identity, unless the role changes component names, sizes, role type or
-port configuration. `RecreatePod` keeps that identity as well when the role type and the component
-shape stay the same and the RoleInstanceSet carries no `spec.lifecycle`: the controller moves the
-instance to the new revision, and it rebuilds the member Pods only when that revision changes a
-Pod-affecting field. A policy-only revision moves the instance and leaves its Pods, UIDs included,
-running, so it needs no surge. A set that carries `spec.lifecycle` keeps the specified-delete
-replacement so its deletion hooks fire, and a revision that changes the component shape falls back
-to it; both replace the RoleInstance, and neither leaves surge to cover it. A stateless role with
-`maxSurge` above zero can still lose an original RoleInstance to a scale-in during a rollout.
+lists the minimum for the release it names, not for this one. And what a hop preserves depends on
+the role's `rolloutStrategy` and on which fields the revision changes, not on the change alone:
+[`doc/features/update-strategy.md`](doc/features/update-strategy.md) lists the changes each
+strategy applies in place and the ones that force a replacement. The worker `serviceName` change in
+the table above is one of the latter, which is why the gang row warns that a single-instance role
+has no leader meanwhile. A stateless role with `maxSurge` above zero can still lose an original
+RoleInstance to a scale-in during a rollout.
 
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
 from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
