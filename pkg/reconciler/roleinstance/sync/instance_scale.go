@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -99,9 +100,16 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
 	allPods := append(slices.Clone(pods), inactivePods...)
 	observeGangReplacements(updateInstance, allPods)
-	// Settle ambiguous gang-delete outcomes before the budget can charge them
-	// and before any new deletion is issued.
+	// Settle ambiguous gang-delete outcomes and unobserved replacement losses
+	// before the budget can charge them and before any new deletion is issued.
+	present := make(map[string]bool, len(allPods))
+	for _, p := range allPods {
+		present[p.Name] = true
+	}
 	if err := c.resolveGangDeletes(ctx, updateInstance); err != nil {
+		return true, 0, err
+	}
+	if err := c.resolveGangReplacementLoss(ctx, updateInstance, present); err != nil {
 		return true, 0, err
 	}
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
@@ -128,10 +136,6 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// itself; the handled prefix only decides whether the rebuild wave
 		// started (blocking Update) and which trigger to name.
 		handled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod, diffRes.gangRebuild)
-		if diffRes.gangRebuild && handled > 0 && scaleErr == nil {
-			trigger := diffRes.toDeletePod[handled-1]
-			c.recorder.Eventf(updateInstance, v1.EventTypeNormal, "ReCreateInstance", "Rebuilding gang because Pod %s cannot be updated in place", trigger.Name)
-		}
 		// A started wave counts as handled even when its first DELETE fails: the
 		// reconciler must propagate the restart tracking (RestartCount /
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
@@ -914,6 +918,10 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 		}
 		if pod.DeletionTimestamp != nil {
 			markWaveDeleteIssued(instance, pod)
+			if gangRebuild && handled == 0 && !gangDeleteKnown(instance, pod) {
+				// First accepted member of the wave: a transition.
+				c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance", "Rebuilding gang because Pod %s cannot be updated in place", pod.Name)
+			}
 			if gangRebuild {
 				rememberGangDelete(instance, pod)
 			}
@@ -953,6 +961,11 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 		}
 		markWaveDeleteIssued(instance, pod)
 		if gangRebuild {
+			if handled == 0 && !gangDeleteKnown(instance, pod) {
+				// The rebuild wave issued its first accepted DELETE: a
+				// transition worth an event.
+				c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance", "Rebuilding gang because Pod %s cannot be updated in place", pod.Name)
+			}
 			rememberGangDelete(instance, pod)
 		}
 		handled++
@@ -963,12 +976,47 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 
 // ambiguousDeleteError reports whether a failed DELETE leaves the outcome
 // unknown: the request may have reached the API server and been applied even
-// though the response was lost. Timeouts, server-side throttling and internal
-// errors are ambiguous; a definitive rejection (client error, precondition
-// failure) never applied and records nothing.
+// though the response was lost or unusable. Two families qualify:
+//
+//   - transport failures without an API status (a truncated or lost response
+//     body, a connection reset, a client-side timeout): the server may have
+//     applied the request before the failure;
+//   - API statuses that prove the server processed the request but cannot
+//     confirm the outcome: 5xx and server-side timeouts.
+//
+// A definitive API rejection — 4xx including 429 throttling, 409 conflict,
+// 403 forbidden — proves the request never executed and records nothing. A 429
+// is a rejection, not an application: conflating it here would exempt a member
+// that was externally deleted before the retry.
 func ambiguousDeleteError(err error) bool {
-	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
-		apierrors.IsTooManyRequests(err) || apierrors.IsInternalError(err)
+	var statusErr *apierrors.StatusError
+	if errors.As(err, &statusErr) {
+		code := statusErr.Status().Code
+		switch {
+		case code >= 500:
+			// The server took the request and failed after (or while) processing
+			// it; the outcome cannot be assumed.
+			return true
+		case code == http.StatusTooManyRequests:
+			// A throttling rejection: the request was not executed.
+			return false
+		default:
+			// A definitive 4xx rejection (including 409, 403, 400).
+			return false
+		}
+	}
+	// No API status: a transport-level failure (unexpected EOF while reading
+	// the response body, connection reset, context deadline). The request may
+	// have been applied before the failure, so treat it as ambiguous — but a
+	// client-side cancellation of our own request is still ambiguous, because
+	// a watch informer read racing the delete can surface either way.
+	return !isNotFoundLike(err)
+}
+
+// isNotFoundLike reports errors that unambiguously prove absence rather than
+// transport loss, so they are not misclassified as ambiguous.
+func isNotFoundLike(err error) bool {
+	return apierrors.IsNotFound(err) || apierrors.IsAlreadyExists(err)
 }
 
 // markWaveDeleteIssued records that the Pod's deletion was accepted, so the
@@ -1057,6 +1105,11 @@ func (c *realControl) createOnePod(ctx context.Context, instance *workloadsv1alp
 			c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedCreate", "failed to create pod %s: %v", pod.Name, err)
 		}
 		return err
+	}
+	// A created replacement retires the slot's old deletion exemption: if it
+	// disappears before the informer ever shows it, that loss is real.
+	if IsGangSchedulingEnabled(instance) {
+		rememberGangReplacement(instance, pod.Name)
 	}
 	c.recorder.Eventf(instance, v1.EventTypeNormal, "SuccessfulCreate", "succeed to create pod %s", pod.Name)
 	return nil
@@ -1940,6 +1993,13 @@ type gangDeletes struct {
 	// applied). They grant no exemption until resolveGangDeletes settles
 	// them against live state.
 	uncertain map[string]types.UID
+	// replacements records the slots this controller created a replacement
+	// for after the rebuild deletes. A slot in this map is no longer covered
+	// by the pods exemption: if its Pod disappears before the informer ever
+	// showed it, that loss is real and must charge the budget, so the
+	// exemption is dropped only after a live read confirms absence (the
+	// informer may simply lag).
+	replacements map[string]bool
 }
 
 // Reconciles for a given namespace/name are serialized by the work queue.
@@ -1963,7 +2023,8 @@ func newGangDeletes(instance *workloadsv1alpha2.RoleInstance) *gangDeletes {
 	d := gangDeletesFor(instance)
 	if d == nil {
 		d = &gangDeletes{owner: instance.UID, generation: instance.Generation,
-			pods: make(map[string]types.UID), uncertain: make(map[string]types.UID)}
+			pods: make(map[string]types.UID), uncertain: make(map[string]types.UID),
+			replacements: make(map[string]bool)}
 	}
 	return d
 }
@@ -2005,6 +2066,65 @@ func rememberUncertainGangDelete(instance *workloadsv1alpha2.RoleInstance, pod *
 	}
 }
 
+// rememberGangReplacement records that this controller created a replacement
+// for the slot after a gang rebuild. Once a slot has replacement evidence, the
+// old deletion exemption no longer covers it: a later loss of the replacement
+// is a real loss. The evidence is dropped as soon as any Pod is observed in
+// the slot (observeGangReplacements), so the live-read fallback below only
+// runs while the informer has not yet shown the replacement.
+func rememberGangReplacement(instance *workloadsv1alpha2.RoleInstance, slot string) {
+	d := newGangDeletes(instance)
+	if d == nil || slot == "" {
+		return
+	}
+	d.replacements[slot] = true
+	plannedGangDeletes.Store(instanceKey(instance), d)
+}
+
+// resolveGangReplacementLoss drops the planned-loss exemption of slots whose
+// replacement this controller created but whose Pod the snapshot has never
+// shown. The informer may simply lag, so absence is confirmed live: a Pod that
+// exists and is not terminating keeps the wave moving (watch lag); a missing
+// or terminating Pod with no other observed member in the slot is a real loss,
+// so both the exemption and the evidence are dropped and the restart budget
+// can charge it. A read error surfaces as a reconcile error instead of a guess.
+func (c *realControl) resolveGangReplacementLoss(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, present map[string]bool) error {
+	d := gangDeletesFor(instance)
+	if d == nil || len(d.replacements) == 0 || c.apiReader == nil {
+		return nil
+	}
+	for slot := range d.replacements {
+		if present[slot] {
+			// The informer already shows a Pod in the slot; the ordinary
+			// observation path owns the accounting from here.
+			delete(d.replacements, slot)
+			continue
+		}
+		pod := &v1.Pod{}
+		err := c.apiReader.Get(ctx, client.ObjectKey{Namespace: instance.Namespace, Name: slot}, pod)
+		switch {
+		case apierrors.IsNotFound(err):
+			// The replacement never became visible before disappearing, or was
+			// force-deleted: a real loss the budget must charge.
+			delete(d.replacements, slot)
+			delete(d.pods, slot)
+		case err != nil:
+			return fmt.Errorf("resolve gang replacement of pod %s: %w", slot, err)
+		case pod.DeletionTimestamp != nil:
+			delete(d.replacements, slot)
+			delete(d.pods, slot)
+		default:
+			// The replacement exists live; watch lag. Keep the evidence until
+			// the informer catches up.
+			delete(d.replacements, slot)
+		}
+	}
+	if len(d.pods) == 0 && len(d.uncertain) == 0 && len(d.replacements) == 0 {
+		plannedGangDeletes.Delete(instanceKey(instance))
+	}
+	return nil
+}
+
 // gangDeleteKnown reports whether this controller already issued a gang-delete
 // request for the Pod that explains its disappearance: an accepted request, or
 // one still awaiting resolution. A first-time NotFound carries no such record
@@ -2028,8 +2148,12 @@ func observeGangReplacements(instance *workloadsv1alpha2.RoleInstance, pods []*v
 			// was replaced as planned.
 			delete(d.uncertain, p.Name)
 		}
+		// Any Pod observed in the slot (old or new UID) retires the
+		// replacement-creation evidence: from here the ordinary observation
+		// path owns the slot's accounting.
+		delete(d.replacements, p.Name)
 	}
-	if len(d.pods) == 0 && len(d.uncertain) == 0 {
+	if len(d.pods) == 0 && len(d.uncertain) == 0 && len(d.replacements) == 0 {
 		plannedGangDeletes.Delete(instanceKey(instance))
 	}
 }
@@ -2039,6 +2163,9 @@ func observeGangReplacements(instance *workloadsv1alpha2.RoleInstance, pods []*v
 // still active means the request never applied and will be retried; missing,
 // terminating or replaced confirms the planned loss. A read error leaves the
 // request unsettled and surfaces as a reconcile error instead of a guess.
+// A confirmed deletion runs the same baseline pruning as markWaveDeleteIssued,
+// keyed to the original UID, so a legacy UID-less allowance cannot survive the
+// loss and excuse a same-name replacement's first crash.
 func (c *realControl) resolveGangDeletes(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) error {
 	d := gangDeletesFor(instance)
 	if d == nil || len(d.uncertain) == 0 || c.apiReader == nil {
@@ -2049,8 +2176,8 @@ func (c *realControl) resolveGangDeletes(ctx context.Context, instance *workload
 		err := c.apiReader.Get(ctx, client.ObjectKey{Namespace: instance.Namespace, Name: name}, pod)
 		switch {
 		case apierrors.IsNotFound(err):
-			d.pods[name] = uid
 			delete(d.uncertain, name)
+			confirmGangDelete(instance, d, name, uid)
 		case err != nil:
 			return fmt.Errorf("resolve gang delete of pod %s: %w", name, err)
 		case pod.UID == uid && pod.DeletionTimestamp == nil:
@@ -2058,14 +2185,25 @@ func (c *realControl) resolveGangDeletes(ctx context.Context, instance *workload
 			delete(d.uncertain, name)
 		default:
 			// Terminating or already replaced: the issued request took effect.
-			d.pods[name] = uid
 			delete(d.uncertain, name)
+			confirmGangDelete(instance, d, name, uid)
 		}
 	}
-	if len(d.pods) == 0 && len(d.uncertain) == 0 {
+	if len(d.pods) == 0 && len(d.uncertain) == 0 && len(d.replacements) == 0 {
 		plannedGangDeletes.Delete(instanceKey(instance))
 	}
 	return nil
+}
+
+// confirmGangDelete records a settled ambiguous DELETE as a planned loss and
+// applies the baseline pruning an accepted deletion would have done, keyed to
+// the deleted incarnation's UID.
+func confirmGangDelete(instance *workloadsv1alpha2.RoleInstance, d *gangDeletes, name string, uid types.UID) {
+	d.pods[name] = uid
+	if IsGangSchedulingEnabled(instance) {
+		deleted := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: uid}}
+		prunePodRestartBaselines(&instance.Status, deleted)
+	}
 }
 
 func plannedGangLoss(instance *workloadsv1alpha2.RoleInstance, name string, uid types.UID) bool {

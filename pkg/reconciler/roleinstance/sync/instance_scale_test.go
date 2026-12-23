@@ -20,6 +20,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -5390,6 +5391,225 @@ func TestGangLossScope(t *testing.T) {
 // a fresh crash and starts a spurious restart wave. A same-name replacement
 // has a different UID and cannot inherit the allowance, so its crashes still
 // count.
+// TestGangAmbiguousDeletePrunesLegacyBaselines covers the baseline pruning on
+// the resolve path: when an ambiguous DELETE is later confirmed applied
+// against live state, the member's legacy UID-less allowance must be retired
+// there too, exactly as an accepted deletion would have done. Otherwise the
+// entry survives the status GC (which keeps UID-less entries) and a same-name
+// replacement's first real crash is excused by the stale allowance.
+func TestGangAmbiguousDeletePrunesLegacyBaselines(t *testing.T) {
+	ctx := context.Background()
+	revision := func(image string) *apps.ControllerRevision {
+		raw := fmt.Sprintf(`{"spec":{"components":[{"name":"worker","template":{"spec":{"containers":[{"name":"main","image":"%s"}]}}}]}}`, image)
+		return &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-" + image}, Data: runtime.RawExtension{Raw: []byte(raw)}}
+	}
+	old, target := revision("old"), revision("new")
+	history := []*apps.ControllerRevision{old, target}
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0),
+	}
+	instance.Status.LastReadyGeneration = instance.Generation
+	// A legacy UID-less baseline for the first member: count 0, previous image.
+	instance.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		pods[0].Name: {"main": {RestartCount: 0, ImageID: "previous"}},
+	})
+	pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "new"
+	pods[1].Labels[apps.ControllerRevisionHashLabelKey] = "missing"
+	t.Cleanup(func() {
+		plannedGangDeletes.Delete(instanceKey(instance))
+		waveDeletesIssued.Delete(instanceKey(instance))
+		restartingCache.Delete(instanceKey(instance))
+	})
+	timedOut := false
+	_, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if obj.GetName() == pods[0].Name && !timedOut {
+				timedOut = true
+				// The API applied the DELETE, then the response timed out.
+				if err := cc.Delete(ctx, obj, opts...); err != nil {
+					return err
+				}
+				return apierrors.NewTimeoutError("response lost after apply", 1)
+			}
+			return cc.Delete(ctx, obj, opts...)
+		},
+	})
+	// First pass: the ambiguous failure is recorded as uncertain.
+	_, _, err := control.Scale(ctx, instance, old, target, history, []*corev1.Pod{pods[0], pods[1]}, nil)
+	require.Error(t, err)
+	require.True(t, apierrors.IsTimeout(err))
+	// The legacy baseline is untouched while the outcome is unknown.
+	require.Contains(t, instance.Status.RestartContainerBaselines, pods[0].Name)
+
+	// Second pass, after the watch caught up: the live read confirms the
+	// applied delete and prunes the legacy baseline with the original UID.
+	_, _, err = control.Scale(ctx, instance, old, target, history, []*corev1.Pod{pods[1]}, nil)
+	require.NoError(t, err)
+	require.True(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
+	require.NotContains(t, instance.Status.RestartContainerBaselines, pods[0].Name, "the legacy allowance must not survive a confirmed deletion")
+	require.NotContains(t, instance.Status.InPlaceUpdateContainerBaselines, pods[0].Name)
+
+	// A same-name replacement reporting its first restart gets no allowance:
+	// with maxGroupRestarts=0 the budget exhausts rather than excusing it.
+	replacement := pods[0].DeepCopy()
+	replacement.UID = "replacement-uid"
+	replacement.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "main", RestartCount: 1, ImageID: "new-image"},
+	}
+	require.False(t, isContainerRestartExpected(replacement, instance.Status.GetRestartContainerBaselines()))
+	require.True(t, shouldRecreateInstance(instance, []*corev1.Pod{replacement}, instance.Status.GetRestartContainerBaselines()))
+}
+
+// TestGangReplacementLossBeforeObservation covers a replacement that never
+// became visible before disappearing. The controller created it (creation
+// evidence), the informer never showed it, and it was force-deleted. The old
+// deletion exemption must not cover the slot: the loss is real and the budget
+// charges it, instead of recreating the member alone and bypassing the
+// group-restart budget.
+func TestGangReplacementLossBeforeObservation(t *testing.T) {
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	mkFixture := func(t *testing.T) (*workloadsv1alpha2.RoleInstance, []*corev1.Pod) {
+		instance, pods := restartScaleFixture()
+		instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+		instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+			Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0),
+		}
+		instance.Status.LastReadyGeneration = instance.Generation
+		pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "revision-1"
+		pods[1].Labels[apps.ControllerRevisionHashLabelKey] = "missing"
+		t.Cleanup(func() {
+			plannedGangDeletes.Delete(instanceKey(instance))
+			waveDeletesIssued.Delete(instanceKey(instance))
+			restartingCache.Delete(instanceKey(instance))
+		})
+		return instance, pods
+	}
+
+	t.Run("truly lost replacement charges the budget", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := mkFixture(t)
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+		// The rebuild deletes both members.
+		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.NoError(t, err)
+		require.True(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
+		// The controller creates the replacements.
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, nil, nil)
+		require.NoError(t, err)
+		d := gangDeletesFor(instance)
+		require.NotNil(t, d)
+		require.Contains(t, d.replacements, pods[0].Name, "creation evidence recorded")
+
+		// The replacement is force-deleted before the informer ever showed it;
+		// the snapshot still lists only the sibling's replacement.
+		live := &corev1.PodList{}
+		require.NoError(t, c.List(ctx, live))
+		var sibling *corev1.Pod
+		for i := range live.Items {
+			if live.Items[i].Name == pods[1].Name {
+				sibling = &live.Items[i]
+			} else {
+				require.NoError(t, c.Delete(ctx, &live.Items[i]))
+			}
+		}
+		require.NotNil(t, sibling)
+
+		// The next reconcile confirms the loss live: the exemption is dropped
+		// and the zero budget charges the missing member.
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{sibling}, nil)
+		require.NoError(t, err)
+		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID), "a lost replacement is a real loss")
+		require.True(t, instance.Status.RestartBudgetExhausted, "the budget must charge the lost replacement")
+	})
+
+	t.Run("replacement hidden by watch lag keeps the wave moving", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := mkFixture(t)
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.NoError(t, err)
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, nil, nil)
+		require.NoError(t, err)
+		d := gangDeletesFor(instance)
+		require.Contains(t, d.replacements, pods[0].Name)
+
+		// Both replacements exist live; the informer only shows the sibling's.
+		live := &corev1.PodList{}
+		require.NoError(t, c.List(ctx, live))
+		var shown []*corev1.Pod
+		for i := range live.Items {
+			if live.Items[i].Name == pods[1].Name {
+				shown = append(shown, &live.Items[i])
+			}
+		}
+		require.Len(t, shown, 1)
+
+		// The live read finds the hidden replacement active: no exemption is
+		// dropped, no budget charge, no error.
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, shown, nil)
+		require.NoError(t, err)
+		d = gangDeletesFor(instance)
+		if d != nil {
+			require.NotContains(t, d.replacements, pods[0].Name, "the live read retired the evidence without a charge")
+		}
+		require.False(t, instance.Status.RestartBudgetExhausted)
+	})
+}
+
+// TestGangRebuildEventEmittedOnce covers event discipline on snapshot replay:
+// after the rebuild wave's deletes have been accepted, replaying the stale
+// snapshot re-issues DELETEs that return NotFound, and that progress-free pass
+// must not emit another ReCreateInstance event — events fire on transitions.
+func TestGangRebuildEventEmittedOnce(t *testing.T) {
+	ctx := context.Background()
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0),
+	}
+	instance.Status.LastReadyGeneration = instance.Generation
+	pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "revision-1"
+	pods[1].Labels[apps.ControllerRevisionHashLabelKey] = "missing"
+	t.Cleanup(func() {
+		plannedGangDeletes.Delete(instanceKey(instance))
+		waveDeletesIssued.Delete(instanceKey(instance))
+		restartingCache.Delete(instanceKey(instance))
+	})
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(instance).
+		WithObjects(instance, pods[0], pods[1]).Build()
+	recorder := record.NewFakeRecorder(20)
+	control := &realControl{Client: c, apiReader: c, recorder: recorder}
+	countRebuildEvents := func() int {
+		n := 0
+		for {
+			select {
+			case e := <-recorder.Events:
+				if strings.Contains(e, "Rebuilding gang") {
+					n++
+				}
+			default:
+				return n
+			}
+		}
+	}
+	// First pass: both deletes are accepted; the wave starts.
+	_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, countRebuildEvents(), "exactly one transition event when the wave starts")
+
+	// Replay the identical stale snapshot: both DELETEs now return NotFound
+	// with recorded outcomes; the pass makes no progress, so no new event.
+	_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+	require.NoError(t, err)
+	require.Zero(t, countRebuildEvents(), "a progress-free replay must not re-emit the rebuild event")
+}
+
 func TestGangDeleteKeepsIncarnationBaselines(t *testing.T) {
 	ctx := context.Background()
 	revision := func(image string) *apps.ControllerRevision {
@@ -5533,13 +5753,15 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 			Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				if obj.GetName() == pods[0].Name && rejected {
 					rejected = false
-					return fmt.Errorf("definitively rejected")
+					// A definitive API rejection with a status: the request was
+					// never executed (for example a UID precondition conflict).
+					return apierrors.NewConflict(schema.GroupResource{Group: "", Resource: "pods"}, obj.GetName(), fmt.Errorf("precondition failed"))
 				}
 				return cc.Delete(ctx, obj, opts...)
 			},
 		})
 		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
-		require.ErrorContains(t, err, "definitively rejected")
+		require.ErrorContains(t, err, "precondition failed")
 		// A definitive rejection is neither accepted nor uncertain.
 		require.Nil(t, gangDeletesFor(instance))
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{}))
@@ -5553,6 +5775,77 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		liveBudgetCheck(t, control, instance)
 		require.False(t, instance.Status.RestartBudgetExhausted)
 		require.Zero(t, instance.Status.GroupRestartCount)
+	})
+
+	t.Run("lost response body after an applied delete resolves to a planned loss", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := armedBudgetFixture(t)
+		// client-go surfaces a truncated response body as an error wrapped
+		// around io.ErrUnexpectedEOF, without any API status.
+		truncated := true
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == pods[0].Name && truncated {
+					truncated = false
+					// The API applied the DELETE, then the response was lost.
+					if err := cc.Delete(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return fmt.Errorf("unexpected error when reading response body. Please retry. Original error: %w", io.ErrUnexpectedEOF)
+				}
+				return cc.Delete(ctx, obj, opts...)
+			},
+		})
+		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})))
+		// The transport failure is classified ambiguous: uncertain, not exempt.
+		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
+
+		// The retry, after the Pod watch caught up, resolves the applied
+		// request into a planned loss, completes the sibling deletion and
+		// leaves the budget uncharged.
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[1]}, nil)
+		require.NoError(t, err)
+		require.True(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[1]), &corev1.Pod{})))
+		liveBudgetCheck(t, control, instance)
+		require.False(t, instance.Status.RestartBudgetExhausted)
+		require.Zero(t, instance.Status.GroupRestartCount)
+	})
+
+	t.Run("throttled rejection followed by external loss charges the budget", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := armedBudgetFixture(t)
+		throttled := true
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == pods[0].Name && throttled {
+					throttled = false
+					// A definitive 429 rejection: the request was never executed.
+					return apierrors.NewTooManyRequestsError("quota exceeded")
+				}
+				return cc.Delete(ctx, obj, opts...)
+			},
+		})
+		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.True(t, apierrors.IsTooManyRequests(err))
+		// The 429 rejection recorded nothing.
+		require.Nil(t, gangDeletesFor(instance))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{}))
+
+		// The member is force-deleted externally before the retry; the informer
+		// still lists both members.
+		require.NoError(t, c.Delete(ctx, pods[0]))
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.NoError(t, err)
+		// The first DELETE now returns NotFound with no earlier request of ours
+		// explaining it, so the member stays a real loss and the budget charges.
+		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
+		liveBudgetCheck(t, control, instance)
+		require.True(t, instance.Status.RestartBudgetExhausted, "an externally lost member must charge the budget")
 	})
 
 	t.Run("external loss behind a first-time NotFound charges the budget", func(t *testing.T) {
