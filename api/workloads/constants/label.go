@@ -88,13 +88,6 @@ const (
 
 	// RoleInstanceDeleteLabelKey is a label used to mark that the RoleInstance should be deleted.
 	RoleInstanceDeleteLabelKey = RBGPrefix + "role-instance-delete"
-
-	// PodGangDeleteLabelKey marks a Pod that a whole-gang replacement selected
-	// for deletion. The controller adds it to existing member Pods before the
-	// delete phase; Pods created after that phase never carry it.
-	PodGangDeleteLabelKey = RBGPrefix + "pod-gang-delete"
-	// PodGangDeleteLabelValue is the marker value of PodGangDeleteLabelKey.
-	PodGangDeleteLabelValue = "true"
 )
 
 // LegacyPodLabelKeys returns the Pod labels shared by cache admission and label migration.

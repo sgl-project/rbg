@@ -18,27 +18,51 @@ package sync
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"slices"
 	"time"
 
+	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
+	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
 
-// HasPendingGangDelete reports whether the Pod is marked for deletion as part
-// of a committed whole-gang replacement.
-func HasPendingGangDelete(pod *v1.Pod) bool {
-	return pod != nil && pod.Labels[constants.PodGangDeleteLabelKey] == constants.PodGangDeleteLabelValue
+// GangReplacementPlan returns the committed whole-gang replacement plan.
+func GangReplacementPlan(instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.GangReplacementStatus {
+	if instance == nil {
+		return nil
+	}
+	return instance.Status.GangReplacement
 }
 
-// listGangPods returns the live owned Pods when an API reader is available,
+// readGangInstance reads the current RoleInstance from the API server so plan
+// updates never rely on a stale informer snapshot. It falls back to the given
+// object in unit tests without an API reader.
+func (c *realControl) readGangInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+	if c.apiReader == nil {
+		return instance.DeepCopy(), nil
+	}
+	fresh := &workloadsv1alpha2.RoleInstance{}
+	if err := c.apiReader.Get(ctx, client.ObjectKeyFromObject(instance), fresh); err != nil {
+		return nil, err
+	}
+	if fresh.UID != instance.UID {
+		return nil, fmt.Errorf("RoleInstance identity changed during gang replacement")
+	}
+	return fresh, nil
+}
+
+// liveGangPods returns the live owned Pods when an API reader is available,
 // falling back to the supplied snapshots in unit tests without one.
-func (c *realControl) listGangPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, fallback ...[]*v1.Pod) ([]*v1.Pod, error) {
+func (c *realControl) liveGangPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, fallback ...[]*v1.Pod) ([]*v1.Pod, error) {
 	if c.apiReader != nil {
 		return c.listBudgetPods(ctx, instance)
 	}
@@ -61,89 +85,286 @@ func desiredGangPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) [
 	return result
 }
 
-// markPendingGangDelete adds the pending-delete label to one Pod. The Pod is
-// re-read so the label lands on the live object under an optimistic lock.
-func (c *realControl) markPendingGangDelete(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) error {
-	if HasPendingGangDelete(pod) {
+func cloneGangPlan(plan *workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
+	if plan == nil {
 		return nil
 	}
-	reader := client.Reader(c.Client)
-	if c.apiReader != nil {
-		reader = c.apiReader
+	return plan.DeepCopy()
+}
+
+func gangPlanEqual(a, b *workloadsv1alpha2.GangReplacementStatus) bool {
+	if a == nil || b == nil {
+		return a == b
 	}
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		fresh := &v1.Pod{}
-		if err := reader.Get(ctx, client.ObjectKeyFromObject(pod), fresh); err != nil {
-			return client.IgnoreNotFound(err)
+	return a.Phase == b.Phase && maps.Equal(a.Members, b.Members)
+}
+
+func (c *realControl) writeGangReplacement(ctx context.Context, fresh *workloadsv1alpha2.RoleInstance, plan *workloadsv1alpha2.GangReplacementStatus) error {
+	base := fresh.DeepCopy()
+	fresh.Status.GangReplacement = plan
+	return c.Status().Patch(ctx, fresh, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// updateGangReplacement mutates the committed plan under an optimistic status
+// lock. Returning nil from mutate clears the plan. The resulting plan is also
+// mirrored onto the in-memory instance copy so downstream sync and status
+// decisions observe the same authoritative state.
+func (c *realControl) updateGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	mutate func(*workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus) (*workloadsv1alpha2.GangReplacementStatus, error) {
+	var result *workloadsv1alpha2.GangReplacementStatus
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		fresh, err := c.readGangInstance(ctx, instance)
+		if err != nil {
+			return err
 		}
-		if fresh.UID != pod.UID || !metav1.IsControlledBy(fresh, instance) || HasPendingGangDelete(fresh) {
+		if fresh.DeletionTimestamp != nil {
+			result = nil
 			return nil
 		}
-		base := fresh.DeepCopy()
-		if fresh.Labels == nil {
-			fresh.Labels = map[string]string{}
+		current := cloneGangPlan(fresh.Status.GangReplacement)
+		next := cloneGangPlan(mutate(cloneGangPlan(current)))
+		if gangPlanEqual(current, next) {
+			result = current
+			return nil
 		}
-		fresh.Labels[constants.PodGangDeleteLabelKey] = constants.PodGangDeleteLabelValue
-		return c.Patch(ctx, fresh, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+		if err := c.writeGangReplacement(ctx, fresh, next); err != nil {
+			return err
+		}
+		result = next
+		return nil
+	})
+	if err == nil {
+		instance.Status.GangReplacement = cloneGangPlan(result)
+	}
+	return cloneGangPlan(result), err
+}
+
+func (c *realControl) commitGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, members map[string]types.UID) error {
+	plan := &workloadsv1alpha2.GangReplacementStatus{
+		Phase:   workloadsv1alpha2.GangReplacementPhaseDeleting,
+		Members: make(map[string]string, len(members)),
+	}
+	for name, uid := range members {
+		plan.Members[name] = string(uid)
+	}
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		fresh, err := c.readGangInstance(ctx, instance)
+		if err != nil {
+			return err
+		}
+		if fresh.DeletionTimestamp != nil {
+			return nil
+		}
+		if fresh.Status.GangReplacement != nil {
+			instance.Status.GangReplacement = fresh.Status.GangReplacement.DeepCopy()
+			return nil
+		}
+		if err := c.writeGangReplacement(ctx, fresh, plan.DeepCopy()); err != nil {
+			return err
+		}
+		instance.Status.GangReplacement = plan.DeepCopy()
+		return nil
 	})
 }
 
+// gangReplacementNeeded revalidates the gang replacement trigger against the
+// live Pod list, so a stale cached trigger cannot commit a batch after the Pods
+// it observed have already been replaced.
+func (c *realControl) gangReplacementNeeded(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod,
+	currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision) bool {
+	if updateRevision == nil {
+		return false
+	}
+	opts := instancecore.New(instance).GetUpdateOptions()
+	for _, pod := range pods {
+		if !metav1.IsControlledBy(pod, instance) || !IsDesiredMember(instance, pod) {
+			continue
+		}
+		oldRevision := currentRevision
+		for _, r := range revisions {
+			if instanceutil.EqualToRevisionHash("", pod, r.Name) {
+				oldRevision = r
+				break
+			}
+		}
+		if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, opts) {
+			return true
+		}
+	}
+	return false
+}
+
 // startGangReplacement commits a whole-gang replacement for the current
-// update: every owned desired Pod is marked with the pending-delete label
-// before any deletion. The label is the durable record of the decision; a
-// later reconcile drains every marked Pod before creating replacements.
-func (c *realControl) startGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, active, inactive []*v1.Pod) error {
-	live, err := c.listGangPods(ctx, instance, active, inactive)
+// update: the live trigger is revalidated and the exact selected Pod identities
+// are persisted in RoleInstance status before any deletion.
+func (c *realControl) startGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
+	active, inactive []*v1.Pod) error {
+	fresh, err := c.readGangInstance(ctx, instance)
 	if err != nil {
 		return err
 	}
-	for _, pod := range desiredGangPods(instance, live) {
-		if err := c.markPendingGangDelete(ctx, instance, pod); err != nil {
-			return err
-		}
+	if fresh.DeletionTimestamp != nil || !isGangSchedulingEnabled(fresh) || fresh.Status.GangReplacement != nil {
+		return nil
 	}
-	return nil
+	live, err := c.liveGangPods(ctx, fresh, active, inactive)
+	if err != nil {
+		return err
+	}
+	desired := desiredGangPods(fresh, live)
+	if !c.gangReplacementNeeded(ctx, fresh, desired, currentRevision, updateRevision, revisions) {
+		return nil
+	}
+	members := make(map[string]types.UID, len(desired))
+	for _, pod := range desired {
+		if pod.UID == "" {
+			return fmt.Errorf("cannot establish gang member identity for %s", pod.Name)
+		}
+		members[pod.Name] = pod.UID
+	}
+	if len(members) == 0 {
+		return nil
+	}
+	return c.commitGangReplacement(ctx, instance, members)
 }
 
-// reconcileGangDeletion drives the delete phase of a committed gang
-// replacement. While any owned desired Pod carries the pending-delete label
-// the instance is in its delete phase: every remaining desired Pod is marked
-// and deleted, and creation is held until the live list shows no desired Pods
-// left. Once the labels are gone, ordinary topology scaling recreates the
-// whole group at the target revision.
-func (c *realControl) reconcileGangDeletion(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, active, inactive []*v1.Pod) (bool, error) {
-	live, err := c.listGangPods(ctx, instance, active, inactive)
+// gangCreationComplete reports whether every desired slot exists at the target
+// revision with an owned Pod.
+func gangCreationComplete(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod, target *apps.ControllerRevision) bool {
+	present := make(map[string]map[int32]bool, len(instance.Spec.Components))
+	for _, pod := range pods {
+		if target != nil && !instanceutil.EqualToRevisionHash("", pod, target.Name) {
+			return false
+		}
+		name := instanceutil.GetPodComponentName(pod)
+		if present[name] == nil {
+			present[name] = make(map[int32]bool)
+		}
+		present[name][instanceutil.GetPodComponentID(pod)] = true
+	}
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		if component.Size == nil {
+			continue
+		}
+		for id := int32(0); id < *component.Size; id++ {
+			if !present[component.Name][id] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// reconcileGangReplacement drives a committed whole-gang replacement through
+// its delete and create phases. The plan lives in RoleInstance status, so it
+// survives controller restarts, rollbacks, informer lag, and the temporary loss
+// of the gang annotation. It runs regardless of the current gang flag; only new
+// batches are gated by the flag.
+func (c *realControl) reconcileGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
+	active, inactive []*v1.Pod) (bool, error) {
+	fresh, err := c.readGangInstance(ctx, instance)
 	if err != nil {
 		return true, err
 	}
-	desired := desiredGangPods(instance, live)
-	deleting := false
-	for _, pod := range desired {
-		if HasPendingGangDelete(pod) {
-			deleting = true
-			break
-		}
-	}
-	if !deleting {
+	plan := cloneGangPlan(fresh.Status.GangReplacement)
+	if plan == nil {
+		instance.Status.GangReplacement = nil
 		return false, nil
 	}
-	var pending []*v1.Pod
-	for _, pod := range desired {
-		if err := c.markPendingGangDelete(ctx, instance, pod); err != nil {
+	instance.Status.GangReplacement = cloneGangPlan(plan)
+	live, err := c.liveGangPods(ctx, fresh, active, inactive)
+	if err != nil {
+		return true, err
+	}
+	liveDesired := desiredGangPods(fresh, live)
+	switch plan.Phase {
+	case workloadsv1alpha2.GangReplacementPhaseDeleting:
+		byName := make(map[string]*v1.Pod, len(liveDesired))
+		for _, pod := range liveDesired {
+			byName[pod.Name] = pod
+		}
+		remaining := make(map[string]string, len(plan.Members))
+		var pending []*v1.Pod
+		for name, uid := range plan.Members {
+			pod := byName[name]
+			if pod == nil || string(pod.UID) != uid {
+				// Either the selected Pod is gone, or a new same-name Pod with
+				// a different UID took its place. Never touch the new UID.
+				continue
+			}
+			remaining[name] = uid
+			if pod.DeletionTimestamp == nil {
+				pending = append(pending, pod)
+			}
+		}
+		if len(remaining) != len(plan.Members) {
+			updated, err := c.updateGangReplacement(ctx, instance, func(p *workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
+				if p == nil {
+					return nil
+				}
+				p.Members = remaining
+				return p
+			})
+			if err != nil {
+				return true, err
+			}
+			if updated != nil {
+				plan = updated
+				instance.Status.GangReplacement = cloneGangPlan(updated)
+			}
+		}
+		if len(remaining) == 0 {
+			updated, err := c.updateGangReplacement(ctx, instance, func(p *workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
+				if p == nil {
+					return nil
+				}
+				p.Phase = workloadsv1alpha2.GangReplacementPhaseCreating
+				p.Members = nil
+				return p
+			})
+			if err != nil {
+				return true, err
+			}
+			if updated != nil {
+				instance.Status.GangReplacement = cloneGangPlan(updated)
+			}
+			// Continue in the same reconcile: ordinary topology scaling now
+			// creates the replacement group at the target revision.
+			return false, nil
+		}
+		if len(pending) > 0 {
+			// Rebuild the in-memory bindings from live members after a restart.
+			RecordNodeBindings(c.bindings, fresh, pending)
+			if _, err := c.deletePods(ctx, fresh, pending); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+
+	case workloadsv1alpha2.GangReplacementPhaseCreating:
+		if gangCreationComplete(fresh, liveDesired, updateRevision) {
+			if _, err := c.updateGangReplacement(ctx, instance, func(*workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
+				return nil
+			}); err != nil {
+				return true, err
+			}
+			instance.Status.GangReplacement = nil
+		}
+		return false, nil
+
+	default:
+		// An unknown phase must not strand the instance: clear it and let
+		// ordinary reconciliation continue.
+		if _, err := c.updateGangReplacement(ctx, instance, func(*workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
+			return nil
+		}); err != nil {
 			return true, err
 		}
-		if pod.DeletionTimestamp == nil {
-			pending = append(pending, pod)
-		}
+		instance.Status.GangReplacement = nil
+		return false, nil
 	}
-	if len(pending) > 0 {
-		// Rebuild the in-memory bindings from live members after a restart.
-		RecordNodeBindings(c.bindings, instance, pending)
-		if _, err := c.deletePods(ctx, instance, pending); err != nil {
-			return true, err
-		}
-	}
-	return true, nil
 }
 
 // The RI watch can report retirement before the Pod watch reports CREATE.
@@ -163,15 +384,15 @@ func (c *realControl) confirmGangRestart(ctx context.Context, instance *workload
 	// A terminating member can vanish between the watch and LIST. Before
 	// first Ready an observed deletion is a trigger even when a gap alone
 	// is not. The same holds for a cached Failed member gone from LIST: the
-	// informer may never have shown a deletion timestamp. Never revive a
-	// planned deletion or supersede a live successor.
+	// informer may never have shown a deletion timestamp. Never supersede a
+	// live successor.
 	present := make(map[string]bool, len(live))
 	for _, p := range live {
 		present[p.Name] = true
 	}
 	observed := slices.Clone(live)
 	for _, p := range cached {
-		if present[p.Name] || p.UID == "" || HasPendingGangDelete(p) || !metav1.IsControlledBy(p, fresh) {
+		if present[p.Name] || p.UID == "" || !metav1.IsControlledBy(p, fresh) {
 			continue
 		}
 		if p.DeletionTimestamp != nil || p.Status.Phase == v1.PodFailed {
@@ -192,25 +413,17 @@ func gangWaveStarted(instance, fresh *workloadsv1alpha2.RoleInstance) bool {
 }
 
 // requiresGangDrain reports whether creation must wait for a terminating desired
-// member: a RecreatePod update or a committed gang replacement (pending-delete
-// mark) replaces the whole group together. Ordinary in-place updates do not.
-func requiresGangDrain(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) bool {
-	if instance.Spec.GetUpdatePolicy().RecreatesPods() {
-		return true
-	}
-	for _, pod := range pods {
-		if HasPendingGangDelete(pod) {
-			return true
-		}
-	}
-	return false
+// member: a RecreatePod update or a committed gang replacement replaces the
+// whole group together. Ordinary in-place updates do not.
+func requiresGangDrain(instance *workloadsv1alpha2.RoleInstance) bool {
+	return instance.Spec.GetUpdatePolicy().RecreatesPods() || instance.Status.GangReplacement != nil
 }
 
 func (c *realControl) waitBeforeGangCreate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, active, inactive []*v1.Pod) (bool, time.Duration, error) {
 	allPods := slices.Concat(active, inactive)
 	// A reused RI still owns the draining Pods. On rollback even a Pod
 	// at the target revision may be draining.
-	if requiresGangDrain(instance, allPods) {
+	if requiresGangDrain(instance) {
 		for _, pod := range inactive {
 			if pod.DeletionTimestamp != nil && IsDesiredMember(instance, pod) {
 				klog.V(4).InfoS("Waiting for terminating gang member before creating Pods",
@@ -236,7 +449,7 @@ func (c *realControl) gangMembersObserved(ctx context.Context, instance *workloa
 	for _, pod := range pods {
 		observed[pod.Name] = pod
 	}
-	drainRequired := requiresGangDrain(instance, pods)
+	drainRequired := requiresGangDrain(instance)
 	for _, pod := range live {
 		if !IsDesiredMember(instance, pod) {
 			continue

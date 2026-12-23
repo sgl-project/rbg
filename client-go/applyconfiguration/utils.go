@@ -139,6 +139,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &workloadsv1alpha2.EngineRuntimeApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("EngineRuntimeTargetContainer"):
 		return &workloadsv1alpha2.EngineRuntimeTargetContainerApplyConfiguration{}
+	case v1alpha2.SchemeGroupVersion.WithKind("GangReplacementStatus"):
+		return &workloadsv1alpha2.GangReplacementStatusApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("GangSchedulingStrategy"):
 		return &workloadsv1alpha2.GangSchedulingStrategyApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("GroupSetRolloutStrategy"):

@@ -101,11 +101,14 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		}
 		return true, RestartBudgetRequeueAfter, nil
 	}
-	// A committed gang replacement drains every desired member before creating
-	// replacements. The pending-delete label on the Pod objects is the durable
-	// record of that decision.
-	if isGangSchedulingEnabled(updateInstance) {
-		if deleting, err := c.reconcileGangDeletion(ctx, updateInstance, pods, inactivePods); deleting || err != nil {
+	// A committed gang replacement drains its selected Pods before creating
+	// replacements. The plan lives in RoleInstance status, so it survives
+	// controller restarts, rollbacks and informer lag; it also keeps draining
+	// when the gang scheduling flag is no longer set. Without a cached plan no
+	// extra API read is needed: a newly committed plan is picked up on the next
+	// reconcile after the status watch event.
+	if updateInstance.Status.GangReplacement != nil {
+		if deleting, err := c.reconcileGangReplacement(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods); deleting || err != nil {
 			if err != nil {
 				return true, 0, err
 			}
@@ -125,9 +128,9 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return false, diffRes.requeueAfter, nil
 	}
 	if diffRes.gangReplacement {
-		// Always stop here, even on a failed mark. Update must never fall
+		// Always stop here, even on a failed commit. Update must never fall
 		// through to individual Pod deletion for this batch.
-		err := c.startGangReplacement(ctx, updateInstance, pods, inactivePods)
+		err := c.startGangReplacement(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods)
 		return waitForGang(updateInstance, "Waiting for gang replacement deletion", err)
 	}
 	if diffRes.toDeleteNum > 0 {
@@ -146,7 +149,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return true, 0, nil
 	}
 	if diffRes.toScaleNum > 0 {
-		if isGangSchedulingEnabled(updateInstance) {
+		if isGangSchedulingEnabled(updateInstance) || updateInstance.Status.GangReplacement != nil {
 			if handled, delay, err := c.waitBeforeGangCreate(ctx, updateInstance, pods, inactivePods); delay > 0 || err != nil {
 				return handled, delay, err
 			}
@@ -234,7 +237,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// already deleting the whole pre-restart generation, and a delete-all diff
 	// here would bypass the issued/terminating filter and the drain requeue
 	// below. The decision is re-evaluated once the wave releases.
-	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) {
+	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) && updateInstance.Status.GangReplacement == nil {
 		for i := range pods {
 			if !IsDesiredMember(updateInstance, pods[i]) {
 				continue
@@ -1266,7 +1269,7 @@ func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod)
 func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod,
 	baselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) (reason, podName string) {
 	for _, p := range pods {
-		if hasTriggerPolicyIgnore(p) || HasPendingGangDelete(p) {
+		if hasTriggerPolicyIgnore(p) {
 			continue
 		}
 		if p.DeletionTimestamp != nil {
@@ -1332,12 +1335,11 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		return false
 	}
 
-	for _, p := range pods {
-		if HasPendingGangDelete(p) {
-			// A committed gang replacement owns these deletions; its delete
-			// phase must not spend the restart budget.
-			return false
-		}
+	if instance.Status.GangReplacement != nil {
+		// A committed gang replacement owns the whole group's lifecycle until
+		// its replacements have been created; neither its delete nor create
+		// phase may spend the restart budget.
+		return false
 	}
 	for _, p := range pods {
 		if hasTriggerPolicyIgnore(p) {
