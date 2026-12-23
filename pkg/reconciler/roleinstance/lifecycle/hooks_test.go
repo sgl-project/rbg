@@ -315,6 +315,94 @@ func TestHookControlMirrorsEmptyValuedSignal(t *testing.T) {
 	}
 }
 
+// A signal key that collides with a label in the member's component template
+// must restore the template value when the hook is released instead of
+// deleting the label from the Pod.
+func TestHookControlRestoresTemplateLabelOnRelease(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := workloadsv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "instance", Namespace: "default"},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "router",
+				Labels: map[string]string{
+					"example.com/drain": "component-value",
+				},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+						"app":               "router",
+						"example.com/drain": "template-value",
+					}},
+				},
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.ComponentNameLabelKey: "router",
+				"app":                           "router",
+				"example.com/drain":             "template-value",
+			},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(
+				instance, workloadsv1alpha2.GroupVersion.WithKind("RoleInstance"))},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance, pod).Build()
+	if err := c.Get(ctx, client.ObjectKeyFromObject(instance), instance); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
+		t.Fatal(err)
+	}
+	hook := &workloadsv1alpha2.RoleInstanceLifecycleHook{
+		SignalLabels: map[string]string{"example.com/drain": "yes"},
+	}
+	lifecycle := &workloadsv1alpha2.RoleInstanceLifecycle{PreUpdate: hook}
+	control := NewHookControl(c)
+	if err := control.PublishHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.mirrorSignalLabels(ctx, instance, []*corev1.Pod{pod}); err != nil {
+		t.Fatal(err)
+	}
+	storedPod := &corev1.Pod{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(pod), storedPod); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedPod.Labels["example.com/drain"]; got != "yes" {
+		t.Fatalf("Pod mirror = %q, want the signal value", got)
+	}
+
+	// Executor released the signal on the RoleInstance.
+	delete(instance.Labels, "example.com/drain")
+	if err := c.Update(ctx, instance); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.SyncRuntimeLabels(ctx, instance, lifecycle, []*corev1.Pod{storedPod}); err != nil {
+		t.Fatalf("SyncRuntimeLabels() error = %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(pod), storedPod); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedPod.Labels["example.com/drain"]; got != "component-value" {
+		t.Fatalf("released Pod mirror = %q, want the template value restored", got)
+	}
+	if got := storedPod.Labels["app"]; got != "router" {
+		t.Fatalf("unrelated template label = %q, want router", got)
+	}
+}
+
 func contains(obj metav1.Object, finalizer string) bool {
 	for _, candidate := range obj.GetFinalizers() {
 		if candidate == finalizer {

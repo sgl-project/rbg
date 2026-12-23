@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
+	synccontrol "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/sync"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
 
@@ -112,7 +113,18 @@ func (r *reconciler) reconcileLifecycleDeletion(
 			r.lifecycleWarnings.Observe(r.recorder, instance, "PreDeleteFinalizerMissing",
 				"RoleInstance has preDelete configuration but deletion began before the reserved finalizer was added")
 		}
-		return false, r.syncControl.CleanupRestartBudget(ctx, instance)
+		// The label-based restart-budget discovery misses members that lost their
+		// identity label. Pass the owner-indexed members so a held Pod cannot
+		// outlive the RoleInstance's last budget finalizer.
+		var members []*v1.Pod
+		if synccontrol.HasRestartBudgetLifecycle(instance) {
+			pods, inactive, err := r.getOwnedPods(ctx, instance)
+			if err != nil {
+				return true, err
+			}
+			members = append(pods, inactive...)
+		}
+		return false, r.syncControl.CleanupRestartBudget(ctx, instance, members...)
 	}
 
 	// Inactive Pods may still be held by a finalizer and carry old signals.
@@ -294,6 +306,11 @@ func (r *reconciler) prepareLifecycleOperation(
 		// Acknowledgement survives retries. Subsequent targets and missing
 		// members belong to this update until it reaches workload readiness.
 		return lifecycleOperationResult{operation: true}, nil
+	} else if state == "" && !update && lateUnconfirmedUpdate(instance, newStatus) {
+		// The update started before hooks were configured, so there is no
+		// hook-state label for it. A missing member is still part of that
+		// update and must not start a new preRecover barrier.
+		return lifecycleOperationResult{operation: true}, nil
 	}
 
 	if update {
@@ -400,6 +417,22 @@ func setOperationPhase(instance *workloadsv1alpha2.RoleInstance, status *workloa
 	}
 }
 
+// lateUnconfirmedUpdate reports an update that started before lifecycle hooks
+// were configured and never latched phase completion: a lifecycle-only
+// snapshot was applied over the unfinished workload generation, the persisted
+// phase is still Updating, and the current and target revisions agree.
+// There is no Updating hook-state label for it, so missing-member handling and
+// postReady publication must recognize it from this generation and target
+// evidence instead.
+func lateUnconfirmedUpdate(instance *workloadsv1alpha2.RoleInstance, status *workloadsv1alpha2.RoleInstanceStatus) bool {
+	workloadGeneration := instanceutil.WorkloadGeneration(instance)
+	return instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseUpdating &&
+		workloadGeneration < instance.Generation &&
+		lastConfirmedPhaseGeneration(instance) < workloadGeneration &&
+		instance.Status.CurrentRevision == status.UpdateRevision &&
+		instance.Status.UpdateRevision == status.UpdateRevision
+}
+
 func (r *reconciler) finishLifecycleOperation(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
@@ -425,12 +458,7 @@ func (r *reconciler) finishLifecycleOperation(
 		// revision but before they become ready. Require a lifecycle snapshot
 		// over unfinished work. A canceled update can leave Updating in status
 		// for one more pass even after the serving generation was confirmed.
-		workloadGeneration := instanceutil.WorkloadGeneration(instance)
-		completedUpdate := instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseUpdating &&
-			workloadGeneration < instance.Generation && lastConfirmedPhaseGeneration(instance) < workloadGeneration &&
-			instance.Status.CurrentRevision == newStatus.UpdateRevision &&
-			instance.Status.UpdateRevision == newStatus.UpdateRevision
-		if !operation && !completedUpdate {
+		if !operation && !lateUnconfirmedUpdate(instance, newStatus) {
 			return nil
 		}
 		if err := r.hookControl.PublishHook(

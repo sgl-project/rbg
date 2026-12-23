@@ -18,6 +18,7 @@ package roleinstance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -209,12 +210,24 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 
 	r.clearRestartingIfReady(instance, &newStatus)
-	if err := r.hookControl.SyncAfterStatus(ctx, instance, instance.Spec.Lifecycle, lifecyclePods); err != nil {
-		return reconcile.Result{}, err
-	}
-
+	mirrorErr := r.hookControl.SyncAfterStatus(ctx, instance, instance.Spec.Lifecycle, lifecyclePods)
+	// History cleanup is independent of Pod mirrors: a persistently rejected
+	// mirror patch must not let unused revisions accumulate past the limit.
 	if err = r.truncateHistory(filteredPods, revisions, currentRevision, updateRevision); err != nil {
 		logger.Error(err, "Failed to truncate history for Instance")
+	}
+	if mirrorErr != nil {
+		logger.Error(mirrorErr, "Failed to sync lifecycle Pod mirrors")
+		// Keep both failures and the earlier of the workload deadline and the
+		// mirror retry deadline.
+		if res.err == nil {
+			res.err = mirrorErr
+		} else {
+			res.err = errors.Join(res.err, mirrorErr)
+		}
+		if res.requeue == 0 || lifecycleHookRequeue < res.requeue {
+			res.requeue = lifecycleHookRequeue
+		}
 	}
 	return reconcile.Result{RequeueAfter: res.requeue}, res.err
 }
