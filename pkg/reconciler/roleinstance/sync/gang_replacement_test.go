@@ -18,7 +18,6 @@ package sync
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -36,240 +35,468 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
-func TestPlannedGangRecovery(t *testing.T) {
-	for _, failAt := range []int{1, 2} {
+// TestGangReplacementDeletionPhase drives the delete-then-create phases of an
+// update-triggered gang replacement through Scale: marking intent, retrying a
+// failed DELETE, holding creation until every old Pod is gone, then creating
+// the replacements at the target revision without spending the restart budget.
+func TestGangReplacementDeletionPhase(t *testing.T) {
+	for _, failAt := range []int{0, 1, 2} {
 		t.Run(fmt.Sprintf("delete-%d", failAt), func(t *testing.T) {
 			ctx := context.Background()
 			instance, pods := restartScaleFixture()
 			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
 			instance.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](0)
-			instance.Status.LastReadyGeneration = instance.Generation
 			instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
 			old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
 			target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-			for i, pod := range pods {
+			instance.Status.CurrentRevision = old.Name
+			instance.Status.UpdateRevision = target.Name
+			instance.Status.LastReadyGeneration = instance.Generation
+			for _, pod := range pods {
 				pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
-				pod.Labels[apps.ControllerRevisionHashLabelKey] = fmt.Sprint(i)
+				pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
 			}
 			injected := errors.New("injected DELETE failure")
-			deletes := 0
+			deletes, creates := 0, 0
 			c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
 				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-					deletes++
 					options := (&client.DeleteOptions{}).ApplyOptions(opts)
 					require.NotNil(t, options.Preconditions)
 					require.Equal(t, obj.GetUID(), *options.Preconditions.UID)
-					if deletes == failAt {
+					deletes++
+					if failAt > 0 && deletes == failAt {
 						return injected
 					}
 					return cl.Delete(ctx, obj, opts...)
 				},
 				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*v1.Pod); !ok {
+						return cl.Create(ctx, obj, opts...)
+					}
 					obj.SetUID(types.UID("new-" + obj.GetName()))
+					creates++
 					return cl.Create(ctx, obj, opts...)
 				},
 			})
+			livePods := func() []*v1.Pod {
+				current, err := helper.listBudgetPods(ctx, instance)
+				require.NoError(t, err)
+				return current
+			}
 			// Construct a new controller and reload the RI on every pass.
-			step := func() error {
+			step := func(wantErr error) {
 				control := New(c, c, record.NewFakeRecorder(32), nil)
 				live := liveBudgetInstance(t, helper, instance)
 				current, err := helper.listBudgetPods(ctx, live)
 				require.NoError(t, err)
 				handled, _, err := control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, current, nil)
 				require.True(t, handled)
-				return err
+				require.ErrorIs(t, err, wantErr)
 			}
-			require.NoError(t, step())
+
+			step(nil)
 			require.Zero(t, deletes, "persist intent before issuing DELETE")
-			require.ErrorIs(t, step(), injected)
-			current, err := helper.listBudgetPods(ctx, instance)
-			require.NoError(t, err)
-			require.Len(t, current, 3-failAt)
-			for _, p := range current {
-				// Remove the original trigger before retrying.
-				p.Labels[apps.ControllerRevisionHashLabelKey] = "1"
-				if failAt == 1 && p.Name == pods[0].Name {
-					p.Finalizers = []string{"test.rbg.io/hold"}
-				}
-				require.NoError(t, c.Update(ctx, p))
+			for _, pod := range livePods() {
+				require.True(t, HasPendingGangDelete(pod), "all desired Pods carry the pending-delete label")
 			}
-			if failAt == 2 {
-				replacement := pods[0].DeepCopy()
-				if current[0].Name == replacement.Name {
-					replacement = pods[1].DeepCopy()
-				}
-				replacement.ResourceVersion = ""
-				replacement.Labels[apps.ControllerRevisionHashLabelKey] = "1"
-				require.NoError(t, c.Create(ctx, replacement))
+
+			if failAt > 0 {
+				step(injected)
 			}
-			require.NoError(t, step())
-			require.Equal(t, 3, deletes)
-			if failAt == 1 {
-				require.NoError(t, step())
-				held, err := helper.listBudgetPods(ctx, instance)
-				require.NoError(t, err)
-				require.Len(t, held, 1, "no replacement until the last old UID disappears")
-				require.NotNil(t, held[0].DeletionTimestamp)
-				held[0].Finalizers = nil
-				require.NoError(t, c.Update(ctx, held[0]))
-			}
-			require.NoError(t, step())
-			current, err = helper.listBudgetPods(ctx, instance)
-			require.NoError(t, err)
+			step(nil)
+			require.Empty(t, livePods())
+			require.Zero(t, creates, "no replacement until every old Pod is gone")
+
+			step(nil)
+			current := livePods()
 			require.Len(t, current, 2)
-			for _, p := range current {
-				require.Equal(t, types.UID("new-"+p.Name), p.UID)
+			for _, pod := range current {
+				require.Equal(t, types.UID("new-"+pod.Name), pod.UID)
+				require.Equal(t, "1", pod.Labels[apps.ControllerRevisionHashLabelKey])
+				require.False(t, HasPendingGangDelete(pod))
 			}
 			live := liveBudgetInstance(t, helper, instance)
-			require.Equal(t, instance.Annotations, live.Annotations)
 			require.Zero(t, live.Status.RestartCount)
 			require.Zero(t, live.Status.GroupRestartCount)
 			require.False(t, live.Status.RestartBudgetExhausted)
-			require.Equal(t, 3, deletes)
+
+			// Once the update converged, a real loss still exhausts the zero budget.
+			live = liveBudgetInstance(t, helper, instance)
+			live.Status.CurrentRevision = target.Name
+			live.Status.UpdateRevision = target.Name
+			live.Status.ObservedGeneration = instance.Generation
+			live.Status.LastReadyGeneration = instance.Generation
+			require.NoError(t, c.Status().Update(ctx, live))
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(current[0]), current[0]))
 			current[0].Status.Phase = v1.PodFailed
 			require.NoError(t, c.Status().Update(ctx, current[0]))
-			require.NoError(t, step())
+			step(nil)
 			require.True(t, liveBudgetInstance(t, helper, instance).Status.RestartBudgetExhausted)
 		})
 	}
 }
 
-func TestGangReplacementResume(t *testing.T) {
+// TestGangReplacementDeletesTargetRevisionPodsToo covers a mixed-revision state:
+// one member is already at the target revision, the other still old. Once the
+// replacement is committed, every member is marked and deleted before creation.
+func TestGangReplacementDeletesTargetRevisionPodsToo(t *testing.T) {
 	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
 	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
 	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-	for _, scenario := range []string{"rollback", "loss during drain", "failed sibling read", "scale-in", "bindings", "stale snapshot"} {
-		t.Run(scenario, func(t *testing.T) {
-			instance, pods := restartScaleFixture()
-			instance.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](0)
-			instance.Status.LastReadyGeneration = instance.Generation
-			instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
-			instance.Labels = map[string]string{constants.RBGOwnerUIDLabelKey: "group", constants.RoleNameLabelKey: "worker"}
-			plan := make(map[string]types.UID)
-			for _, p := range pods {
-				plan[p.Name] = p.UID
-				p.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
-				p.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	pods[0].Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+	pods[1].Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+	pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "1"
+	pods[1].Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	var creates int
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return cl.Create(ctx, obj, opts...)
 			}
-			raw, err := json.Marshal(plan)
-			require.NoError(t, err)
-			instance.Annotations = map[string]string{
-				constants.RoleInstanceGangSchedulingAnnotationKey: "true",
-				gangReplacementKey: string(raw),
-			}
-			first, second := pods[0], pods[1]
-			var initial []*v1.Pod
-			switch scenario {
-			case "rollback":
-				first.UID = "partial-refill"
-				initial = pods[:1]
-			case "scale-in":
-				instance.Spec.Components[0].Size = ptr.To[int32](1)
-				instance.Spec.RestartPolicyConfig = nil
-				second.Finalizers = []string{"test.rbg.io/hold"}
-				initial = pods
-			case "loss during drain", "failed sibling read":
-				first.UID = "replacement"
-				second.Finalizers = []string{"test.rbg.io/hold"}
-				initial = pods
-			case "bindings":
-				instance.Annotations[constants.RoleInplaceSchedulingAnnotationKey] = constants.InplaceSchedulingRequired
-				first.Spec.NodeName = "node-a"
-				first.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
-				initial = pods[:1]
-			}
-			failRead := scenario == "failed sibling read"
-			injected := errors.New("sibling GET failed")
-			c, helper := restartScaleClient(t, instance, initial, interceptor.Funcs{
-				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if failRead && key.Name == second.Name {
-						return injected
-					}
-					return cl.Get(ctx, key, obj, opts...)
-				},
-				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					obj.SetUID(types.UID("new-" + obj.GetName()))
-					return cl.Create(ctx, obj, opts...)
-				},
-			})
-			list := func() []*v1.Pod {
-				current, err := helper.listBudgetPods(ctx, instance)
-				require.NoError(t, err)
-				return current
-			}
-			step := func(rev *apps.ControllerRevision, snapshot []*v1.Pod) *NodeBindingStore {
-				store := NewNodeBindingStore()
-				control := New(c, c, record.NewFakeRecorder(32), store)
-				live := liveBudgetInstance(t, helper, instance)
-				var active, inactive []*v1.Pod
-				for _, p := range snapshot {
-					if p.DeletionTimestamp != nil {
-						inactive = append(inactive, p)
-					} else {
-						active = append(active, p)
-					}
-				}
-				_, _, err := control.Scale(ctx, live, target, rev, []*apps.ControllerRevision{old, target}, active, inactive)
-				if failRead {
-					require.ErrorIs(t, err, injected)
-					failRead = false
-				} else {
-					require.NoError(t, err)
-				}
-				return store
-			}
-			switch scenario {
-			case "rollback":
-				step(target, list())
-				step(old, list())
-				members, err := GangReplacementMembers(liveBudgetInstance(t, helper, instance))
-				require.NoError(t, err)
-				require.Equal(t, map[string]types.UID{first.Name: first.UID, second.Name: second.UID}, members)
-				step(old, list())
-				require.Empty(t, list())
-				step(old, list())
-				require.Len(t, list(), 2)
-				for _, p := range list() {
-					require.Equal(t, "0", p.Labels[apps.ControllerRevisionHashLabelKey])
-				}
-			case "scale-in":
-				step(target, list())
-				held := list()
-				require.Len(t, held, 1)
-				require.Equal(t, second.UID, held[0].UID)
-				require.NotNil(t, held[0].DeletionTimestamp)
-				for i := 0; i < 3; i++ {
-					step(target, list())
-				}
-				replacement := &v1.Pod{}
-				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(first), replacement))
-				require.NotEqual(t, first.UID, replacement.UID)
-				require.Empty(t, liveBudgetInstance(t, helper, instance).Annotations[gangReplacementKey])
-			case "loss during drain", "failed sibling read":
-				step(target, list())
-				require.NoError(t, c.Delete(ctx, first))
-				if scenario == "failed sibling read" {
-					step(target, list())
-				}
-				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(second), second))
-				require.NotNil(t, second.DeletionTimestamp)
-				second.Finalizers = nil
-				require.NoError(t, c.Update(ctx, second))
-				step(target, list())
-				require.True(t, liveBudgetInstance(t, helper, instance).Status.RestartBudgetExhausted)
-			case "bindings":
-				store := step(target, list())
-				require.Empty(t, list())
-				require.True(t, store.Load(buildKey(resolveGranularity(instance), instance, first)).Has("node-a"))
-			case "stale snapshot":
-				step(target, pods[:1])
-				require.Empty(t, list())
-				live := liveBudgetInstance(t, helper, instance)
-				require.Equal(t, string(raw), live.Annotations[gangReplacementKey])
-				require.False(t, live.Status.RestartBudgetExhausted)
-				step(target, list())
-				require.Len(t, list(), 2)
-			}
-		})
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			creates++
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	livePods := func() []*v1.Pod {
+		current, err := helper.listBudgetPods(ctx, instance)
+		require.NoError(t, err)
+		return current
 	}
+	step := func() {
+		control := New(c, c, record.NewFakeRecorder(32), nil)
+		live := liveBudgetInstance(t, helper, instance)
+		current, err := helper.listBudgetPods(ctx, live)
+		require.NoError(t, err)
+		handled, _, err := control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, current, nil)
+		require.True(t, handled)
+		require.NoError(t, err)
+	}
+
+	step() // mark every desired member, including the target-revision one
+	require.Len(t, livePods(), 2)
+	for _, pod := range livePods() {
+		require.True(t, HasPendingGangDelete(pod))
+	}
+	step() // delete both
+	require.Empty(t, livePods())
+	require.Zero(t, creates)
+	step() // create both at target revision
+	require.Equal(t, 2, creates)
+	for _, pod := range livePods() {
+		require.Equal(t, "1", pod.Labels[apps.ControllerRevisionHashLabelKey])
+		require.False(t, HasPendingGangDelete(pod))
+	}
+}
+
+// TestGangReplacementRollbackKeepsDeleting verifies that rolling the target back
+// to the old revision does not cancel a committed deletion: a remaining marked
+// Pod matches the rollback target revision but must still be deleted before
+// the group is recreated.
+func TestGangReplacementRollbackKeepsDeleting(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	for _, pod := range pods {
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	}
+	injected := errors.New("second DELETE failed")
+	failName := pods[1].Name
+	fail := true
+	var creates int
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*v1.Pod); ok && fail && obj.GetName() == failName {
+				fail = false
+				return injected
+			}
+			return cl.Delete(ctx, obj, opts...)
+		},
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return cl.Create(ctx, obj, opts...)
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			creates++
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	livePods := func() []*v1.Pod {
+		current, err := helper.listBudgetPods(ctx, instance)
+		require.NoError(t, err)
+		return current
+	}
+	step := func(revision *apps.ControllerRevision, wantErr error) {
+		control := New(c, c, record.NewFakeRecorder(32), nil)
+		live := liveBudgetInstance(t, helper, instance)
+		current, err := helper.listBudgetPods(ctx, live)
+		require.NoError(t, err)
+		handled, _, err := control.Scale(ctx, live, target, revision, []*apps.ControllerRevision{old, target}, current, nil)
+		require.True(t, handled)
+		require.ErrorIs(t, err, wantErr)
+	}
+
+	step(target, nil) // mark
+	step(target, injected)
+	remaining := livePods()
+	require.Len(t, remaining, 1)
+	require.Equal(t, "0", remaining[0].Labels[apps.ControllerRevisionHashLabelKey])
+	require.True(t, HasPendingGangDelete(remaining[0]))
+
+	// Roll back to "revision-0": the remaining Pod matches that target revision
+	// but is still marked for deletion, so it must drain before any creation.
+	step(old, nil)
+	require.Empty(t, livePods())
+	require.Zero(t, creates)
+	step(old, nil)
+	require.Equal(t, 2, creates)
+	for _, pod := range livePods() {
+		require.Equal(t, types.UID("new-"+pod.Name), pod.UID)
+		require.Equal(t, "0", pod.Labels[apps.ControllerRevisionHashLabelKey])
+		require.False(t, HasPendingGangDelete(pod))
+	}
+}
+
+// TestGangReplacementDeletingRecordsBindings verifies node bindings are rebuilt
+// from live members before the delete phase removes them.
+func TestGangReplacementDeletingRecordsBindings(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{
+		constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+		constants.RoleInplaceSchedulingAnnotationKey:      constants.InplaceSchedulingRequired,
+	}
+	instance.Labels = map[string]string{
+		constants.RBGOwnerUIDLabelKey: "group",
+		constants.RoleNameLabelKey:    "worker",
+	}
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	for _, pod := range pods {
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	}
+	pods[0].Spec.NodeName = "node-a"
+	pods[0].Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+	step := func(store *NodeBindingStore) {
+		control := New(c, c, record.NewFakeRecorder(32), store)
+		live := liveBudgetInstance(t, helper, instance)
+		current, err := helper.listBudgetPods(ctx, live)
+		require.NoError(t, err)
+		handled, _, err := control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, current, nil)
+		require.True(t, handled)
+		require.NoError(t, err)
+	}
+
+	step(NewNodeBindingStore()) // mark
+	store := NewNodeBindingStore()
+	step(store) // delete pass, with a fresh binding store
+	require.True(t, store.Load(buildKey(resolveGranularity(instance), instance, pods[0])).Has("node-a"))
+}
+
+// TestGangReplacementScaleInDuringDelete verifies that shrinking the desired
+// topology during the delete phase still drains desired members and lets
+// normal scale-in remove the excess Pod before replacements are created.
+func TestGangReplacementScaleInDuringDelete(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	for _, pod := range pods {
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	}
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return cl.Create(ctx, obj, opts...)
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	livePods := func() []*v1.Pod {
+		current, err := helper.listBudgetPods(ctx, instance)
+		require.NoError(t, err)
+		return current
+	}
+	step := func() {
+		control := New(c, c, record.NewFakeRecorder(32), nil)
+		live := liveBudgetInstance(t, helper, instance)
+		current, err := helper.listBudgetPods(ctx, live)
+		require.NoError(t, err)
+		var active, inactive []*v1.Pod
+		for _, pod := range current {
+			if pod.DeletionTimestamp != nil {
+				inactive = append(inactive, pod)
+			} else {
+				active = append(active, pod)
+			}
+		}
+		handled, _, err := control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, active, inactive)
+		require.True(t, handled)
+		require.NoError(t, err)
+	}
+
+	step() // mark both desired Pods
+	live := liveBudgetInstance(t, helper, instance)
+	live.Spec.Components[0].Size = ptr.To[int32](1)
+	require.NoError(t, c.Update(ctx, live))
+	step() // drain the desired member still marked for deletion
+	step() // scale-in removes the excess member
+	step() // create the replacement at the target revision
+	current := livePods()
+	require.Len(t, current, 1)
+	require.Equal(t, types.UID("new-"+current[0].Name), current[0].UID)
+	require.Equal(t, "1", current[0].Labels[apps.ControllerRevisionHashLabelKey])
+	require.False(t, HasPendingGangDelete(current[0]))
+}
+
+// TestGangReplacementStaleSnapshotUsesLiveLabels verifies the delete phase is
+// driven by the live API labels rather than a stale Pod snapshot.
+func TestGangReplacementStaleSnapshotUsesLiveLabels(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	for _, pod := range pods {
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	}
+	var creates int
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return cl.Create(ctx, obj, opts...)
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			creates++
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	step := func(snapshot []*v1.Pod) {
+		control := New(c, c, record.NewFakeRecorder(32), nil)
+		live := liveBudgetInstance(t, helper, instance)
+		if snapshot == nil {
+			var err error
+			snapshot, err = helper.listBudgetPods(ctx, live)
+			require.NoError(t, err)
+		}
+		handled, _, err := control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, snapshot, nil)
+		require.True(t, handled)
+		require.NoError(t, err)
+	}
+
+	step(nil) // mark
+	stale := make([]*v1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		copied := pod.DeepCopy()
+		delete(copied.Labels, constants.PodGangDeleteLabelKey)
+		stale = append(stale, copied)
+	}
+	step(stale) // stale snapshot without labels; live API still has the marks
+	require.Zero(t, creates)
+	current, err := helper.listBudgetPods(ctx, instance)
+	require.NoError(t, err)
+	require.Empty(t, current)
+	step(nil)
+	require.Equal(t, 2, creates)
+}
+
+// TestGangReplacementPartialCreateRetries verifies a failed CREATE during the
+// create phase leaves the replacement in progress: the next pass fills the
+// remaining slot without spending the restart budget or reviving the delete
+// mark.
+func TestGangReplacementPartialCreateRetries(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](0)
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	instance.Status.LastReadyGeneration = instance.Generation
+	for _, pod := range pods {
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	}
+	injected := errors.New("second CREATE failed")
+	attempts, created := 0, 0
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return cl.Create(ctx, obj, opts...)
+			}
+			attempts++
+			if attempts == 2 {
+				return injected
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			created++
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	livePods := func() []*v1.Pod {
+		current, err := helper.listBudgetPods(ctx, instance)
+		require.NoError(t, err)
+		return current
+	}
+	step := func(wantErr error) {
+		control := New(c, c, record.NewFakeRecorder(32), nil)
+		live := liveBudgetInstance(t, helper, instance)
+		current, err := helper.listBudgetPods(ctx, live)
+		require.NoError(t, err)
+		handled, _, err := control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, current, nil)
+		require.True(t, handled)
+		require.ErrorIs(t, err, wantErr)
+	}
+
+	step(nil) // mark
+	step(nil) // delete both
+	step(injected)
+	require.Equal(t, 1, created)
+	require.Len(t, livePods(), 1)
+	require.True(t, liveBudgetInstance(t, helper, instance).Status.GroupRestartCount == 0)
+	step(nil) // fill the remaining slot
+	require.Equal(t, 2, created)
+	current := livePods()
+	require.Len(t, current, 2)
+	for _, pod := range current {
+		require.Equal(t, "1", pod.Labels[apps.ControllerRevisionHashLabelKey])
+		require.False(t, HasPendingGangDelete(pod))
+	}
+	live := liveBudgetInstance(t, helper, instance)
+	require.Zero(t, live.Status.RestartCount)
+	require.Zero(t, live.Status.GroupRestartCount)
+	require.False(t, live.Status.RestartBudgetExhausted)
 }

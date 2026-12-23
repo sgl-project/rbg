@@ -177,11 +177,11 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	*newStatus.CollisionCount = collisionCount
 
 	res := r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
-	// A spare target revision can match every observed Pod while recorded old
-	// UIDs are still scheduled for deletion. Clear completion before the phase
-	// machine runs so the latch does not advance on a rollback that still has
-	// outstanding gang replacement work.
-	if gangReplacementBlocksCompletion(instance, &newStatus) {
+	// A spare target revision can match every observed Pod while members are
+	// still marked for deletion by a committed gang replacement. Clear
+	// completion before the phase machine runs so the latch does not advance
+	// on a rollback that still has outstanding gang replacement work.
+	if gangReplacementBlocksCompletion(instance, &newStatus, slices.Concat(filteredPods, inactivePods)) {
 		newStatus.CurrentRevision = ""
 	}
 
