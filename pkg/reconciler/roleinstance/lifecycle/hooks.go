@@ -287,16 +287,17 @@ func (c *HookControl) mirrorSignalLabels(
 		for key := range activeSignals(HookState(instance), instance.Spec.Lifecycle) {
 			if _, present := pod.Labels[key]; present {
 				if _, exists := instance.Labels[key]; !exists {
-					labels[key] = nil
+					setRestoredSignalLabel(instance, pod, key, labels)
 				}
 			}
 		}
 		for key := range recorded {
 			value, exists := instance.Labels[key]
 			if !exists {
-				// RI acknowledgements can overtake the Pod watch. Explicitly
-				// remove the key even if the cached Pod predates our last write.
-				labels[key] = nil
+				// RI acknowledgements can overtake the Pod watch. Restore the
+				// template value (or remove the key) even if the cached Pod
+				// predates our last write.
+				setRestoredSignalLabel(instance, pod, key, labels)
 			} else if old, present := pod.Labels[key]; !present || old != value {
 				labels[key] = value
 			}
@@ -319,15 +320,15 @@ func (c *HookControl) mirrorSignalLabels(
 			}
 			continue
 		}
-		for key := range labels {
-			if value, exists := instance.Labels[key]; exists {
-				if pod.Labels == nil {
-					pod.Labels = make(map[string]string)
-				}
-				pod.Labels[key] = value
-			} else {
+		for key, value := range labels {
+			if value == nil {
 				delete(pod.Labels, key)
+				continue
 			}
+			if pod.Labels == nil {
+				pod.Labels = make(map[string]string)
+			}
+			pod.Labels[key] = value.(string)
 		}
 	}
 
@@ -350,6 +351,46 @@ func (c *HookControl) mirrorSignalLabels(
 	}
 	return c.Patch(ctx, instance,
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// setRestoredSignalLabel schedules the Pod mirror patch for a released signal
+// key. A key that collides with a label in the member's component template
+// must restore the template value instead of deleting the label.
+func setRestoredSignalLabel(
+	instance *workloadsv1alpha2.RoleInstance,
+	pod *v1.Pod,
+	key string,
+	labels map[string]any,
+) {
+	if value, restore := signalRestoreValue(instance, pod, key); restore {
+		if old, present := pod.Labels[key]; !present || old != value {
+			labels[key] = value
+		}
+		return
+	}
+	labels[key] = nil
+}
+
+// signalRestoreValue returns the Pod template label value a released signal
+// key must restore. Admission deliberately allows a signal key to collide
+// with a template label, so releasing the hook must not delete that label.
+func signalRestoreValue(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod, key string) (string, bool) {
+	if instance == nil || pod == nil {
+		return "", false
+	}
+	componentName := pod.Labels[constants.ComponentNameLabelKey]
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		if component.Name != componentName {
+			continue
+		}
+		if value, ok := component.Labels[key]; ok {
+			return value, true
+		}
+		value, ok := component.Template.Labels[key]
+		return value, ok
+	}
+	return "", false
 }
 
 // SyncAfterStatus runs after the status write succeeds. Until then the state

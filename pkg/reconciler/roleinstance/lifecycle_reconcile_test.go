@@ -18,6 +18,7 @@ package roleinstance
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,6 +26,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/lru"
@@ -574,6 +576,242 @@ func TestPrepareLifecycleOperationIgnoresLifecycleOnlyGenerationBump(t *testing.
 	require.Contains(t, live.Labels, "consumer.example/recover")
 }
 
+// History cleanup is independent of Pod mirrors: a persistently denied Pod
+// mirror patch must not stop unused ControllerRevisions from being truncated,
+// and the retry keeps the earlier of the workload and mirror deadlines.
+func TestMirrorFailureStillTruncatesHistory(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.Components = ri.Spec.Components[:1]
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	ri.Generation = 2
+	ri.Status = workloadsv1alpha2.RoleInstanceStatus{
+		ObservedGeneration:          2,
+		LastPhaseCompleteGeneration: 1,
+		Phase:                       workloadsv1alpha2.RoleInstancePhaseUpdating,
+	}
+	ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateUpdating)}
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PostReady: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/register": "yes"}},
+	}
+	revisions := revisioncontrol.NewRevisionControl()
+	rev, err := revisions.NewRevision(ri, 7, new(int32))
+	require.NoError(t, err)
+	rev.Namespace = ri.Namespace
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
+
+	objects := []client.Object{ri, rev}
+	for i := 1; i <= 6; i++ {
+		unused := &apps.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("unused-%d", i),
+				Namespace: ri.Namespace,
+				Labels:    instanceutil.GetSelectorMatchLabels(ri.Name),
+				OwnerReferences: []metav1.OwnerReference{
+					*metav1.NewControllerRef(ri, workloadsv1alpha2.GroupVersion.WithKind("RoleInstance")),
+				},
+			},
+			Revision: int64(i),
+			Data:     runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{"unused":%d}`, i))},
+		}
+		objects = append(objects, unused)
+	}
+	pod := lifecycleTestPod(ri)
+	pod.UID = "original"
+	pod.Labels[constants.ComponentNameLabelKey] = "router"
+	pod.Labels[constants.ComponentIDLabelKey] = "0"
+	instanceutil.WriteRevisionHash(pod, rev.Name)
+	pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+	objects = append(objects, pod)
+
+	c := interceptor.NewClient(newLifecycleTestClient(t, objects...), interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*v1.Pod); ok {
+				return apierrors.NewForbidden(v1.Resource("pods"), obj.GetName(), nil)
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	r := newLifecycleTestReconciler(t, c)
+	r.scheme = c.Scheme()
+	defer r.syncControl.ClearRestarting(ri)
+	r.revisionControl = revisions
+	r.controllerHistory = historyutil.NewHistory(c)
+	r.statusUpdater = newStatusUpdater(c, c)
+	r.revisionEqualityCache = lru.New(32)
+
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
+	require.True(t, apierrors.IsForbidden(err), "mirror denial must still surface: %v", err)
+	require.Equal(t, lifecycleHookRequeue, result.RequeueAfter)
+	// Six unused revisions exceed the five-entry limit: one must be removed even
+	// though the mirror patch failed.
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: "unused-1"}, &apps.ControllerRevision{})),
+		"history cleanup must run despite the denied mirror")
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: "unused-2"}, &apps.ControllerRevision{}))
+}
+
+// A conflict persisting the preUpdate/preRecover grant must stop before Scale
+// and Update: the original Pods stay unchanged until a successful retry.
+func TestHookGrantPersistConflictKeepsPodsUnchanged(t *testing.T) {
+	for _, mode := range []string{"updating", "recovering"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Spec.Components = ri.Spec.Components[:1]
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			revisions := revisioncontrol.NewRevisionControl()
+			objects := []client.Object{ri}
+
+			if mode == "updating" {
+				ri.Generation = 2
+				ri.Status.ObservedGeneration = 1
+				ri.Status.LastPhaseCompleteGeneration = 1
+				ri.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+				ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+					PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/update": "yes"}},
+				}
+				oldRI := ri.DeepCopy()
+				oldRI.Spec.Components[0].Template.Annotations = map[string]string{"version": "v1"}
+				currentRev, err := revisions.NewRevision(oldRI, 1, new(int32))
+				require.NoError(t, err)
+				currentRev.Namespace = ri.Namespace
+				ri.Spec.Components[0].Template.Annotations = map[string]string{"version": "v2"}
+				updateRev, err := revisions.NewRevision(ri, 2, new(int32))
+				require.NoError(t, err)
+				updateRev.Namespace = ri.Namespace
+				require.NotEqual(t, currentRev.Name, updateRev.Name)
+				ri.Status.CurrentRevision, ri.Status.UpdateRevision = currentRev.Name, currentRev.Name
+				// The preUpdate hook was armed and its signal released by the executor.
+				ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStatePreUpdate)}
+				ri.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "example.org/update"}
+				pod := lifecycleTestPod(ri)
+				pod.UID = "original"
+				pod.Labels[constants.ComponentNameLabelKey] = "router"
+				pod.Labels[constants.ComponentIDLabelKey] = "0"
+				instanceutil.WriteRevisionHash(pod, currentRev.Name)
+				pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+				objects = append(objects, currentRev, updateRev, pod)
+			} else {
+				ri.Generation = 1
+				ri.Status.ObservedGeneration = 1
+				ri.Status.LastPhaseCompleteGeneration = 1
+				ri.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRunning
+				ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+					PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/recover": "yes"}},
+				}
+				rev, err := revisions.NewRevision(ri, 1, new(int32))
+				require.NoError(t, err)
+				rev.Namespace = ri.Namespace
+				ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
+				ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStatePreRecover)}
+				ri.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "example.org/recover"}
+				objects = append(objects, rev)
+			}
+
+			conflict := true
+			c := interceptor.NewClient(newLifecycleTestClient(t, objects...), interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if target, ok := obj.(*workloadsv1alpha2.RoleInstance); ok && conflict &&
+						(roleinstancelifecycle.HookState(target) == constants.RoleInstanceHookStateUpdating ||
+							roleinstancelifecycle.HookState(target) == constants.RoleInstanceHookStateRecovering) {
+						return apierrors.NewConflict(v1.Resource("roleinstances"), target.Name, nil)
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			r := newLifecycleTestReconciler(t, c)
+			r.scheme = c.Scheme()
+			defer r.syncControl.ClearRestarting(ri)
+			r.revisionControl = revisions
+			r.controllerHistory = historyutil.NewHistory(c)
+			r.statusUpdater = newStatusUpdater(c, c)
+			r.revisionEqualityCache = lru.New(32)
+			key := client.ObjectKeyFromObject(ri)
+			step := func() (reconcile.Result, error) {
+				return r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			}
+			var original *v1.Pod
+			var podList v1.PodList
+			require.NoError(t, c.List(ctx, &podList))
+			if mode == "updating" {
+				require.Len(t, podList.Items, 1, "test setup expects one member Pod")
+				original = podList.Items[0].DeepCopy()
+			} else {
+				require.Empty(t, podList.Items)
+			}
+
+			_, err := step()
+			require.True(t, apierrors.IsConflict(err), "grant persist conflict must propagate: %v", err)
+			live := requireLifecycleInstance(t, c, ri)
+			if mode == "updating" {
+				require.Equal(t, constants.RoleInstanceHookStatePreUpdate, roleinstancelifecycle.HookState(live))
+				var after v1.Pod
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(original), &after))
+				require.Equal(t, original.UID, after.UID, "the member Pod must stay unchanged on a grant conflict")
+				require.Equal(t, original.Labels[apps.ControllerRevisionHashLabelKey], after.Labels[apps.ControllerRevisionHashLabelKey])
+			} else {
+				require.Equal(t, constants.RoleInstanceHookStatePreRecover, roleinstancelifecycle.HookState(live))
+				var pods v1.PodList
+				require.NoError(t, c.List(ctx, &pods))
+				require.Empty(t, pods.Items, "no member Pod may be created on a grant conflict")
+			}
+
+			conflict = false
+			_, err = step()
+			require.NoError(t, err)
+			live = requireLifecycleInstance(t, c, ri)
+			var pods v1.PodList
+			require.NoError(t, c.List(ctx, &pods))
+			if mode == "updating" {
+				require.Equal(t, constants.RoleInstanceHookStateUpdating, roleinstancelifecycle.HookState(live))
+				// The retry applied the update: the original member is deleted or replaced.
+				var after v1.Pod
+				readErr := c.Get(ctx, client.ObjectKeyFromObject(original), &after)
+				if readErr == nil {
+					require.True(t, after.UID != original.UID ||
+						after.Labels[apps.ControllerRevisionHashLabelKey] != original.Labels[apps.ControllerRevisionHashLabelKey],
+						"the original Pod must be changed after a successful retry")
+				} else {
+					require.True(t, apierrors.IsNotFound(readErr), "unexpected pod read error: %v", readErr)
+					require.Empty(t, pods.Items)
+				}
+			} else {
+				require.Equal(t, constants.RoleInstanceHookStateRecovering, roleinstancelifecycle.HookState(live))
+				require.Len(t, pods.Items, 1, "the missing member is recreated after a successful retry")
+			}
+		})
+	}
+}
+
+// A late-enabled update that is no longer the target must not inherit the
+// missing-member skip: a reverted target is recovery and still enters preRecover.
+func TestLateUnconfirmedUpdateDoesNotCoverCanceledTarget(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Generation = 3
+	ri.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "2:3"}
+	ri.Status = workloadsv1alpha2.RoleInstanceStatus{
+		Phase:                       workloadsv1alpha2.RoleInstancePhaseUpdating,
+		ObservedGeneration:          2,
+		CurrentRevision:             "v2",
+		UpdateRevision:              "v2",
+		LastPhaseCompleteGeneration: 1,
+	}
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/recover": "yes"}},
+		PostReady:  &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/register": "yes"}},
+	}
+	c := newLifecycleTestClient(t, ri)
+	r := newLifecycleTestReconciler(t, c)
+
+	reverted := &workloadsv1alpha2.RoleInstanceStatus{CurrentRevision: "v1", UpdateRevision: "v1"}
+	result, err := r.prepareLifecycleOperation(ctx, ri, reverted, roleInstancePhaseFacts{podsPresent: false}, nil)
+	require.NoError(t, err)
+	require.True(t, result.blocked, "a canceled update must still gate recovery with preRecover")
+	require.Equal(t, constants.RoleInstanceHookStatePreRecover, roleinstancelifecycle.HookState(ri))
+	require.Equal(t, "yes", ri.Labels["example.org/recover"])
+}
+
 func TestRepeatedLifecycleSnapshotsPreserveRecoveryUntilWorkloadChanges(t *testing.T) {
 	instance := newReadinessTestInstance()
 	instance.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
@@ -1080,7 +1318,7 @@ func TestPreDeleteReleasesRestartBudgetRetentionAfterGrant(t *testing.T) {
 }
 
 func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
-	for _, scenario := range []string{"initial snapshot", "corrected initial target", "mirror denied", "missing previous revision", "update completed", "late postReady", "completed generation", "already running", "recovery completed", "lost Running write"} {
+	for _, scenario := range []string{"initial snapshot", "corrected initial target", "mirror denied", "missing previous revision", "update completed", "late postReady", "late postReady missing member", "completed generation", "already running", "recovery completed", "lost Running write"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			ri := newReadinessTestInstance()
@@ -1101,14 +1339,14 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 				if scenario == "initial snapshot" {
 					ri.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "1:2"}
 				}
-			case "update completed", "late postReady", "completed generation", "already running", "recovery completed", "missing previous revision", "mirror denied":
+			case "update completed", "late postReady", "late postReady missing member", "completed generation", "already running", "recovery completed", "missing previous revision", "mirror denied":
 				ri.Generation = 2
 				ri.Status.ObservedGeneration = 2
 				ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
 				ri.Status.LastPhaseCompleteGeneration = 1
 				ri.Status.Phase = workloadsv1alpha2.RoleInstancePhaseUpdating
 				ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateUpdating)}
-				if scenario == "late postReady" || scenario == "already running" || scenario == "completed generation" {
+				if scenario == "late postReady" || scenario == "late postReady missing member" || scenario == "already running" || scenario == "completed generation" {
 					if scenario == "completed generation" {
 						ri.Status.LastPhaseCompleteGeneration = 2
 					}
@@ -1121,26 +1359,31 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 					ri.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "2:3"}
 					ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PostReady: hook("example.org/register")}
 				}
+				if scenario == "late postReady missing member" {
+					ri.Spec.Lifecycle.PreRecover = hook("example.org/recover")
+				}
 				if scenario == "recovery completed" {
 					ri.Status.Phase = workloadsv1alpha2.RoleInstancePhaseRecovering
 					ri.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(constants.RoleInstanceHookStateRecovering)
 				}
-				pod := lifecycleTestPod(ri)
-				pod.UID = "original"
-				pod.Labels[constants.ComponentNameLabelKey] = "router"
-				pod.Labels[constants.ComponentIDLabelKey] = "0"
-				instanceutil.WriteRevisionHash(pod, rev.Name)
-				if scenario == "missing previous revision" {
-					// Only the new revision remains in the history cache. The old
-					// member must survive until the pending update is authorized.
-					ri.Spec.UpdatePolicy = nil
-					ri.Status.CurrentRevision = "old"
-					instanceutil.WriteRevisionHash(pod, "old")
-					ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStatePreUpdate), "example.org/update": "yes"}
-					ri.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "example.org/update"}
+				if scenario != "late postReady missing member" {
+					pod := lifecycleTestPod(ri)
+					pod.UID = "original"
+					pod.Labels[constants.ComponentNameLabelKey] = "router"
+					pod.Labels[constants.ComponentIDLabelKey] = "0"
+					instanceutil.WriteRevisionHash(pod, rev.Name)
+					if scenario == "missing previous revision" {
+						// Only the new revision remains in the history cache. The old
+						// member must survive until the pending update is authorized.
+						ri.Spec.UpdatePolicy = nil
+						ri.Status.CurrentRevision = "old"
+						instanceutil.WriteRevisionHash(pod, "old")
+						ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStatePreUpdate), "example.org/update": "yes"}
+						ri.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "example.org/update"}
+					}
+					pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+					objects = append(objects, pod)
 				}
-				pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
-				objects = append(objects, pod)
 			case "lost Running write":
 				// postReady reached the RI, but its Pod disappeared before
 				// signal mirroring and the Running status write could finish.
@@ -1205,6 +1448,24 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 				require.NoError(t, c.Update(ctx, live))
 				require.NotContains(t, step().Labels, "example.org/register")
 				require.NotContains(t, step().Labels, "example.org/register")
+			case "late postReady missing member":
+				// The update started without hooks. Its missing member belongs to
+				// that update: no preRecover barrier, and the member is recreated.
+				require.NotContains(t, live.Labels, "example.org/recover")
+				require.NotEqual(t, constants.RoleInstanceHookStatePreRecover, roleinstancelifecycle.HookState(live))
+				require.Equal(t, workloadsv1alpha2.RoleInstancePhaseUpdating, live.Status.Phase)
+				var pods v1.PodList
+				require.NoError(t, c.List(ctx, &pods))
+				require.Len(t, pods.Items, 1)
+				// Once the recreated member is ready, the late-enabled postReady fires.
+				recreated := pods.Items[0].DeepCopy()
+				recreated.Status.Phase = v1.PodRunning
+				recreated.Status.Conditions = append(recreated.Status.Conditions,
+					v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+				require.NoError(t, c.Status().Update(ctx, recreated))
+				live = step()
+				require.Equal(t, "yes", live.Labels["example.org/register"])
+				require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRunning, live.Status.Phase)
 			case "missing previous revision":
 				key := client.ObjectKeyFromObject(lifecycleTestPod(ri))
 				for i := 0; i < 2; i++ {
@@ -1571,6 +1832,22 @@ func TestDeletingInstanceCleanup(t *testing.T) {
 					require.Contains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
 					require.NoError(t, readErr)
 					require.Contains(t, pod.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+					// Re-enabling preDelete on the deleting RI cannot restore the
+					// reserved finalizer. The owner-indexed drifted member must still
+					// hold the RI's last budget finalizer until the Pod can be released.
+					if live.Spec.Lifecycle == nil {
+						live.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+							PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+								SignalLabels: map[string]string{"example.org/drain": "yes"},
+							},
+						}
+						require.NoError(t, c.Update(ctx, live))
+					}
+					err = step()
+					live = requireLifecycleInstance(t, c, ri)
+					require.ErrorContains(t, err, "forbidden")
+					require.Contains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+					require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(peer), &v1.Pod{}))
 				case "hook disabled":
 					require.NoError(t, err)
 					require.Equal(t, lifecycleHookRequeue, result.RequeueAfter)
