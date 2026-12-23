@@ -641,13 +641,18 @@ func TestMirrorFailureStillTruncatesHistory(t *testing.T) {
 	r.revisionEqualityCache = lru.New(32)
 
 	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
-	require.True(t, apierrors.IsForbidden(err), "mirror denial must still surface: %v", err)
+	require.NoError(t, err, "a mirror-only failure must schedule the retry deadline instead of returning an error")
 	require.Equal(t, lifecycleHookRequeue, result.RequeueAfter)
 	// Six unused revisions exceed the five-entry limit: one must be removed even
 	// though the mirror patch failed.
 	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: "unused-1"}, &apps.ControllerRevision{})),
 		"history cleanup must run despite the denied mirror")
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: "unused-2"}, &apps.ControllerRevision{}))
+
+	// A repeated mirror denial keeps scheduling the same deadline with a nil error.
+	result, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
+	require.NoError(t, err)
+	require.Equal(t, lifecycleHookRequeue, result.RequeueAfter)
 }
 
 // A conflict persisting the preUpdate/preRecover grant must stop before Scale
@@ -1420,8 +1425,9 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 			}
 			if scenario == "mirror denied" {
 				for i := 0; i < 2; i++ {
-					_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
-					require.True(t, apierrors.IsForbidden(err), "%v", err)
+					result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
+					require.NoError(t, err, "a mirror-only failure schedules a retry deadline instead of an error")
+					require.Equal(t, lifecycleHookRequeue, result.RequeueAfter)
 					live := requireLifecycleInstance(t, c, ri)
 					require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRunning, live.Status.Phase)
 					assertReadinessTestConditions(t, &live.Status, v1.ConditionTrue)
