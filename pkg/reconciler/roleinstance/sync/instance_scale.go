@@ -94,17 +94,23 @@ func previousIncarnationPod(pod *v1.Pod, instance *workloadsv1alpha2.RoleInstanc
 
 func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
-	if updateInstance.Annotations[gangReplacementKey] != "" {
-		if hold, err := c.resumeGangReplacement(ctx, updateInstance, pods, inactivePods); hold || err != nil {
-			return waitForGang(updateInstance, "Waiting for planned gang members to drain", err)
-		}
-	}
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), append(slices.Clone(pods), inactivePods...)); blocked || err != nil {
 		if err != nil {
 			return true, 0, err
 		}
 		return true, RestartBudgetRequeueAfter, nil
+	}
+	// A committed gang replacement drains every desired member before creating
+	// replacements. The pending-delete label on the Pod objects is the durable
+	// record of that decision.
+	if isGangSchedulingEnabled(updateInstance) {
+		if deleting, err := c.reconcileGangDeletion(ctx, updateInstance, pods, inactivePods); deleting || err != nil {
+			if err != nil {
+				return true, 0, err
+			}
+			return waitForGang(updateInstance, "Waiting for gang members pending deletion", nil)
+		}
 	}
 	// Record node bindings for in-place scheduling.
 	// Piggybacks on the already-fetched pods — no additional API calls.
@@ -119,10 +125,10 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return false, diffRes.requeueAfter, nil
 	}
 	if diffRes.gangReplacement {
-		// Always stop here, even on a failed write. Update must never fall
+		// Always stop here, even on a failed mark. Update must never fall
 		// through to individual Pod deletion for this batch.
-		err := c.startGangReplacement(ctx, updateInstance, diffRes.toDeletePod, selectedControllerRevision(updateRevision))
-		return waitForGang(updateInstance, "Waiting for gang replacement plan", err)
+		err := c.startGangReplacement(ctx, updateInstance, pods, inactivePods)
+		return waitForGang(updateInstance, "Waiting for gang replacement deletion", err)
 	}
 	if diffRes.toDeleteNum > 0 {
 		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
@@ -230,6 +236,9 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// below. The decision is re-evaluated once the wave releases.
 	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) {
 		for i := range pods {
+			if !IsDesiredMember(updateInstance, pods[i]) {
+				continue
+			}
 			oldRevision := currentRevision
 			for _, r := range revisions {
 				if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
@@ -240,7 +249,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 				c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't inplace updated, "+
 					"recreate all pods of instance: %v", instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
-				return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods, gangReplacement: true}, nil
+				return &expectationDiff{gangReplacement: true}, nil
 			}
 		}
 	}
@@ -651,32 +660,15 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 		toCreatePodNum++
 		podsCreationChan <- p
 	}
-	planned, err := GangReplacementMembers(updateInstance)
-	if err != nil {
-		return false, err
-	}
-	var retiredMu sync.Mutex
-	retired := make(map[string]types.UID)
 	var created int64
-	_, err = instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
+	_, err := instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
 		pod := <-podsCreationChan
 		if createErr := c.createOnePod(ctx, updateInstance, pod); createErr != nil {
 			return createErr
 		}
 		atomic.AddInt64(&created, 1)
-		if uid := planned[pod.Name]; uid != "" && pod.UID != uid {
-			retiredMu.Lock()
-			retired[pod.Name] = uid
-			retiredMu.Unlock()
-		}
 		return nil
 	})
-	// A successful CREATE may be the only observation before another loss.
-	if len(retired) > 0 {
-		if retireErr := c.retireGangMembers(ctx, updateInstance, retired); retireErr != nil {
-			err = errors.Join(err, retireErr)
-		}
-	}
 	if len(foreignPodErrs) > 0 {
 		errs := append([]error{}, foreignPodErrs...)
 		if err != nil {
@@ -1273,16 +1265,12 @@ func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod)
 // points at; it never decides anything.
 func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod,
 	baselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) (reason, podName string) {
-	planned, _ := GangReplacementMembers(instance)
 	for _, p := range pods {
-		if hasTriggerPolicyIgnore(p) {
+		if hasTriggerPolicyIgnore(p) || HasPendingGangDelete(p) {
 			continue
 		}
 		if p.DeletionTimestamp != nil {
 			if !IsDesiredMember(instance, p) {
-				continue
-			}
-			if p.UID != "" && planned[p.Name] == p.UID {
 				continue
 			}
 			return "MemberTerminating", p.Name
@@ -1344,7 +1332,13 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		return false
 	}
 
-	planned, _ := GangReplacementMembers(instance)
+	for _, p := range pods {
+		if HasPendingGangDelete(p) {
+			// A committed gang replacement owns these deletions; its delete
+			// phase must not spend the restart budget.
+			return false
+		}
+	}
 	for _, p := range pods {
 		if hasTriggerPolicyIgnore(p) {
 			continue
@@ -1354,11 +1348,6 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		// handled by missingDesiredMember below.
 		if p.DeletionTimestamp != nil {
 			if !IsDesiredMember(instance, p) {
-				continue
-			}
-			// The plan selected this exact identity for deletion; its own
-			// termination is planned work and must not spend the restart budget.
-			if p.UID != "" && planned[p.Name] == p.UID {
 				continue
 			}
 			return true
@@ -1400,7 +1389,6 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 //     and it stays (False, RestartCompleted) until the replacement group becomes
 //     Ready, so replacements that are still being created never look lost.
 //
-// Planned gang gaps are exempt until a replacement is confirmed.
 // The caller's generation and revision guards still apply. While a backoff is
 // pending the slot stays empty, and the instance is recreated once it expires.
 func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (string, bool) {
@@ -1417,7 +1405,6 @@ func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 			return "", false
 		}
 	}
-	planned, _ := GangReplacementMembers(instance)
 	present := make(map[string]sets.Set[int32], len(instance.Spec.Components))
 	for _, p := range pods {
 		name := instanceutil.GetPodComponentName(p)
@@ -1434,10 +1421,7 @@ func missingDesiredMember(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 		}
 		for id := int32(0); id < *component.Size; id++ {
 			if !present[component.Name].Has(id) {
-				name := instanceutil.FormatComponentPodName(instance.Name, component.Name, id, instance.GetRoleTemplateType())
-				if planned[name] == "" {
-					return name, true
-				}
+				return instanceutil.FormatComponentPodName(instance.Name, component.Name, id, instance.GetRoleTemplateType()), true
 			}
 		}
 	}

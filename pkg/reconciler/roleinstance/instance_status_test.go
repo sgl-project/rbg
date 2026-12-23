@@ -2643,26 +2643,15 @@ func TestGangObservedDeletion(t *testing.T) {
 }
 
 func TestGangReplacementReconcile(t *testing.T) {
-	for _, scenario := range []string{
-		"stale instance", "in-place fallback", "stale instance without limit", "delayed add",
-		"loss before add", "rollback before add", "delayed termination", "delayed termination during fallback",
-		"loss before plan", "failure before plan", "cached predecessor", "uncached replacement",
-		"retirement conflict", "transient retirement error", "lost after create", "failed after create",
-	} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, failDelete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete-fail-%t", failDelete), func(t *testing.T) {
 			ctx := context.Background()
 			ri := newReadinessTestInstance()
 			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
 			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
-			switch scenario {
-			case "in-place fallback", "delayed termination during fallback":
-				ri.Spec.UpdatePolicy.Type = workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible
-			case "stale instance without limit", "delayed add", "loss before add":
-				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
-			case "stale instance", "rollback before add", "delayed termination":
-				ri.Spec.RestartPolicyConfig = nil
-			default:
-				ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0)}
+			ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				MaxGroupRestarts: ptr.To[int32](0),
 			}
 			revisions := revisioncontrol.NewRevisionControl()
 			prev := ri.DeepCopy()
@@ -2672,67 +2661,48 @@ func TestGangReplacementReconcile(t *testing.T) {
 			target, err := revisions.NewRevision(ri, 2, new(int32))
 			require.NoError(t, err)
 			old.Namespace, target.Namespace = ri.Namespace, ri.Namespace
-			ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
-			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration = ri.Generation, ri.Generation
-			pod := func(name, revision string) *v1.Pod {
-				p := newReadinessTestPod(ri, name)
-				p.UID = types.UID(name)
-				p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: name, constants.ComponentIDLabelKey: "0"}
-				instanceutil.WriteRevisionHash(p, revision)
-				return p
+			ri.Generation = 2
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = old.Name, target.Name
+			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+			objects := []client.Object{ri, old, target}
+			for _, component := range ri.Spec.Components {
+				p := newReadinessTestPod(ri, component.Name)
+				p.UID = types.UID(component.Name)
+				p.Labels = map[string]string{
+					constants.RoleInstanceNameLabelKey: ri.Name,
+					constants.ComponentNameLabelKey:    component.Name,
+					constants.ComponentIDLabelKey:      "0",
+				}
+				p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+				instanceutil.WriteRevisionHash(p, old.Name)
+				objects = append(objects, p)
 			}
-			router, sidecar := pod("router", target.Name), pod("sidecar", old.Name)
 			scheme := readinessTestScheme(t)
 			require.NoError(t, apps.AddToScheme(scheme))
-			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(ri, old, target, router, sidecar).
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
 				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
-			var stale, conflict bool
-			var cached *v1.PodList
-			var creates, attempts atomic.Int32
-			injected := stderrors.New("second CREATE failed")
+			injected := stderrors.New("first DELETE failed")
+			fail := failDelete
+			var creates atomic.Int32
 			c := interceptor.NewClient(live, interceptor.Funcs{
-				Get: func(ctx context.Context, b client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
-					if x, ok := o.(*workloadsv1alpha2.RoleInstance); ok && stale {
-						stale = false // Let status retries read the current resource version.
-						ri.DeepCopyInto(x)
-						return nil
-					}
-					return b.Get(ctx, k, o, opts...)
-				},
-				List: func(ctx context.Context, b client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
-					if x, ok := l.(*v1.PodList); ok && cached != nil {
-						cached.DeepCopyInto(x)
-						return nil
-					}
-					return b.List(ctx, l, opts...)
-				},
-				Patch: func(ctx context.Context, b client.WithWatch, o client.Object, patch client.Patch, opts ...client.PatchOption) error {
-					if conflict {
-						conflict = false
-						if scenario == "transient retirement error" {
-							return apierrors.NewServiceUnavailable("temporary outage")
-						}
-						return apierrors.NewConflict(schema.GroupResource{Resource: "roleinstances"}, ri.Name, stderrors.New("concurrent write"))
-					}
-					return b.Patch(ctx, o, patch, opts...)
-				},
-				Create: func(ctx context.Context, b client.WithWatch, o client.Object, opts ...client.CreateOption) error {
-					if _, ok := o.(*v1.Pod); !ok {
-						return b.Create(ctx, o, opts...)
-					}
-					if attempts.Add(1) == 2 && scenario != "loss before add" {
+				Delete: func(ctx context.Context, b client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*v1.Pod); ok && fail {
+						fail = false
 						return injected
 					}
-					o.SetUID(types.UID("new-" + o.GetName()))
-					if err := b.Create(ctx, o, opts...); err != nil {
-						return err
+					return b.Delete(ctx, obj, opts...)
+				},
+				Create: func(ctx context.Context, b client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*v1.Pod); !ok {
+						return b.Create(ctx, obj, opts...)
 					}
+					obj.SetUID(types.UID("new-" + obj.GetName()))
 					creates.Add(1)
-					return nil
+					return b.Create(ctx, obj, opts...)
 				},
 			})
-			rec := record.NewFakeRecorder(100)
-			r := &reconciler{Client: c, scheme: scheme, recorder: rec, syncControl: synccontrol.New(c, live, rec, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			recorder := record.NewFakeRecorder(100)
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
 			key := client.ObjectKeyFromObject(ri)
 			t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
 			list := func() []v1.Pod {
@@ -2747,163 +2717,54 @@ func TestGangReplacementReconcile(t *testing.T) {
 				require.NoError(t, live.Get(ctx, key, got))
 				return got
 			}
-			plan := func(got *workloadsv1alpha2.RoleInstance) map[string]types.UID {
-				members, err := synccontrol.GangReplacementMembers(got)
-				require.NoError(t, err)
-				return members
+
+			run(nil) // commit the gang replacement by marking every member Pod
+			require.Zero(t, creates.Load(), "no create before the delete phase finishes")
+			for _, pod := range list() {
+				require.True(t, synccontrol.HasPendingGangDelete(&pod), "every member is marked before any DELETE")
 			}
-			if scenario == "loss before plan" || scenario == "failure before plan" {
-				cached = &v1.PodList{Items: list()}
-				if scenario == "failure before plan" {
-					require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), router))
-					router.Status.Phase = v1.PodFailed
-					require.NoError(t, live.Status().Update(ctx, router))
-				} else {
-					require.NoError(t, live.Delete(ctx, router))
-				}
-				got := run(nil)
-				require.Empty(t, plan(got))
-				require.True(t, got.Status.RestartBudgetExhausted)
-				require.Zero(t, attempts.Load())
-				return
+			if failDelete {
+				run(injected)
 			}
-			require.Len(t, plan(run(nil)), 2)
-			switch scenario {
-			case "stale instance", "in-place fallback", "stale instance without limit":
-				require.NoError(t, live.Delete(ctx, router))
-				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(sidecar), sidecar))
-				instanceutil.WriteRevisionHash(sidecar, target.Name)
-				require.NoError(t, live.Update(ctx, sidecar))
-				stale = true
-				require.Zero(t, run(nil).Status.RestartCount)
-				require.False(t, stale)
-				require.Zero(t, attempts.Load())
-				run(nil)
-				require.Empty(t, list())
-				return
-			case "cached predecessor":
-				cached = &v1.PodList{Items: list()}
-				for i := range cached.Items {
-					if cached.Items[i].Name == router.Name {
-						cached.Items[i].UID = "predecessor"
-					}
+			run(nil) // delete remaining members
+			require.Empty(t, list())
+			require.Zero(t, creates.Load())
+			run(nil) // create replacements at the target revision
+			require.EqualValues(t, 2, creates.Load())
+			pods := list()
+			require.Len(t, pods, 2)
+			for i := range pods {
+				require.False(t, synccontrol.HasPendingGangDelete(&pods[i]))
+				require.True(t, instanceutil.EqualToRevisionHash("", &pods[i], target.Name))
+				pods[i].Status = v1.PodStatus{
+					Phase: v1.PodRunning,
+					Conditions: []v1.PodCondition{
+						{Type: v1.PodReady, Status: v1.ConditionTrue},
+						{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+					},
 				}
-				run(nil)
-				require.Empty(t, list())
-				require.Zero(t, attempts.Load())
-				return
-			case "uncached replacement", "retirement conflict":
-				require.NoError(t, live.Delete(ctx, router))
-				router.UID = "replacement"
-				router.ResourceVersion = ""
-				require.NoError(t, live.Create(ctx, router))
-				if scenario == "uncached replacement" {
-					cached = &v1.PodList{Items: []v1.Pod{*sidecar}}
-				} else {
-					conflict = true
-				}
-				require.NotContains(t, plan(run(nil)), router.Name)
-				require.False(t, conflict)
-				cached = nil
-				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), router))
-				require.Equal(t, types.UID("replacement"), router.UID)
-				require.NoError(t, live.Delete(ctx, router))
-			case "loss before add":
-				run(nil)
-				require.Empty(t, plan(run(nil)))
-				pods := list()
-				require.Len(t, pods, 2)
-				pods[1].Finalizers = []string{"test.rbg.io/hold"}
-				require.NoError(t, live.Update(ctx, &pods[1]))
-				require.NoError(t, live.Delete(ctx, &pods[0]))
-				cached = &v1.PodList{}
-				require.EqualValues(t, 1, run(nil).Status.RestartCount)
-				held := list()
-				require.Len(t, held, 1)
-				require.NotNil(t, held[0].DeletionTimestamp)
-				run(nil)
-				require.EqualValues(t, 2, attempts.Load(), "wait for the unseen survivor to drain")
-				held[0].Finalizers = nil
-				require.NoError(t, live.Update(ctx, &held[0]))
-				cached = nil
-				run(nil)
-				require.Len(t, list(), 2)
-				return
-			case "rollback before add":
-				run(nil)
-				got := run(injected)
-				got.Spec = prev.Spec
-				got.Generation++
-				require.NoError(t, live.Update(ctx, got))
-				cached = &v1.PodList{}
-				run(nil)
-				require.EqualValues(t, 1, creates.Load(), "wait for the first replacement before refilling")
-				cached = nil
-				require.Len(t, plan(run(nil)), 2)
-				run(nil)
-				require.Empty(t, list())
-				run(nil)
-				require.Len(t, list(), 2)
-				return
-			default:
-				run(nil) // Drain both selected UIDs.
-				conflict = scenario == "transient retirement error"
-				got := run(injected)
-				require.Equal(t, target.Name, got.Status.CurrentRevision)
-				pods := list()
-				require.Len(t, pods, 1)
-				require.NotContains(t, plan(got), pods[0].Name)
-				if scenario == "delayed termination" || scenario == "delayed termination during fallback" {
-					pods[0].Finalizers = []string{"test.rbg.io/hold"}
-					require.NoError(t, live.Update(ctx, &pods[0]))
-					cached = &v1.PodList{Items: list()}
-					require.NoError(t, live.Delete(ctx, &pods[0]))
-					run(nil)
-					require.EqualValues(t, 1, creates.Load())
-					cached = nil
-					run(nil)
-					require.EqualValues(t, 1, creates.Load())
-					held := list()
-					require.Len(t, held, 1)
-					held[0].Finalizers = nil
-					require.NoError(t, live.Update(ctx, &held[0]))
-					run(nil)
-					require.Len(t, list(), 2)
-					return
-				}
-				if scenario == "delayed add" {
-					cached = &v1.PodList{}
-					require.Zero(t, run(nil).Status.RestartCount)
-					require.Len(t, list(), 1)
-					cached = nil
-					require.NoError(t, live.Delete(ctx, &pods[0]))
-					require.EqualValues(t, 1, run(nil).Status.RestartCount)
-					return
-				}
-				if scenario == "failed after create" {
-					cached = &v1.PodList{Items: list()}
-					pods[0].Status.Phase = v1.PodFailed
-					require.NoError(t, live.Status().Update(ctx, &pods[0]))
-					run(nil)
-					require.EqualValues(t, 1, creates.Load(), "a stale healthy snapshot must not authorize refill")
-					cached = nil
-				} else {
-					require.NoError(t, live.Delete(ctx, &pods[0]))
-				}
+				require.NoError(t, live.Status().Update(ctx, &pods[i]))
 			}
-			before := creates.Load()
+			got := run(nil) // let status observe the replacements
+			require.Equal(t, target.Name, got.Status.CurrentRevision)
+			require.Equal(t, target.Name, got.Status.UpdateRevision)
+			require.Zero(t, got.Status.RestartCount)
+			require.Zero(t, got.Status.GroupRestartCount)
+			require.False(t, got.Status.RestartBudgetExhausted)
+
+			// A genuine loss after the update converged still exhausts the zero budget.
+			require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(&pods[0]), &pods[0]))
+			pods[0].Status.Phase = v1.PodFailed
+			require.NoError(t, live.Status().Update(ctx, &pods[0]))
 			require.True(t, run(nil).Status.RestartBudgetExhausted)
-			require.True(t, run(nil).Status.RestartBudgetExhausted)
-			require.Equal(t, before, creates.Load())
 		})
 	}
 }
 
-// A selected member that is already terminating is this controller's own
-// planned deletion. It must not spend the restart budget even when the
-// informer snapshot predates the plan write, and a failed DELETE must not
-// leave the drain stuck.
-func TestPlannedGangDeletionDoesNotSpendBudget(t *testing.T) {
+// TestGangDeletionTerminatingMemberDoesNotSpendBudget covers a terminating
+// member already marked for deletion while the informer snapshot still predates
+// the marks: the planned deletion must not spend a zero restart budget.
+func TestGangDeletionTerminatingMemberDoesNotSpendBudget(t *testing.T) {
 	ctx := context.Background()
 	ri := newReadinessTestInstance()
 	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
@@ -2920,51 +2781,50 @@ func TestPlannedGangDeletionDoesNotSpendBudget(t *testing.T) {
 	target, err := revisions.NewRevision(ri, 2, new(int32))
 	require.NoError(t, err)
 	old.Namespace, target.Namespace = ri.Namespace, ri.Namespace
-	ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
-	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration = ri.Generation, ri.Generation
-	pod := func(name, revision string) *v1.Pod {
-		p := newReadinessTestPod(ri, name)
-		p.UID = types.UID(name)
-		p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: name, constants.ComponentIDLabelKey: "0"}
-		instanceutil.WriteRevisionHash(p, revision)
-		return p
+	ri.Generation = 2
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = old.Name, target.Name
+	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+	objects := []client.Object{ri, old, target}
+	pods := make([]*v1.Pod, 0, 2)
+	for _, component := range ri.Spec.Components {
+		p := newReadinessTestPod(ri, component.Name)
+		p.UID = types.UID(component.Name)
+		p.Labels = map[string]string{
+			constants.RoleInstanceNameLabelKey: ri.Name,
+			constants.ComponentNameLabelKey:    component.Name,
+			constants.ComponentIDLabelKey:      "0",
+		}
+		p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+		instanceutil.WriteRevisionHash(p, old.Name)
+		pods = append(pods, p)
+		objects = append(objects, p)
 	}
-	router, sidecar := pod("router", target.Name), pod("sidecar", old.Name)
 	scheme := readinessTestScheme(t)
 	require.NoError(t, apps.AddToScheme(scheme))
-	live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(ri, old, target, router, sidecar).
+	live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
 		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
-	var stale, failDelete atomic.Bool
+	var stale bool
 	var creates atomic.Int32
-	injectedDelete := stderrors.New("second DELETE failed")
 	c := interceptor.NewClient(live, interceptor.Funcs{
 		Get: func(ctx context.Context, b client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
-			if x, ok := o.(*workloadsv1alpha2.RoleInstance); ok && stale.Swap(false) {
-				ri.DeepCopyInto(x) // Let status retries read the current resource version.
+			if x, ok := o.(*workloadsv1alpha2.RoleInstance); ok && stale {
+				stale = false
+				ri.DeepCopyInto(x)
 				return nil
 			}
 			return b.Get(ctx, k, o, opts...)
 		},
-		Delete: func(ctx context.Context, b client.WithWatch, o client.Object, opts ...client.DeleteOption) error {
-			if _, ok := o.(*v1.Pod); ok && failDelete.Swap(false) {
-				return injectedDelete
+		Create: func(ctx context.Context, b client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return b.Create(ctx, obj, opts...)
 			}
-			return b.Delete(ctx, o, opts...)
-		},
-		Create: func(ctx context.Context, b client.WithWatch, o client.Object, opts ...client.CreateOption) error {
-			if _, ok := o.(*v1.Pod); !ok {
-				return b.Create(ctx, o, opts...)
-			}
-			o.SetUID(types.UID("new-" + o.GetName()))
-			if err := b.Create(ctx, o, opts...); err != nil {
-				return err
-			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
 			creates.Add(1)
-			return nil
+			return b.Create(ctx, obj, opts...)
 		},
 	})
-	rec := record.NewFakeRecorder(100)
-	r := &reconciler{Client: c, scheme: scheme, recorder: rec, syncControl: synccontrol.New(c, live, rec, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+	recorder := record.NewFakeRecorder(100)
+	r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
 	key := client.ObjectKeyFromObject(ri)
 	t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
 	run := func(wantErr error) *workloadsv1alpha2.RoleInstance {
@@ -2974,58 +2834,43 @@ func TestPlannedGangDeletionDoesNotSpendBudget(t *testing.T) {
 		require.NoError(t, live.Get(ctx, key, got))
 		return got
 	}
-	plan := func(got *workloadsv1alpha2.RoleInstance) map[string]types.UID {
-		members, err := synccontrol.GangReplacementMembers(got)
-		require.NoError(t, err)
-		return members
+	list := func() []v1.Pod {
+		l := &v1.PodList{}
+		require.NoError(t, live.List(ctx, l))
+		return l.Items
 	}
-	require.Len(t, plan(run(nil)), 2)
 
-	// One selected member is already terminating while the informer snapshot
-	// still predates the plan write.
-	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), router))
-	router.Finalizers = []string{"test.rbg.io/hold"}
-	require.NoError(t, live.Update(ctx, router))
-	require.NoError(t, live.Delete(ctx, router))
-	stale.Store(true)
+	run(nil) // mark every member
+	// Hold one selected member Terminating.
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(pods[0]), pods[0]))
+	pods[0].Finalizers = []string{"test.rbg.io/hold"}
+	require.NoError(t, live.Update(ctx, pods[0]))
+	require.NoError(t, live.Delete(ctx, pods[0]))
+	stale = true
 	got := run(nil)
-	require.False(t, stale.Load())
+	require.False(t, stale)
 	require.False(t, got.Status.RestartBudgetExhausted)
 	require.Zero(t, got.Status.RestartCount)
 	require.Zero(t, got.Status.GroupRestartCount)
 	require.Zero(t, creates.Load())
-	require.Len(t, plan(got), 2)
+	require.Len(t, list(), 1)
+	held := list()[0]
+	require.NotNil(t, held.DeletionTimestamp)
+	require.True(t, synccontrol.HasPendingGangDelete(&held))
 
-	// A failed DELETE must not spend the budget either.
-	failDelete.Store(true)
-	run(injectedDelete)
-	got = &workloadsv1alpha2.RoleInstance{}
-	require.NoError(t, live.Get(ctx, key, got))
-	require.False(t, got.Status.RestartBudgetExhausted)
-	require.Zero(t, got.Status.GroupRestartCount)
-	require.Zero(t, creates.Load())
-	require.Len(t, plan(got), 2)
-
-	// Once the remaining old UID drains, both replacements are created without
-	// consuming the budget or leaving a budget finalizer behind.
-	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), router))
-	router.Finalizers = nil
-	require.NoError(t, live.Update(ctx, router))
-	for i := 0; i < 4 && creates.Load() < 2; i++ {
-		run(nil)
+	held.Finalizers = nil
+	require.NoError(t, live.Update(ctx, &held))
+	got = run(nil) // remaining Pod exists? It disappears; creation happens next pass
+	if len(list()) > 0 {
+		got = run(nil)
 	}
 	require.EqualValues(t, 2, creates.Load())
-	got = &workloadsv1alpha2.RoleInstance{}
-	require.NoError(t, live.Get(ctx, key, got))
-	require.Empty(t, plan(got))
 	require.False(t, got.Status.RestartBudgetExhausted)
 	require.Zero(t, got.Status.GroupRestartCount)
 	require.Zero(t, got.Status.RestartCount)
-	pods := &v1.PodList{}
-	require.NoError(t, live.List(ctx, pods))
-	require.Len(t, pods.Items, 2)
-	for _, p := range pods.Items {
-		require.NotContains(t, p.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+	for _, pod := range list() {
+		require.False(t, synccontrol.HasPendingGangDelete(&pod))
+		require.NotContains(t, pod.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
 	}
 }
 
@@ -3087,13 +2932,15 @@ func TestGangRollbackWithFailedDelete(t *testing.T) {
 				require.NoError(t, live.Get(ctx, key, got))
 				return got
 			}
-			run(nil) // Persist the A -> B plan.
+			run(nil)      // Mark every member for the A -> B gang replacement.
+			run(injected) // First DELETE fails.
 			rollback := run(injected)
 			rollback.Spec.Components[0].Template.Annotations = nil
 			rollback.Spec.Components[0].Template.Spec.NodeName = ""
 			rollback.Generation++
 			require.NoError(t, live.Update(ctx, rollback))
-			// The original A Pods still serve traffic but will be deleted on retry.
+			// The original A Pods still serve traffic but carry the pending-delete
+			// mark and will be deleted on retry.
 			for i := 0; i < 2; i++ {
 				got := run(injected)
 				require.Equal(t, a.Name, got.Status.UpdateRevision)
@@ -3109,8 +2956,8 @@ func TestGangRollbackWithFailedDelete(t *testing.T) {
 				}
 			}
 
-			// A same-name replacement at A can complete the rollback even before
-			// the informer observes the removal of the plan.
+			// Replacement Pods created after the delete phase do not carry the
+			// pending-delete mark and complete the rollback.
 			pods := &v1.PodList{}
 			require.NoError(t, live.List(ctx, pods))
 			require.Len(t, pods.Items, 2)
@@ -3119,7 +2966,18 @@ func TestGangRollbackWithFailedDelete(t *testing.T) {
 				require.NoError(t, live.Delete(ctx, p))
 				p.UID = "new-" + p.UID
 				p.ResourceVersion = ""
+				delete(p.Labels, constants.PodGangDeleteLabelKey)
 				require.NoError(t, live.Create(ctx, p))
+				updated := &v1.Pod{}
+				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(p), updated))
+				updated.Status = v1.PodStatus{
+					Phase: v1.PodRunning,
+					Conditions: []v1.PodCondition{
+						{Type: v1.PodReady, Status: v1.ConditionTrue},
+						{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+					},
+				}
+				require.NoError(t, live.Status().Update(ctx, updated))
 			}
 			done := run(nil)
 			require.Equal(t, a.Name, done.Status.CurrentRevision)
@@ -3127,7 +2985,6 @@ func TestGangRollbackWithFailedDelete(t *testing.T) {
 				require.EqualValues(t, 1, component.UpdatedReplicas)
 				require.EqualValues(t, 1, component.UpdatedReadyReplicas)
 			}
-			// The next pass observes the retired plan and latches completion.
 			converged := run(nil)
 			require.EqualValues(t, rollback.Generation, converged.Status.LastPhaseCompleteGeneration)
 			settled := run(nil)

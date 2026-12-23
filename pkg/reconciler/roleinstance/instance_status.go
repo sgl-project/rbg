@@ -161,25 +161,27 @@ func alreadyConvergedAt(instance *workloadsv1alpha2.RoleInstance, target string)
 }
 
 // gangReplacementBlocksCompletion reports whether a rollback target that
-// already matches the observed Pods must still wait for the recorded old UIDs
-// to be replaced. The same check gates the status counts and the phase
-// completion latch, so a failed DELETE cannot release rollout capacity or
-// advance the latch while the plan is outstanding.
-func gangReplacementBlocksCompletion(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) bool {
-	planned, planErr := synccontrol.GangReplacementMembers(instance)
-	return (len(planned) > 0 || planErr != nil) &&
-		newStatus.CurrentRevision == newStatus.UpdateRevision &&
-		!alreadyConvergedAt(instance, newStatus.UpdateRevision)
+// already matches the observed Pods must still wait for Pods marked for
+// deletion by a committed gang replacement. The same check gates the status
+// counts and the phase completion latch, so a failed DELETE cannot release
+// rollout capacity or advance the latch while the delete phase is outstanding.
+func gangReplacementBlocksCompletion(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) bool {
+	for _, pod := range pods {
+		if synccontrol.HasPendingGangDelete(pod) {
+			return newStatus.CurrentRevision == newStatus.UpdateRevision &&
+				!alreadyConvergedAt(instance, newStatus.UpdateRevision)
+		}
+	}
+	return false
 }
 
 func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	operations []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) instanceConditionInputs {
 	coreControl := instancecore.New(instance)
 	componentStatuses := make(map[string]workloadsv1alpha2.RoleInstanceComponentStatus)
-	planned, planErr := synccontrol.GangReplacementMembers(instance)
 	// On rollback the target can already be current. Require the counts
-	// below to confirm completion while a replacement plan is outstanding.
-	if gangReplacementBlocksCompletion(instance, newStatus) {
+	// below to confirm completion while Pods marked for deletion remain.
+	if gangReplacementBlocksCompletion(instance, newStatus, pods) {
 		newStatus.CurrentRevision = ""
 	}
 
@@ -196,8 +198,7 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 		}
 		// Old members can still serve traffic after a failed DELETE, but
 		// they must not release rollout capacity even at the target revision.
-		oldUID, selected := planned[pod.Name]
-		if planErr == nil && (!selected || oldUID != pod.UID) && instanceutils.EqualToRevisionHash("", pod, newStatus.UpdateRevision) {
+		if !synccontrol.HasPendingGangDelete(pod) && instanceutils.EqualToRevisionHash("", pod, newStatus.UpdateRevision) {
 			componentStatus.UpdatedReplicas++
 			if ready {
 				componentStatus.UpdatedReadyReplicas++
