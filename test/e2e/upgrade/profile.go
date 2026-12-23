@@ -68,6 +68,11 @@ type releaseProfile struct {
 	// See recordedRewrites.
 	rewrites recordedRewrites
 
+	// warmupNodeNameHop reports whether the release has the Warmup API and
+	// stores unvalidated nodeNames strings that become InvalidWarmupSpec on
+	// upgrade (see warmup_node_name.go). v0.7.0 has no Warmup API.
+	warmupNodeNameHop bool
+
 	// exclusiveTopologyFromLabel is the generated selector key in the from-release.
 	// Its replacement is allowed to roll only the isolated exclusive-topology fixture.
 	exclusiveTopologyFromLabel string
@@ -227,6 +232,7 @@ func v080Profile() *releaseProfile {
 			present:     risStrategyEnumPresent,
 		},
 		prunesRestartPolicyConfig:  false,
+		warmupNodeNameHop:          true,
 		rewrites:                   rewrites,
 		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
 	}

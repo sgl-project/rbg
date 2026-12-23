@@ -3417,3 +3417,127 @@ func TestBuildWarmupPod_CustomizedActionKeepsFullNodeNameForLongNodeName(t *test
 		t.Fatalf("evaluateCustomizedActionPod reports Node %q, want %q", got, longName)
 	}
 }
+
+func TestReconcile_InvalidTargetNodeNameRetriesDeleteFailure(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	now := metav1.Now()
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "invalid-node-delete-retry",
+			Namespace: "default",
+			UID:       "uid-invalid-node-delete-retry",
+		},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetNodes: &workloadsv1alpha2.TargetNodes{
+				NodeNames: []string{"node-a", "Node_1"},
+				WarmupActions: workloadsv1alpha2.WarmupActions{
+					ImagePreload: &workloadsv1alpha2.ImagePreloadAction{
+						Images: []string{"registry.example.com/model:v1"},
+					},
+				},
+			},
+		},
+		Status: workloadsv1alpha2.RoleBasedGroupWarmupStatus{
+			Phase:     workloadsv1alpha2.WarmupJobPhaseRunning,
+			StartTime: &now,
+			Desired:   2,
+			Active:    1,
+		},
+	}
+	activePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "warmup-node-a-existing",
+			Namespace: "default",
+			UID:       "uid-active-pod-node-a",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.GroupVersion.String(),
+				Kind:       "RoleBasedGroupWarmup",
+				Name:       warmup.Name,
+				UID:        warmup.UID,
+				Controller: ptr.To(true),
+			}},
+			Labels: map[string]string{
+				LabelWarmupName:                warmup.Name,
+				LabelWarmupUID:                 string(warmup.UID),
+				"workloads.x-k8s.io/node-name": "node-a",
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	deleteAttempts := 0
+	cl := fake.NewClientBuilder().
+		WithScheme(newWarmupTestScheme()).
+		WithObjects(warmup, activePod).
+		WithStatusSubresource(warmup).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*corev1.Pod); ok {
+					deleteAttempts++
+					if deleteAttempts == 1 {
+						return errors.New("injected pod delete failure")
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &RoleBasedGroupWarmupReconciler{
+		Client:   cl,
+		Scheme:   newWarmupTestScheme(),
+		Recorder: record.NewFakeRecorder(10),
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: warmup.Name, Namespace: warmup.Namespace}}
+
+	// First reconcile: delete fails, so terminal Failed status must not be persisted and no replacement Pod is created.
+	if _, err := r.Reconcile(ctx, req); err == nil {
+		t.Fatalf("expected error on rejected active pod delete, got nil")
+	}
+	if deleteAttempts != 1 {
+		t.Fatalf("expected 1 delete attempt, got %d", deleteAttempts)
+	}
+	afterFirst := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := cl.Get(ctx, req.NamespacedName, afterFirst); err != nil {
+		t.Fatalf("get warmup after first reconcile: %v", err)
+	}
+	if afterFirst.Status.Phase == workloadsv1alpha2.WarmupJobPhaseFailed {
+		t.Fatalf("warmup must not enter Failed before active pod deletion succeeds")
+	}
+	podsFirst := &corev1.PodList{}
+	if err := cl.List(ctx, podsFirst); err != nil {
+		t.Fatalf("list pods after first reconcile: %v", err)
+	}
+	if len(podsFirst.Items) != 1 || podsFirst.Items[0].UID != activePod.UID {
+		t.Fatalf("expected only the original active pod to remain, got %d pods", len(podsFirst.Items))
+	}
+
+	// Second reconcile: delete succeeds, warmup enters Failed/InvalidWarmupSpec with Active=0 and no replacement Pod.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("second reconcile failed: %v", err)
+	}
+	if deleteAttempts != 2 {
+		t.Fatalf("expected 2 delete attempts, got %d", deleteAttempts)
+	}
+	afterSecond := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := cl.Get(ctx, req.NamespacedName, afterSecond); err != nil {
+		t.Fatalf("get warmup after second reconcile: %v", err)
+	}
+	if afterSecond.Status.Phase != workloadsv1alpha2.WarmupJobPhaseFailed {
+		t.Fatalf("expected Failed phase after retry, got %q", afterSecond.Status.Phase)
+	}
+	if afterSecond.Status.Active != 0 {
+		t.Fatalf("expected Active=0 after retry, got %d", afterSecond.Status.Active)
+	}
+	cond := apimeta.FindStatusCondition(afterSecond.Status.Conditions, "Failed")
+	if cond == nil || cond.Reason != "InvalidWarmupSpec" {
+		t.Fatalf("expected InvalidWarmupSpec condition, got %#v", afterSecond.Status.Conditions)
+	}
+	podsSecond := &corev1.PodList{}
+	if err := cl.List(ctx, podsSecond); err != nil {
+		t.Fatalf("list pods after second reconcile: %v", err)
+	}
+	if len(podsSecond.Items) != 0 {
+		t.Fatalf("expected 0 pods after delete retry and no replacement, got %d", len(podsSecond.Items))
+	}
+}

@@ -19,6 +19,7 @@ package workloads
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -956,10 +957,15 @@ func (r *RoleBasedGroupWarmupReconciler) failWarmupJob(ctx context.Context, warm
 	reason, message string) error {
 	logger := log.FromContext(ctx)
 
+	var deleteErrs []error
 	for _, pod := range activePods {
 		if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
 			logger.Error(err, "Failed to delete active pod on failure", "pod", klog.KObj(pod))
+			deleteErrs = append(deleteErrs, fmt.Errorf("delete active warmup pod %s/%s: %w", pod.Namespace, pod.Name, err))
 		}
+	}
+	if len(deleteErrs) > 0 {
+		return errors.Join(deleteErrs...)
 	}
 
 	succeededNodeSet := make(map[string]bool)
