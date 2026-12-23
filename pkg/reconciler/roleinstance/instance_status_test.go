@@ -1826,6 +1826,152 @@ func TestCompletedWaveGuardIgnoresNonDesiredPods(t *testing.T) {
 	require.False(t, f.guard(), "an old scale-in surplus Pod must not pin the completed wave")
 }
 
+// TestUnbudgetedWaveHandoffKeepsCompletedGuard walks the budget handoff of a
+// wave that started while the instance was unbudgeted: a spec edit enables
+// maxGroupRestarts between the wave's Pod deletions and the status PUT, so the
+// restart-effects merge persists the wave guard without a GroupRestartRevision.
+// The completed wave must then hold off missing-member detection through the
+// first budget activation, or the freshly enabled zero budget is exhausted
+// before the replacement group can start.
+func TestUnbudgetedWaveHandoffKeepsCompletedGuard(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type:          workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+		ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+	}
+	ri.Status.ObservedGeneration = ri.Generation
+	ri.Status.LastReadyGeneration = ri.Generation
+	revisions := revisioncontrol.NewRevisionControl()
+	rev, err := revisions.NewRevision(ri, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
+	a, b := newReadinessTestPod(ri, "router"), newReadinessTestPod(ri, "sidecar")
+	for i, pod := range []*v1.Pod{a, b} {
+		pod.UID = types.UID(pod.Name)
+		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+		pod.Labels = map[string]string{
+			constants.RoleInstanceNameLabelKey: ri.Name,
+			constants.ComponentNameLabelKey:    ri.Spec.Components[i].Name,
+			constants.ComponentIDLabelKey:      "0",
+		}
+		instanceutil.WriteRevisionHash(pod, rev.Name)
+	}
+	// The crash that starts the wave.
+	a.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", RestartCount: 1}}
+
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri, a, b).Build()
+	key := client.ObjectKeyFromObject(ri)
+	// The budget is enabled between the wave's Pod deletions and the status PUT.
+	writes := 0
+	writer := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes++
+			if writes == 1 {
+				live := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, inner.Get(ctx, key, live))
+				live.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](0)
+				live.Generation++
+				require.NoError(t, inner.Update(ctx, live))
+			}
+			return inner.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	// A lagging informer keeps serving the drained group while the live budget
+	// reads already see no Pods.
+	behind := true
+	cached := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if pod, ok := obj.(*v1.Pod); ok && behind {
+				for _, stale := range []*v1.Pod{a, b} {
+					if key == client.ObjectKeyFromObject(stale) {
+						stale.DeepCopyInto(pod)
+						return nil
+					}
+				}
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+	})
+	control := synccontrol.New(c, c, record.NewFakeRecorder(20), nil)
+	t.Cleanup(func() { control.ClearRestarting(ri) })
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: record.NewFakeRecorder(20)}
+	reconcilePods := func(pods []*v1.Pod) *workloadsv1alpha2.RoleInstanceStatus {
+		next := &workloadsv1alpha2.RoleInstanceStatus{
+			ObservedGeneration:  ri.Generation,
+			CurrentRevision:     rev.Name,
+			UpdateRevision:      rev.Name,
+			CollisionCount:      new(int32),
+			RestartCount:        ri.Status.RestartCount,
+			LastRestartTime:     ri.Status.LastRestartTime,
+			LastReadyGeneration: ri.Status.LastReadyGeneration,
+		}
+		res := r.syncInstance(ctx, ri, next, rev, rev, []*apps.ControllerRevision{rev}, pods, nil)
+		require.NoError(t, res.err)
+		return next
+	}
+	completedGuard := func() *workloadsv1alpha2.RoleInstanceCondition {
+		require.NoError(t, c.Get(ctx, key, ri))
+		for i := range ri.Status.Conditions {
+			if synccontrol.IsCompletedRestartCondition(ri.Status.Conditions[i]) {
+				return &ri.Status.Conditions[i]
+			}
+		}
+		return nil
+	}
+
+	// The unbudgeted wave deletes both members. The retried status write hands
+	// its committed effects to the budget-enabled live object.
+	next := reconcilePods([]*v1.Pod{a, b})
+	require.EqualValues(t, 1, next.RestartCount)
+	require.True(t, hasConditionTrue(next.Conditions, workloadsv1alpha2.RoleInstanceRestarting))
+	for _, pod := range []*v1.Pod{a, b} {
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})))
+	}
+	require.NoError(t, newStatusUpdater(writer, c).UpdateInstanceStatus(ctx, ri, next, []*v1.Pod{a, b}))
+	require.Equal(t, 2, writes, "one conflict, one merge commit, no repeated write")
+	require.NoError(t, c.Get(ctx, key, ri))
+	require.True(t, hasConditionTrue(ri.Status.Conditions, workloadsv1alpha2.RoleInstanceRestarting))
+	require.Empty(t, ri.Status.GroupRestartRevision, "the handoff guard carries no revision")
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+
+	// The budget's live drain sees no Pods and completes the wave while the
+	// informer still lists the drained group as Ready. That stale Ready snapshot
+	// latches the new generation but must keep the completed guard.
+	require.NoError(t, newStatusUpdater(cached, c).UpdateInstanceStatus(ctx, ri, reconcilePods([]*v1.Pod{a, b}), []*v1.Pod{a, b}))
+	guard := completedGuard()
+	require.NotNil(t, guard, "a stale Ready snapshot must not drop the completed handoff guard")
+	require.Equal(t, ri.Generation, ri.Status.LastReadyGeneration)
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+
+	// Once the cache empties, the completed guard holds off the missing-member
+	// fault: maxGroupRestarts=0 is not exhausted before replacements can start.
+	behind = false
+	require.NoError(t, newStatusUpdater(cached, c).UpdateInstanceStatus(ctx, ri, reconcilePods(nil), nil))
+	require.NotNil(t, completedGuard(), "the guard must survive until the replacement group is Ready")
+	require.Empty(t, ri.Status.GroupRestartRevision, "the handoff guard carries no revision")
+	require.False(t, ri.Status.RestartBudgetExhausted)
+	require.Zero(t, ri.Status.GroupRestartCount, "zero budget usage")
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+
+	// The replacement group becomes Ready after the completion and the guard
+	// is removed, leaving one recorded restart and no exhaustion.
+	replacements := []*v1.Pod{{}, {}}
+	for i, name := range []string{a.Name, b.Name} {
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: name}, replacements[i]))
+		replacements[i].CreationTimestamp = metav1.NewTime(guard.LastTransitionTime.Add(time.Second))
+		require.NoError(t, c.Update(ctx, replacements[i]))
+		replacements[i].Status.Phase = v1.PodRunning
+		replacements[i].Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+		require.NoError(t, c.Status().Update(ctx, replacements[i]))
+	}
+	final := reconcilePods(replacements)
+	require.NoError(t, newStatusUpdater(c, c).UpdateInstanceStatus(ctx, ri, final, replacements))
+	require.Nil(t, completedGuard(), "the recreated group becoming Ready removes the completed guard")
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+	require.False(t, ri.Status.RestartBudgetExhausted)
+}
+
 // TestPreReadyRestartBaselinePreventsDelayedRecreation verifies the full
 // activateAfter=Ready lifecycle when a container crashes before the instance
 // first becomes Ready, recovers to Ready, and later crashes again after Ready:

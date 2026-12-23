@@ -408,6 +408,27 @@ func hasConditionTrue(conditions []workloadsv1alpha2.RoleInstanceCondition, cond
 	return false
 }
 
+// hasRestartingCondition reports whether conditions carry a Restarting entry in
+// any state: an in-progress wave (True) or a completed one (False). Both hold
+// off missing-member detection while replacements are created.
+func hasRestartingCondition(conditions []workloadsv1alpha2.RoleInstanceCondition) bool {
+	for _, c := range conditions {
+		if c.Type == workloadsv1alpha2.RoleInstanceRestarting {
+			return true
+		}
+	}
+	return false
+}
+
+// hasLiveRestartGuard reports whether the live budget status carries a wave
+// guard: a budgeted wave always records a GroupRestartRevision, and any live
+// Restarting condition guards wave effects even without one, as written by the
+// restart-effects merge when a spec edit enables the budget after an
+// unbudgeted wave already issued its Pod deletions.
+func hasLiveRestartGuard(liveBudget *workloadsv1alpha2.RoleInstanceStatus) bool {
+	return liveBudget.GroupRestartRevision != "" || hasRestartingCondition(liveBudget.Conditions)
+}
+
 func (r *realStatusUpdater) getInstancePodsReadyCondition(instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.RoleInstanceCondition {
 	policy := instance.Spec.ReadyPolicy
 	if policy == "" {
@@ -764,10 +785,16 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 			replaceConditionFrom(&computed.Conditions, liveBudget.Conditions, workloadsv1alpha2.RoleInstanceDegraded, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
 				return liveBudget.RestartBudgetExhausted && cond.Status == v1.ConditionTrue && cond.Reason == synccontrol.GroupRestartBudgetExceeded
 			})
-			if liveBudget.GroupRestartRevision != "" {
+			if hasLiveRestartGuard(&liveBudget) {
 				// Budget acceptance and completion persist Restarting in their own
 				// status transaction. Even if its response was lost, computed status
 				// must not erase that guard or resurrect an already completed wave.
+				// A wave that started while the instance was unbudgeted carries the
+				// same guard without a GroupRestartRevision: the restart-effects
+				// merge persists it after a spec edit enables the budget. Without
+				// this arm, a stale Ready snapshot drops the completed guard, and the
+				// missing-member fault it was holding off exhausts the freshly
+				// enabled budget before replacements can start.
 				ready := slices.ContainsFunc(computed.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
 					return cond.Type == workloadsv1alpha2.RoleInstanceReady && cond.Status == v1.ConditionTrue
 				})
