@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -3909,6 +3910,299 @@ func TestScaleGangDrainRetargetsSupersededGrace(t *testing.T) {
 		require.Equal(t, active.UID, got.UID, "the survivor must not be deleted during the drain")
 		require.Equal(t, corev1.ConditionTrue, got.Status.Conditions[0].Status, "the gate must recover once the grace is dropped")
 	})
+
+	// A multi-container retarget must diff from the images the pod actually
+	// serves, not from the revision its hash claims: B's pending image change
+	// is still required by C and must be carried over together with C's own
+	// change. An intermediate write of B's spec state fails the test.
+	t.Run("two containers carry the pending change", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		instance.Spec.Components[0].Template.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v2"}, {Name: "side", Image: "side:v2"}}
+		instance.Annotations = map[string]string{
+			constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+			constants.RoleInplaceUpdateGracePeriodSecondsKey:  "10",
+		}
+		revA := twoContainerWorkerRevision("revision-a", "main:v1", "side:v1")
+		revB := twoContainerWorkerRevision("revision-b", "main:v2", "side:v1")
+		revC := twoContainerWorkerRevision("revision-c", "main:v2", "side:v2")
+		revisions := []*apps.ControllerRevision{revA, revB, revC}
+		active, held := pods[0], pods[1]
+		held.DeletionTimestamp = ptr.To(metav1.Now())
+		held.Finalizers = []string{"test.rbg.io/hold"}
+		active.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		active.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+		active.Status.Conditions = []corev1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: corev1.ConditionFalse}}
+		start := time.Now().Add(-time.Minute)
+		active.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"},"side":{"imageID":"side:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		active.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1"}, {Name: "side", Image: "side:v1"}}
+		active.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: "main", Image: "main:v1", ImageID: "main:v1"},
+			{Name: "side", Image: "side:v1", ImageID: "side:v1"},
+		}
+		bWrites := 0
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if pod, ok := obj.(*corev1.Pod); ok && len(pod.Spec.Containers) == 2 &&
+					pod.Spec.Containers[0].Image == "main:v2" && pod.Spec.Containers[1].Image == "side:v1" {
+					bWrites++
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		control.inplaceControl = inplaceupdate.New(c)
+		t.Cleanup(func() { instanceutil.ResourceVersionExpectations.Delete(active) })
+
+		// During the drain the retarget replaces B's pending grace with C's,
+		// carrying both images; the spec keeps serving A.
+		scaled, delay, err := control.Scale(ctx, instance, revB, revC, revisions, []*corev1.Pod{active}, []*corev1.Pod{held})
+		require.NoError(t, err)
+		require.False(t, scaled)
+		require.LessOrEqual(t, delay, 10*time.Second)
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
+		require.Equal(t, "main:v1", got.Spec.Containers[0].Image, "the grace must hold the spec at the serving images")
+		require.Equal(t, "side:v1", got.Spec.Containers[1].Image)
+		require.Contains(t, got.Annotations[constants.InPlaceUpdateGraceKey], `"main":"main:v2"`, "C's grace must carry the pending main image")
+		require.Contains(t, got.Annotations[constants.InPlaceUpdateGraceKey], `"side":"side:v2"`, "C's grace must carry side's image")
+		require.Equal(t, "c", got.Labels[apps.ControllerRevisionHashLabelKey])
+		require.Equal(t, active.UID, got.UID, "the survivor must not be replaced during the drain")
+		baselines := instance.Status.GetRestartContainerBaselines()
+		require.Contains(t, baselines[active.Name], "main", "the retargeted main container keeps its baseline")
+		require.Contains(t, baselines[active.Name], "side", "the retargeted side container keeps its baseline")
+
+		// Expire C's grace, let the refresh apply it, then report both images
+		// from kubelet: the gate must recover before the release.
+		got.Annotations[constants.InPlaceUpdateStateKey] = fmt.Sprintf(`{"revision":"revision-c","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"},"side":{"imageID":"side:v1"}}}`, time.Now().Add(-time.Minute).UTC().Format(time.RFC3339))
+		require.NoError(t, c.Update(ctx, got))
+		for i := range 3 {
+			fresh := &corev1.Pod{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), fresh))
+			scaled, delay, err := control.Scale(ctx, instance, revB, revC, revisions, []*corev1.Pod{fresh}, []*corev1.Pod{held})
+			require.NoError(t, err, "round %d", i)
+			require.False(t, scaled)
+			require.Positive(t, delay)
+		}
+		got = &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
+		require.Equal(t, "main:v2", got.Spec.Containers[0].Image, "the grace must apply both pending images")
+		require.Equal(t, "side:v2", got.Spec.Containers[1].Image)
+		got.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: "main", Image: "main:v2", ImageID: "main:v2-id"},
+			{Name: "side", Image: "side:v2", ImageID: "side:v2-id"},
+		}
+		require.NoError(t, c.Status().Update(ctx, got))
+		scaled, _, err = control.Scale(ctx, instance, revB, revC, revisions, []*corev1.Pod{got}, []*corev1.Pod{held})
+		require.NoError(t, err)
+		require.False(t, scaled)
+		got = &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
+		require.Equal(t, corev1.ConditionTrue, got.Status.Conditions[0].Status, "the gate must recover before release")
+
+		// After the release the replacement is created directly at C with both
+		// images, and B never reached either Pod spec.
+		held.Finalizers = nil
+		require.NoError(t, c.Update(ctx, held))
+		scaled, delay, err = control.Scale(ctx, instance, revB, revC, revisions, []*corev1.Pod{got}, nil)
+		require.NoError(t, err)
+		require.True(t, scaled)
+		require.Zero(t, delay)
+		replacement := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), replacement))
+		require.Equal(t, "main:v2", replacement.Spec.Containers[0].Image)
+		require.Equal(t, "side:v2", replacement.Spec.Containers[1].Image)
+		require.Zero(t, bWrites, "no intermediate write may leave the spec at B's state (main:v2, side:v1)")
+	})
+}
+
+// twoContainerWorkerRevision builds a single-component revision whose worker
+// template runs the given main and side images.
+func twoContainerWorkerRevision(name, mainImage, sideImage string) *apps.ControllerRevision {
+	return &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Data:       runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{"spec":{"components":[{"name":"worker","template":{"spec":{"containers":[{"name":"main","image":%q},{"name":"side","image":%q}]}}}]}}`, mainImage, sideImage))},
+	}
+}
+
+// TestUpdateRetargetsSupersededGrace covers the paths where a superseded
+// pending grace reaches the ordinary Update flow instead of the gang drain
+// barrier: a dependency-gated scale diff that creates nothing (so Scale
+// returns no delay), and a failed drain retarget whose held finalizer cleared
+// before the retry. Update must retarget the pending update without applying
+// the abandoned image first.
+func TestUpdateRetargetsSupersededGrace(t *testing.T) {
+	// Path 1: the worker component's creation is gated on the leader's
+	// readiness, so a held worker member yields toScaleNum == 0 and Scale
+	// returns no delay while the leader holds a superseded grace.
+	t.Run("dependency-gated scale returns no delay", func(t *testing.T) {
+		ctx := context.Background()
+		instance := gangLeaderWorkerFixture()
+		revA := leaderWorkerRevision("revision-a", "main:v1")
+		revB := leaderWorkerRevision("revision-b", "main:v2")
+		revC := leaderWorkerRevision("revision-c", "main:v3")
+		revisions := []*apps.ControllerRevision{revA, revB, revC}
+		leader, worker := instance.pods[0], instance.pods[1]
+		worker.DeletionTimestamp = ptr.To(metav1.Now())
+		worker.Finalizers = []string{"test.rbg.io/hold"}
+		leader.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		leader.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+		leader.Status.Conditions = []corev1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: corev1.ConditionFalse}}
+		start := time.Now().Add(-time.Minute)
+		leader.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		leader.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1"}}
+		leader.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "main:v1", ImageID: "main:v1"}}
+		bWrites := 0
+		c, control := restartScaleClient(t, instance.instance, instance.pods, interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if pod, ok := obj.(*corev1.Pod); ok && len(pod.Spec.Containers) > 0 && pod.Spec.Containers[0].Image == "main:v2" {
+					bWrites++
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		control.inplaceControl = inplaceupdate.New(c)
+		t.Cleanup(func() { instanceutil.ResourceVersionExpectations.Delete(leader) })
+
+		// The gated worker is not counted, so the drain barrier does not fire.
+		scaled, delay, err := control.Scale(ctx, instance.instance, revB, revC, revisions, []*corev1.Pod{leader}, []*corev1.Pod{worker})
+		require.NoError(t, err)
+		require.False(t, scaled)
+		require.Zero(t, delay, "the gated scale diff must not hold the reconcile")
+
+		// Update must retarget the superseded grace instead of letting the
+		// ordinary Refresh apply the expired B first.
+		newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
+		_, err = control.Update(ctx, instance.instance, newStatus, nil, revC, revisions, []*corev1.Pod{leader})
+		require.NoError(t, err)
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(leader), got))
+		require.Equal(t, "main:v3", got.Spec.Containers[0].Image, "the leader must go A -> C directly")
+		require.Equal(t, "c", got.Labels[apps.ControllerRevisionHashLabelKey])
+		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+		require.Zero(t, bWrites, "the abandoned B image must never reach the spec")
+	})
+
+	// Path 2: the drain retarget's write fails, the held finalizer clears
+	// before the retry, and the next reconcile reaches Update directly.
+	t.Run("failed drain retarget retries through update", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+		revA := gangWorkerRevision("revision-a", "main:v1", "run")
+		revB := gangWorkerRevision("revision-b", "main:v2", "run")
+		revC := gangWorkerRevision("revision-c", "main:v3", "run")
+		revisions := []*apps.ControllerRevision{revA, revB, revC}
+		active, held := pods[0], pods[1]
+		held.DeletionTimestamp = ptr.To(metav1.Now())
+		held.Finalizers = []string{"test.rbg.io/hold"}
+		active.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		active.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+		active.Status.Conditions = []corev1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: corev1.ConditionFalse}}
+		start := time.Now().Add(-time.Minute)
+		active.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		active.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1"}}
+		active.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "main:v1", ImageID: "main:v1"}}
+		writeErr := stderrors.New("write failed during drain")
+		failWrites := true
+		bWrites := 0
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if pod, ok := obj.(*corev1.Pod); ok && len(pod.Spec.Containers) > 0 && pod.Spec.Containers[0].Image == "main:v2" {
+					bWrites++
+				}
+				if failWrites {
+					return writeErr
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		control.inplaceControl = inplaceupdate.New(c)
+		t.Cleanup(func() { instanceutil.ResourceVersionExpectations.Delete(active) })
+
+		// The drain retarget fails; the error propagates.
+		_, _, err := control.Scale(ctx, instance, revB, revC, revisions, []*corev1.Pod{active}, []*corev1.Pod{held})
+		require.ErrorIs(t, err, writeErr)
+
+		// The finalizer clears before the retry: the barrier no longer holds,
+		// and Update must retarget without applying B.
+		failWrites = false
+		held.Finalizers = nil
+		require.NoError(t, c.Update(ctx, held))
+		newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
+		_, err = control.Update(ctx, instance, newStatus, nil, revC, revisions, []*corev1.Pod{active})
+		require.NoError(t, err)
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
+		require.Equal(t, "main:v3", got.Spec.Containers[0].Image)
+		require.Equal(t, "c", got.Labels[apps.ControllerRevisionHashLabelKey])
+		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+		require.Zero(t, bWrites, "the abandoned B image must never reach the spec")
+	})
+}
+
+// gangLeaderWorkerFixture builds a two-component gang instance whose worker
+// starts after the leader, with the leader reported not ready.
+func gangLeaderWorkerFixture() struct {
+	instance *workloadsv1alpha2.RoleInstance
+	pods     []*corev1.Pod
+} {
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "leader-worker", Namespace: "default", UID: "leader-worker-uid", Generation: 1,
+			Annotations: map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{
+				{Name: "leader", Size: ptr.To[int32](1)},
+				{Name: "worker", Size: ptr.To[int32](1), Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+						"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["leader"]}`,
+					}},
+				}},
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			ObservedGeneration: 1, CurrentRevision: "revision-a", UpdateRevision: "revision-a",
+			ComponentStatuses: []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "leader", Size: 1, ReadyReplicas: 0}},
+		},
+	}
+	pods := make([]*corev1.Pod, 0, 2)
+	for _, componentName := range []string{"leader", "worker"} {
+		pods = append(pods, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("leader-worker-%s-0", componentName),
+				Namespace: instance.Namespace,
+				UID:       types.UID(fmt.Sprintf("pod-%s", componentName)),
+				Labels:    map[string]string{constants.ComponentNameLabelKey: componentName, constants.ComponentIDLabelKey: "0"},
+				OwnerReferences: []metav1.OwnerReference{
+					*metav1.NewControllerRef(instance, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleInstance")),
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		})
+	}
+	return struct {
+		instance *workloadsv1alpha2.RoleInstance
+		pods     []*corev1.Pod
+	}{instance, pods}
+}
+
+// leaderWorkerRevision builds a two-component revision whose leader and worker
+// templates both run the given image.
+func leaderWorkerRevision(name, image string) *apps.ControllerRevision {
+	return &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Data:       runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{"spec":{"components":[{"name":"leader","template":{"spec":{"containers":[{"name":"main","image":%q}]}}},{"name":"worker","template":{"spec":{"annotations":{"rolebasedgroup.workloads.x-k8s.io/component-depends-on":"{\"startAfter\":[\"leader\"]}"},"containers":[{"name":"main","image":%q}]}}}]}}`, image, image))},
+	}
 }
 
 func TestScaleWaitsForDrainingGang(t *testing.T) {

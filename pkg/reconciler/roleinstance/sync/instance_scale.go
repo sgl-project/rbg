@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -176,8 +177,8 @@ func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *work
 		// grace or readiness gate recovered. Retarget the pending update so the
 		// abandoned revision is neither applied nor left holding the gate
 		// closed until the drain ends.
-		if _, pending := pod.Annotations[constants.InPlaceUpdateGraceKey]; pending && !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
-			retargetDelay, err := c.retargetSupersededGraceDuringDrain(ctx, instance, updateRevision, revisions, pod)
+		if hasSupersededGrace(instance, pod, updateRevision.Name) {
+			retargetDelay, err := c.retargetSupersededGrace(ctx, instance, &instance.Status, updateRevision, revisions, pod)
 			if err != nil {
 				return 0, &PodRefreshError{Pod: pod.Name, Err: err}
 			}
@@ -197,7 +198,17 @@ func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *work
 	return delay, nil
 }
 
-// retargetSupersededGraceDuringDrain supersedes a Pod's pending grace patch for
+// hasSupersededGrace reports whether a gang member holds a pending grace patch
+// for a revision the update target has already moved past.
+func hasSupersededGrace(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod, target string) bool {
+	if !isGangSchedulingEnabled(instance) {
+		return false
+	}
+	_, pending := pod.Annotations[constants.InPlaceUpdateGraceKey]
+	return pending && !instanceutil.EqualToRevisionHash("", pod, target)
+}
+
+// retargetSupersededGrace supersedes a gang member's pending grace patch for
 // an abandoned revision: the target moved on after the Pod claimed the
 // abandoned revision's hash but before the grace applied its image. Without a
 // retarget the readiness gate stays closed for the whole drain, and the
@@ -206,28 +217,106 @@ func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *work
 // target in place keeps serving its current image with the abandoned grace
 // dropped, and the normal update path converges it after the drain. It never
 // deletes a Pod, so the creation barrier keeps holding. In-place update
-// baselines are recorded on the instance status so the retargeted containers
-// keep their crash-detection baselines across the drain.
-func (c *realControl) retargetSupersededGraceDuringDrain(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
-	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pod *v1.Pod) (time.Duration, error) {
-	var oldRevision *apps.ControllerRevision
+// baselines are recorded on the given status (the revision copy during a gang
+// drain, the reconciled status from Update) so the retargeted containers keep
+// their crash-detection baselines.
+func (c *realControl) retargetSupersededGrace(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	status *workloadsv1alpha2.RoleInstanceStatus, updateRevision *apps.ControllerRevision,
+	revisions []*apps.ControllerRevision, pod *v1.Pod) (time.Duration, error) {
+	var claimed *apps.ControllerRevision
 	for _, r := range revisions {
 		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
-			oldRevision = r
+			claimed = r
 			break
 		}
 	}
-	opts := instancecore.NewForUpdate(instance, updateRevision.Name).GetUpdateOptions()
+	// The pending grace never applied, so the claimed revision's images are
+	// not what the Pod serves. Diff from the serving images so changes the
+	// target still requires are carried over and changes it no longer wants
+	// are dropped.
+	oldRevision := revisionWithServingImages(claimed, pod)
+	opts := instancecore.New(instance).GetUpdateOptions()
 	if oldRevision == nil || !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, opts) {
-		// Drop the abandoned grace patch instead of letting the post-drain
-		// refresh apply it; the Pod keeps serving its current image until the
-		// normal update path converges it after the drain.
+		// Drop the abandoned grace patch instead of letting a later refresh
+		// apply it; the Pod keeps serving its current image until the normal
+		// update path converges it.
 		return 0, c.dropSupersededGrace(ctx, pod)
 	}
-	klog.V(4).InfoS("Retargeting superseded in-place update while gang drains",
+	// The revision-only update path (the target already matches what the Pod
+	// serves, e.g. a rollback that lands before the grace applies) does not
+	// rewrite the grace annotation, so drop it here; the next refresh then
+	// completes the update and recovers the gate.
+	if len(c.inplaceControl.GetUpdatedContainerNames(ctx, pod, oldRevision, updateRevision, opts)) == 0 {
+		if err := c.dropSupersededGrace(ctx, pod); err != nil {
+			return 0, err
+		}
+	}
+	klog.V(4).InfoS("Retargeting superseded in-place update",
 		"roleInstance", klog.KObj(instance), "pod", klog.KObj(pod),
-		"fromRevision", oldRevision.Name, "toRevision", updateRevision.Name)
-	return c.updatePod(ctx, instance, &instance.Status, updateRevision, revisions, pod)
+		"fromRevision", claimed.Name, "toRevision", updateRevision.Name)
+	return c.updatePodWithRevision(ctx, instance, status, updateRevision, revisions, pod, oldRevision)
+}
+
+// revisionWithServingImages returns a copy of rev with the pod component's
+// container images replaced by the images the pod currently serves. A pending
+// grace patch means the claimed revision's images never reached the spec.
+func revisionWithServingImages(rev *apps.ControllerRevision, pod *v1.Pod) *apps.ControllerRevision {
+	if rev == nil || len(rev.Data.Raw) == 0 {
+		return rev
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(rev.Data.Raw, &raw); err != nil {
+		return rev
+	}
+	spec, ok := raw["spec"].(map[string]interface{})
+	if !ok {
+		return rev
+	}
+	components, ok := spec["components"].([]interface{})
+	if !ok {
+		return rev
+	}
+	componentName := instanceutil.GetPodComponentName(pod)
+	serving := make(map[string]string, len(pod.Spec.Containers))
+	for i := range pod.Spec.Containers {
+		serving[pod.Spec.Containers[i].Name] = pod.Spec.Containers[i].Image
+	}
+	for _, ci := range components {
+		component, ok := ci.(map[string]interface{})
+		if !ok || component["name"] != componentName {
+			continue
+		}
+		template, ok := component["template"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		templateSpec, ok := template["spec"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		containers, ok := templateSpec["containers"].([]interface{})
+		if !ok {
+			continue
+		}
+		for _, cj := range containers {
+			container, ok := cj.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if name, ok := container["name"].(string); ok {
+				if image, served := serving[name]; served {
+					container["image"] = image
+				}
+			}
+		}
+	}
+	clone := rev.DeepCopy()
+	out, err := json.Marshal(raw)
+	if err != nil {
+		return rev
+	}
+	clone.Data.Raw = out
+	return clone
 }
 
 // dropSupersededGrace removes a pending grace patch for an abandoned revision
