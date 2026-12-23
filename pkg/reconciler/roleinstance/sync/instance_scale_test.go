@@ -4720,7 +4720,7 @@ func TestDeletePodsTreatsGoneAndTerminatingMembersAsHandled(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				},
 			})
-			handled, err := control.deletePods(context.Background(), instance, pods[:1], false)
+			handled, err := control.deletePods(context.Background(), instance, pods[:1], false, "")
 			require.NoError(t, err)
 			require.Equal(t, 1, handled, "already deleting or absent members still count as handled")
 			if state == "terminating" {
@@ -5546,15 +5546,24 @@ func TestGangReplacementLossBeforeObservation(t *testing.T) {
 		}
 		require.Len(t, shown, 1)
 
-		// The live read finds the hidden replacement active: no exemption is
-		// dropped, no budget charge, no error.
+		// The live read finds the hidden replacement active: watch lag. The
+		// evidence is kept so the next reconcile live-reads the slot again
+		// until the informer shows the Pod; no budget charge, no error.
 		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, shown, nil)
 		require.NoError(t, err)
 		d = gangDeletesFor(instance)
-		if d != nil {
-			require.NotContains(t, d.replacements, pods[0].Name, "the live read retired the evidence without a charge")
-		}
+		require.NotNil(t, d)
+		require.Contains(t, d.replacements, pods[0].Name, "the surveillance survives watch lag")
 		require.False(t, instance.Status.RestartBudgetExhausted)
+
+		// If the replacement vanishes inside the watch-lag window, the next
+		// live read confirms absence and charges the budget: the old pods
+		// exemption no longer masks the loss.
+		require.NoError(t, c.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: instance.Namespace, Name: pods[0].Name}}))
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, shown, nil)
+		require.NoError(t, err)
+		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID), "a loss inside the invisibility window is real")
+		require.True(t, instance.Status.RestartBudgetExhausted)
 	})
 }
 
@@ -5608,6 +5617,52 @@ func TestGangRebuildEventEmittedOnce(t *testing.T) {
 	_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
 	require.NoError(t, err)
 	require.Zero(t, countRebuildEvents(), "a progress-free replay must not re-emit the rebuild event")
+}
+
+// TestGangRebuildEventNamesTrigger verifies the rebuild transition event names
+// the member that cannot be updated in place, not the first sibling deleted.
+// The rebuild ordering deliberately deletes the trigger last, so the event
+// must not take its name from the first handled member.
+func TestGangRebuildEventNamesTrigger(t *testing.T) {
+	ctx := context.Background()
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](0),
+	}
+	instance.Status.LastReadyGeneration = instance.Generation
+	pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "revision-1"
+	pods[1].Labels[apps.ControllerRevisionHashLabelKey] = "missing"
+	t.Cleanup(func() {
+		plannedGangDeletes.Delete(instanceKey(instance))
+		waveDeletesIssued.Delete(instanceKey(instance))
+		restartingCache.Delete(instanceKey(instance))
+	})
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(instance).
+		WithObjects(instance, pods[0], pods[1]).Build()
+	recorder := record.NewFakeRecorder(20)
+	control := &realControl{Client: c, apiReader: c, recorder: recorder}
+	// pods[1] carries the unknown revision: it is the trigger. The delete
+	// order puts it LAST, so the first handled member is pods[0].
+	_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+	require.NoError(t, err)
+	for done := false; !done; {
+		select {
+		case e := <-recorder.Events:
+			if strings.Contains(e, "Rebuilding gang") {
+				require.Contains(t, e, pods[1].Name,
+					"the event must name the trigger member, not the first sibling deleted")
+				done = true
+			}
+		default:
+			require.Fail(t, "no rebuild event emitted")
+			done = true
+		}
+	}
 }
 
 func TestGangDeleteKeepsIncarnationBaselines(t *testing.T) {
@@ -5687,6 +5742,11 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		instance.Status.LastReadyGeneration = instance.Generation
 		pods[0].Labels[apps.ControllerRevisionHashLabelKey] = "revision-1"
 		pods[1].Labels[apps.ControllerRevisionHashLabelKey] = "missing"
+		// listBudgetPods selects by the stable instance-name label; carry it so
+		// the budget's live list actually sees the fixture members.
+		for _, pod := range pods {
+			pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		}
 		t.Cleanup(func() {
 			plannedGangDeletes.Delete(instanceKey(instance))
 			waveDeletesIssued.Delete(instanceKey(instance))
@@ -5848,6 +5908,154 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		require.True(t, instance.Status.RestartBudgetExhausted, "an externally lost member must charge the budget")
 	})
 
+	t.Run("ambiguous delete never applied re-issues it with no exemption", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := armedBudgetFixture(t)
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				// An ambiguous transport failure without the request being
+				// applied: the member stays live.
+				if obj.GetName() == pods[0].Name {
+					return fmt.Errorf("unexpected error when reading response body. Please retry. Original error: %w", io.ErrUnexpectedEOF)
+				}
+				return cc.Delete(ctx, obj, opts...)
+			},
+		})
+		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		// The outcome is uncertain: no exemption yet.
+		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{}))
+
+		// The next reconcile's live read finds the member still active with
+		// the same UID: the request never applied, the uncertain entry is
+		// dropped with no exemption, and the delete is re-issued (failing
+		// ambiguously again, which may record a fresh uncertain entry for the
+		// next resolve round — the key invariant is no exemption was granted).
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the delete is re-issued and fails ambiguously again")
+		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID), "an active member never grants the exemption")
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{}), "the member is untouched")
+		liveBudgetCheck(t, control, instance)
+		require.False(t, instance.Status.RestartBudgetExhausted, "no member was lost, so no charge")
+	})
+
+	t.Run("ambiguous delete resolved against a replaced pod keeps the original UID", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := armedBudgetFixture(t)
+		timedOut := false
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == pods[0].Name && !timedOut {
+					timedOut = true
+					// The API applied the DELETE, then the response timed out.
+					if err := cc.Delete(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return apierrors.NewTimeoutError("response lost after apply", 1)
+				}
+				return cc.Delete(ctx, obj, opts...)
+			},
+		})
+		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.Error(t, err)
+
+		// An external actor recreates a same-name Pod with a new UID before
+		// the resolve read (the budget's live list sees the replacement).
+		replacement := pods[0].DeepCopy()
+		replacement.UID = "external-replacement"
+		replacement.ResourceVersion = ""
+		require.NoError(t, c.Create(ctx, replacement))
+
+		// The live read finds a Pod with a new UID: the request took effect.
+		// The exemption must be keyed to the ORIGINAL UID, so the
+		// replacement's own later loss is not pre-explained.
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[1]}, nil)
+		require.NoError(t, err)
+		d := gangDeletesFor(instance)
+		require.NotNil(t, d)
+		require.Equal(t, pods[0].UID, d.pods[pods[0].Name], "the exemption is keyed to the deleted incarnation")
+		require.NotEqual(t, "external-replacement", string(d.pods[pods[0].Name]))
+		require.True(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
+		require.False(t, plannedGangLoss(instance, pods[0].Name, "external-replacement"))
+	})
+
+	t.Run("resolve read error surfaces instead of guessing", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := armedBudgetFixture(t)
+		timedOut, failing := false, false
+		_, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == pods[0].Name && !timedOut {
+					timedOut = true
+					if err := cc.Delete(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return apierrors.NewTimeoutError("response lost after apply", 1)
+				}
+				return cc.Delete(ctx, obj, opts...)
+			},
+			Get: func(ctx context.Context, cc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Pod); ok && failing && key.Name == pods[0].Name {
+					return fmt.Errorf("pod read unavailable")
+				}
+				return cc.Get(ctx, key, obj, opts...)
+			},
+		})
+		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.Error(t, err)
+
+		// The live read that should settle the ambiguous delete fails: the
+		// reconcile surfaces the error and leaves the entry unsettled rather
+		// than exempting or charging on a guess.
+		failing = true
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[1]}, nil)
+		require.ErrorContains(t, err, "resolve gang delete of pod "+pods[0].Name)
+		d := gangDeletesFor(instance)
+		require.NotNil(t, d)
+		require.Contains(t, d.uncertain, pods[0].Name, "the outcome stays unsettled")
+		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
+		require.False(t, instance.Status.RestartBudgetExhausted, "no charge on a guess")
+	})
+
+	t.Run("replacement resolve read error surfaces instead of guessing", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := armedBudgetFixture(t)
+		failing := false
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Get: func(ctx context.Context, cc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Pod); ok && failing && key.Name == pods[0].Name {
+					return fmt.Errorf("pod read unavailable")
+				}
+				return cc.Get(ctx, key, obj, opts...)
+			},
+		})
+		// The rebuild deletes both members and creates the replacements.
+		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
+		require.NoError(t, err)
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, nil, nil)
+		require.NoError(t, err)
+		d := gangDeletesFor(instance)
+		require.Contains(t, d.replacements, pods[0].Name)
+
+		// The informer has not shown the replacement yet and the live read
+		// fails: the reconcile surfaces the error instead of dropping or
+		// keeping the exemption on a guess.
+		live := &corev1.PodList{}
+		require.NoError(t, c.List(ctx, live))
+		var shown []*corev1.Pod
+		for i := range live.Items {
+			if live.Items[i].Name == pods[1].Name {
+				shown = append(shown, &live.Items[i])
+			}
+		}
+		require.Len(t, shown, 1)
+		failing = true
+		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, shown, nil)
+		require.ErrorContains(t, err, "resolve gang replacement of pod "+pods[0].Name)
+		require.False(t, instance.Status.RestartBudgetExhausted, "no charge on a guess")
+	})
+
 	t.Run("external loss behind a first-time NotFound charges the budget", func(t *testing.T) {
 		ctx := context.Background()
 		instance, pods := armedBudgetFixture(t)
@@ -5863,4 +6071,33 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		liveBudgetCheck(t, control, instance)
 		require.True(t, instance.Status.RestartBudgetExhausted, "an externally lost member must charge the budget")
 	})
+}
+
+// TestAmbiguousDeleteError pins the classification contract for every error
+// family: API statuses that prove the server processed the request but cannot
+// confirm the outcome (5xx) and status-less transport failures are ambiguous;
+// definitive API rejections (4xx including 429) are not.
+func TestAmbiguousDeleteError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		ambiguous bool
+	}{
+		{"server timeout 504", apierrors.NewTimeoutError("timeout", 1), true},
+		{"internal error 500", apierrors.NewInternalError(fmt.Errorf("boom")), true},
+		{"service unavailable 503", apierrors.NewServiceUnavailable("try later"), true},
+		{"too many requests 429", apierrors.NewTooManyRequestsError("quota"), false},
+		{"conflict 409", apierrors.NewConflict(schema.GroupResource{Group: "", Resource: "pods"}, "p", fmt.Errorf("conflict")), false},
+		{"forbidden 403", apierrors.NewForbidden(schema.GroupResource{Group: "", Resource: "pods"}, "p", fmt.Errorf("denied")), false},
+		{"not found 404", apierrors.NewNotFound(schema.GroupResource{Group: "", Resource: "pods"}, "p"), false},
+		{"bad request 400", apierrors.NewBadRequest("bad"), false},
+		{"wrapped unexpected EOF", fmt.Errorf("unexpected error when reading response body. Please retry. Original error: %w", io.ErrUnexpectedEOF), true},
+		{"plain connection error", fmt.Errorf("connection reset by peer"), true},
+		{"context deadline", fmt.Errorf("context deadline exceeded: %w", context.DeadlineExceeded), true},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ambiguous, ambiguousDeleteError(tc.err))
+		})
+	}
 }
