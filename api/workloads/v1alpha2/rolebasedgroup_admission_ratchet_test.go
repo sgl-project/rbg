@@ -128,6 +128,42 @@ func TestRatchetRoleInstanceLifecycleViolations(t *testing.T) {
 	repaired.Spec.Roles[0].Lifecycle.PreUpdate.SignalLabels = map[string]string{"example.com/update": "true"}
 	_, err = validator.ValidateUpdate(ctx, added, repaired)
 	require.NoError(t, err, "repairing one role while another violation stays pre-existing must be admitted: %v", err)
+
+	// Violations are identified by role name, hook and signal key: reordering
+	// roles keeps the exemption, while moving the violation to another role does not.
+	ordered := &RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "group"},
+		Spec: RoleBasedGroupSpec{Roles: []RoleSpec{
+			invalid("a", apps.ControllerRevisionHashLabelKey),
+			patternedRole("b"),
+		}},
+	}
+	reordered := ordered.DeepCopy()
+	reordered.Spec.Roles = []RoleSpec{reordered.Spec.Roles[1], reordered.Spec.Roles[0]}
+	_, err = validator.ValidateUpdate(ctx, ordered, reordered)
+	require.NoError(t, err, "reordering roles must keep a persisted lifecycle violation ratcheted: %v", err)
+
+	moved := ordered.DeepCopy()
+	moved.Spec.Roles = []RoleSpec{
+		invalid("b", apps.ControllerRevisionHashLabelKey),
+		patternedRole("a"),
+	}
+	_, err = validator.ValidateUpdate(ctx, ordered, moved)
+	require.Error(t, err, "moving the violation to another role must be rejected")
+	require.Contains(t, err.Error(), "controller-owned label")
+
+	// Removing an earlier valid role must not change a later role's violation identity.
+	earlierRole := &RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "group"},
+		Spec: RoleBasedGroupSpec{Roles: []RoleSpec{
+			patternedRole("a"),
+			invalid("b", apps.ControllerRevisionHashLabelKey),
+		}},
+	}
+	withoutEarlier := earlierRole.DeepCopy()
+	withoutEarlier.Spec.Roles = []RoleSpec{withoutEarlier.Spec.Roles[1]}
+	_, err = validator.ValidateUpdate(ctx, earlierRole, withoutEarlier)
+	require.NoError(t, err, "removing an earlier role must keep the later role's violation ratcheted: %v", err)
 }
 
 func TestRatchetRBGSetRoleInstanceLifecycleViolations(t *testing.T) {
@@ -158,6 +194,37 @@ func TestRatchetRBGSetRoleInstanceLifecycleViolations(t *testing.T) {
 	repaired.Spec.GroupTemplate.Spec.Roles[0].Lifecycle.PreUpdate.SignalLabels = map[string]string{"example.com/update": "true"}
 	_, err = validator.ValidateUpdate(ctx, added, repaired)
 	require.NoError(t, err, "repairing one role while another violation stays pre-existing must be admitted: %v", err)
+
+	// Violations are identified by role name, hook and signal key for RBGSet templates too.
+	templateWithOrdered := rbgSetWithRoles(
+		invalid("a", apps.ControllerRevisionHashLabelKey),
+		patternedRole("b"),
+	)
+	reordered := templateWithOrdered.DeepCopy()
+	reordered.Spec.GroupTemplate.Spec.Roles = []RoleSpec{
+		reordered.Spec.GroupTemplate.Spec.Roles[1],
+		reordered.Spec.GroupTemplate.Spec.Roles[0],
+	}
+	_, err = validator.ValidateUpdate(ctx, templateWithOrdered, reordered)
+	require.NoError(t, err, "reordering template roles must keep a persisted lifecycle violation ratcheted: %v", err)
+
+	moved := templateWithOrdered.DeepCopy()
+	moved.Spec.GroupTemplate.Spec.Roles = []RoleSpec{
+		invalid("b", apps.ControllerRevisionHashLabelKey),
+		patternedRole("a"),
+	}
+	_, err = validator.ValidateUpdate(ctx, templateWithOrdered, moved)
+	require.Error(t, err, "moving the violation to another template role must be rejected")
+	require.Contains(t, err.Error(), "controller-owned label")
+
+	earlierRole := rbgSetWithRoles(
+		patternedRole("a"),
+		invalid("b", apps.ControllerRevisionHashLabelKey),
+	)
+	withoutEarlier := earlierRole.DeepCopy()
+	withoutEarlier.Spec.GroupTemplate.Spec.Roles = []RoleSpec{withoutEarlier.Spec.GroupTemplate.Spec.Roles[1]}
+	_, err = validator.ValidateUpdate(ctx, earlierRole, withoutEarlier)
+	require.NoError(t, err, "removing an earlier template role must keep the later role's violation ratcheted: %v", err)
 }
 
 func TestRatchetAllowsPartialTemplateRepairs(t *testing.T) {
