@@ -426,7 +426,9 @@ func convergeTemplateOwnedAnnotations(
 // deleteOutOfRangeGroupSetChildren repairs the ordinal label of a child whose name still maps to an
 // ordinal below replicas+maxSurge, removes the other children with a broken ordinal label or an
 // ordinal at or above replicas+maxSurge, and returns the remaining children by ordinal plus the
-// ready count the delete budget below is measured against.
+// ready count the delete budget below is measured against. A child still pending a lifecycle-only
+// generation is serving and is kept until its rollout status settles, so lowering maxSurge cannot
+// treat it as a free deletion slot.
 func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
 	replicas int, limits groupSetRolloutLimits,
@@ -457,6 +459,13 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 		}
 		if !valid || index >= replicas+limits.maxSurge {
 			isReady := groupSetChildReady(child)
+			// A hook-only change can advance the child's generation while it keeps
+			// serving. Until its controller observes that write the readiness check
+			// cannot tell it apart from an unavailable child; deleting it here would
+			// spend capacity below minimumReady before the budgeted loop runs.
+			if pendingLifecycleGeneration(child) {
+				continue
+			}
 			if child.DeletionTimestamp.IsZero() && (!isReady || ready > minimumReady) {
 				if err := r.deleteRollingGroupSetChild(ctx, child); err != nil {
 					return existing, ready, changed, err
