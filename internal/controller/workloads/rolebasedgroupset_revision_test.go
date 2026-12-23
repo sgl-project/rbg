@@ -175,6 +175,62 @@ func TestLifecycleThenWorkloadBeforeObservation(t *testing.T) {
 	require.Equal(t, []string{"test-1"}, *updates, "maxUnavailable=1")
 }
 
+// A lifecycle-only write advances a serving child's generation. Until the child's controller
+// observes that write, the readiness check cannot tell the child apart from an unavailable one.
+// Lowering maxSurge in that window must not treat the still-serving out-of-range surge group as a
+// free deletion slot below the availability floor.
+func TestSyncRollingGroupSet_LifecycleWriteKeepsOutOfRangeSurge(t *testing.T) {
+	current := &groupSetRevision{name: "v1", template: revisionTestTemplate(map[string]string{"version": "v1"})}
+	update := &groupSetRevision{name: "v2", template: revisionTestTemplate(map[string]string{"version": "v2"})}
+	set := revisionTestRollingSet(2, update)
+	set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+		Type:     workloadsv1alpha2.RecreateStrategyType,
+		MaxSurge: ptr.To(intstr.FromInt(2)), MaxUnavailable: ptr.To(intstr.FromInt(0)),
+	}
+	// Both base groups are rebuilding; only the two surge groups serve.
+	base0 := revisionTestReadyChild(set, 0, update)
+	base0.Status.Conditions[0].Status = metav1.ConditionFalse
+	base1 := revisionTestReadyChild(set, 1, update)
+	base1.Status.Conditions[0].Status = metav1.ConditionFalse
+	r, updates := revisionTestRollingReconciler(t, set,
+		base0, base1, revisionTestReadyChild(set, 2, update), revisionTestReadyChild(set, 3, update))
+
+	// Change only postReady: the lifecycle sync writes the new configuration into every
+	// matching child, advancing each generation before its controller observes the write.
+	set.Spec.GroupTemplate.Spec.Roles[0].Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PostReady: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/ready": "yes"}},
+	}
+	changed, children := revisionTestSync(t, r, set, current, update)
+	require.True(t, changed)
+	require.Len(t, children.Items, 4)
+	require.ElementsMatch(t, []string{"test-0", "test-1", "test-2", "test-3"}, *updates)
+	*updates = nil
+
+	// Lower maxSurge while the lifecycle writes are still unobserved. Group 3 is out of range
+	// now but still serves, so it must not be deleted as an unavailable group.
+	set.Spec.RolloutStrategy.MaxSurge = ptr.To(intstr.FromInt(1))
+	_, children = revisionTestSync(t, r, set, current, update)
+	require.Len(t, children.Items, 4, "an unobserved lifecycle write is not a free deletion slot")
+	assert.Equal(t, types.UID("original-test-3"), revisionTestGetChild(t, r, set, 3).UID)
+
+	// Even after group 3 observes the write and reports ready, its readiness only restores the
+	// floor (2 ready, minimumReady 2): it is kept until the rebuilt base groups serve again.
+	revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 2))
+	revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 3))
+	changed, children = revisionTestSync(t, r, set, current, update)
+	require.False(t, changed)
+	require.Len(t, children.Items, 4)
+	assert.Equal(t, types.UID("original-test-3"), revisionTestGetChild(t, r, set, 3).UID)
+
+	// Once the rebuilt base groups serve as well, the capacity is surplus and the out-of-range
+	// surge group can be reclaimed.
+	revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 0))
+	revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 1))
+	changed, children = revisionTestSync(t, r, set, current, update)
+	require.True(t, changed)
+	require.Len(t, children.Items, 3)
+}
+
 func TestSyncRollingGroupSetScalingAdapterLabelNoRollout(t *testing.T) {
 	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
 	for _, strategy := range []workloadsv1alpha2.GroupUpdateStrategyType{
