@@ -140,39 +140,108 @@ func TestLifecycleThenWorkloadBeforeObservation(t *testing.T) {
 	require.NoError(t, err)
 	revisionTestSync(t, r, set, current, update)
 	require.Empty(t, *updates, "unobserved lifecycle writes must not create free rollout slots")
-	// The RBG has observed the hook-only write, but its RIS has not.
-	for i := 0; i < 2; i++ {
-		child := revisionTestGetChild(t, r, set, i)
-		child.Status.ObservedGeneration = child.Generation
-		child.Status.Conditions[0].ObservedGeneration = child.Generation
-		child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
-			Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: child.Generation,
-		})
-		require.NoError(t, r.client.Status().Update(ctx, child))
+
+	markObservedRolling := func() {
+		for i := 0; i < 2; i++ {
+			child := revisionTestGetChild(t, r, set, i)
+			child.Status.ObservedGeneration = child.Generation
+			for j := range child.Status.Conditions {
+				if child.Status.Conditions[j].Type == string(workloadsv1alpha2.RoleBasedGroupReady) {
+					child.Status.Conditions[j].ObservedGeneration = child.Generation
+				}
+			}
+			child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
+				Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: child.Generation,
+			})
+			require.NoError(t, r.client.Status().Update(ctx, child))
+		}
 	}
-	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
-	role.Annotations = map[string]string{"example.org/version": "v2"}
-	recreate, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
-	require.NoError(t, err)
-	_, children := revisionTestSync(t, r, set, current, recreate)
-	require.Len(t, children.Items, 2, "serving children must not be reclaimed as free repairs")
-	require.Empty(t, *updates)
+	// The RBG has observed the hook-only write, but its RIS has not.
+	markObservedRolling()
+
 	// A serving rollout may itself be waiting for the removed hook.
 	role.Lifecycle = nil
-	revisionTestSync(t, r, set, current, recreate)
+	revisionTestSync(t, r, set, current, update)
 	for i := 0; i < 2; i++ {
 		child := revisionTestGetChild(t, r, set, i)
 		require.Nil(t, child.Spec.Roles[0].Lifecycle)
 		require.Equal(t, current.name, child.Labels[constants.GroupSetRevisionLabelKey])
 	}
 	*updates = nil
-	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.InPlaceUpdateStrategyType
-	role.Annotations = nil
-	for i := 0; i < 2; i++ {
-		revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, i))
+
+	// A lifecycle-observed serving child advances against the rollout budget:
+	// with maxUnavailable=1 only one of the two serving children is replaced per pass.
+	markObservedRolling()
+	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+	role.Annotations = map[string]string{"example.org/version": "v2"}
+	recreate, err := r.ensureGroupSetRevision(ctx, set, &set.Spec.GroupTemplate)
+	require.NoError(t, err)
+	_, children := revisionTestSync(t, r, set, current, recreate)
+	require.Len(t, children.Items, 1, "maxUnavailable=1 must not replace both serving children at once")
+	require.Equal(t, "test-0", children.Items[0].Name)
+	require.Empty(t, *updates)
+}
+
+// A lifecycle-marked child that observed its generation and reports Ready can
+// still have RollingUpdateInProgress=True from a role-level partition. Once
+// observed it must not stay blocked by the lifecycle guard: the RoleBasedGroupSet
+// must be able to deliver the partition release (0) within the rollout budget.
+func TestSyncRollingGroupSet_ObservedLifecycleChildAdvancesPartitionRelease(t *testing.T) {
+	currentTemplate := revisionTestTemplate(nil)
+	currentTemplate.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+		Type: workloadsv1alpha2.RollingUpdateStrategyType,
+		RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+			Partition: ptr.To(intstr.FromInt32(1)),
+		},
 	}
-	revisionTestSync(t, r, set, current, update)
-	require.Equal(t, []string{"test-1"}, *updates, "maxUnavailable=1")
+	updateTemplate := revisionTestTemplate(nil)
+	updateTemplate.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+		Type: workloadsv1alpha2.RollingUpdateStrategyType,
+		RollingUpdate: &workloadsv1alpha2.RollingUpdate{
+			Partition: ptr.To(intstr.FromInt32(0)),
+		},
+	}
+	current := &groupSetRevision{name: "v1", template: currentTemplate}
+	update := &groupSetRevision{name: "v2", template: updateTemplate}
+
+	readyChild := func(set *workloadsv1alpha2.RoleBasedGroupSet) *workloadsv1alpha2.RoleBasedGroup {
+		child := revisionTestReadyChild(set, 0, current)
+		child.Generation = 2
+		child.Status.ObservedGeneration = 2
+		child.Status.Conditions[0].ObservedGeneration = 2
+		child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
+			Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: 2,
+		})
+		child.Annotations[groupSetLifecycleGenerationAnnotation] = "2"
+		return child
+	}
+
+	for name, tc := range map[string]struct {
+		observedGeneration int64
+		wantUpdates        int
+	}{
+		"unobserved write stays protected": {observedGeneration: 1, wantUpdates: 0},
+		"observed serving child advances":  {observedGeneration: 2, wantUpdates: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := revisionTestRollingSet(1, update)
+			set.Spec.RolloutStrategy = &workloadsv1alpha2.GroupSetRolloutStrategy{
+				Type:           workloadsv1alpha2.InPlaceUpdateStrategyType,
+				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+			}
+			child := readyChild(set)
+			child.Status.ObservedGeneration = tc.observedGeneration
+			r, updates := revisionTestRollingReconciler(t, set, child)
+
+			changed, _ := revisionTestSync(t, r, set, current, update)
+			require.Equal(t, tc.wantUpdates > 0, changed)
+			require.Len(t, *updates, tc.wantUpdates)
+			if tc.wantUpdates > 0 {
+				updated := revisionTestGetChild(t, r, set, 0)
+				require.Equal(t, int32(0), updated.Spec.Roles[0].RolloutStrategy.RollingUpdate.Partition.IntVal)
+			}
+		})
+	}
 }
 
 // A lifecycle-only write advances a serving child's generation. Until the child's controller

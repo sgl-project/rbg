@@ -110,12 +110,28 @@ func groupSetNameOrdinal(set *workloadsv1alpha2.RoleBasedGroupSet, child *worklo
 	return index, err == nil && index >= 0 && strconv.Itoa(index) == suffix
 }
 
+// pendingLifecycleGeneration reports a lifecycle snapshot write the child has
+// not observed yet. Once observed, the child's own readiness and rollout
+// status are authoritative, so the normal rollout budget governs it.
 func pendingLifecycleGeneration(child *workloadsv1alpha2.RoleBasedGroup) bool {
-	return !groupSetChildReady(child) && child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) &&
-		(child.Status.ObservedGeneration < child.Generation || meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)))
+	return child.Status.ObservedGeneration < child.Generation &&
+		child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10)
 }
 
-func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
+// lifecycleGenerationProtected reports a lifecycle-marked child that still
+// serves traffic or has not observed the write, so live lifecycle changes keep
+// syncing to it without advancing its workload.
+func lifecycleGenerationProtected(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	return !groupSetChildReady(child) &&
+		child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) &&
+		(child.Status.ObservedGeneration < child.Generation ||
+			meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)))
+}
+
+// groupSetChildServing reports that the child has observed its generation and
+// reports Ready, regardless of whether a downstream rollout condition has
+// settled.
+func groupSetChildServing(child *workloadsv1alpha2.RoleBasedGroup) bool {
 	if !child.DeletionTimestamp.IsZero() || child.Status.ObservedGeneration < child.Generation ||
 		!meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) {
 		return false
@@ -125,8 +141,26 @@ func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
 	if request, ok := child.Annotations[constants.RolloutRequestAnnotationKey]; ok && child.Status.ObservedRolloutRequest != request {
 		return false
 	}
+	return true
+}
+
+func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	if !groupSetChildServing(child) {
+		return false
+	}
 	rolling := meta.FindStatusCondition(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress))
 	return rolling == nil || (rolling.ObservedGeneration >= child.Generation && rolling.Status == metav1.ConditionFalse)
+}
+
+// groupSetChildBudgetReady reports whether the child consumes rollout budget
+// as a serving replica. A lifecycle-observed child that reports Ready still
+// serves while its downstream rollout condition settles.
+func groupSetChildBudgetReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	if groupSetChildReady(child) {
+		return true
+	}
+	return child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) &&
+		groupSetChildServing(child)
 }
 
 // requestGroupSetChildRollout must be applied to every budgeted write of an existing child, so the
@@ -350,7 +384,7 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 		// or every target would look unavailable on the next pass.
 		// A protected child may be waiting for a hook the new template
 		// removed. Keep its hooks live without advancing its workload.
-		if matches || (valid && index < limits.partition) || pendingLifecycleGeneration(child) {
+		if matches || (valid && index < limits.partition) || lifecycleGenerationProtected(child) {
 			if syncGroupSetLifecycles(set, updated) {
 				// A second template edit can arrive before the child observes
 				// this write. Its stale generation is not a free repair slot.
@@ -437,7 +471,7 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	existing := make(map[int]*workloadsv1alpha2.RoleBasedGroup, len(children.Items))
 	ready := 0
 	for i := range children.Items {
-		if groupSetChildReady(&children.Items[i]) {
+		if groupSetChildBudgetReady(&children.Items[i]) {
 			ready++
 		}
 	}
@@ -458,7 +492,7 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 			}
 		}
 		if !valid || index >= replicas+limits.maxSurge {
-			isReady := groupSetChildReady(child)
+			isReady := groupSetChildBudgetReady(child)
 			// A hook-only change can advance the child's generation while it keeps
 			// serving. Until its controller observes that write the readiness check
 			// cannot tell it apart from an unavailable child; deleting it here would
@@ -617,9 +651,10 @@ func (r *RoleBasedGroupSetReconciler) rolloutGroupSetChildren(
 	})
 	changed := false
 	for _, child := range outdated {
-		isReady := groupSetChildReady(child)
-		// A hook-only change can be observed before downstream rollout status
-		// settles. A still-serving child is not a free repair in that window.
+		isReady := groupSetChildBudgetReady(child)
+		// A lifecycle snapshot write the child has not observed yet is not a
+		// free repair slot. Once observed, a serving child advances against the
+		// rollout budget like any other ready child.
 		if pendingLifecycleGeneration(child) {
 			continue
 		}
