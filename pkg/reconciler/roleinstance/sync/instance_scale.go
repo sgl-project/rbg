@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -136,7 +137,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		if isGangSchedulingEnabled(updateInstance) {
 			for _, pod := range inactivePods {
 				if pod.DeletionTimestamp != nil && IsDesiredMember(updateInstance, pod) {
-					delay, err := c.refreshDuringGangDrain(ctx, updateInstance, updateRevision.Name, pods)
+					delay, err := c.refreshDuringGangDrain(ctx, updateInstance, updateRevision, revisions, pods)
 					if err != nil {
 						return true, 0, err
 					}
@@ -152,8 +153,8 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	return false, 0, nil
 }
 
-// PodRefreshError distinguishes an in-place update failure from creation errors
-// returned by Scale while a gang drains.
+// PodRefreshError distinguishes an in-place refresh or retarget failure from
+// creation errors returned by Scale while a gang drains.
 type PodRefreshError struct {
 	Pod string
 	Err error
@@ -166,13 +167,23 @@ func (e *PodRefreshError) Unwrap() error { return e.Err }
 
 // A positive Scale delay skips Update. Finish existing work without starting
 // updates or replacing any Pod during the drain.
-func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, target string, pods []*v1.Pod) (time.Duration, error) {
+func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pods []*v1.Pod) (time.Duration, error) {
 	delay := restartWaveDrainRequeueAfter
-	control := instancecore.NewForUpdate(instance, target)
+	control := instancecore.NewForUpdate(instance, updateRevision.Name)
 	for _, pod := range pods {
 		// A newer target can arrive after the image changed but before its
-		// readiness gate recovered. Never apply a superseded grace patch.
-		if _, pending := pod.Annotations[constants.InPlaceUpdateGraceKey]; pending && !instanceutil.EqualToRevisionHash("", pod, target) {
+		// grace or readiness gate recovered. Retarget the pending update so the
+		// abandoned revision is neither applied nor left holding the gate
+		// closed until the drain ends.
+		if _, pending := pod.Annotations[constants.InPlaceUpdateGraceKey]; pending && !instanceutil.EqualToRevisionHash("", pod, updateRevision.Name) {
+			retargetDelay, err := c.retargetSupersededGraceDuringDrain(ctx, instance, updateRevision, revisions, pod)
+			if err != nil {
+				return 0, &PodRefreshError{Pod: pod.Name, Err: err}
+			}
+			if retargetDelay > 0 {
+				delay = min(delay, retargetDelay)
+			}
 			continue
 		}
 		result := c.inplaceControl.Refresh(ctx, pod, control.GetUpdateOptions())
@@ -184,6 +195,55 @@ func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *work
 		}
 	}
 	return delay, nil
+}
+
+// retargetSupersededGraceDuringDrain supersedes a Pod's pending grace patch for
+// an abandoned revision: the target moved on after the Pod claimed the
+// abandoned revision's hash but before the grace applied its image. Without a
+// retarget the readiness gate stays closed for the whole drain, and the
+// post-drain refresh would apply the abandoned image before the target
+// supersedes it. The retarget is in-place only: a Pod that cannot reach the
+// target in place keeps serving its current image with the abandoned grace
+// dropped, and the normal update path converges it after the drain. It never
+// deletes a Pod, so the creation barrier keeps holding. In-place update
+// baselines are recorded on the instance status so the retargeted containers
+// keep their crash-detection baselines across the drain.
+func (c *realControl) retargetSupersededGraceDuringDrain(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pod *v1.Pod) (time.Duration, error) {
+	var oldRevision *apps.ControllerRevision
+	for _, r := range revisions {
+		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
+			oldRevision = r
+			break
+		}
+	}
+	opts := instancecore.NewForUpdate(instance, updateRevision.Name).GetUpdateOptions()
+	if oldRevision == nil || !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, opts) {
+		// Drop the abandoned grace patch instead of letting the post-drain
+		// refresh apply it; the Pod keeps serving its current image until the
+		// normal update path converges it after the drain.
+		return 0, c.dropSupersededGrace(ctx, pod)
+	}
+	klog.V(4).InfoS("Retargeting superseded in-place update while gang drains",
+		"roleInstance", klog.KObj(instance), "pod", klog.KObj(pod),
+		"fromRevision", oldRevision.Name, "toRevision", updateRevision.Name)
+	return c.updatePod(ctx, instance, &instance.Status, updateRevision, revisions, pod)
+}
+
+// dropSupersededGrace removes a pending grace patch for an abandoned revision
+// without applying its image, so the abandoned image never reaches the Pod spec.
+func (c *realControl) dropSupersededGrace(ctx context.Context, pod *v1.Pod) error {
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		clone := &v1.Pod{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(pod), clone); err != nil {
+			return err
+		}
+		if _, ok := clone.Annotations[constants.InPlaceUpdateGraceKey]; !ok {
+			return nil
+		}
+		delete(clone.Annotations, constants.InPlaceUpdateGraceKey)
+		return c.Client.Update(ctx, clone)
+	})
 }
 
 type expectationDiff struct {
