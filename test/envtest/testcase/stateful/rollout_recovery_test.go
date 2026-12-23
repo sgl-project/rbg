@@ -190,12 +190,26 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 
 			releaseLifecycleSignal(riKey, drain)
 			updated := awaitRolloutInstance(key, 0, initial.UID, "nginx:2.0")
-			Expect(updated.pod.Labels).NotTo(HaveKey(drain))
 			if strategy == workloadsv1alpha2.RecreatePodUpdateStrategyType {
 				Expect(updated.pod.UID).NotTo(Equal(initial.pod.UID))
 			} else {
 				Expect(updated.pod.UID).To(Equal(initial.pod.UID))
 			}
+			// InPlaceIfPossible can expose the new image before the post-status
+			// mirror cleanup removes the drain label. Poll the fresh Pod until
+			// UID, image and the released drain label agree.
+			expectedPodUID := updated.pod.UID
+			Eventually(func(g Gomega) {
+				var pod corev1.Pod
+				g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(initial.pod), &pod)).To(Succeed())
+				owner := metav1.GetControllerOf(&pod)
+				g.Expect(owner).NotTo(BeNil())
+				g.Expect(owner.UID).To(Equal(updated.UID))
+				g.Expect(pod.UID).To(Equal(expectedPodUID))
+				g.Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:2.0"))
+				g.Expect(pod.Labels).NotTo(HaveKey(drain))
+				updated.pod = pod.DeepCopy()
+			}, timeout, interval).Should(Succeed())
 			makeRolloutPodReady(updated)
 			Eventually(registered, timeout, interval).Should(Succeed())
 		},
