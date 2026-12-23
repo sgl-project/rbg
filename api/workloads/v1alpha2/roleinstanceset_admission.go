@@ -45,9 +45,19 @@ func (v *RoleInstanceSetValidator) ValidateCreate(_ context.Context, obj runtime
 	return nil, ValidateRoleInstanceSetLifecycle(set)
 }
 
-// ValidateUpdate validates a RoleInstanceSet update.
-func (v *RoleInstanceSetValidator) ValidateUpdate(ctx context.Context, _ runtime.Object, newObj runtime.Object) (admission.Warnings, error) {
-	return v.ValidateCreate(ctx, newObj)
+// ValidateUpdate validates a RoleInstanceSet update. It rejects only lifecycle
+// violations this update introduces, so a snapshot persisted while admission
+// was unavailable stays fixable (including finalizer or metadata-only patches).
+func (v *RoleInstanceSetValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
+	oldSet, ok := oldObj.(*RoleInstanceSet)
+	if !ok {
+		return nil, fmt.Errorf("expected *RoleInstanceSet but got %T", oldObj)
+	}
+	newSet, ok := newObj.(*RoleInstanceSet)
+	if !ok {
+		return nil, fmt.Errorf("expected *RoleInstanceSet but got %T", newObj)
+	}
+	return nil, ratchetRoleInstanceSetLifecycle(oldSet, newSet)
 }
 
 // ValidateDelete just implements admission.CustomValidator. Deletion is not

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	apps "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -110,5 +111,65 @@ func TestStandaloneLifecycleRoutesFirstWriteToValidation(t *testing.T) {
 	}
 	if _, err := v.ValidateUpdate(ctx, plain, set); err == nil {
 		t.Fatal("invalid standalone update accepted")
+	}
+}
+
+// A lifecycle snapshot persisted while admission was unavailable must stay
+// fixable: UPDATE compares violations individually, so metadata-only and
+// finalizer-only patches, partial repairs, and updates that introduce a new
+// violation behave like the other admission ratchets.
+func TestRoleInstanceSetValidatorRatchetsPersistedLifecycleViolations(t *testing.T) {
+	ctx := context.Background()
+	persisted := &RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "set",
+			Namespace:  "default",
+			Finalizers: []string{"example.com/keep"},
+		},
+		Spec: RoleInstanceSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "rbg"}},
+			RoleInstanceTemplate: RoleInstanceTemplate{
+				RoleInstanceSpec: RoleInstanceSpec{
+					Lifecycle: &RoleInstanceLifecycle{
+						PreUpdate: &RoleInstanceLifecycleHook{SignalLabels: map[string]string{apps.ControllerRevisionHashLabelKey: "wait"}},
+						PostReady: &RoleInstanceLifecycleHook{SignalLabels: map[string]string{constants.RBGPrefix + "signal": "true"}},
+					},
+				},
+			},
+		},
+	}
+	validator := &RoleInstanceSetValidator{}
+
+	// Metadata-only cleanup: removing a finalizer and editing metadata must not
+	// be rejected by the pre-existing lifecycle violations.
+	metadataOnly := persisted.DeepCopy()
+	metadataOnly.Finalizers = nil
+	metadataOnly.Labels = map[string]string{"team": "a"}
+	if _, err := validator.ValidateUpdate(ctx, persisted, metadataOnly); err != nil {
+		t.Fatalf("metadata-only update of a persisted invalid lifecycle was rejected: %v", err)
+	}
+
+	// Partial repair: fixing one violation while the other stays pre-existing is admitted.
+	partial := persisted.DeepCopy()
+	partial.Spec.RoleInstanceTemplate.Lifecycle.PostReady = nil
+	if _, err := validator.ValidateUpdate(ctx, persisted, partial); err != nil {
+		t.Fatalf("partial lifecycle repair was rejected: %v", err)
+	}
+
+	// Adding a second violation is still rejected and names the new violation.
+	added := persisted.DeepCopy()
+	added.Spec.RoleInstanceTemplate.Lifecycle.PreDelete = &RoleInstanceLifecycleHook{
+		SignalLabels: map[string]string{"statefulset.kubernetes.io/pod-name": "wait"},
+	}
+	_, err := validator.ValidateUpdate(ctx, persisted, added)
+	if err == nil || !strings.Contains(err.Error(), "statefulset.kubernetes.io/pod-name") {
+		t.Fatalf("ValidateUpdate() error = %v, want the new lifecycle violation rejected", err)
+	}
+
+	// A fresh violation on a previously valid set is rejected.
+	valid := persisted.DeepCopy()
+	valid.Spec.RoleInstanceTemplate.Lifecycle = nil
+	if _, err := validator.ValidateUpdate(ctx, valid, added); err == nil {
+		t.Fatal("new lifecycle violation on a valid set accepted")
 	}
 }

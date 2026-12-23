@@ -96,9 +96,6 @@ func (v *RoleBasedGroupSetValidator) ValidateUpdate(ctx context.Context, oldObj,
 	if err := ValidateRestartPolicyWorkloadCompatibility("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
 		return nil, err
 	}
-	if err := validateRoleInstanceLifecycleList("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
-		return nil, err
-	}
 	oldRBGS, ok := oldObj.(*RoleBasedGroupSet)
 	if !ok {
 		return nil, fmt.Errorf("expected *RoleBasedGroupSet but got %T", oldObj)
@@ -108,6 +105,10 @@ func (v *RoleBasedGroupSetValidator) ValidateUpdate(ctx context.Context, oldObj,
 		return nil, err
 	}
 	var allErrs []error
+	if err := ratchetRoleInstanceLifecycleList("spec.groupTemplate.spec.roles",
+		oldRBGS.Spec.GroupTemplate.Spec.Roles, rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
+		allErrs = append(allErrs, err)
+	}
 	if err := validateGroupSetRolloutStrategy(&rbgs.Spec); err != nil {
 		allErrs = append(allErrs, err)
 	}
