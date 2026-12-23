@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -679,6 +680,29 @@ func (r *RoleInstanceSetReconciler) ConstructRoleStatus(
 	return ConstructWorkloadRoleStatus(ctx, rbg, role,
 		roleInstanceSet.Status.Replicas, roleInstanceSet.Status.ReadyReplicas, roleInstanceSet.Status.UpdatedReplicas,
 		roleInstanceSet.Generation, roleInstanceSet.Status.ObservedGeneration), nil
+}
+
+// TemplateMatches reports whether set already carries the instance template that role renders to.
+// The template is stored without a schema, so the API server does not default or prune it.
+func (r *RoleInstanceSetReconciler) TemplateMatches(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+	set *workloadsv1alpha2.RoleInstanceSet,
+) (bool, error) {
+	config, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, role.DeepCopy(), nil, "", set)
+	if err != nil {
+		return false, err
+	}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(config)
+	if err != nil {
+		return false, err
+	}
+	desired := &workloadsv1alpha2.RoleInstanceSet{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj, desired); err != nil {
+		return false, err
+	}
+	return apiequality.Semantic.DeepEqual(desired.Spec.RoleInstanceTemplate, set.Spec.RoleInstanceTemplate), nil
 }
 
 func (r *RoleInstanceSetReconciler) CheckWorkloadReady(
