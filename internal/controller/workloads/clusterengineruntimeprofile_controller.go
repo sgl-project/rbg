@@ -387,12 +387,7 @@ func (r *ClusterEngineRuntimeProfileReconciler) recordEngineRuntimeLabelBackfill
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.generation != obj.GetGeneration() {
-		state.generation = obj.GetGeneration()
-		state.attempts = 0
-		state.retryAt = time.Time{}
-		state.warned = false
-	}
+	state.generation = obj.GetGeneration()
 	state.attempts++
 	if state.attempts < engineRuntimeLabelBackfillRetryLimit {
 		return true, 0
@@ -411,7 +406,11 @@ func (r *ClusterEngineRuntimeProfileReconciler) recordEngineRuntimeLabelBackfill
 }
 
 // shouldAttemptEngineRuntimeLabelBackfill reports whether the object's retry
-// window has elapsed and the next patch may be attempted.
+// window has elapsed and the next patch may be attempted. A spec change allows
+// one attempt at once, so an edit that fixes the failure converges without
+// waiting. It keeps the failure count and the warning: scaling an object is a
+// spec change too, and an autoscaled object whose patch keeps failing would
+// otherwise never back off.
 func (r *ClusterEngineRuntimeProfileReconciler) shouldAttemptEngineRuntimeLabelBackfill(
 	obj client.Object, now time.Time,
 ) (bool, time.Duration) {
@@ -429,9 +428,7 @@ func (r *ClusterEngineRuntimeProfileReconciler) shouldAttemptEngineRuntimeLabelB
 	defer state.mu.Unlock()
 	if state.generation != obj.GetGeneration() {
 		state.generation = obj.GetGeneration()
-		state.attempts = 0
 		state.retryAt = time.Time{}
-		state.warned = false
 		return true, 0
 	}
 	if state.attempts < engineRuntimeLabelBackfillRetryLimit {

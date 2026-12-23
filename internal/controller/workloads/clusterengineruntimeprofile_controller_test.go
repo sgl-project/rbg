@@ -985,23 +985,40 @@ func TestClusterEngineRuntimeProfileLabelBackfillFailureKeysIncludeKind(t *testi
 	assert.Contains(t, events[1], ReasonEngineRuntimeLabelBackfillFailed)
 }
 
-func TestClusterEngineRuntimeProfileLabelBackfillFailureResetsOnGeneration(t *testing.T) {
-	r := &ClusterEngineRuntimeProfileReconciler{}
+// TestClusterEngineRuntimeProfileLabelBackfillGenerationKeepsBackoff covers an
+// object whose spec keeps changing while its label patch keeps failing, such as
+// an autoscaled one: each change allows one attempt at once, and a failure of
+// that attempt continues the backoff instead of starting it over.
+func TestClusterEngineRuntimeProfileLabelBackfillGenerationKeepsBackoff(t *testing.T) {
+	recorder := record.NewFakeRecorder(32)
+	r := &ClusterEngineRuntimeProfileReconciler{Recorder: recorder}
 	obj := controllerRBG("grp-old", "ns-a", "ik")
 	obj.Generation = 1
 	err := errors.New("webhook rejected the patch")
+	now := time.Now()
 
 	for i := 0; i < engineRuntimeLabelBackfillRetryLimit; i++ {
-		_, _ = r.recordEngineRuntimeLabelBackfillFailure(obj, err, time.Now())
+		_, _ = r.recordEngineRuntimeLabelBackfillFailure(obj, err, now)
 	}
-	attempt, retryAfter := r.shouldAttemptEngineRuntimeLabelBackfill(obj, time.Now())
-	assert.False(t, attempt)
-	require.NotZero(t, retryAfter)
 
-	obj.Generation = 2
-	attempt, retryAfter = r.shouldAttemptEngineRuntimeLabelBackfill(obj, time.Now())
-	assert.True(t, attempt)
-	assert.Zero(t, retryAfter)
+	for _, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+		attempt, retryAfter := r.shouldAttemptEngineRuntimeLabelBackfill(obj, now)
+		assert.False(t, attempt, "the retry is not due yet")
+		require.NotZero(t, retryAfter)
+
+		obj.Generation++
+		attempt, retryAfter = r.shouldAttemptEngineRuntimeLabelBackfill(obj, now)
+		assert.True(t, attempt, "a spec change allows one attempt at once")
+		assert.Zero(t, retryAfter)
+
+		retry, scheduledRetry := r.recordEngineRuntimeLabelBackfillFailure(obj, err, now)
+		assert.False(t, retry, "a failure after a spec change must not return to the error retries")
+		assert.Equal(t, want, scheduledRetry, "a failure after a spec change must continue the backoff")
+	}
+
+	events := drainControllerEvents(recorder)
+	assert.Len(t, events, 1, "a spec change must not repeat the warning event")
+	assert.Contains(t, events[0], ReasonEngineRuntimeLabelBackfillFailed)
 }
 
 func TestClusterEngineRuntimeProfileLabelBackfillFailureKeysIncludeUID(t *testing.T) {
