@@ -218,15 +218,14 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 	if mirrorErr != nil {
 		logger.Error(mirrorErr, "Failed to sync lifecycle Pod mirrors")
-		// Keep both failures and the earlier of the workload deadline and the
-		// mirror retry deadline.
-		if res.err == nil {
-			res.err = mirrorErr
-		} else {
-			res.err = errors.Join(res.err, mirrorErr)
-		}
+		// Return the earlier workload/mirror deadline with a nil error when only
+		// mirroring failed: controller-runtime ignores RequeueAfter on error and
+		// rate-limits the retry instead. Real workload errors stay errors.
 		if res.requeue == 0 || lifecycleHookRequeue < res.requeue {
 			res.requeue = lifecycleHookRequeue
+		}
+		if res.err != nil {
+			res.err = errors.Join(res.err, mirrorErr)
 		}
 	}
 	return reconcile.Result{RequeueAfter: res.requeue}, res.err
