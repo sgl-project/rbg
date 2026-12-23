@@ -136,6 +136,61 @@ func ValidateCoordinatedPolicyScaling(policy *CoordinatedPolicy) error {
 	return utilerrors.NewAggregate(allErrs)
 }
 
+// ValidateCoordinatedPolicyRollingUpdate validates every rolling update strategy in
+// the policy.
+//
+// maxSkew, partition and maxUnavailable are IntOrString fields, so the schema admits
+// any string, including one the rollout cannot read. An unreadable maxSkew is treated
+// as a zero skew, an unreadable partition fails every reconcile of the RoleBasedGroup,
+// and an unreadable maxUnavailable is copied into the RoleInstanceSet as it is.
+func ValidateCoordinatedPolicyRollingUpdate(policy *CoordinatedPolicy) error {
+	var allErrs []error
+
+	for i := range policy.Spec.Policies {
+		rule := &policy.Spec.Policies[i]
+		rollingUpdate := rule.Strategy.RollingUpdate
+		if rollingUpdate == nil {
+			continue
+		}
+
+		for _, field := range []struct {
+			name  string
+			value *intstr.IntOrString
+		}{
+			{"maxSkew", rollingUpdate.MaxSkew},
+			{"partition", rollingUpdate.Partition},
+			{"maxUnavailable", rollingUpdate.MaxUnavailable},
+		} {
+			if field.value == nil {
+				continue
+			}
+			if err := validateNonNegativeIntOrPercent(field.value); err != nil {
+				// Not wrapped: the update ratchet compares leaf errors, so the leaf
+				// has to carry the rule and the field.
+				allErrs = append(allErrs, fmt.Errorf(
+					"spec.policies[name=%s].strategy.rollingUpdate.%s: %s", rule.Name, field.name, err))
+			}
+		}
+	}
+
+	return utilerrors.NewAggregate(allErrs)
+}
+
+// validateNonNegativeIntOrPercent accepts a non-negative integer or a non-negative
+// percentage string. It reads the value with the parser the rollout uses, which does
+// not accept a quoted integer such as "1".
+func validateNonNegativeIntOrPercent(value *intstr.IntOrString) error {
+	// Scaling against 100 keeps the sign of a percentage, whatever the role's replicas.
+	scaled, err := intstr.GetScaledValueFromIntOrPercent(value, 100, true)
+	if err != nil {
+		return fmt.Errorf("must be an integer such as 1 or a percentage such as \"10%%\", got %s", quoteBounded(value.String()))
+	}
+	if scaled < 0 {
+		return fmt.Errorf("must not be negative, got %s", quoteBounded(value.String()))
+	}
+	return nil
+}
+
 // validateScalingPercentage rejects any maxSkew the scaling scaler would refuse at
 // reconcile time.
 func validateScalingPercentage(maxSkew *intstr.IntOrString) error {

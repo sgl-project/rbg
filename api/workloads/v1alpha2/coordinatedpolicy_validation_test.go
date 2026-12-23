@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -479,5 +480,107 @@ func TestCoordinatedPolicyValidatorRatchetsStoredViolations(t *testing.T) {
 		_, err := v.ValidateUpdate(context.Background(), stored, updated)
 		assert.ErrorContains(t, err, "spec.policies[name=second].strategy.scaling.maxSkew")
 		assert.NotContains(t, err.Error(), "spec.policies[name=scaling]")
+	})
+}
+
+func rollingUpdatePolicy(ruleName string, rollingUpdate RollingUpdateCoordinationStrategy) *CoordinatedPolicy {
+	return &CoordinatedPolicy{
+		Spec: CoordinatedPolicySpec{
+			Policies: []CoordinatedPolicyRule{
+				{
+					Name:     ruleName,
+					Roles:    []string{"prefill", "decode"},
+					Strategy: CoordinatedPolicyStrategy{RollingUpdate: &rollingUpdate},
+				},
+			},
+		},
+	}
+}
+
+func TestCoordinatedPolicyValidatorRollingUpdate(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+
+	fields := map[string]func(*intstr.IntOrString) RollingUpdateCoordinationStrategy{
+		"maxSkew": func(value *intstr.IntOrString) RollingUpdateCoordinationStrategy {
+			return RollingUpdateCoordinationStrategy{MaxSkew: value}
+		},
+		"partition": func(value *intstr.IntOrString) RollingUpdateCoordinationStrategy {
+			return RollingUpdateCoordinationStrategy{Partition: value}
+		},
+		"maxUnavailable": func(value *intstr.IntOrString) RollingUpdateCoordinationStrategy {
+			return RollingUpdateCoordinationStrategy{MaxUnavailable: value}
+		},
+	}
+	values := []struct {
+		name        string
+		value       *intstr.IntOrString
+		errContains string
+	}{
+		{name: "unset"},
+		{name: "zero", value: skewInt(0)},
+		{name: "integer", value: skewInt(2)},
+		{name: "zero percent", value: skewString("0%")},
+		{name: "percentage", value: skewString("10%")},
+		{name: "full percentage", value: skewString("100%")},
+		{name: "negative integer", value: skewInt(-1), errContains: `must not be negative, got "-1"`},
+		{name: "negative percentage", value: skewString("-1%"), errContains: `must not be negative, got "-1%"`},
+		{name: "quoted integer", value: skewString("1"), errContains: `must be an integer such as 1 or a percentage such as "10%", got "1"`},
+		{name: "word", value: skewString("ten"), errContains: `got "ten"`},
+		{name: "empty string", value: skewString(""), errContains: `got ""`},
+		{name: "padded percentage", value: skewString(" 10%"), errContains: `got " 10%"`},
+		{name: "fractional percentage", value: skewString("2.5%"), errContains: `got "2.5%"`},
+	}
+
+	for field, build := range fields {
+		for _, tt := range values {
+			t.Run(field+"/"+tt.name, func(t *testing.T) {
+				_, err := v.ValidateCreate(context.Background(), rollingUpdatePolicy("rollout", build(tt.value)))
+				if tt.errContains == "" {
+					assert.NoError(t, err)
+					return
+				}
+				assert.ErrorContains(t, err, "spec.policies[name=rollout].strategy.rollingUpdate."+field+": ")
+				assert.ErrorContains(t, err, tt.errContains)
+			})
+		}
+	}
+}
+
+func TestCoordinatedPolicyValidatorRatchetsStoredRollingUpdateViolations(t *testing.T) {
+	v := &CoordinatedPolicyValidator{PerRoleGangMinimumsSupported: true}
+
+	// A policy written before the webhook validated rolling update values.
+	stored := rollingUpdatePolicy("rollout", RollingUpdateCoordinationStrategy{MaxUnavailable: skewString("1")})
+
+	t.Run("label-only update is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Labels = map[string]string{"team": "inference"}
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("repair is admitted", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.RollingUpdate.MaxUnavailable = skewInt(1)
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		assert.NoError(t, err)
+	})
+
+	t.Run("the same value in another field is rejected on its own", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		updated.Spec.Policies[0].Strategy.RollingUpdate.MaxSkew = skewString("1")
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		require.ErrorContains(t, err, "rollingUpdate.maxSkew")
+		assert.NotContains(t, err.Error(), "rollingUpdate.maxUnavailable")
+	})
+
+	t.Run("the same value in another rule is rejected", func(t *testing.T) {
+		updated := stored.DeepCopy()
+		second := updated.Spec.Policies[0].DeepCopy()
+		second.Name = "second"
+		updated.Spec.Policies = append(updated.Spec.Policies, *second)
+		_, err := v.ValidateUpdate(context.Background(), stored, updated)
+		require.ErrorContains(t, err, "spec.policies[name=second]")
+		assert.NotContains(t, err.Error(), "spec.policies[name=rollout]")
 	})
 }
