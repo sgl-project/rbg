@@ -2711,6 +2711,183 @@ func TestGangRollbackObservations(t *testing.T) {
 	}
 }
 
+// TestGangBudgetLiveSlotRecovery covers the live budget revalidation when a
+// surviving member carries another component's labels. The informer path
+// recovers the slot from the Pod name; the budget's live member list must
+// resolve it the same way, otherwise revalidation sees the occupied slot as
+// the missing member and every retry returns before scaling — the restart is
+// never accepted and the instance never recovers.
+func TestGangBudgetLiveSlotRecovery(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, MaxGroupRestarts: ptr.To[int32](1),
+	}
+	for i := range ri.Spec.Components {
+		ri.Spec.Components[i].Template.Spec.Containers = []v1.Container{{Name: "main", Image: "test:a"}}
+	}
+	ri.Spec.Components[1].Template.Annotations = map[string]string{constants.RestartTriggerPolicyAnnotationKey: constants.RestartTriggerPolicyIgnore}
+	rc := revisioncontrol.NewRevisionControl()
+	target, err := rc.NewRevision(ri, 1, new(int32))
+	require.NoError(t, err)
+	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration = ri.Generation, ri.Generation
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
+	scheme := readinessTestScheme(t)
+	require.NoError(t, apps.AddToScheme(scheme))
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).WithObjects(ri).
+		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} })
+	// The router is lost. The surviving sidecar Pod carries the router's
+	// component label and ordinal plus an unknown revision hash; only its name
+	// identifies its real slot.
+	sidecar := newReadinessTestPod(ri, "sidecar")
+	sidecar.UID = types.UID(sidecar.Name)
+	sidecar.Labels = instanceutil.InitComponentPodLabels(ri.Name, "router", 0, ri.GetRoleTemplateType())
+	sidecar.Annotations = ri.Spec.Components[1].Template.Annotations
+	sidecar.Spec = *ri.Spec.Components[1].Template.Spec.DeepCopy()
+	instanceutil.WriteRevisionHash(sidecar, "unknown")
+	builder.WithObjects(sidecar)
+	c := builder.Build()
+	recorder := record.NewFakeRecorder(40)
+	control := synccontrol.New(c, c, recorder, nil)
+	t.Cleanup(func() {
+		control.ClearRestarting(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ri.Namespace, Name: ri.Name}})
+	})
+	r := &reconciler{Client: c, apiReader: c, revisionControl: rc, syncControl: control, recorder: recorder}
+	status := ri.Status.DeepCopy()
+	run := func() {
+		pods, inactive, err := r.getOwnedPods(ctx, ri)
+		require.NoError(t, err)
+		require.NoError(t, r.syncInstance(ctx, ri, status, target, target, []*apps.ControllerRevision{target}, pods, inactive).err)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+		require.False(t, ri.Status.RestartBudgetExhausted)
+	}
+	// The first reconcile accepts the group restart exactly once and issues
+	// the wave deletion of the mislabeled member.
+	run()
+	require.Equal(t, int32(1), ri.Status.GroupRestartCount)
+	pods, inactive, err := r.getOwnedPods(ctx, ri)
+	require.NoError(t, err)
+	require.Empty(t, pods)
+	require.Empty(t, inactive)
+	// Replaying an identical snapshot must not accept a second restart: the
+	// wave drains and completes.
+	run()
+	require.Equal(t, int32(1), ri.Status.GroupRestartCount)
+	// Recovery progresses: the replacements are created and become Ready.
+	run()
+	pods, _, err = r.getOwnedPods(ctx, ri)
+	require.NoError(t, err)
+	require.Len(t, pods, 2)
+	for _, p := range pods {
+		// The fake client does not assign UIDs on creation.
+		p.UID = types.UID("new-" + p.Name)
+		require.NoError(t, r.Update(ctx, p))
+		p.Status = v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+			ContainerStatuses: []v1.ContainerStatus{{Name: "main", ImageID: "test:a", Ready: true}}}
+		require.NoError(t, r.Status().Update(ctx, p))
+	}
+	status.ObservedGeneration = ri.Generation
+	(&realStatusUpdater{Client: r.Client, apiReader: r.apiReader}).calculateStatus(ri, status, nil, pods)
+	require.True(t, hasConditionTrue(status.Conditions, workloadsv1alpha2.RoleInstanceReady))
+	// The accepted restart is still charged exactly once and the group is not
+	// suppressed.
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+	require.Equal(t, int32(1), ri.Status.GroupRestartCount)
+	require.False(t, ri.Status.RestartBudgetExhausted)
+	// A real crash on a replacement still exhausts the remaining budget.
+	crashed := pods[0]
+	if instanceutil.GetPodComponentName(crashed) != "router" {
+		crashed = pods[1]
+	}
+	crashed.Status.ContainerStatuses[0].RestartCount++
+	require.NoError(t, r.Status().Update(ctx, crashed))
+	_, _, err = r.syncControl.Scale(ctx, ri, target, target, []*apps.ControllerRevision{target}, pods, nil)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+	require.True(t, ri.Status.RestartBudgetExhausted)
+}
+
+// TestGangLWSWorkerOrdinalRecovery covers the leader/worker naming pattern.
+// A worker Pod whose component ID label is malformed still resolves from its
+// name (worker names carry ordinal+1): a current worker keeps its UID, and a
+// worker with unknown revision history triggers a whole-batch gang rebuild
+// instead of a single-member replacement.
+func TestGangLWSWorkerOrdinalRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		unknown     bool
+		wantDeletes int
+	}{
+		{name: "current worker keeps its UID"},
+		{name: "unknown worker history rebuilds the batch", unknown: true, wantDeletes: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Labels = map[string]string{constants.RoleTypeLabelKey: string(constants.LeaderWorkerSetTemplateType)}
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.Components[0].Name = "leader"
+			ri.Spec.Components[1].Name = "worker"
+			for i := range ri.Spec.Components {
+				ri.Spec.Components[i].Template.Spec.Containers = []v1.Container{{Name: "main", Image: "test:a"}}
+			}
+			rc := revisioncontrol.NewRevisionControl()
+			target, err := rc.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration = ri.Generation, ri.Generation
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
+			leader := newReadinessTestPod(ri, "leader")
+			leader.UID = types.UID(leader.Name)
+			leader.Labels = instanceutil.InitComponentPodLabels(ri.Name, "leader", 0, ri.GetRoleTemplateType())
+			leader.Spec = *ri.Spec.Components[0].Template.Spec.DeepCopy()
+			instanceutil.WriteRevisionHash(leader, target.Name)
+			// The single worker's name ends in -1 (worker ordinal 0); its ID
+			// label cannot be parsed.
+			worker := newReadinessTestPod(ri, "worker")
+			worker.UID = types.UID(worker.Name)
+			worker.Labels = instanceutil.InitComponentPodLabels(ri.Name, "worker", 0, ri.GetRoleTemplateType())
+			worker.Labels[constants.ComponentIDLabelKey] = "bad"
+			worker.Spec = *ri.Spec.Components[1].Template.Spec.DeepCopy()
+			instanceutil.WriteRevisionHash(worker, target.Name)
+			if tc.unknown {
+				instanceutil.WriteRevisionHash(worker, "unknown")
+			}
+			deletes := 0
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).
+				WithObjects(ri, leader, worker).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						deletes++
+						return cc.Delete(ctx, obj, opts...)
+					},
+				}).Build()
+			recorder := record.NewFakeRecorder(20)
+			control := synccontrol.New(c, c, recorder, nil)
+			t.Cleanup(func() { control.ClearRestarting(ri) })
+			r := &reconciler{Client: c, apiReader: c, revisionControl: rc, syncControl: control, recorder: recorder}
+			status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: target.Name}
+			run := func() error {
+				pods, inactive, err := r.getOwnedPods(ctx, ri)
+				require.NoError(t, err)
+				return r.syncInstance(ctx, ri, status, target, target, []*apps.ControllerRevision{target}, pods, inactive).err
+			}
+			require.NoError(t, run())
+			require.Equal(t, tc.wantDeletes, deletes)
+			if !tc.unknown {
+				// The mislabeled current worker was not treated as excess.
+				p := &v1.Pod{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(worker), p))
+				require.Equal(t, worker.UID, p.UID)
+			}
+		})
+	}
+}
+
 func checkGangReplacementRestart(t *testing.T, r *reconciler, ri *workloadsv1alpha2.RoleInstance, status *workloadsv1alpha2.RoleInstanceStatus, target *apps.ControllerRevision) {
 	t.Helper()
 	ctx := context.Background()
