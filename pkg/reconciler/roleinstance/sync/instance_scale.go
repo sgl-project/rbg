@@ -108,7 +108,11 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	// extra API read is needed: a newly committed plan is picked up on the next
 	// reconcile after the status watch event.
 	if updateInstance.Status.GangReplacement != nil {
-		if deleting, err := c.reconcileGangReplacement(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods); deleting || err != nil {
+		deleting, err := c.reconcileGangReplacement(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods)
+		if errors.Is(err, errGangReplacementStaleGeneration) {
+			return waitForGang(updateInstance, "Waiting for updated RoleInstance generation", nil)
+		}
+		if deleting || err != nil {
 			if err != nil {
 				return true, 0, err
 			}
@@ -131,6 +135,9 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// Always stop here, even on a failed commit. Update must never fall
 		// through to individual Pod deletion for this batch.
 		err := c.startGangReplacement(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods)
+		if errors.Is(err, errGangReplacementStaleGeneration) {
+			return waitForGang(updateInstance, "Waiting for updated RoleInstance generation", nil)
+		}
 		return waitForGang(updateInstance, "Waiting for gang replacement deletion", err)
 	}
 	if diffRes.toDeleteNum > 0 {
