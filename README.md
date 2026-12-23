@@ -323,11 +323,12 @@ and a Pod-template change, such as the worker `serviceName` above, rebuilds the 
 the RoleInstance keeps its identity, unless the role changes component names, sizes, role type or
 port configuration. `RecreatePod` keeps that identity as well when the role type and the component
 shape stay the same and the RoleInstanceSet carries no `spec.lifecycle`: the controller moves the
-instance to the new revision and rebuilds its member Pods. A set that carries `spec.lifecycle` keeps
-the specified-delete replacement so its deletion hooks fire, and a revision that changes the
-component shape falls back to it; both replace the RoleInstance, and neither leaves surge to cover
-it. A stateless role with `maxSurge` above zero can still lose an original RoleInstance to a
-scale-in during a rollout.
+instance to the new revision, and it rebuilds the member Pods only when that revision changes a
+Pod-affecting field. A policy-only revision moves the instance and leaves its Pods, UIDs included,
+running, so it needs no surge. A set that carries `spec.lifecycle` keeps the specified-delete
+replacement so its deletion hooks fire, and a revision that changes the component shape falls back
+to it; both replace the RoleInstance, and neither leaves surge to cover it. A stateless role with
+`maxSurge` above zero can still lose an original RoleInstance to a scale-in during a rollout.
 
 The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
 from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
