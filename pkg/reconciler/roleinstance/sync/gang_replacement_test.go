@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
@@ -482,6 +483,7 @@ func TestGangReplacementScaleInBudget(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), pods[1]))
 	pods[1].Finalizers = []string{"test.rbg.io/hold"}
 	require.NoError(t, c.Update(ctx, pods[1]))
+	require.NoError(t, c.Delete(ctx, pods[1]))
 	live := liveBudgetInstance(t, helper, instance)
 	live.Spec.Components[0].Size = ptr.To[int32](1)
 	require.NoError(t, c.Update(ctx, live))
@@ -646,5 +648,249 @@ func TestGangReplacementTemplateLabelIgnored(t *testing.T) {
 	require.Len(t, current, 2)
 	for i := range current {
 		require.Equal(t, pods[i].UID, current[i].UID)
+	}
+}
+
+// TestGangReplacementStaleGenerationNotCommitted covers a cached RoleInstance
+// whose generation was superseded while the reconcile computed its target
+// revisions: no plan may be committed against the old intent.
+func TestGangReplacementStaleGenerationNotCommitted(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	for _, pod := range pods {
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	}
+	stale := instance.DeepCopy()
+	deletes := 0
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if ri, ok := obj.(*workloadsv1alpha2.RoleInstance); ok {
+				ri.Generation = stale.Generation + 1
+			}
+			return nil
+		},
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			deletes++
+			return cl.Delete(ctx, obj, opts...)
+		},
+	})
+	control := New(c, c, record.NewFakeRecorder(32), nil)
+	handled, delay, err := control.Scale(ctx, stale, target, target, []*apps.ControllerRevision{old, target}, pods, nil)
+	require.NoError(t, err)
+	require.True(t, handled, "a superseded generation must requeue instead of acting")
+	require.Positive(t, delay)
+	require.Zero(t, deletes)
+	require.Nil(t, liveBudgetInstance(t, helper, instance).Status.GangReplacement)
+}
+
+// TestGangReplacementWaitsForCacheAfterUIDChange covers a retry where a
+// selected Pod is replaced by a same-name Pod with a new UID at the target
+// revision while the Pod cache still holds the old incarnation: the transition
+// must wait for the cache instead of falling through to the ordinary update
+// path with stale Pod identities.
+func TestGangReplacementWaitsForCacheAfterUIDChange(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	for _, pod := range pods {
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	}
+	var creates int
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return cl.Create(ctx, obj, opts...)
+			}
+			if obj.GetUID() == "" {
+				obj.SetUID(types.UID("new-" + obj.GetName()))
+			}
+			creates++
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	livePods := func() []*v1.Pod {
+		current, err := helper.listBudgetPods(ctx, instance)
+		require.NoError(t, err)
+		return current
+	}
+	step := func(cached []*v1.Pod) (bool, time.Duration, error) {
+		control := New(c, c, record.NewFakeRecorder(32), nil)
+		live := liveBudgetInstance(t, helper, instance)
+		var active, inactive []*v1.Pod
+		for _, pod := range cached {
+			if pod.DeletionTimestamp != nil {
+				inactive = append(inactive, pod)
+			} else {
+				active = append(active, pod)
+			}
+		}
+		return control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, active, inactive)
+	}
+
+	handled, _, err := step(livePods())
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.NotNil(t, gangPlanOf(t, helper, instance))
+
+	// Delete the first selected Pod and recreate the same name with a new UID
+	// at the target revision; the cache passed to Scale still has the old one.
+	stale := []*v1.Pod{pods[0].DeepCopy(), pods[1].DeepCopy()}
+	require.NoError(t, c.Delete(ctx, pods[0]))
+	replacement := pods[0].DeepCopy()
+	replacement.UID = "replacement-0"
+	replacement.ResourceVersion = ""
+	replacement.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+	require.NoError(t, c.Create(ctx, replacement))
+	creates = 0
+
+	handled, _, err = step(stale)
+	require.NoError(t, err)
+	require.True(t, handled)
+	remaining := livePods()
+	require.Len(t, remaining, 1)
+	require.Equal(t, types.UID("replacement-0"), remaining[0].UID)
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseDeleting, gangPlanOf(t, helper, instance).Phase)
+
+	handled, delay, err := step(stale)
+	require.NoError(t, err)
+	require.True(t, handled, "a stale cached Pod incarnation must hold the reconcile")
+	require.Positive(t, delay)
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseCreating, gangPlanOf(t, helper, instance).Phase)
+	require.Zero(t, creates)
+
+	_, _, err = step(livePods())
+	require.NoError(t, err)
+	if creates == 0 {
+		_, _, err = step(livePods())
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1, creates)
+	var kept *v1.Pod
+	for _, pod := range livePods() {
+		if pod.Name == pods[0].Name {
+			kept = pod
+		}
+	}
+	require.NotNil(t, kept)
+	require.Equal(t, types.UID("replacement-0"), kept.UID)
+	if gangPlanOf(t, helper, instance) != nil {
+		_, _, err = step(livePods())
+		require.NoError(t, err)
+	}
+	require.Nil(t, gangPlanOf(t, helper, instance))
+	require.Len(t, livePods(), 2)
+	for _, pod := range livePods() {
+		require.Equal(t, "1", pod.Labels[apps.ControllerRevisionHashLabelKey])
+	}
+}
+
+// TestGangReplacementCreatingWaitsForTerminatingReplacement covers a
+// replacement Pod that receives a deletion timestamp before the plan clears:
+// the Creating phase must persist until a live replacement exists in the slot.
+func TestGangReplacementCreatingWaitsForTerminatingReplacement(t *testing.T) {
+	ctx := context.Background()
+	instance, pods := restartScaleFixture()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	instance.Spec.RestartPolicyConfig = nil
+	instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+	instance.Status.CurrentRevision = old.Name
+	instance.Status.UpdateRevision = target.Name
+	for _, pod := range pods {
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+	}
+	var creates int
+	c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return cl.Create(ctx, obj, opts...)
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName() + fmt.Sprintf("-%d", creates)))
+			creates++
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	livePods := func() []*v1.Pod {
+		current, err := helper.listBudgetPods(ctx, instance)
+		require.NoError(t, err)
+		return current
+	}
+	step := func() (bool, time.Duration, error) {
+		control := New(c, c, record.NewFakeRecorder(32), nil)
+		live := liveBudgetInstance(t, helper, instance)
+		var active, inactive []*v1.Pod
+		for _, pod := range livePods() {
+			if pod.DeletionTimestamp != nil {
+				inactive = append(inactive, pod)
+			} else {
+				active = append(active, pod)
+			}
+		}
+		return control.Scale(ctx, live, target, target, []*apps.ControllerRevision{old, target}, active, inactive)
+	}
+
+	_, _, err := step()
+	require.NoError(t, err) // commit plan
+	_, _, err = step()
+	require.NoError(t, err) // drain selected Pods
+	require.Empty(t, livePods())
+	if _, _, err = step(); creates == 0 && err == nil {
+		_, _, err = step()
+	}
+	require.NoError(t, err)
+	require.Len(t, livePods(), 2)
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseCreating, gangPlanOf(t, helper, instance).Phase)
+
+	// Hold one replacement Terminating: it still occupies the slot name at the
+	// target revision but must not satisfy creation.
+	held := livePods()[0]
+	liveHeld := &v1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(held), liveHeld))
+	liveHeld.Finalizers = []string{"test.rbg.io/hold"}
+	require.NoError(t, c.Update(ctx, liveHeld))
+	require.NoError(t, c.Delete(ctx, liveHeld))
+	_, delay, err := step()
+	require.NoError(t, err)
+	require.Positive(t, delay)
+	require.NotNil(t, gangPlanOf(t, helper, instance))
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseCreating, gangPlanOf(t, helper, instance).Phase)
+
+	// Release the finalizer and let the slot refill before the plan clears.
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(held), liveHeld))
+	liveHeld.Finalizers = nil
+	require.NoError(t, c.Update(ctx, liveHeld))
+	for i := 0; i < 3 && creates < 3; i++ {
+		_, _, err = step()
+		require.NoError(t, err)
+	}
+	require.Equal(t, 3, creates)
+	if gangPlanOf(t, helper, instance) != nil {
+		_, _, err = step()
+		require.NoError(t, err)
+	}
+	require.Nil(t, gangPlanOf(t, helper, instance))
+	require.Len(t, livePods(), 2)
+	for _, pod := range livePods() {
+		require.Equal(t, "1", pod.Labels[apps.ControllerRevisionHashLabelKey])
 	}
 }

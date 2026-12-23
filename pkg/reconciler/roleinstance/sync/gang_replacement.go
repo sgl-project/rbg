@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -34,6 +35,12 @@ import (
 	instancecore "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/core"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 )
+
+// errGangReplacementStaleGeneration signals that the API server holds a newer
+// RoleInstance generation than the cached copy this reconcile computed its
+// revisions from. The spec watch supplies fresh intent; acting now could commit
+// or complete a plan against an obsolete target revision.
+var errGangReplacementStaleGeneration = errors.New("RoleInstance generation changed while reconciling gang replacement")
 
 // GangReplacementPlan returns the committed whole-gang replacement plan.
 func GangReplacementPlan(instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.GangReplacementStatus {
@@ -121,6 +128,9 @@ func (c *realControl) updateGangReplacement(ctx context.Context, instance *workl
 			result = nil
 			return nil
 		}
+		if fresh.Generation != instance.Generation {
+			return errGangReplacementStaleGeneration
+		}
 		current := cloneGangPlan(fresh.Status.GangReplacement)
 		next := cloneGangPlan(mutate(cloneGangPlan(current)))
 		if gangPlanEqual(current, next) {
@@ -154,6 +164,9 @@ func (c *realControl) commitGangReplacement(ctx context.Context, instance *workl
 		}
 		if fresh.DeletionTimestamp != nil {
 			return nil
+		}
+		if fresh.Generation != instance.Generation {
+			return errGangReplacementStaleGeneration
 		}
 		if fresh.Status.GangReplacement != nil {
 			instance.Status.GangReplacement = fresh.Status.GangReplacement.DeepCopy()
@@ -204,7 +217,13 @@ func (c *realControl) startGangReplacement(ctx context.Context, instance *worklo
 	if err != nil {
 		return err
 	}
-	if fresh.DeletionTimestamp != nil || !isGangSchedulingEnabled(fresh) || fresh.Status.GangReplacement != nil {
+	if fresh.DeletionTimestamp != nil {
+		return nil
+	}
+	if fresh.Generation != instance.Generation {
+		return errGangReplacementStaleGeneration
+	}
+	if !isGangSchedulingEnabled(fresh) || fresh.Status.GangReplacement != nil {
 		return nil
 	}
 	live, err := c.liveGangPods(ctx, fresh, active, inactive)
@@ -228,11 +247,37 @@ func (c *realControl) startGangReplacement(ctx context.Context, instance *worklo
 	return c.commitGangReplacement(ctx, instance, members)
 }
 
+// gangPodsCached reports whether every live desired Pod has the same identity
+// in the cached snapshots, so the normal scale and update path never acts on an
+// earlier incarnation of a replaced Pod.
+func gangPodsCached(instance *workloadsv1alpha2.RoleInstance, liveDesired []*v1.Pod, snapshots ...[]*v1.Pod) bool {
+	observed := make(map[string]types.UID)
+	for _, snapshot := range snapshots {
+		for _, pod := range snapshot {
+			if IsDesiredMember(instance, pod) {
+				observed[pod.Name] = pod.UID
+			}
+		}
+	}
+	for _, pod := range liveDesired {
+		if observed[pod.Name] != pod.UID {
+			return false
+		}
+	}
+	return true
+}
+
 // gangCreationComplete reports whether every desired slot exists at the target
 // revision with an owned Pod.
 func gangCreationComplete(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod, target *apps.ControllerRevision) bool {
 	present := make(map[string]map[int32]bool, len(instance.Spec.Components))
 	for _, pod := range pods {
+		// A terminating Pod still occupies its slot name but does not satisfy
+		// creation: clearing the plan now would drop restart accounting and the
+		// drain guard while the refill is still incomplete.
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
 		if target != nil && !instanceutil.EqualToRevisionHash("", pod, target.Name) {
 			return false
 		}
@@ -268,102 +313,114 @@ func (c *realControl) reconcileGangReplacement(ctx context.Context, instance *wo
 	if err != nil {
 		return true, err
 	}
+	if fresh.Generation != instance.Generation {
+		return true, errGangReplacementStaleGeneration
+	}
 	plan := cloneGangPlan(fresh.Status.GangReplacement)
 	if plan == nil {
 		instance.Status.GangReplacement = nil
 		return false, nil
 	}
-	instance.Status.GangReplacement = cloneGangPlan(plan)
 	live, err := c.liveGangPods(ctx, fresh, active, inactive)
 	if err != nil {
 		return true, err
 	}
 	liveDesired := desiredGangPods(fresh, live)
-	switch plan.Phase {
-	case workloadsv1alpha2.GangReplacementPhaseDeleting:
-		byName := make(map[string]*v1.Pod, len(liveDesired))
-		for _, pod := range liveDesired {
-			byName[pod.Name] = pod
-		}
-		remaining := make(map[string]string, len(plan.Members))
-		var pending []*v1.Pod
-		for name, uid := range plan.Members {
-			pod := byName[name]
-			if pod == nil || string(pod.UID) != uid {
-				// Either the selected Pod is gone, or a new same-name Pod with
-				// a different UID took its place. Never touch the new UID.
+	for {
+		instance.Status.GangReplacement = cloneGangPlan(plan)
+		switch plan.Phase {
+		case workloadsv1alpha2.GangReplacementPhaseDeleting:
+			byName := make(map[string]*v1.Pod, len(liveDesired))
+			for _, pod := range liveDesired {
+				byName[pod.Name] = pod
+			}
+			remaining := make(map[string]string, len(plan.Members))
+			var pending []*v1.Pod
+			for name, uid := range plan.Members {
+				pod := byName[name]
+				if pod == nil || string(pod.UID) != uid {
+					// Either the selected Pod is gone, or a new same-name Pod
+					// with a different UID took its place. Never touch the new
+					// UID.
+					continue
+				}
+				remaining[name] = uid
+				if pod.DeletionTimestamp == nil {
+					pending = append(pending, pod)
+				}
+			}
+			if len(remaining) == 0 {
+				updated, err := c.updateGangReplacement(ctx, instance, func(p *workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
+					if p == nil {
+						return nil
+					}
+					p.Phase = workloadsv1alpha2.GangReplacementPhaseCreating
+					p.Members = nil
+					return p
+				})
+				if err != nil {
+					return true, err
+				}
+				if updated == nil {
+					return true, nil
+				}
+				plan = updated
 				continue
 			}
-			remaining[name] = uid
-			if pod.DeletionTimestamp == nil {
-				pending = append(pending, pod)
-			}
-		}
-		if len(remaining) != len(plan.Members) {
-			updated, err := c.updateGangReplacement(ctx, instance, func(p *workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
-				if p == nil {
-					return nil
+			if len(remaining) != len(plan.Members) {
+				updated, err := c.updateGangReplacement(ctx, instance, func(p *workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
+					if p == nil {
+						return nil
+					}
+					p.Members = remaining
+					return p
+				})
+				if err != nil {
+					return true, err
 				}
-				p.Members = remaining
-				return p
-			})
-			if err != nil {
-				return true, err
-			}
-			if updated != nil {
+				if updated == nil {
+					return true, nil
+				}
 				plan = updated
 				instance.Status.GangReplacement = cloneGangPlan(updated)
 			}
-		}
-		if len(remaining) == 0 {
-			updated, err := c.updateGangReplacement(ctx, instance, func(p *workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
-				if p == nil {
-					return nil
+			if len(pending) > 0 {
+				// Rebuild the in-memory bindings from live members after a restart.
+				RecordNodeBindings(c.bindings, fresh, pending)
+				if _, err := c.deletePods(ctx, fresh, pending); err != nil {
+					return true, err
 				}
-				p.Phase = workloadsv1alpha2.GangReplacementPhaseCreating
-				p.Members = nil
-				return p
-			})
-			if err != nil {
-				return true, err
 			}
-			if updated != nil {
-				instance.Status.GangReplacement = cloneGangPlan(updated)
-			}
-			// Continue in the same reconcile: ordinary topology scaling now
-			// creates the replacement group at the target revision.
-			return false, nil
-		}
-		if len(pending) > 0 {
-			// Rebuild the in-memory bindings from live members after a restart.
-			RecordNodeBindings(c.bindings, fresh, pending)
-			if _, err := c.deletePods(ctx, fresh, pending); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
+			return true, nil
 
-	case workloadsv1alpha2.GangReplacementPhaseCreating:
-		if gangCreationComplete(fresh, liveDesired, updateRevision) {
+		case workloadsv1alpha2.GangReplacementPhaseCreating:
+			if gangCreationComplete(fresh, liveDesired, updateRevision) {
+				if _, err := c.updateGangReplacement(ctx, instance, func(*workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
+					return nil
+				}); err != nil {
+					return true, err
+				}
+				instance.Status.GangReplacement = nil
+			}
+			// Continue in the same reconcile only once the Pod cache reflects
+			// the live identities; otherwise the ordinary update path could act
+			// on an earlier Pod incarnation with the same name.
+			if !gangPodsCached(fresh, liveDesired, active, inactive) {
+				return true, nil
+			}
+			return false, nil
+
+		default:
+			// An unknown phase must not strand the instance: clear it and let
+			// ordinary reconciliation continue.
 			if _, err := c.updateGangReplacement(ctx, instance, func(*workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
 				return nil
 			}); err != nil {
 				return true, err
 			}
 			instance.Status.GangReplacement = nil
+			return false, nil
 		}
-		return false, nil
-
-	default:
-		// An unknown phase must not strand the instance: clear it and let
-		// ordinary reconciliation continue.
-		if _, err := c.updateGangReplacement(ctx, instance, func(*workloadsv1alpha2.GangReplacementStatus) *workloadsv1alpha2.GangReplacementStatus {
-			return nil
-		}); err != nil {
-			return true, err
-		}
-		instance.Status.GangReplacement = nil
-		return false, nil
 	}
 }
 

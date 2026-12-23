@@ -169,9 +169,10 @@ func alreadyConvergedAt(instance *workloadsv1alpha2.RoleInstance, target string)
 
 // gangReplacementPlan returns the committed replacement plan for status
 // calculations. The plan carried on newStatus was refreshed from the API by
-// Scale, so it is authoritative even when the Pod informer snapshot is stale.
+// Scale, so it is authoritative even when the Pod informer snapshot is stale or
+// when Scale has just cleared a completed plan.
 func gangReplacementPlan(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) *workloadsv1alpha2.GangReplacementStatus {
-	if newStatus != nil && newStatus.GangReplacement != nil {
+	if newStatus != nil {
 		return newStatus.GangReplacement
 	}
 	return synccontrol.GangReplacementPlan(instance)
@@ -235,7 +236,12 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 		componentSize += *component.Size
 	}
 	if newStatusUpdatedReplicas == newStatusReplicas && newStatusReplicas == componentSize {
-		newStatus.CurrentRevision = newStatus.UpdateRevision
+		// A committed gang replacement still owns the rollout: a stale Pod
+		// snapshot must not declare the target revision current before the
+		// replacement plan clears.
+		if plan == nil {
+			newStatus.CurrentRevision = newStatus.UpdateRevision
+		}
 		// Garbage-collect baselines for pods that no longer exist, and prune
 		// container entries whose container is missing from the active Pod or
 		// whose RestartCount dropped below the recorded baseline (proving the
@@ -749,6 +755,13 @@ func replaceConditionFrom(
 	}
 }
 
+// needsLiveStatusRead reports whether a status write must read the RoleInstance
+// from the API server instead of the informer cache, so restart bookkeeping
+// and a committed gang replacement plan are never rolled back by a stale copy.
+func (r *realStatusUpdater) needsLiveStatusRead(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, restartWrite bool) bool {
+	return r.apiReader != nil && (restartWrite || newStatus.GangReplacement != nil || instance.Status.GangReplacement != nil)
+}
+
 // A first crash after cleanup can start a wave with no baselines left.
 // Its Pod deletions still need to survive a concurrent spec update.
 func startsUnbudgetedWave(instance *workloadsv1alpha2.RoleInstance, next *workloadsv1alpha2.RoleInstanceStatus) bool {
@@ -781,7 +794,7 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 	return retry.OnError(retry.DefaultBackoff, retriable, func() error {
 		clone := &workloadsv1alpha2.RoleInstance{}
 		reader := client.Reader(r.Client)
-		if r.apiReader != nil && (budgetManaged || restartEffects || newStatus.GangReplacement != nil || instance.Status.GangReplacement != nil) {
+		if r.needsLiveStatusRead(instance, newStatus, budgetManaged || restartEffects) {
 			reader = r.apiReader
 		}
 		if err := reader.Get(ctx, types.NamespacedName{Namespace: instance.Namespace, Name: instance.Name}, clone); err != nil {
