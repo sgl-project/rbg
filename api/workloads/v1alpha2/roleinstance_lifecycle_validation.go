@@ -85,6 +85,37 @@ func ValidateRoleInstanceLifecycle(
 	lifecycle *RoleInstanceLifecycle,
 	selector *metav1.LabelSelector,
 ) error {
+	return validateRoleInstanceLifecycleConfig(path, path, lifecycle, selector)
+}
+
+// lifecycleViolation is one static lifecycle violation. Admission compares
+// violationKey across updates, so identity is based on the owning role name,
+// hook and signal key while the message keeps the display path with indices.
+type lifecycleViolation struct {
+	key string
+	msg string
+}
+
+func (v lifecycleViolation) Error() string        { return v.msg }
+func (v lifecycleViolation) violationKey() string { return v.key }
+
+func newLifecycleViolation(identity, kind, hookName, signalKey, msg string) error {
+	keyParts := []string{identity, kind}
+	if hookName != "" {
+		keyParts = append(keyParts, hookName)
+	}
+	if signalKey != "" {
+		keyParts = append(keyParts, signalKey)
+	}
+	return lifecycleViolation{key: strings.Join(keyParts, "\x00"), msg: msg}
+}
+
+func validateRoleInstanceLifecycleConfig(
+	identity string,
+	path string,
+	lifecycle *RoleInstanceLifecycle,
+	selector *metav1.LabelSelector,
+) error {
 	if !HasRoleInstanceLifecycleHooks(lifecycle) {
 		return nil
 	}
@@ -96,46 +127,49 @@ func ValidateRoleInstanceLifecycle(
 			continue
 		}
 		if len(hook.SignalLabels) == 0 {
-			errs = append(errs, fmt.Errorf("%s.%s.signalLabels must not be empty", path, hookName))
+			errs = append(errs, newLifecycleViolation(identity, "empty-signal-labels", hookName, "",
+				fmt.Sprintf("%s.%s.signalLabels must not be empty", path, hookName)))
 			continue
 		}
 		for key, value := range hook.SignalLabels {
 			if key == "" {
-				errs = append(errs, fmt.Errorf("%s.%s.signalLabels key must not be empty", path, hookName))
+				errs = append(errs, newLifecycleViolation(identity, "empty-signal-label-key", hookName, "",
+					fmt.Sprintf("%s.%s.signalLabels key must not be empty", path, hookName)))
 				continue
 			}
 			if strings.HasPrefix(key, constants.RBGPrefix) {
-				errs = append(errs, fmt.Errorf(
-					"%s.%s.signalLabels[%s] uses reserved prefix %q", path, hookName, key, constants.RBGPrefix))
+				errs = append(errs, newLifecycleViolation(identity, "reserved-prefix", hookName, key,
+					fmt.Sprintf("%s.%s.signalLabels[%s] uses reserved prefix %q", path, hookName, key, constants.RBGPrefix)))
 				continue
 			}
 			if key == apps.ControllerRevisionHashLabelKey || key == apps.StatefulSetPodNameLabel {
-				errs = append(errs, fmt.Errorf("%s.%s.signalLabels[%s] collides with a controller-owned label", path, hookName, key))
+				errs = append(errs, newLifecycleViolation(identity, "controller-owned-label", hookName, key,
+					fmt.Sprintf("%s.%s.signalLabels[%s] collides with a controller-owned label", path, hookName, key)))
 				continue
 			}
 			if reasons := kubevalidation.IsQualifiedName(key); len(reasons) > 0 {
-				errs = append(errs, fmt.Errorf(
-					"%s.%s.signalLabels[%s] is not a valid Kubernetes label key: %s",
-					path, hookName, key, strings.Join(reasons, ", ")))
+				errs = append(errs, newLifecycleViolation(identity, "invalid-label-key", hookName, key,
+					fmt.Sprintf("%s.%s.signalLabels[%s] is not a valid Kubernetes label key: %s",
+						path, hookName, key, strings.Join(reasons, ", "))))
 				continue
 			}
 			if reasons := kubevalidation.IsValidLabelValue(value); len(reasons) > 0 {
-				errs = append(errs, fmt.Errorf(
-					"%s.%s.signalLabels[%s] has invalid value %q: %s",
-					path, hookName, key, value, strings.Join(reasons, ", ")))
+				errs = append(errs, newLifecycleViolation(identity, "invalid-label-value", hookName, key,
+					fmt.Sprintf("%s.%s.signalLabels[%s] has invalid value %q: %s",
+						path, hookName, key, value, strings.Join(reasons, ", "))))
 				continue
 			}
 			if selector != nil {
 				if _, found := selector.MatchLabels[key]; found {
-					errs = append(errs, fmt.Errorf(
-						"%s.%s.signalLabels[%s] collides with the owning selector",
-						path, hookName, key))
+					errs = append(errs, newLifecycleViolation(identity, "selector-match-label", hookName, key,
+						fmt.Sprintf("%s.%s.signalLabels[%s] collides with the owning selector",
+							path, hookName, key)))
 				}
 				for _, expression := range selector.MatchExpressions {
 					if expression.Key == key {
-						errs = append(errs, fmt.Errorf(
-							"%s.%s.signalLabels[%s] collides with owning selector expression %q",
-							path, hookName, key, expression.Key))
+						errs = append(errs, newLifecycleViolation(identity, "selector-expression", hookName, key,
+							fmt.Sprintf("%s.%s.signalLabels[%s] collides with owning selector expression %q",
+								path, hookName, key, expression.Key)))
 						break
 					}
 				}
@@ -153,8 +187,8 @@ func ValidateRoleInstanceLifecycle(
 		}
 		for key := range selectorKeys {
 			if key == constants.RoleInstanceLifecycleHookStateKey || key == constants.RoleInstancePreDeleteGuardLabelKey {
-				errs = append(errs, fmt.Errorf(
-					"selector key %s is reserved for RoleInstance lifecycle coordination", key))
+				errs = append(errs, newLifecycleViolation(identity, "selector-reserved-key", "", key,
+					fmt.Sprintf("selector key %s is reserved for RoleInstance lifecycle coordination", key)))
 			}
 		}
 	}
