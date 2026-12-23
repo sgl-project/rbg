@@ -49,6 +49,9 @@ func (v *RoleBasedGroupSetValidator) ValidateCreate(ctx context.Context, obj run
 	if err := ValidateRestartPolicyWorkloadCompatibility("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
 		return nil, err
 	}
+	if err := validateRoleInstanceLifecycleList("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
+		return nil, err
+	}
 
 	if err := validateRBGSetExcludedOrdinals(rbgs); err != nil {
 		return nil, err
@@ -102,6 +105,10 @@ func (v *RoleBasedGroupSetValidator) ValidateUpdate(ctx context.Context, oldObj,
 		return nil, err
 	}
 	var allErrs []error
+	if err := ratchetRoleInstanceLifecycleList("spec.groupTemplate.spec.roles",
+		oldRBGS.Spec.GroupTemplate.Spec.Roles, rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
+		allErrs = append(allErrs, err)
+	}
 	if err := validateGroupSetRolloutStrategy(&rbgs.Spec); err != nil {
 		allErrs = append(allErrs, err)
 	}

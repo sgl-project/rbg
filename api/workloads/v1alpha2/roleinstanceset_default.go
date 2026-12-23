@@ -22,6 +22,8 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 )
 
 // RoleInstanceSetDefaulter normalizes legacy update-strategy type values on
@@ -41,5 +43,13 @@ func (d *RoleInstanceSetDefaulter) Default(_ context.Context, obj runtime.Object
 		return fmt.Errorf("expected *RoleInstanceSet but got %T", obj)
 	}
 	ris.Spec.UpdateStrategy.Type = NormalizeUpdateStrategyType(ris.Spec.UpdateStrategy.Type)
+	// Standalone sets have no parent to route the first hook write to
+	// validation. Mutating admission runs before the validator's selector.
+	if HasRoleInstanceLifecycleHooks(ris.Spec.RoleInstanceTemplate.Lifecycle) {
+		if ris.Labels == nil {
+			ris.Labels = make(map[string]string)
+		}
+		ris.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey] = constants.RoleInstanceLifecycleConfiguredLabelValue
+	}
 	return nil
 }

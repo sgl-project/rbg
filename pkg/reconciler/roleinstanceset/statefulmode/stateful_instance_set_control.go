@@ -27,6 +27,7 @@ import (
 
 	apps "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -36,6 +37,8 @@ import (
 	"k8s.io/kubernetes/pkg/controller/history"
 	"k8s.io/utils/lru"
 	"k8s.io/utils/ptr"
+	sigsclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceinplace "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
@@ -226,8 +229,33 @@ type defaultStatefulInstanceSetControl struct {
 	revisionEqualityCache *lru.Cache
 }
 
+// Snapshot propagation and the Stateful controller read from the cache
+// separately. A new set target can arrive between the reads, or the RI
+// watch may still predate a successful patch. Never publish the new target
+// to an instance before it has the matching lifecycle configuration.
+func lifecycleSnapshotsPending(set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) bool {
+	if set.DeletionTimestamp != nil {
+		return false
+	}
+	desired := set.Spec.RoleInstanceTemplate.Lifecycle.Effective()
+	for _, instance := range instances {
+		if instance.DeletionTimestamp != nil {
+			continue
+		}
+		current := instance.Spec.Lifecycle.Effective()
+		if current != desired && !equality.Semantic.DeepEqual(current, desired) {
+			return true
+		}
+	}
+	return false
+}
+
 // UpdateStatefulInstanceSet executes the core logic loop for a stateful set managing instances
 func (ssc *defaultStatefulInstanceSetControl) UpdateStatefulInstanceSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) error {
+	if lifecycleSnapshotsPending(set, instances) {
+		durationStore.Push(getInstanceSetKey(set), time.Second)
+		return nil
+	}
 	set = set.DeepCopy()
 
 	// list all revisions and sort them
@@ -1274,17 +1302,22 @@ func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 		return true, nil
 	}
 	if isTerminating(instance) {
-		return false, nil
+		// A KEP-527 preDelete drain runs while the reserved finalizer holds
+		// the deleting RoleInstance. Keep OrderedReady serialization until
+		// the object is gone, replacing the set-level hook wait.
+		return monotonic && controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer), nil
 	}
-
 	klog.V(2).InfoS("InstanceSet terminating condemned Instance", "instanceSet", klog.KObj(set), "instance", klog.KObj(instance))
 	_, deleting, err := ssc.deleteInstance(set, instance)
 	if err != nil {
 		return monotonic, err
 	}
 
-	// Only a pending hook holds the next ordinal. Once deletion starts, rollout can proceed.
-	return monotonic && !deleting, nil
+	// Hold the next ordinal only while a preDelete drain can be in flight
+	// behind the reserved finalizer; a plain deletion keeps main's one-pass
+	// pacing for workloads that never opted into lifecycle hooks.
+	return monotonic && (!deleting ||
+		controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer)), nil
 }
 
 // restoreRetainedInstances cancels a drain when the desired topology again
@@ -1430,7 +1463,10 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	return result.InPlaceUpdate, nil
 }
 
-// deleteInstance deletes an instance and returns if it was actually deleted
+// deleteInstance deletes an instance and returns if it was actually deleted.
+// KEP-527 preDelete is deliberately not gated here: the RoleInstance
+// controller runs the hook while the reserved finalizer holds the deleting
+// object, so the drain follows the deletion intent instead of preceding it.
 func (ssc *defaultStatefulInstanceSetControl) deleteInstance(
 	set *workloadsv1alpha2.RoleInstanceSet,
 	instance *workloadsv1alpha2.RoleInstance,
@@ -1438,11 +1474,34 @@ func (ssc *defaultStatefulInstanceSetControl) deleteInstance(
 	if isTerminating(instance) {
 		return false, false, nil
 	}
+	if set.Spec.RoleInstanceTemplate.Lifecycle != nil &&
+		set.Spec.RoleInstanceTemplate.Lifecycle.PreDelete != nil &&
+		!controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+		// The reserved finalizer is the preDelete enablement window. Deletion
+		// cannot start before the RoleInstance controller installs it, or the
+		// hook is skipped entirely. This covers scale-down and Recreate
+		// rollouts alike: enabling preDelete in the same change as an update
+		// must not delete instances before the finalizer exists.
+		return false, false, nil
+	}
 	if blocked, err := ssc.prepareDelete(set, instance); err != nil || blocked {
 		return false, false, err
 	}
 
-	err := ssc.instanceControl.DeleteStatefulInstance(set, instance)
+	// Finalizer-held RIs are deleted with Background propagation and a UID
+	// precondition: the GC skips items already deleting without Foreground,
+	// so any Foreground cascade above this instance completes only after the
+	// preDelete drain.
+	var deleteOptions []sigsclient.DeleteOption
+	if controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+		background := metav1.DeletePropagationBackground
+		deleteOptions = append(deleteOptions,
+			&sigsclient.DeleteOptions{
+				PropagationPolicy: &background,
+				Preconditions:     &metav1.Preconditions{UID: &instance.UID},
+			})
+	}
+	err := ssc.instanceControl.DeleteStatefulInstance(set, instance, deleteOptions...)
 	if err != nil {
 		return false, false, err
 	}

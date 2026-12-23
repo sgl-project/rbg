@@ -130,6 +130,9 @@ flowchart LR
    (the RoleInstance Pod handler and Warmup's `Owns`),
    so a stub enqueues nothing. Only an unscoped List would see stubs, which is why the read-path
    audit is an alpha criterion.
+   The RI restart budget and final preDelete check use the API reader directly. Both list
+   Pods in the instance namespace by the role-instance-name label and verify the controller
+   UID, including for terminating Pods. Neither read depends on the cache transform.
 5. **Named existence checks stay in the cache.** `getExistingPod` finds an unrelated Pod's stub,
    `metav1.IsControlledBy` returns false, and the controller reports the name conflict as it does
    today, with no extra API read. Gang-scheduled instances, which must confirm every name before

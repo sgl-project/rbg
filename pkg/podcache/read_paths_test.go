@@ -36,6 +36,7 @@ func TestProductionPodListInventory(t *testing.T) {
 		"internal/controller/workloads/rolebasedgroup_controller.go:getPodSchedulingCounts":             1,
 		"internal/controller/workloads/rolebasedgroupwarmup_controller.go:getTargetRoleBasedGroupState": 1,
 		"internal/controller/workloads/rolebasedgroupwarmup_controller.go:listWarmupPods":               1,
+		"pkg/reconciler/roleinstance/lifecycle_reconcile.go:deleteLifecycleMembers":                     1,
 		"pkg/reconciler/roleinstance/sync/restart_budget.go:listBudgetPods":                             1,
 		"pkg/reconciler/roleinstance/utils/instance_utils.go:GetActiveAndInactivePods":                  1,
 	}

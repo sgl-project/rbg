@@ -325,3 +325,17 @@ func (f *fakeStatelessHistory) AdoptControllerRevision(metav1.Object, schema.Gro
 func (f *fakeStatelessHistory) ReleaseControllerRevision(metav1.Object, *apps.ControllerRevision) (*apps.ControllerRevision, error) {
 	return nil, nil
 }
+
+func TestLifecycleModeSwitchRequiresRedispatch(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "switched", Namespace: "default"}}
+	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).Build()
+	r := &ReconcileInstanceSet{Client: c, scheme: scheme}
+	result, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)})
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+}

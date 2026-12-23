@@ -334,7 +334,7 @@ func shouldRecordReadyRestartBaselines(instance *workloadsv1alpha2.RoleInstance,
 	if instance.Spec.GetRestartPolicyConfig().GetActivateAfter() != workloadsv1alpha2.RestartPolicyActivateAfterReady {
 		return false
 	}
-	if instance.Status.LastReadyGeneration >= instance.Generation {
+	if instance.Status.LastReadyGeneration >= instanceutils.WorkloadGeneration(instance) {
 		return false
 	}
 	// If the instance was already Ready (e.g. upgraded object with
@@ -782,8 +782,21 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 			clone.Status.RestartCount = liveBudget.RestartCount
 			clone.Status.LastRestartTime = liveBudget.LastRestartTime
 		}
-		return r.Status().Update(ctx, clone)
+		return r.writeInstanceStatus(ctx, instance, clone)
 	})
+}
+
+func (r *realStatusUpdater) writeInstanceStatus(ctx context.Context, instance, clone *workloadsv1alpha2.RoleInstance) error {
+	// Carry our own status write into the optimistic hook cleanup. Never
+	// adopt a newer version across a concurrent acknowledgement or spec edit.
+	sameVersion := clone.ResourceVersion == instance.ResourceVersion
+	if err := r.Status().Update(ctx, clone); err != nil {
+		return err
+	}
+	if sameVersion && instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" {
+		instance.ResourceVersion = clone.ResourceVersion
+	}
+	return nil
 }
 
 // preserveReadyStatus keeps a newer committed Ready generation and its baselines.

@@ -18,6 +18,7 @@ package roleinstance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -68,6 +69,7 @@ func NewReconciler(mgr ctrl.Manager, bindings *synccontrol.NodeBindingStore) rec
 		statusUpdater:         newStatusUpdater(c, mgr.GetAPIReader()),
 		revisionControl:       revisioncontrol.NewRevisionControl(),
 		syncControl:           synccontrol.New(c, mgr.GetAPIReader(), recorder, bindings),
+		hookControl:           lifecycle.NewHookControl(c),
 		revisionEqualityCache: lru.New(pkgutils.MaxRevisionEqualityCacheEntries),
 	}
 }
@@ -81,6 +83,8 @@ type reconciler struct {
 	revisionControl   revisioncontrol.Interface
 	syncControl       synccontrol.Interface
 	recorder          record.EventRecorder
+	hookControl       *lifecycle.HookControl
+	lifecycleWarnings lifecycle.WarningTracker
 	// revisionEqualityCache caches semantic revision equality results to avoid
 	// expensive ApplyRevision + buildPatch reconstruction on every reconcile.
 	revisionEqualityCache *lru.Cache
@@ -106,11 +110,11 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, err
 	}
 
-	// Skip reconcile if the instance is being deleted to avoid StorageError
-	// caused by precondition failures when the object's UID becomes empty during foreground deletion.
+	if err := r.validateHookState(instance); err != nil {
+		return reconcile.Result{}, err
+	}
 	if instance.DeletionTimestamp != nil {
-		r.syncControl.ClearRestarting(instance)
-		return reconcile.Result{}, r.syncControl.CleanupRestartBudget(ctx, instance)
+		return r.reconcileDeletingInstance(ctx, instance)
 	}
 
 	// TODO(@yangsoon) add a gc manager to handle inActivePods
@@ -143,7 +147,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 	newStatus := workloadsv1alpha2.RoleInstanceStatus{
 		ObservedGeneration:          instance.Generation,
-		CurrentRevision:             currentRevision.Name,
+		CurrentRevision:             observedCurrentRevision(instance, currentRevision.Name, updateRevision.Name),
 		UpdateRevision:              updateRevision.Name,
 		CollisionCount:              new(int32),
 		LabelSelector:               selector.String(),
@@ -152,12 +156,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		LastReadyGeneration:         instance.Status.LastReadyGeneration,
 		LastPhaseCompleteGeneration: lastConfirmedPhaseGeneration(instance),
 	}
-	// A target can return before its last rollout completed (C -> A -> B -> A).
-	// A skipped generation can also hide a successful Pod delete or in-place update.
-	previous := &instance.Status
-	skippedGeneration := instance.Generation > previous.ObservedGeneration+1
-	if instance.Spec.GetUpdatePolicy().RecreatesPods() && instance.Generation > 1 &&
-		(previous.CurrentRevision != newStatus.UpdateRevision || previous.UpdateRevision != newStatus.UpdateRevision || skippedGeneration) {
+	if needsRollbackSnapshotCheck(instance, newStatus.UpdateRevision) {
 		if newStatus.CurrentRevision == newStatus.UpdateRevision {
 			// Let calculateStatus confirm all target members before declaring success.
 			newStatus.CurrentRevision = ""
@@ -176,15 +175,33 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	newStatus.SetRestartContainerBaselines(instance.Status.GetRestartContainerBaselines())
 	*newStatus.CollisionCount = collisionCount
 
-	res := r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
+	phaseFacts := r.phaseFacts(instance, &newStatus, filteredPods, inactivePods...)
+	lifecyclePods := filteredPods
+	if instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" && len(inactivePods) > 0 {
+		lifecyclePods = slices.Concat(filteredPods, inactivePods)
+	}
+	lifecycleResult, err := r.prepareLifecycleOperation(ctx, instance, &newStatus, phaseFacts, lifecyclePods)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
 
-	phaseFacts := r.phaseFacts(instance, &newStatus, filteredPods)
-	newStatus.Phase = nextRoleInstancePhase(instance.Status.Phase, phaseFacts)
+	var res syncResult
+	if lifecycleResult.blocked {
+		logger.V(4).Info("Waiting for lifecycle acknowledgement", "instance", klog.KObj(instance), "state", lifecycle.HookState(instance))
+		res = syncResult{requeue: lifecycleHookRequeue}
+	} else {
+		res = r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
+		phaseFacts = r.phaseFacts(instance, &newStatus, filteredPods, inactivePods...)
+	}
+	setOperationPhase(instance, &newStatus, phaseFacts)
 	if phaseCompletionSatisfied(phaseFacts, &newStatus) {
 		// Latch phase completion separately from serving readiness: external
 		// readiness gates must not keep spec-driven updates classified as
 		// active after the controller-observed work has converged.
 		newStatus.LastPhaseCompleteGeneration = instance.Generation
+	}
+	if err := r.finishLifecycleOperation(ctx, instance, &newStatus, phaseFacts, lifecycleResult.operation); err != nil {
+		return reconcile.Result{}, err
 	}
 
 	if err = r.statusUpdater.UpdateInstanceStatus(ctx, instance, &newStatus, filteredPods); err != nil {
@@ -192,6 +209,29 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, err
 	}
 
+	r.clearRestartingIfReady(instance, &newStatus)
+	mirrorErr := r.hookControl.SyncAfterStatus(ctx, instance, instance.Spec.Lifecycle, lifecyclePods)
+	// History cleanup is independent of Pod mirrors: a persistently rejected
+	// mirror patch must not let unused revisions accumulate past the limit.
+	if err = r.truncateHistory(filteredPods, revisions, currentRevision, updateRevision); err != nil {
+		logger.Error(err, "Failed to truncate history for Instance")
+	}
+	if mirrorErr != nil {
+		logger.Error(mirrorErr, "Failed to sync lifecycle Pod mirrors")
+		// Return the earlier workload/mirror deadline with a nil error when only
+		// mirroring failed: controller-runtime ignores RequeueAfter on error and
+		// rate-limits the retry instead. Real workload errors stay errors.
+		if res.requeue == 0 || lifecycleHookRequeue < res.requeue {
+			res.requeue = lifecycleHookRequeue
+		}
+		if res.err != nil {
+			res.err = errors.Join(res.err, mirrorErr)
+		}
+	}
+	return reconcile.Result{RequeueAfter: res.requeue}, res.err
+}
+
+func (r *reconciler) clearRestartingIfReady(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) {
 	// Clear the in-memory restarting cache when the instance becomes Ready, but
 	// only when no restart wave is in progress: a trigger can fire while the pod
 	// snapshot is still Ready (for example a container restart), and clearing the
@@ -211,11 +251,39 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 			}
 		}
 	}
+}
 
-	if err = r.truncateHistory(filteredPods, revisions, currentRevision, updateRevision); err != nil {
-		logger.Error(err, "Failed to truncate history for Instance")
+func (r *reconciler) reconcileDeletingInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (reconcile.Result, error) {
+	r.syncControl.ClearRestarting(instance)
+	requeue, err := r.reconcileLifecycleDeletion(ctx, instance)
+	if err != nil {
+		return reconcile.Result{}, err
 	}
-	return reconcile.Result{RequeueAfter: res.requeue}, res.err
+	if requeue {
+		klog.FromContext(ctx).V(4).Info("Retrying lifecycle deletion or signal cleanup", "instance", klog.KObj(instance), "state", lifecycle.HookState(instance))
+		return reconcile.Result{RequeueAfter: lifecycleHookRequeue}, nil
+	}
+	return reconcile.Result{}, nil
+}
+
+// getActiveRevisions falls back to the target when history is missing.
+// That fallback cannot authorize Pod replacement or cancel preUpdate.
+// Keep the last observed revision until calculateStatus confirms convergence.
+func observedCurrentRevision(instance *workloadsv1alpha2.RoleInstance, current, target string) string {
+	if current == target && instance.Status.CurrentRevision != "" && instance.Spec.Lifecycle.Effective() != nil {
+		return instance.Status.CurrentRevision
+	}
+	return current
+}
+
+// A target can return before its last rollout completed (C -> A -> B -> A).
+// A skipped generation can also hide a successful Pod delete or in-place update.
+func needsRollbackSnapshotCheck(instance *workloadsv1alpha2.RoleInstance, target string) bool {
+	previous := &instance.Status
+	workloadGeneration := instanceutil.WorkloadGeneration(instance)
+	skippedGeneration := workloadGeneration > previous.ObservedGeneration+1
+	return instance.Spec.GetUpdatePolicy().RecreatesPods() && workloadGeneration > 1 &&
+		(previous.CurrentRevision != target || previous.UpdateRevision != target || skippedGeneration)
 }
 
 // A same-name replacement changes the UID, while an in-place update can
@@ -507,7 +575,7 @@ func (r *reconciler) truncateHistory(
 // phaseFacts derives the controller-observed facts for the RI phase machine. External
 // readiness gates are intentionally excluded: they gate externally observed readiness
 // and parent availability, not phase completion.
-func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod) roleInstancePhaseFacts {
+func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, pods []*v1.Pod, inactivePods ...*v1.Pod) roleInstancePhaseFacts {
 	podsPresent := podsMatchComponentTopology(instance, pods)
 
 	// Revision inequality does not cover component size changes: size is excluded
@@ -517,7 +585,14 @@ func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newSta
 	// last confirmed-ready generation and stays recovery.
 	revisionUpdate := newStatus.UpdateRevision != "" && newStatus.UpdateRevision != newStatus.CurrentRevision
 	confirmedGeneration := lastConfirmedPhaseGeneration(instance)
-	specDrivenUpdate := confirmedGeneration != 0 && instance.Generation > confirmedGeneration
+	snapshotOnly := lifecycleOnlyGenerationBump(instance)
+	specDrivenUpdate := confirmedGeneration != 0 && instance.Generation > confirmedGeneration && !snapshotOnly
+	// A skipped snapshot generation can cause the RecreatePod rollback check
+	// to blank CurrentRevision. Preserve an ongoing recovery of the same target.
+	if snapshotOnly && instance.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRecovering &&
+		newStatus.CurrentRevision == "" && instance.Status.UpdateRevision == newStatus.UpdateRevision {
+		revisionUpdate = false
+	}
 	updateActive := revisionUpdate || specDrivenUpdate
 
 	readySatisfied := true
@@ -546,10 +621,20 @@ func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newSta
 	return roleInstancePhaseFacts{
 		updateActive:          updateActive,
 		podsPresent:           podsPresent,
+		restartPending:        podsPresent && r.lifecycleEnabled(instance) && synccontrol.HasRestartTrigger(instance, pods, inactivePods),
 		readySatisfied:        readySatisfied,
 		previouslyEstablished: confirmedGeneration != 0,
 		newInstance:           instance.Status.ObservedGeneration == 0,
 	}
+}
+
+// A lifecycle sync cannot hide an unconfirmed workload edit.
+func lifecycleOnlyGenerationBump(instance *workloadsv1alpha2.RoleInstance) bool {
+	if instance == nil {
+		return false
+	}
+	base := instanceutil.WorkloadGeneration(instance)
+	return base < instance.Generation && lastConfirmedPhaseGeneration(instance) >= base
 }
 
 // podPhaseRuntimeReady reports controller-observed runtime readiness: the Pod
@@ -587,7 +672,7 @@ func lastConfirmedPhaseGeneration(instance *workloadsv1alpha2.RoleInstance) int6
 // exists, runtime readiness (plus the controller-owned in-place gate) is
 // satisfied, and the revisions have converged.
 func phaseCompletionSatisfied(facts roleInstancePhaseFacts, newStatus *workloadsv1alpha2.RoleInstanceStatus) bool {
-	return facts.podsPresent && facts.readySatisfied &&
+	return !facts.needsRecovery() && facts.readySatisfied &&
 		newStatus.UpdateRevision != "" && newStatus.UpdateRevision == newStatus.CurrentRevision
 }
 

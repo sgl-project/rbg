@@ -238,6 +238,13 @@ func (ssc *ReconcileStatefulInstanceSet) Reconcile(ctx context.Context, request 
 		utilruntime.HandleError(fmt.Errorf("unable to retrieve InstanceSet %v from store: %v", key, err))
 		return reconcile.Result{}, err
 	}
+	// The lister can see a newer set than the dispatcher validated.
+	// Check this exact template before adoption or first-instance creation.
+	if set.DeletionTimestamp == nil {
+		if err := workloadsv1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
 	if satisfied, _ := rolloutStatusExpectations.IsSatisfied(set); !satisfied {
 		// Never time out into destructive work: the informer event or this
 		// bounded retry will resume once the successful write is visible.

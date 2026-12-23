@@ -478,10 +478,27 @@ func TestGetPatchAndRestore(t *testing.T) {
 			Raw: patchV1,
 		},
 	}
-	restoreV1, _ := ApplyRevision(v2, patchV1ControllerRevision)
+	v2.Spec.Roles[0].Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/delete": "yes"}},
+	}
+	restoreV1, err := ApplyRevision(v2, patchV1ControllerRevision)
+	assert.NoError(t, err)
+	v1.Spec.Roles[0].Lifecycle = v2.Spec.Roles[0].Lifecycle.DeepCopy()
 	assert.Equal(t, v2.Spec.Roles[0].Replicas, restoreV1.Spec.Roles[0].Replicas)
 	v1.Spec.Roles[0].Replicas = ptr.To(int32(2))
 	assert.True(t, reflect.DeepEqual(v1.Spec.Roles, restoreV1.Spec.Roles))
+
+	// A rollback must not implicitly discard live deletion protection or
+	// attach it to a Stateless role, even if admission is disabled.
+	v1.Spec.Roles[0].Annotations = map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}
+	patchV1ControllerRevision.Data.Raw, err = getRBGPatch(v1)
+	assert.NoError(t, err)
+	_, err = ApplyRevision(v2, patchV1ControllerRevision)
+	assert.ErrorContains(t, err, "role-sts")
+	v2.Spec.Roles[0].Lifecycle = nil
+	restored, err := ApplyRevision(v2, patchV1ControllerRevision)
+	assert.NoError(t, err)
+	assert.False(t, workloadsv1alpha2.IsStatefulRole(&restored.Spec.Roles[0]))
 }
 
 func TestCleanExpiredRevision(t *testing.T) {
@@ -644,6 +661,31 @@ func TestGetRolesRevisionHash(t *testing.T) {
 			assert.NoError(t, err2)
 			assert.Equal(t, result1, result2)
 		}
+	})
+
+	t.Run("LifecycleOnlyChangeDoesNotChangeRoleHash", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		_ = workloadsv1alpha2.AddToScheme(scheme)
+		_ = appsv1.AddToScheme(scheme)
+		ctx := context.Background()
+		client := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		rbg := getRBG()
+		baseRevision, err := NewRevision(ctx, client, rbg, nil)
+		assert.NoError(t, err)
+		baseHash, err := GetRolesRevisionHash(baseRevision)
+		assert.NoError(t, err)
+
+		rbg.Spec.Roles[0].Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+				SignalLabels: map[string]string{"example.com/delete": "true"},
+			},
+		}
+		lifecycleRevision, err := NewRevision(ctx, client, rbg, nil)
+		assert.NoError(t, err)
+		lifecycleHash, err := GetRolesRevisionHash(lifecycleRevision)
+		assert.NoError(t, err)
+		assert.Equal(t, baseHash, lifecycleHash)
 	})
 }
 

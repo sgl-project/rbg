@@ -18,6 +18,7 @@ package workloads
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -25,7 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -33,11 +34,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
+	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode"
@@ -45,11 +49,12 @@ import (
 )
 
 type RoleInstanceSetReconciler struct {
-	statelessMode reconcile.Reconciler
-	statefulMode  reconcile.Reconciler
-	client        client.Client
-	apiReader     client.Reader
-	recorder      record.EventRecorder
+	statelessMode     reconcile.Reconciler
+	statefulMode      reconcile.Reconciler
+	client            client.Client
+	apiReader         client.Reader
+	recorder          record.EventRecorder
+	lifecycleWarnings lifecycle.WarningTracker
 }
 
 func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler, error) {
@@ -77,10 +82,19 @@ func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler,
 func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	set := &v1alpha2.RoleInstanceSet{}
 	if err := r.client.Get(ctx, request.NamespacedName, set); err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
+	}
+	if set.DeletionTimestamp != nil {
+		// KEP-527: a Foreground cascade is the only deletion that can wedge.
+		// The drain (gated on the foregroundDeletion finalizer) hands the
+		// finalizer-held RoleInstances to the Background path; Background and
+		// Orphan deletes keep their requested semantics.
+		if err := r.drainPreDeleteInstances(ctx, set); err != nil {
+			return reconcile.Result{}, err
+		}
 	}
 	// Validate the only persisted membership record before any cleanup or
 	// pattern dispatch can create/delete instances using a dense fallback.
@@ -88,10 +102,17 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		return reconcile.Result{}, err
 	}
 
+	// Sync lifecycle snapshots before any cleanup or pattern dispatch can
+	// delete instances: the snapshot is what lets the RoleInstance controller
+	// install the reserved preDelete finalizer before deletion starts.
+	instances, err := r.listAndSyncRoleInstances(ctx, set)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
 	// Clean up RoleInstances that belong to a different pattern than the current one.
 	// This handles the case where the pattern annotation is changed (stateful ↔ stateless),
 	// leaving behind instances from the old pattern that the new reconciler won't manage.
-	if requeue, err := r.cleanupStaleInstances(ctx, set); err != nil {
+	if requeue, err := r.cleanupStaleInstances(ctx, set, instances); err != nil {
 		return reconcile.Result{}, err
 	} else if requeue {
 		return reconcile.Result{RequeueAfter: time.Second}, nil
@@ -110,6 +131,111 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		r.recorder.Event(set, corev1.EventTypeWarning, "UnknownRoleInstancePattern", err.Error())
 		return reconcile.Result{}, err
 	}
+}
+
+// listAndSyncRoleInstances selects members once for snapshot propagation and
+// stale-pattern cleanup. It propagates the desired KEP-527 lifecycle
+// configuration to existing RoleInstances without changing the workload
+// revision. The patch records the generation it creates in the same write, so
+// a lifecycle change never reclassifies the instance as mid-update and never
+// bypasses preRecover.
+func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) ([]v1alpha2.RoleInstance, error) {
+	desired := set.Spec.RoleInstanceTemplate.Lifecycle.Effective()
+	if set.DeletionTimestamp == nil {
+		// Admission may be disabled. Validate before writing routing metadata
+		// or propagating any snapshot to the RI controller.
+		if err := v1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
+			r.lifecycleWarnings.Observe(r.recorder, set, "InvalidLifecycle", err.Error())
+			return nil, err
+		}
+		r.lifecycleWarnings.Observe(r.recorder, set, "InvalidLifecycle", "")
+		if err := r.syncLifecycleRoutingLabel(ctx, set, desired != nil); err != nil {
+			return nil, err
+		}
+	}
+	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	instanceList := &v1alpha2.RoleInstanceList{}
+	if err := r.client.List(ctx, instanceList,
+		client.InNamespace(set.Namespace),
+		client.MatchingLabelsSelector{Selector: selector},
+	); err != nil {
+		return nil, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
+	}
+	if set.DeletionTimestamp != nil {
+		return instanceList.Items, nil
+	}
+	var failures []error
+	for i := range instanceList.Items {
+		instance := &instanceList.Items[i]
+		if !metav1.IsControlledBy(instance, set) {
+			continue
+		}
+		if equality.Semantic.DeepEqual(instance.Spec.Lifecycle.Effective(), desired) {
+			continue
+		}
+		// A set-wide change also applies to instances already held by
+		// the reserved finalizer while the set is still active.
+		if err := r.patchLifecycleSnapshot(ctx, instance, desired); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	// Allow independent snapshots to progress, but never dispatch a rollout
+	// on a partially synchronized set.
+	if err := errors.Join(failures...); err != nil {
+		return nil, err
+	}
+	return instanceList.Items, nil
+}
+
+// syncLifecycleRoutingLabel keeps the controller-set label that scopes the
+// RoleInstanceSet validating webhook to lifecycle-configured sets. The write
+// is skipped when the label already matches, so sets that never use the
+// feature are untouched.
+func (r *RoleInstanceSetReconciler) syncLifecycleRoutingLabel(
+	ctx context.Context,
+	set *v1alpha2.RoleInstanceSet,
+	configured bool,
+) error {
+	want := ""
+	if configured {
+		want = constants.RoleInstanceLifecycleConfiguredLabelValue
+	}
+	if set.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey] == want {
+		return nil
+	}
+	base := set.DeepCopy()
+	if want == "" {
+		delete(set.Labels, constants.RoleInstanceLifecycleConfiguredLabelKey)
+	} else {
+		if set.Labels == nil {
+			set.Labels = make(map[string]string)
+		}
+		set.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey] = want
+	}
+	return r.client.Patch(ctx, set,
+		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// patchLifecycleSnapshot records the workload generation and the generation
+// of this spec change together. On conflict the outer reconcile reselects
+// members, including UID and owner, before attempting another write.
+func (r *RoleInstanceSetReconciler) patchLifecycleSnapshot(
+	ctx context.Context,
+	instance *v1alpha2.RoleInstance,
+	desired *v1alpha2.RoleInstanceLifecycle,
+) error {
+	updated := instance.DeepCopy()
+	updated.Spec.Lifecycle = desired.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = make(map[string]string)
+	}
+	updated.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey] =
+		fmt.Sprintf("%d:%d", instanceutil.WorkloadGeneration(instance), instance.Generation+1)
+	return r.client.Patch(ctx, updated,
+		client.MergeFromWithOptions(instance, client.MergeFromWithOptimisticLock{}))
 }
 
 const invalidCommittedOrdinalsReason = "InvalidCommittedOrdinals"
@@ -199,40 +325,92 @@ func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause err
 	return progressing && degraded && set.Status.ObservedGeneration == set.Generation
 }
 
-// cleanupStaleInstances lists all RoleInstances owned by the set and deletes those
-// that don't belong to the current pattern. Returns true if any instance was deleted
-// (caller should requeue to wait for deletion and let the new reconciler create fresh instances).
-func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) (bool, error) {
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		return false, err
+// drainPreDeleteInstances starts deletion for every owned RoleInstance that
+// holds the reserved preDelete finalizer but is not deleting yet. It runs only
+// for a Foreground cascade of the set (the foregroundDeletion finalizer), the
+// one case that can wedge: GC then sends Foreground deletes down to the RIs,
+// which the RI guard rejects for armed instances. Background cascades are
+// accepted by the guard and drain on their own; an Orphan delete deliberately
+// keeps the children, so this must not delete anything for it. The delete
+// uses Background propagation and a UID precondition: the GC skips items that
+// are already deleting without Foreground, so the drains run undisturbed while
+// the Foreground cascade above the set completes only after them.
+func (r *RoleInstanceSetReconciler) drainPreDeleteInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {
+	if set.DeletionTimestamp == nil ||
+		!controllerutil.ContainsFinalizer(set, metav1.FinalizerDeleteDependents) {
+		return nil
 	}
-
+	// Foreground GC follows owner references even when the set selector
+	// changed. Only this teardown path needs the namespace-wide cache list.
 	instanceList := &v1alpha2.RoleInstanceList{}
-	if err := r.client.List(ctx, instanceList,
-		client.InNamespace(set.Namespace),
-		client.MatchingLabelsSelector{Selector: selector},
-	); err != nil {
-		return false, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
+	if err := r.client.List(ctx, instanceList, client.InNamespace(set.Namespace)); err != nil {
+		return err
 	}
-
-	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
-	var deleted bool
+	var failures []error
+	background := metav1.DeletePropagationBackground
 	for i := range instanceList.Items {
 		instance := &instanceList.Items[i]
+		if !metav1.IsControlledBy(instance, set) ||
+			instance.DeletionTimestamp != nil ||
+			!controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+			continue
+		}
+		klog.InfoS("Deleting preDelete-held RoleInstance with background propagation",
+			"instanceSet", klog.KObj(set), "instance", klog.KObj(instance))
+		if err := r.client.Delete(ctx, instance,
+			&client.DeleteOptions{
+				PropagationPolicy: &background,
+				Preconditions:     &metav1.Preconditions{UID: &instance.UID},
+			}); err != nil && !apierrors.IsNotFound(err) {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// cleanupStaleInstances keeps pattern dispatch paused while old instances
+// wait for a preDelete guard or for deletion to complete.
+func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet, instances []v1alpha2.RoleInstance) (bool, error) {
+	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
+	var pending bool
+	for i := range instances {
+		instance := &instances[i]
 		if !metav1.IsControlledBy(instance, set) {
 			continue
 		}
 		if instanceBelongsToPattern(instance, set, pattern) {
 			continue
 		}
+		pending = true
+		if instance.DeletionTimestamp != nil {
+			continue
+		}
+		if set.Spec.RoleInstanceTemplate.Lifecycle != nil &&
+			set.Spec.RoleInstanceTemplate.Lifecycle.PreDelete != nil &&
+			!controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+			// Deletion beginning before the reserved finalizer is installed
+			// would skip the preDelete hook entirely. Wait for the RoleInstance
+			// controller to install it before this instance is deleted.
+			continue
+		}
 		klog.InfoS("Deleting stale RoleInstance from different pattern", "instanceSet", klog.KObj(set), "instance", klog.KObj(instance), "currentPattern", pattern)
-		if err := r.client.Delete(ctx, instance); err != nil && !errors.IsNotFound(err) {
+		// Finalizer-held RIs are deleted with Background propagation and a UID
+		// precondition, so any Foreground cascade above completes only after
+		// the preDelete drain.
+		deleteOptions := []client.DeleteOption{}
+		if controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+			background := metav1.DeletePropagationBackground
+			deleteOptions = append(deleteOptions,
+				&client.DeleteOptions{
+					PropagationPolicy: &background,
+					Preconditions:     &metav1.Preconditions{UID: &instance.UID},
+				})
+		}
+		if err := r.client.Delete(ctx, instance, deleteOptions...); err != nil && !apierrors.IsNotFound(err) {
 			return false, err
 		}
-		deleted = true
 	}
-	return deleted, nil
+	return pending, nil
 }
 
 // statefulInstanceNameRegex extracts the parent name and ordinal from a stateful instance name.

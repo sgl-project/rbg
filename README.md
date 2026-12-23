@@ -287,6 +287,8 @@ RBG integrates with ecosystem components for production LLM inference:
 | **Official Docs** | [rolebasedgroup.github.io](https://rolebasedgroup.github.io) |
 | **Local Docs** | [doc/TOC.md](doc/TOC.md) |
 
+[RoleInstance lifecycle hooks](doc/features/patterns.md#roleinstance-lifecycle-hooks) are opt-in. Upgrading without enabling hooks leaves existing workload templates and revisions unchanged.
+
 ### Version Compatibility
 
 | RBG Version | Kubernetes | LeaderWorkerSet |

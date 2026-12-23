@@ -173,6 +173,11 @@ const (
 	// discovery-config-version on the v1alpha1 view of RoleBasedGroupSet, whose
 	// schema has no spec.groupTemplate.annotations field.
 	ConversionV1alpha2DiscoveryConfigVersionAnnotationKey = "conversion.workloads.x-k8s.io/v1alpha2-discovery-config-version"
+
+	// RoleInstanceLifecycleSnapshotGenerationAnnotationKey records
+	// "<workload generation>:<latest snapshot generation>" atomically with
+	// each lifecycle spec write. Any other spec edit invalidates the range.
+	RoleInstanceLifecycleSnapshotGenerationAnnotationKey = RBGPrefix + "role-instance-lifecycle-snapshot-generation"
 )
 
 // Lifecycle management annotations

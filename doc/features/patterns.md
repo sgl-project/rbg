@@ -445,3 +445,60 @@ Each instance creates 6 pods (1 leader + 4 workers + 1 router) with ordered star
 - [Leader-Worker Pattern](../../examples/basic/rbg/patterns/leader-worker-pattern.yaml)
 - [Custom Components Pattern](../../examples/basic/rbg/patterns/custom-components-pattern.yaml)
 - [Custom Components with Ordering & Discovery](../../examples/basic/rbg/patterns/custom-components-ordered-discovery.yaml)
+
+## RoleInstance lifecycle hooks
+
+Native Stateful RoleInstanceSets support the [KEP-527 lifecycle protocol](../../keps/527-roleinstance-lifecycle/README.md).
+Install the controller, CRDs, webhooks and your executor before enabling hooks.
+Set `spec.roles[].lifecycle` on the RoleBasedGroup or `spec.roleInstanceTemplate.lifecycle` on a standalone RoleInstanceSet.
+Leave the separate legacy RoleInstanceSet field `spec.lifecycle` unset when using this protocol.
+
+```yaml
+lifecycle:
+  preUpdate:
+    signalLabels:
+      serving.example.com/drain: "true"
+  postReady:
+    signalLabels:
+      serving.example.com/register: "true"
+```
+
+The RoleInstance controller waits for `preUpdate` before changing Pods within the same
+RoleInstance UID and for `preRecover` before independent recovery. Replacing a Pod
+during an update does not invoke `preDelete`. A component size change can replace the
+entire RoleInstance. To drain the old instance, configure `preDelete` and run an executor
+that stays available independently of the instance being deleted.
+The asynchronous `postReady` notification follows creation, update or recovery.
+Enabling it before an update reaches workload readiness covers that update.
+Enabling it after the instance enters `Running` does not replay a completed operation.
+Choose dedicated keys that do not overlap selectors, identity labels or application labels.
+
+Rolling back a RoleBasedGroup preserves live hooks by role name. Before rolling back
+to a Stateless role, verify that its hooks are no longer needed and remove them explicitly.
+Switching patterns can delete all instances of that role at once.
+
+For a partitioned RoleBasedGroupSet, hooks follow the current template by role name.
+If you remove a role, existing children held at the old revision keep that role's hooks.
+A replacement child can still have the old role, but it has no hooks for that role
+because revisions do not store lifecycle configuration. Keep the role in the template
+until you no longer need its hooks on replacement children.
+
+An executor watches the RoleInstance phase, the `rbg.workloads.x-k8s.io/role-instance-hook-state`
+label and the matching signals. Phase alone does not authorize an operation.
+After successful work, remove only the executor's signal labels
+on the RoleInstance using a conditional patch that checks the UID, resource version and hook state.
+Re-read and re-evaluate the hook after a conflict. A matching pre-operation signal holds the action
+until released. Pods mirror only the signals. Do not acknowledge a hook on a Pod.
+
+Use background deletion for protected instances. When enabling `preDelete` on existing instances,
+verify the `rbg.workloads.x-k8s.io/role-instance-pre-delete` finalizer before allowing deletions.
+If an executor is permanently unavailable, stop new operations and verify that it cannot
+run again and its action is no longer required. Record the decision, then conditionally
+remove only the blocking signal on the affected RoleInstance. Leave the phase, finalizers
+and Pods intact. Disabling `preDelete` affects the entire set and may not propagate once
+the set itself is deleting.
+
+Before a downgrade, disable hooks while the compatible controller still runs. Wait for the
+hook-state labels, signal labels and their Pod copies, signal-key records, routing labels and
+reserved finalizers to clear. Roll back the webhook configurations together with the controller.
+An older binary cannot serve the new admission paths and can block writes to protected objects.

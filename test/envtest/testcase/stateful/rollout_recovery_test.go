@@ -56,6 +56,312 @@ var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 		testutil.DeleteNamespace(testNs)
 	})
 
+	It("holds the original Pod until preDelete is released during scale-down", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		const drain = "example.org/drain"
+		set := newRolloutRecoverySet("drain", testNs)
+		set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{drain: "yes"}},
+		}
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		key := client.ObjectKeyFromObject(set)
+		initial := awaitRolloutInstance(key, 0, "", "nginx:1.0")
+		makeRolloutPodReady(initial)
+		riKey, podKey := client.ObjectKeyFromObject(initial.RoleInstance), client.ObjectKeyFromObject(initial.pod)
+		updateRolloutSpec(key, func(set *workloadsv1alpha2.RoleInstanceSet) { set.Spec.Replicas = ptr.To(int32(0)) })
+		waiting := func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+			g.Expect(ri.UID).To(Equal(initial.UID))
+			g.Expect(ri.DeletionTimestamp).NotTo(BeNil())
+			g.Expect(ri.Finalizers).To(ContainElement(constants.RoleInstancePreDeleteFinalizer))
+			g.Expect(ri.Labels).To(HaveKeyWithValue(drain, "yes"))
+			var pod corev1.Pod
+			g.Expect(cli.Get(ctx, podKey, &pod)).To(Succeed())
+			g.Expect(pod.UID).To(Equal(initial.pod.UID))
+			g.Expect(pod.DeletionTimestamp).To(BeNil())
+			g.Expect(pod.Labels).To(HaveKeyWithValue(drain, "yes"))
+		}
+		Eventually(waiting, timeout, interval).Should(Succeed())
+		Consistently(waiting, time.Second, interval).Should(Succeed())
+		releaseLifecycleSignal(riKey, drain)
+		Eventually(func(g Gomega) {
+			g.Expect(apierrors.IsNotFound(cli.Get(ctx, podKey, &corev1.Pod{}))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(cli.Get(ctx, riKey, &workloadsv1alpha2.RoleInstance{}))).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("requires preUpdate after a policy-only edit on an unready Pod", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		const drain = "example.org/drain"
+		set := newRolloutRecoverySet("policy", testNs)
+		set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{drain: "yes"}},
+		}
+		set.Spec.RoleInstanceTemplate.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		key := client.ObjectKeyFromObject(set)
+		initial := awaitRolloutInstance(key, 0, "", "nginx:1.0")
+		makeRolloutPodReady(initial)
+		riKey := client.ObjectKeyFromObject(initial.RoleInstance)
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
+		})
+		Eventually(func() error { return setPodReady(initial.pod, false) }, timeout, interval).Should(Succeed())
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ReadyReplicas == 0
+		})
+		updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+			s.Spec.RoleInstanceTemplate.RestartPolicyConfig.ActivateAfter = workloadsv1alpha2.RestartPolicyActivateAfterCreated
+		})
+		Eventually(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+			g.Expect(ri.Spec.RestartPolicyConfig.ActivateAfter).To(Equal(workloadsv1alpha2.RestartPolicyActivateAfterCreated))
+			g.Expect(ri.Status.ObservedGeneration).To(Equal(ri.Generation))
+			g.Expect(ri.Labels).NotTo(HaveKey(drain))
+		}, timeout, interval).Should(Succeed())
+		updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+			s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+		})
+		Eventually(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+			g.Expect(ri.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:2.0"))
+			var pod corev1.Pod
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(initial.pod), &pod)).To(Succeed())
+			g.Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+			g.Expect(pod.UID).To(Equal(initial.pod.UID))
+			g.Expect(ri.Labels).To(HaveKeyWithValue(drain, "yes"))
+		}, timeout, interval).Should(Succeed())
+	})
+
+	DescribeTable("gates Pod updates on the RoleInstance after the set publishes the target",
+		func(strategy workloadsv1alpha2.UpdateStrategyType) {
+			ctx, cli := testutil.Ctx, testutil.K8sClient
+			const drain = "example.org/drain"
+			const register = "example.org/register"
+			set := newRolloutRecoverySet("hook", testNs)
+			set.Spec.UpdateStrategy.Type = strategy
+			set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+				PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{drain: "yes"}},
+				PostReady: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{register: "yes"}},
+			}
+			Expect(cli.Create(ctx, set)).To(Succeed())
+			key := client.ObjectKeyFromObject(set)
+			initial := awaitRolloutInstance(key, 0, "", "nginx:1.0")
+			makeRolloutPodReady(initial)
+			awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+				return s.Status.ReadyReplicas == 1 && s.Status.CurrentRevision == s.Status.UpdateRevision
+			})
+			riKey := client.ObjectKeyFromObject(initial.RoleInstance)
+			registered := func(g Gomega) {
+				var ri workloadsv1alpha2.RoleInstance
+				g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+				g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseRunning))
+				g.Expect(ri.Labels).To(HaveKeyWithValue(constants.RoleInstanceLifecycleHookStateKey, string(constants.RoleInstanceHookStatePostReady)))
+				g.Expect(ri.Labels).To(HaveKeyWithValue(register, "yes"))
+			}
+			// A pending postReady must not hold the next update.
+			Eventually(registered, timeout, interval).Should(Succeed())
+			updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+				s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+			})
+
+			waiting := func(g Gomega) {
+				var ri workloadsv1alpha2.RoleInstance
+				g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+				g.Expect(ri.UID).To(Equal(initial.UID))
+				g.Expect(ri.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:2.0"))
+				g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseUpdating))
+				g.Expect(ri.Labels).To(HaveKeyWithValue(constants.RoleInstanceLifecycleHookStateKey, string(constants.RoleInstanceHookStatePreUpdate)))
+				g.Expect(ri.Labels).To(HaveKeyWithValue(drain, "yes"))
+				g.Expect(ri.Labels).NotTo(HaveKey(register))
+				var pod corev1.Pod
+				g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(initial.pod), &pod)).To(Succeed())
+				g.Expect(pod.UID).To(Equal(initial.pod.UID))
+				g.Expect(pod.DeletionTimestamp).To(BeNil())
+				g.Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+				g.Expect(pod.Labels).To(HaveKeyWithValue(drain, "yes"))
+				g.Expect(pod.Labels).NotTo(HaveKey(constants.RoleInstanceLifecycleHookStateKey))
+			}
+			Eventually(waiting, timeout, interval).Should(Succeed())
+			Consistently(waiting, time.Second, interval).Should(Succeed())
+
+			releaseLifecycleSignal(riKey, drain)
+			updated := awaitRolloutInstance(key, 0, initial.UID, "nginx:2.0")
+			if strategy == workloadsv1alpha2.RecreatePodUpdateStrategyType {
+				Expect(updated.pod.UID).NotTo(Equal(initial.pod.UID))
+			} else {
+				Expect(updated.pod.UID).To(Equal(initial.pod.UID))
+			}
+			// InPlaceIfPossible can expose the new image before the post-status
+			// mirror cleanup removes the drain label. Poll the fresh Pod until
+			// UID, image and the released drain label agree.
+			expectedPodUID := updated.pod.UID
+			Eventually(func(g Gomega) {
+				var pod corev1.Pod
+				g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(initial.pod), &pod)).To(Succeed())
+				owner := metav1.GetControllerOf(&pod)
+				g.Expect(owner).NotTo(BeNil())
+				g.Expect(owner.UID).To(Equal(updated.UID))
+				g.Expect(pod.UID).To(Equal(expectedPodUID))
+				g.Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:2.0"))
+				g.Expect(pod.Labels).NotTo(HaveKey(drain))
+				updated.pod = pod.DeepCopy()
+			}, timeout, interval).Should(Succeed())
+			makeRolloutPodReady(updated)
+			Eventually(registered, timeout, interval).Should(Succeed())
+		},
+		Entry("RecreatePod", workloadsv1alpha2.RecreatePodUpdateStrategyType),
+		Entry("InPlaceIfPossible", workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType),
+	)
+
+	DescribeTable("emits postReady after restart recovery",
+		func(withPreRecover bool) {
+			ctx, cli := testutil.Ctx, testutil.K8sClient
+			const register = "example.org/register"
+			const recoverSignal = "example.org/recover"
+			set := newRolloutRecoverySet("recover", testNs)
+			template := &set.Spec.RoleInstanceTemplate
+			template.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+			template.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+				PostReady: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{register: "yes"}},
+			}
+			if withPreRecover {
+				template.Lifecycle.PreRecover = &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{recoverSignal: "yes"}}
+			}
+			Expect(cli.Create(ctx, set)).To(Succeed())
+			key := client.ObjectKeyFromObject(set)
+			initial := awaitRolloutInstance(key, 0, "", "nginx:1.0")
+			riKey := client.ObjectKeyFromObject(initial.RoleInstance)
+			podKey := client.ObjectKeyFromObject(initial.pod)
+			registered := func(g Gomega) {
+				var ri workloadsv1alpha2.RoleInstance
+				g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+				g.Expect(ri.UID).To(Equal(initial.UID))
+				g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseRunning))
+				g.Expect(ri.Labels).To(HaveKeyWithValue(register, "yes"))
+				g.Expect(ri.Labels).To(HaveKeyWithValue(constants.RoleInstanceLifecycleHookStateKey, string(constants.RoleInstanceHookStatePostReady)))
+			}
+			makeRolloutPodReady(initial)
+			Eventually(registered, timeout, interval).Should(Succeed())
+			releaseLifecycleSignal(riKey, register)
+			Expect(testutil.UpdatePodStatusOnConflict(ctx, initial.pod, func(pod *corev1.Pod) bool {
+				testutil.SetPodContainerRestarted(pod, "nginx", 1)
+				return false
+			})).To(Succeed())
+
+			if withPreRecover {
+				waiting := func(g Gomega) {
+					var ri workloadsv1alpha2.RoleInstance
+					g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+					g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseRecovering))
+					g.Expect(ri.Labels).To(HaveKeyWithValue(recoverSignal, "yes"))
+					g.Expect(ri.Labels).NotTo(HaveKey(register))
+					var pod corev1.Pod
+					g.Expect(cli.Get(ctx, podKey, &pod)).To(Succeed())
+					g.Expect(pod.UID).To(Equal(initial.pod.UID))
+					g.Expect(pod.DeletionTimestamp).To(BeNil())
+					g.Expect(pod.Labels).To(HaveKeyWithValue(recoverSignal, "yes"))
+				}
+				Eventually(waiting, timeout, interval).Should(Succeed())
+				Consistently(waiting, time.Second, interval).Should(Succeed())
+				releaseLifecycleSignal(riKey, recoverSignal)
+			}
+
+			Eventually(func(g Gomega) {
+				var pod corev1.Pod
+				g.Expect(cli.Get(ctx, podKey, &pod)).To(Succeed())
+				g.Expect(pod.UID).NotTo(Equal(initial.pod.UID))
+				var ri workloadsv1alpha2.RoleInstance
+				g.Expect(cli.Get(ctx, riKey, &ri)).To(Succeed())
+				g.Expect(ri.Labels).NotTo(HaveKey(register))
+				g.Expect(ri.Labels).NotTo(HaveKey(recoverSignal))
+			}, timeout, interval).Should(Succeed())
+			replacement := awaitRolloutInstance(key, 0, initial.UID, "nginx:1.0")
+			makeRolloutPodReady(replacement)
+			Eventually(registered, timeout, interval).Should(Succeed())
+		},
+		Entry("with preRecover", true),
+		Entry("without preRecover", false),
+	)
+
+	It("reserves rollout budget while preUpdate is pending and cancels it on rollback", func() {
+		ctx, cli := testutil.Ctx, testutil.K8sClient
+		const drain = "example.org/drain"
+		set := newRolloutRecoverySet("hook-budget", testNs)
+		set.Spec.Replicas = ptr.To[int32](2)
+		set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{drain: "yes"}},
+		}
+		Expect(cli.Create(ctx, set)).To(Succeed())
+		key := client.ObjectKeyFromObject(set)
+		low := awaitRolloutInstance(key, 0, "", "nginx:1.0")
+		high := awaitRolloutInstance(key, 1, "", "nginx:1.0")
+		makeRolloutPodReady(low)
+		makeRolloutPodReady(high)
+		awaitRolloutSet(key, func(s *workloadsv1alpha2.RoleInstanceSet) bool {
+			return s.Status.ReadyReplicas == 2 && s.Status.CurrentRevision == s.Status.UpdateRevision
+		})
+		setImage := func(image string) {
+			updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) {
+				s.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = image
+			})
+		}
+		setImage("nginx:2.0")
+		waiting := func(g Gomega) {
+			var first, second workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(high.RoleInstance), &first)).To(Succeed())
+			g.Expect(first.Labels).To(HaveKeyWithValue(drain, "yes"))
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(low.RoleInstance), &second)).To(Succeed())
+			g.Expect(second.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+			g.Expect(second.Labels).NotTo(HaveKey(drain))
+		}
+		Eventually(waiting, timeout, interval).Should(Succeed())
+		Consistently(waiting, time.Second, interval).Should(Succeed())
+
+		setImage("nginx:1.0")
+		Eventually(func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(high.RoleInstance), &ri)).To(Succeed())
+			g.Expect(ri.UID).To(Equal(high.UID))
+			g.Expect(ri.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+			g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseRunning))
+			g.Expect(ri.Labels).NotTo(HaveKey(constants.RoleInstanceLifecycleHookStateKey))
+			g.Expect(ri.Labels).NotTo(HaveKey(drain))
+			var pod corev1.Pod
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(high.pod), &pod)).To(Succeed())
+			g.Expect(pod.UID).To(Equal(high.pod.UID))
+			g.Expect(pod.Labels).NotTo(HaveKey(drain))
+		}, timeout, interval).Should(Succeed())
+		setImage("nginx:2.0")
+		Eventually(waiting, timeout, interval).Should(Succeed())
+
+		// Cancel a second update after the Pod has been lost. Holding the
+		// terminating object forces recovery to span multiple reconciles.
+		release := holdRolloutPod(high.pod)
+		Expect(cli.Delete(ctx, high.pod, client.GracePeriodSeconds(0))).To(Succeed())
+		setImage("nginx:1.0")
+		recovering := func(g Gomega) {
+			var ri workloadsv1alpha2.RoleInstance
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(high.RoleInstance), &ri)).To(Succeed())
+			g.Expect(ri.Spec.Components[0].Template.Spec.Containers[0].Image).To(Equal("nginx:1.0"))
+			g.Expect(ri.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseRecovering))
+			g.Expect(ri.Status.CurrentRevision).NotTo(BeEmpty())
+			g.Expect(ri.Status.CurrentRevision).To(Equal(ri.Status.UpdateRevision))
+			g.Expect(ri.Labels).NotTo(HaveKey(drain))
+		}
+		Eventually(recovering, timeout, interval).Should(Succeed())
+		Consistently(recovering, time.Second, interval).Should(Succeed())
+		release()
+		restored := awaitRolloutInstance(key, 1, high.UID, "nginx:1.0")
+		Expect(restored.pod.UID).NotTo(Equal(high.pod.UID))
+		makeRolloutPodReady(restored)
+		setImage("nginx:2.0")
+		Eventually(waiting, timeout, interval).Should(Succeed())
+	})
+
 	It("waits for terminating gang members before creating any RecreatePod replacement", func() {
 		ctx, cli := testutil.Ctx, testutil.K8sClient
 		set := newRolloutRecoverySet("gang-drain", testNs)
@@ -533,6 +839,18 @@ func awaitRolloutInstance(setKey types.NamespacedName, ordinal int, wantUID type
 		return nil
 	}, 25*time.Second, 250*time.Millisecond).Should(Succeed())
 	return observed
+}
+
+func releaseLifecycleSignal(key client.ObjectKey, label string) {
+	EventuallyWithOffset(1, func() error {
+		var ri workloadsv1alpha2.RoleInstance
+		if err := testutil.K8sClient.Get(testutil.Ctx, key, &ri); err != nil {
+			return err
+		}
+		base := ri.DeepCopy()
+		delete(ri.Labels, label)
+		return testutil.K8sClient.Patch(testutil.Ctx, &ri, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	}, 25*time.Second, 250*time.Millisecond).Should(Succeed())
 }
 
 func makeRolloutPodReady(instance rolloutInstance) {

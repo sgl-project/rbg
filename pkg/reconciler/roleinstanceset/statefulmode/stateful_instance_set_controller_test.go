@@ -266,6 +266,23 @@ func TestRevisionFailureRefreshesOnlyDegraded(t *testing.T) {
 	}
 }
 
+func TestLifecycleRevalidatesSetBeforeFirstInstance(t *testing.T) {
+	h := newCachedRollbackReconciler(t)
+	// The dispatcher validated a previous version. A hook conflicting with
+	// the selector arrives before the mode-specific lister reads the set.
+	next := h.set.DeepCopy()
+	next.ResourceVersion = "2"
+	next.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PostReady: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"app": "wait"}},
+	}
+	require.NoError(t, h.setCache.Update(next))
+	_, err := h.reconciler.Reconcile(context.Background(), h.request)
+	require.Empty(t, h.objects.created)
+	require.ErrorContains(t, err, "selector")
+	require.Zero(t, h.control.listCalls)
+	require.Zero(t, h.control.syncCalls)
+}
+
 func TestFailedRevisionAdoptionObservesOnlyOwnedInstances(t *testing.T) {
 	h := newCachedRollbackReconciler(t)
 	history := &failingRevisionHistory{failList: 1, err: errors.New("revision list failed")}

@@ -284,6 +284,8 @@ RBG 集成生态组件用于生产级 LLM 推理：
 | **官方文档** | [rolebasedgroup.github.io](https://rolebasedgroup.github.io) |
 | **本地文档** | [doc/TOC.md](doc/TOC.md) |
 
+[RoleInstance 生命周期钩子](doc/features/patterns.md#roleinstance-lifecycle-hooks) 默认关闭。未启用钩子时，升级不会改变现有工作负载的模板或版本。
+
 ### 版本兼容性
 
 | RBG 版本 | Kubernetes | LeaderWorkerSet |
