@@ -2664,7 +2664,8 @@ func TestGangReplacementReconcile(t *testing.T) {
 			ri.Generation = 2
 			ri.Status.CurrentRevision, ri.Status.UpdateRevision = old.Name, target.Name
 			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
-			objects := []client.Object{ri, old, target}
+			objects := make([]client.Object, 0, 3+len(ri.Spec.Components))
+			objects = append(objects, ri, old, target)
 			for _, component := range ri.Spec.Components {
 				p := newReadinessTestPod(ri, component.Name)
 				p.UID = types.UID(component.Name)
@@ -2784,7 +2785,8 @@ func TestGangDeletionTerminatingMemberDoesNotSpendBudget(t *testing.T) {
 	ri.Generation = 2
 	ri.Status.CurrentRevision, ri.Status.UpdateRevision = old.Name, target.Name
 	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
-	objects := []client.Object{ri, old, target}
+	objects := make([]client.Object, 0, 3+len(ri.Spec.Components))
+	objects = append(objects, ri, old, target)
 	pods := make([]*v1.Pod, 0, 2)
 	for _, component := range ri.Spec.Components {
 		p := newReadinessTestPod(ri, component.Name)

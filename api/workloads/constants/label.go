@@ -93,6 +93,8 @@ const (
 	// for deletion. The controller adds it to existing member Pods before the
 	// delete phase; Pods created after that phase never carry it.
 	PodGangDeleteLabelKey = RBGPrefix + "pod-gang-delete"
+	// PodGangDeleteLabelValue is the marker value of PodGangDeleteLabelKey.
+	PodGangDeleteLabelValue = "true"
 )
 
 // LegacyPodLabelKeys returns the Pod labels shared by cache admission and label migration.

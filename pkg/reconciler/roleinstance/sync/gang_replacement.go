@@ -33,7 +33,7 @@ import (
 // HasPendingGangDelete reports whether the Pod is marked for deletion as part
 // of a committed whole-gang replacement.
 func HasPendingGangDelete(pod *v1.Pod) bool {
-	return pod != nil && pod.Labels[constants.PodGangDeleteLabelKey] == "true"
+	return pod != nil && pod.Labels[constants.PodGangDeleteLabelKey] == constants.PodGangDeleteLabelValue
 }
 
 // listGangPods returns the live owned Pods when an API reader is available,
@@ -83,7 +83,7 @@ func (c *realControl) markPendingGangDelete(ctx context.Context, instance *workl
 		if fresh.Labels == nil {
 			fresh.Labels = map[string]string{}
 		}
-		fresh.Labels[constants.PodGangDeleteLabelKey] = "true"
+		fresh.Labels[constants.PodGangDeleteLabelKey] = constants.PodGangDeleteLabelValue
 		return c.Patch(ctx, fresh, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	})
 }
