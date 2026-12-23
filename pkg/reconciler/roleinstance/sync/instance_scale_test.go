@@ -4017,6 +4017,97 @@ func TestScaleGangDrainRetargetsSupersededGrace(t *testing.T) {
 		require.Equal(t, "side:v2", replacement.Spec.Containers[1].Image)
 		require.Zero(t, bWrites, "no intermediate write may leave the spec at B's state (main:v2, side:v1)")
 	})
+
+	// The target no longer contains the Pod's component: the retarget must
+	// drop the abandoned grace without deleting the Pod (CanUpdateInPlace
+	// would pass because it only iterates the target's components, and Update
+	// would fall back to recreation mid-drain).
+	t.Run("component removed from the target keeps the pod", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		instance.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: ptr.To[int32](2)}}
+		instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+		revB := twoContainerWorkerRevision("revision-b", "main:v2", "side:v1")
+		revC := &apps.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "revision-c"},
+			Data:       runtime.RawExtension{Raw: []byte(`{"spec":{"components":[{"name":"backup","template":{"spec":{"containers":[{"name":"main","image":"x:v9"}]}}}]}}`)},
+		}
+		revisions := []*apps.ControllerRevision{revB, revC}
+		active, held := pods[0], pods[1]
+		held.DeletionTimestamp = ptr.To(metav1.Now())
+		held.Finalizers = []string{"test.rbg.io/hold"}
+		active.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		start := time.Now().Add(-time.Minute)
+		active.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		active.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1"}}
+		active.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "main:v1", ImageID: "main:v1"}}
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+		control.inplaceControl = inplaceupdate.New(c)
+
+		scaled, delay, err := control.Scale(ctx, instance, revB, revC, revisions, []*corev1.Pod{active}, []*corev1.Pod{held})
+		require.NoError(t, err)
+		require.False(t, scaled)
+		require.Positive(t, delay)
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
+		require.Equal(t, active.UID, got.UID, "the retarget must never delete the serving member during the drain")
+		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey, "the abandoned grace must be dropped")
+		require.Equal(t, "main:v1", got.Spec.Containers[0].Image, "the abandoned image must not be applied")
+	})
+
+	// A component the old revision lacks must not crash CanUpdateInPlace: the
+	// retarget proceeds for the Pod's own component.
+	t.Run("component added to the target does not panic", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		instance.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{
+			{Name: "worker", Size: ptr.To[int32](2)},
+			{Name: "sidecar", Size: ptr.To[int32](1)},
+		}
+		instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+		revB := gangWorkerRevision("revision-b", "main:v2", "run")
+		revC := twoComponentRevision("revision-c", "worker", "main:v3", "sidecar", "side:v1")
+		revisions := []*apps.ControllerRevision{revB, revC}
+		active, held := pods[0], pods[1]
+		held.DeletionTimestamp = ptr.To(metav1.Now())
+		held.Finalizers = []string{"test.rbg.io/hold"}
+		active.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		start := time.Now().Add(-time.Minute)
+		active.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		active.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1"}}
+		active.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "main:v1", ImageID: "main:v1"}}
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+		control.inplaceControl = inplaceupdate.New(c)
+		t.Cleanup(func() { instanceutil.ResourceVersionExpectations.Delete(active) })
+
+		require.NotPanics(t, func() {
+			scaled, delay, err := control.Scale(ctx, instance, revB, revC, revisions, []*corev1.Pod{active}, []*corev1.Pod{held})
+			require.NoError(t, err)
+			require.False(t, scaled)
+			require.Positive(t, delay)
+		})
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
+		require.Equal(t, "main:v3", got.Spec.Containers[0].Image, "the worker must retarget to C directly")
+		require.Equal(t, "c", got.Labels[apps.ControllerRevisionHashLabelKey])
+	})
+}
+
+// twoComponentRevision builds a two-component revision with the given images
+// (the worker keeps the same command as gangWorkerRevision).
+func twoComponentRevision(name, comp1, mainImage, comp2, sideImage string) *apps.ControllerRevision {
+	return &apps.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Data:       runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{"spec":{"components":[{"name":%q,"template":{"spec":{"containers":[{"name":"main","image":%q,"command":["run"]}]}}},{"name":%q,"template":{"spec":{"containers":[{"name":"side","image":%q}]}}}]}}`, comp1, mainImage, comp2, sideImage))},
+	}
 }
 
 // twoContainerWorkerRevision builds a single-component revision whose worker
@@ -4229,13 +4320,16 @@ func TestScaleWaitsForDrainingGang(t *testing.T) {
 				instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
 			}
 			// On rollback the terminating member can already carry the target revision.
-			rev := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+			// The revision needs a well-formed template now that a live survivor
+			// exercises the gang in-place decision.
+			rev := gangWorkerRevision("revision-1", "nginx:1.0", "run")
 			held := pods[1]
 			held.Labels[apps.ControllerRevisionHashLabelKey] = "1" // short hash of revision-1
 			held.DeletionTimestamp = ptr.To(metav1.Now())
 			held.Finalizers = []string{"test.rbg.io/hold"}
 			inactive := []*corev1.Pod{held}
 			c, control := restartScaleClient(t, instance, inactive, interceptor.Funcs{})
+			control.inplaceControl = inplaceupdate.New(c)
 			scaled, delay, err := control.Scale(ctx, instance, rev, rev, nil, nil, inactive)
 			require.NoError(t, err)
 			err = c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})
@@ -4243,6 +4337,20 @@ func TestScaleWaitsForDrainingGang(t *testing.T) {
 				require.True(t, apierrors.IsNotFound(err), "the missing worker must wait for its sibling")
 				require.False(t, scaled)
 				require.Positive(t, delay)
+				// A live survivor at the target revision must be refreshed
+				// (not skipped) while the barrier holds creation.
+				survivor := pods[0].DeepCopy()
+				survivor.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+				survivor.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+				survivor.Status.Conditions = []corev1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: corev1.ConditionFalse}}
+				require.NoError(t, c.Create(ctx, survivor))
+				scaled, delay, err = control.Scale(ctx, instance, rev, rev, nil, []*corev1.Pod{survivor}, inactive)
+				require.NoError(t, err)
+				require.False(t, scaled, "the barrier must still hold creation with a live survivor")
+				require.Positive(t, delay)
+				got := &corev1.Pod{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(survivor), got))
+				require.Equal(t, corev1.ConditionTrue, got.Status.Conditions[0].Status, "the survivor's gate must recover during the drain")
 				held.Finalizers = nil
 				require.NoError(t, c.Update(ctx, held))
 				scaled, delay, err = control.Scale(ctx, instance, rev, rev, nil, nil, nil)

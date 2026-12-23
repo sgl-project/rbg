@@ -223,6 +223,14 @@ func hasSupersededGrace(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod, t
 func (c *realControl) retargetSupersededGrace(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	status *workloadsv1alpha2.RoleInstanceStatus, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pod *v1.Pod) (time.Duration, error) {
+	// The target no longer contains the Pod's component: the ordinary update
+	// path deletes such a Pod after the drain, but a retarget must never
+	// delete, so only drop the abandoned grace. CanUpdateInPlace would pass
+	// (it iterates only the components the target still has) and Update would
+	// then fall back to recreation mid-drain.
+	if !componentInRevision(updateRevision, instanceutil.GetPodComponentName(pod)) {
+		return 0, c.dropSupersededGrace(ctx, pod)
+	}
 	var claimed *apps.ControllerRevision
 	for _, r := range revisions {
 		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
@@ -254,7 +262,7 @@ func (c *realControl) retargetSupersededGrace(ctx context.Context, instance *wor
 	klog.V(4).InfoS("Retargeting superseded in-place update",
 		"roleInstance", klog.KObj(instance), "pod", klog.KObj(pod),
 		"fromRevision", claimed.Name, "toRevision", updateRevision.Name)
-	return c.updatePodWithRevision(ctx, instance, status, updateRevision, revisions, pod, oldRevision)
+	return c.updatePodWithRevision(ctx, instance, status, updateRevision, pod, oldRevision)
 }
 
 // revisionWithServingImages returns a copy of rev with the pod component's
@@ -317,6 +325,30 @@ func revisionWithServingImages(rev *apps.ControllerRevision, pod *v1.Pod) *apps.
 	}
 	clone.Data.Raw = out
 	return clone
+}
+
+// componentInRevision reports whether rev's component list contains the named
+// component. A revision that cannot be parsed reports false.
+func componentInRevision(rev *apps.ControllerRevision, componentName string) bool {
+	if rev == nil || len(rev.Data.Raw) == 0 {
+		return false
+	}
+	var raw struct {
+		Spec struct {
+			Components []struct {
+				Name string `json:"name"`
+			} `json:"components"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(rev.Data.Raw, &raw); err != nil {
+		return false
+	}
+	for i := range raw.Spec.Components {
+		if raw.Spec.Components[i].Name == componentName {
+			return true
+		}
+	}
+	return false
 }
 
 // dropSupersededGrace removes a pending grace patch for an abandoned revision

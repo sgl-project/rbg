@@ -112,7 +112,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		clearPodRestartBaselines(newStatus, pod.Name)
 		return 0, nil
 	}
-	return c.updatePodWithRevision(ctx, instance, newStatus, updateRevision, revisions, pod, oldRevision)
+	return c.updatePodWithRevision(ctx, instance, newStatus, updateRevision, pod, oldRevision)
 }
 
 // updatePodWithRevision applies the updateRevision to the pod, diffing from the
@@ -121,7 +121,7 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 // pending changes the target still requires are carried over.
 func (c *realControl) updatePodWithRevision(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus,
-	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pod *v1.Pod,
+	updateRevision *apps.ControllerRevision, pod *v1.Pod,
 	oldRevision *apps.ControllerRevision) (time.Duration, error) {
 	logger := log.FromContext(ctx)
 	coreControl := instancecore.New(instance)
