@@ -135,7 +135,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// deletePods records the accepted and uncertain gang-delete outcomes
 		// itself; the handled prefix only decides whether the rebuild wave
 		// started (blocking Update) and which trigger to name.
-		handled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod, diffRes.gangRebuild)
+		handled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod, diffRes.gangRebuild, diffRes.gangRebuildTrigger)
 		// A started wave counts as handled even when its first DELETE fails: the
 		// reconciler must propagate the restart tracking (RestartCount /
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
@@ -411,6 +411,10 @@ type expectationDiff struct {
 
 	// A revision-driven gang rebuild does not consume restart-policy budget.
 	gangRebuild bool
+
+	// gangRebuildTrigger names the member that cannot be updated in place and
+	// triggered the rebuild, so the transition event reports the real cause.
+	gangRebuildTrigger string
 }
 
 func (c *realControl) restartTrackingObservation(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.RoleInstance {
@@ -477,7 +481,8 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 				// deletePods stops at the first error. Keep the trigger observable
 				// for the next reconcile if a sibling deletion fails.
 				ordered := slices.Concat(pods[:i], pods[i+1:], pods[i:i+1])
-				return &expectationDiff{toDeleteNum: len(ordered), toDeletePod: ordered, gangRebuild: true}, nil
+				return &expectationDiff{toDeleteNum: len(ordered), toDeletePod: ordered,
+					gangRebuild: true, gangRebuildTrigger: pods[i].Name}, nil
 			}
 		}
 	}
@@ -908,8 +913,9 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 // requests become planned losses, ambiguous failures (the request may have
 // been applied) are recorded as uncertain for resolveGangDeletes, and a
 // first-time NotFound that no earlier request explains stays unexempted so a
-// real loss still charges the restart budget.
-func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod, gangRebuild bool) (int, error) {
+// real loss still charges the restart budget. The rebuild transition event
+// names the trigger (gangRebuildTrigger), never the first member deleted.
+func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod, gangRebuild bool, gangRebuildTrigger string) (int, error) {
 	var handled int
 
 	for _, pod := range podsToDelete {
@@ -919,8 +925,8 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 		if pod.DeletionTimestamp != nil {
 			markWaveDeleteIssued(instance, pod)
 			if gangRebuild && handled == 0 && !gangDeleteKnown(instance, pod) {
-				// First accepted member of the wave: a transition.
-				c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance", "Rebuilding gang because Pod %s cannot be updated in place", pod.Name)
+				// First observation of the wave: a transition.
+				c.emitGangRebuildEvent(instance, gangRebuildTrigger)
 			}
 			if gangRebuild {
 				rememberGangDelete(instance, pod)
@@ -964,7 +970,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 			if handled == 0 && !gangDeleteKnown(instance, pod) {
 				// The rebuild wave issued its first accepted DELETE: a
 				// transition worth an event.
-				c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance", "Rebuilding gang because Pod %s cannot be updated in place", pod.Name)
+				c.emitGangRebuildEvent(instance, gangRebuildTrigger)
 			}
 			rememberGangDelete(instance, pod)
 		}
@@ -972,6 +978,14 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 		c.recorder.Event(instance, v1.EventTypeNormal, "SuccessfulDelete", fmt.Sprintf("succeed to delete pod %s", pod.Name))
 	}
 	return handled, nil
+}
+
+// emitGangRebuildEvent reports the gang rebuild transition, naming the member
+// that cannot be updated in place (the trigger). When the trigger is unknown
+// to this call, it falls back to naming the first member being handled.
+func (c *realControl) emitGangRebuildEvent(instance *workloadsv1alpha2.RoleInstance, trigger string) {
+	c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance",
+		"Rebuilding gang because Pod %s cannot be updated in place", trigger)
 }
 
 // ambiguousDeleteError reports whether a failed DELETE leaves the outcome
@@ -989,6 +1003,9 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 // is a rejection, not an application: conflating it here would exempt a member
 // that was externally deleted before the retry.
 func ambiguousDeleteError(err error) bool {
+	if err == nil {
+		return false
+	}
 	var statusErr *apierrors.StatusError
 	if errors.As(err, &statusErr) {
 		code := statusErr.Status().Code
@@ -1106,8 +1123,9 @@ func (c *realControl) createOnePod(ctx context.Context, instance *workloadsv1alp
 		}
 		return err
 	}
-	// A created replacement retires the slot's old deletion exemption: if it
-	// disappears before the informer ever shows it, that loss is real.
+	// A created replacement puts the slot under live-read surveillance: if it
+	// disappears before the informer ever shows it, the absence is confirmed
+	// live and charged as a real loss.
 	if IsGangSchedulingEnabled(instance) {
 		rememberGangReplacement(instance, pod.Name)
 	}
@@ -1994,11 +2012,12 @@ type gangDeletes struct {
 	// them against live state.
 	uncertain map[string]types.UID
 	// replacements records the slots this controller created a replacement
-	// for after the rebuild deletes. A slot in this map is no longer covered
-	// by the pods exemption: if its Pod disappears before the informer ever
-	// showed it, that loss is real and must charge the budget, so the
-	// exemption is dropped only after a live read confirms absence (the
-	// informer may simply lag).
+	// for after the rebuild deletes. The entry itself grants nothing; it keeps
+	// the slot under live-read surveillance: while the informer has not yet
+	// shown any Pod in the slot, each reconcile live-reads it, and an absent
+	// or terminating Pod drops the old pods exemption so the loss charges the
+	// budget. The entry is retired by observing any Pod in the slot, live
+	// confirmation of absence, or instance teardown.
 	replacements map[string]bool
 }
 
@@ -2067,11 +2086,11 @@ func rememberUncertainGangDelete(instance *workloadsv1alpha2.RoleInstance, pod *
 }
 
 // rememberGangReplacement records that this controller created a replacement
-// for the slot after a gang rebuild. Once a slot has replacement evidence, the
-// old deletion exemption no longer covers it: a later loss of the replacement
-// is a real loss. The evidence is dropped as soon as any Pod is observed in
-// the slot (observeGangReplacements), so the live-read fallback below only
-// runs while the informer has not yet shown the replacement.
+// for the slot after a gang rebuild. The entry does not retire the old pods
+// exemption by itself; it puts the slot under live-read surveillance (see
+// resolveGangReplacementLoss) while the informer has not yet shown any Pod
+// there, so a replacement that disappears before ever being observed is
+// confirmed absent live and charged as a real loss.
 func rememberGangReplacement(instance *workloadsv1alpha2.RoleInstance, slot string) {
 	d := newGangDeletes(instance)
 	if d == nil || slot == "" {
@@ -2114,9 +2133,11 @@ func (c *realControl) resolveGangReplacementLoss(ctx context.Context, instance *
 			delete(d.replacements, slot)
 			delete(d.pods, slot)
 		default:
-			// The replacement exists live; watch lag. Keep the evidence until
-			// the informer catches up.
-			delete(d.replacements, slot)
+			// The replacement exists live; the informer is lagging. Keep the
+			// evidence so the next reconcile live-reads the slot again until
+			// the informer shows the Pod: if the replacement disappears inside
+			// this window, the loss must still be confirmed and charged.
+			continue
 		}
 	}
 	if len(d.pods) == 0 && len(d.uncertain) == 0 && len(d.replacements) == 0 {

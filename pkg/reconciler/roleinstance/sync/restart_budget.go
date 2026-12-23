@@ -562,7 +562,7 @@ func (c *realControl) resumeBudgetRestartWave(ctx context.Context, instance, fre
 		if len(pending) == 0 {
 			return nil
 		}
-		_, err := c.deletePods(ctx, fresh, pending, false)
+		_, err := c.deletePods(ctx, fresh, pending, false, "")
 		return err
 	}
 	base := fresh.DeepCopy()
