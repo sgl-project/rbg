@@ -160,6 +160,18 @@ func alreadyConvergedAt(instance *workloadsv1alpha2.RoleInstance, target string)
 		previous.CurrentRevision == target && previous.UpdateRevision == target
 }
 
+// gangReplacementBlocksCompletion reports whether a rollback target that
+// already matches the observed Pods must still wait for the recorded old UIDs
+// to be replaced. The same check gates the status counts and the phase
+// completion latch, so a failed DELETE cannot release rollout capacity or
+// advance the latch while the plan is outstanding.
+func gangReplacementBlocksCompletion(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) bool {
+	planned, planErr := synccontrol.GangReplacementMembers(instance)
+	return (len(planned) > 0 || planErr != nil) &&
+		newStatus.CurrentRevision == newStatus.UpdateRevision &&
+		!alreadyConvergedAt(instance, newStatus.UpdateRevision)
+}
+
 func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	operations []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) instanceConditionInputs {
 	coreControl := instancecore.New(instance)
@@ -167,7 +179,7 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 	planned, planErr := synccontrol.GangReplacementMembers(instance)
 	// On rollback the target can already be current. Require the counts
 	// below to confirm completion while a replacement plan is outstanding.
-	if (len(planned) > 0 || planErr != nil) && newStatus.CurrentRevision == newStatus.UpdateRevision && !alreadyConvergedAt(instance, newStatus.UpdateRevision) {
+	if gangReplacementBlocksCompletion(instance, newStatus) {
 		newStatus.CurrentRevision = ""
 	}
 

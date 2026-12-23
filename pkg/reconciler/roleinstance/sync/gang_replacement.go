@@ -142,35 +142,42 @@ func (c *realControl) retireGangMembers(ctx context.Context, instance *workloads
 }
 
 // The RI watch can report retirement before the Pod watch reports CREATE.
-// Budgeted restarts already verify the trigger against live Pods.
-func (c *realControl) confirmGangRestart(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, cached []*v1.Pod) ([]*v1.Pod, bool, error) {
+// Budgeted restarts already verify the trigger against live Pods. It returns
+// the live API deletions and the trigger observations separately: a cached
+// terminating or failed member may already be gone from LIST, and it must keep
+// driving the restart decision without becoming a deletion target.
+func (c *realControl) confirmGangRestart(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, cached []*v1.Pod) ([]*v1.Pod, []*v1.Pod, bool, error) {
 	fresh, err := c.readBudgetInstance(ctx, instance)
 	if err != nil || fresh.DeletionTimestamp != nil || fresh.Annotations[gangReplacementKey] != instance.Annotations[gangReplacementKey] {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	live, err := c.listBudgetPods(ctx, fresh)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	// A terminating member can vanish between the watch and LIST. Before
 	// first Ready an observed deletion is a trigger even when a gap alone
-	// is not. Never revive a planned deletion or a superseded identity.
+	// is not. The same holds for a cached Failed member gone from LIST: the
+	// informer may never have shown a deletion timestamp. Never revive a
+	// planned deletion or supersede a live successor.
 	planned, err := GangReplacementMembers(fresh)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	present := make(map[string]bool, len(live))
 	for _, p := range live {
 		present[p.Name] = true
 	}
+	observed := slices.Clone(live)
 	for _, p := range cached {
-		if p.DeletionTimestamp != nil && !present[p.Name] && planned[p.Name] == "" && metav1.IsControlledBy(p, fresh) {
-			// deletePods skips terminating members. Keep the UID in the
-			// wave until the informer catches up to avoid a second restart.
-			live = append(live, p)
+		if present[p.Name] || p.UID == "" || planned[p.Name] != "" || !metav1.IsControlledBy(p, fresh) {
+			continue
+		}
+		if p.DeletionTimestamp != nil || p.Status.Phase == v1.PodFailed {
+			observed = append(observed, p)
 		}
 	}
-	return live, shouldRecreateInstance(fresh, live, fresh.Status.GetRestartContainerBaselines()), nil
+	return live, observed, shouldRecreateInstance(fresh, observed, fresh.Status.GetRestartContainerBaselines()), nil
 }
 
 func waitForGang(instance *workloadsv1alpha2.RoleInstance, reason string, err error) (bool, time.Duration, error) {
