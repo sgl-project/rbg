@@ -981,8 +981,8 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 }
 
 // emitGangRebuildEvent reports the gang rebuild transition, naming the member
-// that cannot be updated in place (the trigger). When the trigger is unknown
-// to this call, it falls back to naming the first member being handled.
+// that cannot be updated in place (the trigger). The trigger is always set on
+// the gang rebuild diff; a restart wave (gangRebuild=false) never calls this.
 func (c *realControl) emitGangRebuildEvent(instance *workloadsv1alpha2.RoleInstance, trigger string) {
 	c.recorder.Eventf(instance, v1.EventTypeNormal, "ReCreateInstance",
 		"Rebuilding gang because Pod %s cannot be updated in place", trigger)
@@ -2114,8 +2114,10 @@ func (c *realControl) resolveGangReplacementLoss(ctx context.Context, instance *
 	}
 	for slot := range d.replacements {
 		if present[slot] {
-			// The informer already shows a Pod in the slot; the ordinary
-			// observation path owns the accounting from here.
+			// The informer already shows a Pod in the slot; observeGangReplacements
+			// (which ran just before) normally retired the evidence already. The
+			// check is defense in depth so the slot can never keep surveillance
+			// while a Pod is visible in the snapshot.
 			delete(d.replacements, slot)
 			continue
 		}
