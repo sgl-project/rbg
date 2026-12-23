@@ -639,21 +639,23 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 			return &expectationDiff{toDeleteNum: len(livePods), toDeletePod: livePods, waveStarted: true}, nil
 		}
 		wavePods := allPods
+		observed := allPods
 		if isGangSchedulingEnabled(instance) {
-			live, confirmed, err := c.confirmGangRestart(ctx, instance, allPods)
+			live, trigger, confirmed, err := c.confirmGangRestart(ctx, instance, allPods)
 			if err != nil || !confirmed {
 				klog.V(4).InfoS("Waiting for gang restart observations to agree", "roleInstance", klog.KObj(instance), "requeueAfter", restartWaveDrainRequeueAfter)
 				return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, err
 			}
-			// The watch may still deliver a termination for a member that
-			// has already disappeared from LIST. Absorb it in this wave,
+			// The watch may still deliver a termination or failure for a member
+			// that has already disappeared from LIST. Absorb it in this wave,
 			// but only issue deletes against confirmed identities.
-			wavePods = slices.Concat(allPods, live)
+			wavePods = slices.Concat(allPods, trigger)
+			observed = trigger
 			allPods = live
 		}
 		// Name the trigger before the wave marks the instance as restarting, which
 		// disarms the missing-member check.
-		reason, podName := recreateTriggerReason(instance, allPods, instance.Status.GetRestartContainerBaselines())
+		reason, podName := recreateTriggerReason(instance, observed, instance.Status.GetRestartContainerBaselines())
 		setRestartingCondition(instance)
 		rememberRestartWave(instance, wavePods)
 		updateRestartTracking(instance)
@@ -1486,12 +1488,16 @@ func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod)
 // points at; it never decides anything.
 func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod,
 	baselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) (reason, podName string) {
+	planned, _ := GangReplacementMembers(instance)
 	for _, p := range pods {
 		if hasTriggerPolicyIgnore(p) {
 			continue
 		}
 		if p.DeletionTimestamp != nil {
 			if !IsDesiredMember(instance, p) {
+				continue
+			}
+			if p.UID != "" && planned[p.Name] == p.UID {
 				continue
 			}
 			return "MemberTerminating", p.Name
@@ -1553,6 +1559,7 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		return false
 	}
 
+	planned, _ := GangReplacementMembers(instance)
 	for _, p := range pods {
 		if hasTriggerPolicyIgnore(p) {
 			continue
@@ -1562,6 +1569,11 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		// handled by missingDesiredMember below.
 		if p.DeletionTimestamp != nil {
 			if !IsDesiredMember(instance, p) {
+				continue
+			}
+			// The plan selected this exact identity for deletion; its own
+			// termination is planned work and must not spend the restart budget.
+			if p.UID != "" && planned[p.Name] == p.UID {
 				continue
 			}
 			return true
