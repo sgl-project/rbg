@@ -249,6 +249,13 @@ type RoleInstanceStatus struct {
 	// UpdateRevision is a hash value that changes when the spec is changed.
 	UpdateRevision string `json:"updateRevision,omitempty"`
 
+	// GangReplacement records a committed update-triggered whole-gang replacement:
+	// the exact Pod identities selected for deletion and the phase of the
+	// replacement. It is controller-owned status so ordinary metadata edits cannot
+	// erase the committed selection.
+	// +optional
+	GangReplacement *GangReplacementStatus `json:"gangReplacement,omitempty"`
+
 	// CollisionCount is the count of hash collisions for the RoleInstanceSet. The RoleInstanceSet controller
 	// uses this field as a collision avoidance mechanism when it needs to create the name for the
 	// newest ControllerRevision.
@@ -313,6 +320,32 @@ type RoleInstanceStatus struct {
 	// objects fall back to LastReadyGeneration until the next completion.
 	// +optional
 	LastPhaseCompleteGeneration int64 `json:"lastPhaseCompleteGeneration,omitempty"`
+}
+
+// GangReplacementPhase is the current phase of a committed whole-gang replacement.
+// +kubebuilder:validation:Enum={Deleting,Creating}
+type GangReplacementPhase string
+
+const (
+	// GangReplacementPhaseDeleting drains the selected member Pods. No
+	// replacement is created until every selected Pod is gone.
+	GangReplacementPhaseDeleting GangReplacementPhase = "Deleting"
+
+	// GangReplacementPhaseCreating waits for the replacement group to be created
+	// at the target revision.
+	GangReplacementPhaseCreating GangReplacementPhase = "Creating"
+)
+
+// GangReplacementStatus is the committed plan for an update-triggered
+// whole-gang replacement.
+type GangReplacementStatus struct {
+	// Phase is the current replacement phase.
+	Phase GangReplacementPhase `json:"phase"`
+
+	// Members maps the selected Pod names to the exact Pod UIDs that must be
+	// drained before replacements are created.
+	// +optional
+	Members map[string]string `json:"members,omitempty"`
 }
 
 // GetRestartContainerBaselines returns the effective per-container restart
