@@ -230,6 +230,9 @@ func (c *realControl) readBudgetInstance(ctx context.Context, instance *workload
 // listBudgetPods uses the stable RI selector (not desired component/ordinal
 // labels), then filters controller UID. Terminal, removed-component and deleting
 // members are included without listing an entire namespace or using cache indexes.
+// The same name-based slot correction the informer path applies (NormalizeGangSlots)
+// runs on the live list, so budget revalidation cannot disagree with the cached
+// observation about which member occupies which slot.
 func (c *realControl) listBudgetPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) ([]*v1.Pod, error) {
 	list := &v1.PodList{}
 	if err := c.apiReader.List(ctx, list, client.InNamespace(instance.Namespace), client.MatchingLabels(instanceutil.GetSelectorMatchLabels(instance.Name))); err != nil {
@@ -241,6 +244,7 @@ func (c *realControl) listBudgetPods(ctx context.Context, instance *workloadsv1a
 			pods = append(pods, &list.Items[i])
 		}
 	}
+	NormalizeGangSlots(instance, pods)
 	return pods, nil
 }
 
@@ -558,7 +562,7 @@ func (c *realControl) resumeBudgetRestartWave(ctx context.Context, instance, fre
 		if len(pending) == 0 {
 			return nil
 		}
-		_, err := c.deletePods(ctx, fresh, pending)
+		_, err := c.deletePods(ctx, fresh, pending, false)
 		return err
 	}
 	base := fresh.DeepCopy()

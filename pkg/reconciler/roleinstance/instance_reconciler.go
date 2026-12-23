@@ -20,8 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/openkruise/kruise/pkg/util/expectations"
@@ -463,56 +461,11 @@ func (r *reconciler) getOwnedPods(ctx context.Context, instance *workloadsv1alph
 	// The owner UID index includes non-controller references, which are not members.
 	foreign := func(pod *v1.Pod) bool { return !metav1.IsControlledBy(pod, instance) }
 	active, inactive = slices.DeleteFunc(active, foreign), slices.DeleteFunc(inactive, foreign)
-	if synccontrol.IsGangSchedulingEnabled(instance) {
-		normalizeGangSlots(instance, active)
-		normalizeGangSlots(instance, inactive)
-	}
+	// Slot labels are corrected the same way for the restart budget's live
+	// reads (listBudgetPods), so both paths identify members identically.
+	synccontrol.NormalizeGangSlots(instance, active)
+	synccontrol.NormalizeGangSlots(instance, inactive)
 	return active, inactive, nil
-}
-
-// An owned Pod occupying a required name cannot be scaled in just because
-// its mutable component labels drifted. Correct only the local observation.
-func normalizeGangSlots(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
-	template := instance.GetRoleTemplateType()
-	for i, pod := range pods {
-		name, id := instanceutil.GetPodComponentName(pod), instanceutil.GetPodComponentID(pod)
-		if id >= 0 && synccontrol.IsDesiredMember(instance, pod) && pod.Name == instanceutil.FormatComponentPodName(instance.Name, name, id, template) {
-			continue
-		}
-		// Recover the ordinal from the name alone. Validate the complete
-		// name, including the component, before trusting the suffix.
-		index := instanceutil.GetPodComponentID(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name}})
-		ordinal := index
-		switch template {
-		case constants.ComponentsTemplateType:
-			// A removed component can still have a stale label pointing to
-			// a retained slot. Recover even names outside the new topology.
-			name = strings.TrimSuffix(strings.TrimPrefix(pod.Name, instance.Name+"-"), "-"+strconv.Itoa(int(index)))
-		case constants.LeaderWorkerSetTemplateType:
-			name = string(constants.LeaderComponentType)
-			if index > 0 {
-				name = string(constants.WorkerComponentType)
-				ordinal--
-			}
-		case constants.PodTemplateTemplateType:
-			if len(instance.Spec.Components) != 1 {
-				continue
-			}
-			name, ordinal = instance.Spec.Components[0].Name, 0
-		default:
-			continue
-		}
-		if name == "" || ordinal < 0 || pod.Name != instanceutil.FormatComponentPodName(instance.Name, name, ordinal, template) {
-			continue
-		}
-		observed := pod.DeepCopy()
-		if observed.Labels == nil {
-			observed.Labels = make(map[string]string)
-		}
-		observed.Labels[constants.ComponentNameLabelKey] = name
-		observed.Labels[constants.ComponentIDLabelKey] = strconv.Itoa(int(ordinal))
-		pods[i] = observed
-	}
 }
 
 func (r *reconciler) getActiveRevisions(instance *workloadsv1alpha2.RoleInstance, revisions []*apps.ControllerRevision) (
