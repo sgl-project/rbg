@@ -1191,6 +1191,115 @@ func TestClusterEngineRuntimeProfileLabelBackfillRescansAfterDriftDuringScan(t *
 	assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged())
 }
 
+// TestClusterEngineRuntimeProfileLabelBackfillDriftRescanIgnoresOtherBackoff
+// covers drift that arrives while a scan runs and another object cannot be
+// labeled: the shared result must bring a fresh scan soon, whether that object
+// waits for a backed-off retry or is skipped and schedules none.
+func TestClusterEngineRuntimeProfileLabelBackfillDriftRescanIgnoresOtherBackoff(t *testing.T) {
+	stuck := func() *workloadsv1alpha2.RoleBasedGroup {
+		obj := controllerRBG("grp-stuck", "ns-a", "p-a")
+		obj.UID = types.UID("stuck-uid")
+		obj.Generation = 2
+		return obj
+	}
+	skipped := stuck()
+	skipped.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+		Type:          workloadsv1alpha2.RollingUpdateStrategyType,
+		RollingUpdate: &workloadsv1alpha2.RollingUpdate{},
+	}
+	cases := []struct {
+		name string
+		// other is the object that stays unlabeled.
+		other *workloadsv1alpha2.RoleBasedGroup
+		// priorFailures were recorded for its previous generation.
+		priorFailures int
+		// patches is how often its label patch is attempted in the first scan.
+		patches int
+		// nextRetry is what the fresh scan schedules for it.
+		nextRetry time.Duration
+	}{
+		{name: "failure after a spec change", other: stuck(), priorFailures: engineRuntimeLabelBackfillRetryLimit, patches: 1, nextRetry: time.Minute},
+		{name: "skipped object", other: skipped},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+			drifted := controllerRBG("grp-drift", "ns-a", "p-b")
+			drifted.Labels = map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue}
+
+			listed, release := make(chan struct{}), make(chan struct{})
+			var hold sync.Once
+			patches := 0
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(tc.other, drifted).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						err := c.List(ctx, list, opts...)
+						if _, ok := list.(*workloadsv1alpha2.RoleBasedGroupList); ok {
+							hold.Do(func() { close(listed); <-release })
+						}
+						return err
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+						if obj.GetName() == "grp-stuck" {
+							patches++
+							return errors.New("webhook rejected the patch")
+						}
+						return c.Patch(ctx, obj, p, opts...)
+					},
+				}).Build()
+			workloadsv1alpha2.SetEngineRuntimeLabelConverged(false)
+			t.Cleanup(func() { workloadsv1alpha2.SetEngineRuntimeLabelConverged(false) })
+			r := &ClusterEngineRuntimeProfileReconciler{Client: c, Recorder: record.NewFakeRecorder(32)}
+			previous := tc.other.DeepCopy()
+			previous.Generation = 1
+			for i := 0; i < tc.priorFailures; i++ {
+				_, _ = r.recordEngineRuntimeLabelBackfillFailure(previous, errors.New("webhook rejected the patch"), time.Now())
+			}
+
+			type outcome struct {
+				result ctrl.Result
+				err    error
+			}
+			inFlight := make(chan outcome, 1)
+			go func() {
+				result, err := r.backfillHasEngineRuntimesLabels(ctx)
+				inFlight <- outcome{result, err}
+			}()
+			<-listed
+
+			key := types.NamespacedName{Namespace: "ns-a", Name: "grp-drift"}
+			live := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, c.Get(ctx, key, live))
+			delete(live.Labels, constants.HasEngineRuntimesLabelKey)
+			require.NoError(t, c.Update(ctx, live))
+			// As the RoleBasedGroup watch handler does for this update.
+			markEngineRuntimeLabelDrift(live.Labels, &live.Spec)
+			close(release)
+
+			got := <-inFlight
+			require.NoError(t, got.err)
+			assert.Equal(t, engineRuntimeLabelDriftRescanAfter, got.result.RequeueAfter,
+				"drift during the scan must bring a rescan regardless of the other object")
+			assert.Equal(t, tc.patches, patches)
+
+			result, err := r.backfillHasEngineRuntimesLabels(ctx)
+			require.NoError(t, err)
+			repaired := &workloadsv1alpha2.RoleBasedGroup{}
+			require.NoError(t, c.Get(ctx, key, repaired))
+			assert.Equal(t, constants.HasEngineRuntimesLabelValue, repaired.Labels[constants.HasEngineRuntimesLabelKey],
+				"the fresh scan repairs the drifted object")
+			assert.Equal(t, tc.patches, patches, "the fresh scan must not retry the other object early")
+			assert.InDelta(t, tc.nextRetry.Seconds(), result.RequeueAfter.Seconds(), 5,
+				"the other object keeps its own retry time")
+			assert.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged(),
+				"the gate stays unconverged while the other object is unlabeled")
+		})
+	}
+}
+
 func TestClusterEngineRuntimeProfileLabelBackfillSkipsLegacyStrategyObjects(t *testing.T) {
 	ctx := context.Background()
 	legacy := controllerRBG("grp-legacy", "ns-a", "ik")

@@ -279,6 +279,14 @@ func (r *ClusterEngineRuntimeProfileReconciler) runEngineRuntimeLabelBackfill(ct
 	if len(allErrs) > 0 {
 		return ctrl.Result{}, utilerrors.NewAggregate(allErrs)
 	}
+	if workloadsv1alpha2.EngineRuntimeLabelDriftedSince(epoch) {
+		// Drift arrived while this scan ran, and the reconcile it enqueued may
+		// have joined this scan through the singleflight. Rescan soon instead of
+		// leaving the drifted object to another object's backoff, or to an
+		// unrelated event when a skipped object schedules no retry. Each object
+		// keeps its own retry time.
+		return ctrl.Result{RequeueAfter: engineRuntimeLabelBackfillNextRetry(requeueAfter, engineRuntimeLabelDriftRescanAfter)}, nil
+	}
 	if requeueAfter > 0 {
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
@@ -289,11 +297,7 @@ func (r *ClusterEngineRuntimeProfileReconciler) runEngineRuntimeLabelBackfill(ct
 	// skipped objects, scheduled retries, or concurrent drift: the scoped
 	// admission lookup can take over from the unscoped fallback.
 	if !workloadsv1alpha2.CompleteEngineRuntimeLabelScan(epoch) {
-		// Drift arrived after this scan listed. The reconcile that the drift
-		// enqueued may have joined this scan through the singleflight, so its
-		// own trigger was never looked at; requeue every caller for a fresh
-		// scan instead of leaving the gate unconverged until an unrelated
-		// event reconciles a profile.
+		// Drift arrived after the check above; rescan for the same reason.
 		return ctrl.Result{RequeueAfter: engineRuntimeLabelDriftRescanAfter}, nil
 	}
 	return ctrl.Result{}, nil
