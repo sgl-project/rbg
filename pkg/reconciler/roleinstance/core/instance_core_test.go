@@ -116,6 +116,34 @@ func TestGetUpdateOptionsReadsGracePeriodAnnotation(t *testing.T) {
 			expectedGracePeriod: 30,
 		},
 		{
+			name: "maximum int32 is accepted",
+			annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "2147483647",
+			},
+			expectedGracePeriod: 2147483647,
+		},
+		{
+			name: "above int32 range is ignored",
+			annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "2147483648",
+			},
+			expectedGracePeriod: 0,
+		},
+		{
+			name: "overflow that would wrap to one is ignored",
+			annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "4294967297",
+			},
+			expectedGracePeriod: 0,
+		},
+		{
+			name: "negative duration is ignored",
+			annotations: map[string]string{
+				constants.RoleInplaceUpdateGracePeriodSecondsKey: "-1",
+			},
+			expectedGracePeriod: 0,
+		},
+		{
 			name:                "annotation absent uses default",
 			annotations:         nil,
 			expectedGracePeriod: 0,
