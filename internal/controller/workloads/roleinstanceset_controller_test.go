@@ -232,6 +232,102 @@ func TestRoleInstanceSetCleanupListFailureReportsDegraded(t *testing.T) {
 	}
 }
 
+func TestRoleInstanceSetRetriesUnwatchedServiceConflict(t *testing.T) {
+	ctx := t.Context()
+	scheme := newTestScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	group := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "group", Namespace: "default", UID: "parent"}}
+	role := &workloadsv1alpha2.RoleSpec{Name: "worker"}
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name: group.GetWorkloadName(role), Namespace: group.Namespace, UID: "set-uid",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(group, workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))},
+		Labels:          group.GetCommonLabelsFromRole(role),
+	}}
+	set.Spec.Replicas = ptr.To(int32(0))
+	set.Spec.Selector = &metav1.LabelSelector{MatchLabels: group.GetCommonLabelsFromRole(role)}
+	set.Spec.SharedHeadlessService = &workloadsv1alpha2.SharedHeadlessServiceSpec{
+		Name: group.GetServiceName(role), Selector: group.GetCommonLabelsFromRole(role),
+	}
+	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: group.GetServiceName(role), Namespace: group.Namespace}}
+	cache := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set).Build()
+	live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, foreign).Build()
+	r := &RoleInstanceSetReconciler{client: cache, apiReader: live,
+		statefulMode: reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+			return reconcile.Result{}, nil
+		}),
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, result.RequeueAfter)
+	require.NoError(t, live.Delete(ctx, foreign))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.True(t, result.IsZero())
+	got := &corev1.Service{}
+	require.NoError(t, cache.Get(ctx, client.ObjectKeyFromObject(foreign), got))
+	require.True(t, metav1.IsControlledBy(got, set))
+}
+
+func TestRoleInstanceSetSharedServiceErrorPreservesInstanceRetries(t *testing.T) {
+	mode := func(err error) reconcile.Func {
+		return func(context.Context, reconcile.Request) (reconcile.Result, error) {
+			return reconcile.Result{}, err
+		}
+	}
+	statefulErr, statelessErr := errors.New("stateful failure"), errors.New("stateless failure")
+	for _, tc := range []struct {
+		pattern constants.InstancePatternType
+		wantErr error
+	}{
+		{constants.StatefulPattern, statefulErr},
+		{constants.StatelessPattern, statelessErr},
+	} {
+		t.Run(string(tc.pattern), func(t *testing.T) {
+			set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+				Name: "group-worker", Namespace: "default", UID: "set-uid",
+				OwnerReferences: []metav1.OwnerReference{{Name: "group", UID: "parent", Controller: ptr.To(true)}},
+				Annotations: map[string]string{
+					constants.RoleInstancePatternKey: string(tc.pattern),
+				},
+			}}
+			set.Spec.SharedHeadlessService = &workloadsv1alpha2.SharedHeadlessServiceSpec{Name: "invalid"}
+			c := fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(set).Build()
+			r := &RoleInstanceSetReconciler{
+				client: c, apiReader: c, statefulMode: mode(statefulErr), statelessMode: mode(statelessErr),
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+			_, err := r.Reconcile(t.Context(), req)
+			require.ErrorContains(t, err, "invalid shared Service")
+			require.ErrorIs(t, err, tc.wantErr)
+
+			var delayed reconcile.Result
+			retry := reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+				return delayed, nil
+			})
+			r.statefulMode, r.statelessMode = retry, retry
+			_, err = r.Reconcile(t.Context(), req)
+			require.ErrorContains(t, err, "invalid shared Service")
+
+			delayed.RequeueAfter = time.Second
+			got, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, delayed, got)
+
+			delayed.RequeueAfter = 5 * time.Minute
+			got, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, 5*time.Second, got.RequeueAfter)
+
+			set.Spec.SharedHeadlessService = nil
+			require.NoError(t, c.Update(t.Context(), set))
+			got, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, delayed, got)
+		})
+	}
+}
+
 func TestRoleInstanceSetOwnStatusPredicate(t *testing.T) {
 	base := &workloadsv1alpha2.RoleInstanceSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "set", Generation: 3, Namespace: "default"},
@@ -249,6 +345,9 @@ func TestRoleInstanceSetOwnStatusPredicate(t *testing.T) {
 	if predicates.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: ownStatusWrite}) {
 		t.Fatal("an own status-only update must not enqueue")
 	}
+	adopted := base.DeepCopy()
+	adopted.OwnerReferences = []metav1.OwnerReference{{Name: "group", UID: "new-parent", Controller: ptr.To(true)}}
+	require.True(t, predicates.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: adopted}))
 
 	// Spec changes bump the generation and must enqueue.
 	specChange := base.DeepCopy()

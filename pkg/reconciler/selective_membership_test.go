@@ -85,7 +85,7 @@ func TestSelectiveMembershipCommitsCountAndRecordTogether(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(group), group))
 	r := NewRoleInstanceSetReconciler(scheme, c)
 	// The ordinary public reconcile path must not force-apply replicas first.
-	_, err := r.reconcileRoleInstanceSet(ctx, group, &group.Spec.Roles[0], nil, "stable-hash")
+	err := r.Reconciler(ctx, group, &group.Spec.Roles[0], nil, "stable-hash")
 	require.True(t, apierrors.IsConflict(err), "%v", err)
 	actual := &workloadsv1alpha2.RoleInstanceSet{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), actual))
@@ -104,10 +104,10 @@ func TestSelectiveMembershipCommitsCountAndRecordTogether(t *testing.T) {
 	latest.Generation++
 	require.NoError(t, c.Update(ctx, latest))
 	c.fail = false
-	_, err = r.reconcileRoleInstanceSet(ctx, group, &group.Spec.Roles[0], nil, "stable-hash")
+	err = r.Reconciler(ctx, group, &group.Spec.Roles[0], nil, "stable-hash")
 	require.Error(t, err, "stale parent must not be committed")
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(group), latest))
-	_, err = r.reconcileRoleInstanceSet(ctx, latest, &latest.Spec.Roles[0], nil, "stable-hash")
+	err = r.Reconciler(ctx, latest, &latest.Spec.Roles[0], nil, "stable-hash")
 	require.NoError(t, err)
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), actual))
 	members, err := actual.CommittedOrdinals()
@@ -119,7 +119,7 @@ func TestSelectiveMembershipCommitsCountAndRecordTogether(t *testing.T) {
 	require.NoError(t, c.Update(ctx, latest))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(group), latest))
 	for i := 0; i < 3; i++ {
-		_, err = r.reconcileRoleInstanceSet(ctx, latest, &latest.Spec.Roles[0], nil, "stable-hash")
+		err = r.Reconciler(ctx, latest, &latest.Spec.Roles[0], nil, "stable-hash")
 		require.NoError(t, err)
 	}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), actual))
@@ -134,7 +134,7 @@ func TestSelectiveInitialCreationAndFixedCount(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(group), group))
 	r := NewRoleInstanceSetReconciler(scheme, c)
-	_, err := r.reconcileRoleInstanceSet(ctx, group, &group.Spec.Roles[0], nil, "stable")
+	err := r.Reconciler(ctx, group, &group.Spec.Roles[0], nil, "stable")
 	require.NoError(t, err)
 	actual := &workloadsv1alpha2.RoleInstanceSet{}
 	key := types.NamespacedName{Namespace: group.Namespace, Name: group.GetWorkloadName(&group.Spec.Roles[0])}
@@ -148,7 +148,7 @@ func TestSelectiveInitialCreationAndFixedCount(t *testing.T) {
 	group.Spec.Roles[0].Annotations[constants.ExcludedOrdinalsAnnotationKey] = "0,2,4"
 	require.NoError(t, c.Update(ctx, group))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(group), group))
-	_, err = r.reconcileRoleInstanceSet(ctx, group, &group.Spec.Roles[0], nil, "stable")
+	err = r.Reconciler(ctx, group, &group.Spec.Roles[0], nil, "stable")
 	require.NoError(t, err)
 	require.NoError(t, c.Get(ctx, key, actual))
 	members, err = actual.CommittedOrdinals()
@@ -192,7 +192,7 @@ func TestSelectiveInvalidRecordAndWrongOwnerBlockCommit(t *testing.T) {
 			ctx := context.Background()
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(group), group))
 			r := NewRoleInstanceSetReconciler(scheme, c)
-			_, err := r.reconcileRoleInstanceSet(ctx, group, &group.Spec.Roles[0], nil, "stable")
+			err := r.Reconciler(ctx, group, &group.Spec.Roles[0], nil, "stable")
 			require.Error(t, err)
 			require.Empty(t, c.patches)
 			actual := &workloadsv1alpha2.RoleInstanceSet{}
@@ -230,7 +230,7 @@ func TestSelectiveWriterUsesUncachedRecordAfterInputRemoval(t *testing.T) {
 	c := &staleMembershipClient{Client: backend, stale: stale}
 	r := NewRoleInstanceSetReconciler(scheme, c)
 	r.SetAPIReader(backend)
-	_, err := r.reconcileRoleInstanceSet(ctx, group, &group.Spec.Roles[0], nil, "stable")
+	err := r.Reconciler(ctx, group, &group.Spec.Roles[0], nil, "stable")
 	require.NoError(t, err)
 	actual := &workloadsv1alpha2.RoleInstanceSet{}
 	require.NoError(t, backend.Get(ctx, client.ObjectKeyFromObject(child), actual))
@@ -254,7 +254,7 @@ func TestSelectiveStatusOnlyParentUpdateDoesNotBlockCommit(t *testing.T) {
 	require.NotEqual(t, group.ResourceVersion, latest.ResourceVersion)
 	require.Equal(t, group.Generation, latest.Generation)
 	r := NewRoleInstanceSetReconciler(scheme, c)
-	_, err := r.reconcileRoleInstanceSet(ctx, group, &group.Spec.Roles[0], nil, "stable")
+	err := r.Reconciler(ctx, group, &group.Spec.Roles[0], nil, "stable")
 	require.NoError(t, err)
 	require.Len(t, c.patches, 1)
 	actual := &workloadsv1alpha2.RoleInstanceSet{}
@@ -286,7 +286,7 @@ func TestSelectiveDenseOrphanAdoption(t *testing.T) {
 			c := &membershipPatchClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(group, child).Build()}
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(group), group))
 			r := NewRoleInstanceSetReconciler(scheme, c)
-			_, err := r.reconcileRoleInstanceSet(ctx, group, &group.Spec.Roles[0], nil, "stable")
+			err := r.Reconciler(ctx, group, &group.Spec.Roles[0], nil, "stable")
 			actual := &workloadsv1alpha2.RoleInstanceSet{}
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), actual))
 			if tc.bad {
@@ -327,7 +327,7 @@ func TestSelectiveRejectsChangedParentIdentityOrGeneration(t *testing.T) {
 			}
 			c := &membershipPatchClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(latest, child).Build()}
 			r := NewRoleInstanceSetReconciler(scheme, c)
-			_, err := r.reconcileRoleInstanceSet(ctx, observed, &observed.Spec.Roles[0], nil, "stable")
+			err := r.Reconciler(ctx, observed, &observed.Spec.Roles[0], nil, "stable")
 			require.True(t, apierrors.IsConflict(err), "%v", err)
 			require.Empty(t, c.patches)
 		})

@@ -81,6 +81,8 @@ helm upgrade --install rbgs https://github.com/sgl-project/rbg/releases/download
 
 详细安装说明请参考 [安装指南](doc/install.md)。
 
+请[先升级 RoleInstanceSet CRD，再升级控制器](doc/install.md#shared-headless-service-upgrade)。各角色首次正常调谐时会写入 `spec.sharedHeadlessService`，使 RoleInstanceSet 的 generation 增加一次，实例 revision 保持不变。
+
 已使用 `RecreatePod` 的用户请[先升级 CRD，再升级控制器](doc/install.md#upgrade-note-for-existing-recreatepod-users)。升级本身不会触发滚动更新。后续符合条件的更新会保留 RoleInstance 的 UID。
 
 #### 已弃用的 workload 类型

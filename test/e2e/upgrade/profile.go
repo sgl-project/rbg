@@ -18,9 +18,15 @@ package upgrade
 
 import (
 	"fmt"
+	"maps"
+	"os"
+	"slices"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -97,6 +103,79 @@ func fromProfile() *releaseProfile {
 	ginkgo.Fail(fmt.Sprintf(
 		"RBGS_FROM_GIT_TAG=%q is not a release this suite can upgrade from; known: v0.7.0, v0.8.0",
 		fromGitTag()))
+	return nil
+}
+
+// Published chart images may predate sharedHeadlessService. Source builds must install
+// the new schema, even if the apiserver would silently prune a missing field.
+func targetHasSharedServiceSpec(f *framework.Framework) bool {
+	crd := &apiextv1.CustomResourceDefinition{}
+	gomega.Expect(f.Client.Get(f.Ctx, clientObjectKey(risCRDName), crd)).To(gomega.Succeed())
+	for _, version := range crd.Spec.Versions {
+		if version.Name != workloadsv1alpha2.GroupVersion.Version {
+			continue
+		}
+		gomega.Expect(version.Schema).NotTo(gomega.BeNil())
+		gomega.Expect(version.Schema.OpenAPIV3Schema).NotTo(gomega.BeNil())
+		_, found := version.Schema.OpenAPIV3Schema.Properties["spec"].Properties["sharedHeadlessService"]
+		if os.Getenv("RBGS_TO_TAG") != "" {
+			gomega.Expect(found).To(gomega.BeTrue(), "source CRD bundle lacks RoleInstanceSet.spec.sharedHeadlessService")
+		}
+		return found
+	}
+	ginkgo.Fail("RoleInstanceSet CRD lacks v1alpha2")
+	return false
+}
+
+func expectedSharedServiceSpec(rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec) *workloadsv1alpha2.SharedHeadlessServiceSpec {
+	selector := map[string]string{constants.GroupNameLabelKey: rbg.Name, constants.RoleNameLabelKey: role.Name}
+	if role.GetSharedServiceSelection() == workloadsv1alpha2.SharedServiceSelectionLeaderOnly {
+		selector[constants.ComponentNameLabelKey] = string(constants.LeaderComponentType)
+	}
+	annotations := rbg.GetCommonAnnotationsFromRole(role)
+	delete(annotations, constants.RoleSizeAnnotationKey)
+	return &workloadsv1alpha2.SharedHeadlessServiceSpec{
+		Name:           rbg.GetServiceName(role),
+		Selector:       selector,
+		AnnotationKeys: slices.Sorted(maps.Keys(annotations)),
+	}
+}
+
+// Both supported upgrades add the Service spec to existing RoleInstanceSets.
+// Two sets also need the legacy strategy repair.
+func (rec recordedRewrites) recordSharedServiceSpecs(namespace string, before map[string]RBGSnapshot) error {
+	for name, snap := range before {
+		if snap.Kind != kindRBG {
+			continue
+		}
+		rbg := &workloadsv1alpha2.RoleBasedGroup{}
+		rbg.Namespace, rbg.Name = namespace, name
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(snap.Spec, &rbg.Spec); err != nil {
+			return fmt.Errorf("reading pre-upgrade roles of %s: %w", name, err)
+		}
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			key := "RoleInstanceSet/" + rbg.GetWorkloadName(role)
+			if _, exists := snap.Owners[key]; !exists {
+				return fmt.Errorf("missing pre-upgrade %s", key)
+			}
+			want, err := runtime.DefaultUnstructuredConverter.ToUnstructured(expectedSharedServiceSpec(rbg, role))
+			if err != nil {
+				return err
+			}
+			previous := rec.specRewrites[key]
+			rec.specRewrites[key] = func(spec map[string]any) error {
+				if _, found := spec["sharedHeadlessService"]; found {
+					return fmt.Errorf("sharedHeadlessService already present before upgrade")
+				}
+				spec["sharedHeadlessService"] = want
+				if previous != nil {
+					return previous(spec)
+				}
+				return nil
+			}
+		}
+	}
 	return nil
 }
 
