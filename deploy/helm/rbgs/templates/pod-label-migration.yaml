@@ -39,7 +39,7 @@ spec:
       {{- end }}
       containers:
         - name: migrate
-          image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag | default .Chart.AppVersion }}"
+          image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.controller.image.pullPolicy | default "IfNotPresent" }}
           {{- with .Values.controller.securityContext }}
           securityContext:
