@@ -274,6 +274,15 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	if updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
 		filteredPods, inactivePods = prepareRecreatePods(updateInstance, updateRevision.Name, filteredPods, inactivePods)
 	}
+	if synccontrol.IsGangSchedulingEnabled(updateInstance) {
+		// Scale and Update must use the same history even if the revision
+		// watch is behind the Pod watch during rollback.
+		revisions, err = r.completeGangHistory(ctx, updateInstance, updateRevision, revisions, filteredPods)
+		if err != nil {
+			return syncResult{err: err}
+		}
+		updateInstance.Status.SetRestartContainerBaselines(newStatus.GetRestartContainerBaselines())
+	}
 
 	var scaleRequeue time.Duration
 	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
@@ -350,6 +359,9 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 			// baselines so stale pre-restart counts cannot mask crashes on
 			// same-name replacement Pods.
 			newStatus.SetRestartContainerBaselines(nil)
+		} else if synccontrol.IsGangSchedulingEnabled(updateInstance) {
+			// Keep the successful prefix even if a later DELETE failed.
+			newStatus.SetRestartContainerBaselines(updateInstance.Status.GetRestartContainerBaselines())
 		}
 		return syncResult{err: podsScaleErr, requeue: scaleRequeue}
 	}
@@ -409,6 +421,34 @@ func removeStaleRestartingCondition(dst, src *workloadsv1alpha2.RoleInstance) {
 	dst.Status.Conditions = filtered
 }
 
+func (r *reconciler) completeGangHistory(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision,
+	revisions []*apps.ControllerRevision, pods []*v1.Pod) ([]*apps.ControllerRevision, error) {
+	for _, pod := range pods {
+		if !synccontrol.IsDesiredMember(instance, pod) || instanceutil.EqualToRevisionHash("", pod, target.Name) {
+			continue
+		}
+		hash := instanceutil.GetShortHash(pod.Labels[apps.ControllerRevisionHashLabelKey])
+		if hash == "" || slices.ContainsFunc(revisions, func(rev *apps.ControllerRevision) bool {
+			return instanceutil.EqualToRevisionHash("", pod, rev.Name)
+		}) {
+			continue
+		}
+		key := client.ObjectKey{Namespace: instance.Namespace, Name: history.ControllerRevisionName(instance.Name, hash)}
+		live := &apps.ControllerRevision{}
+		if err := r.apiReader.Get(ctx, key, live); err != nil {
+			if apierrors.IsNotFound(err) {
+				break // A genuinely unknown member already requires a rebuild.
+			}
+			return nil, fmt.Errorf("confirm gang revision %s: %w", key, err)
+		}
+		if !metav1.IsControlledBy(live, instance) {
+			break
+		}
+		revisions = append(revisions, live)
+	}
+	return revisions, nil
+}
+
 func (r *reconciler) getOwnedPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) ([]*v1.Pod, []*v1.Pod, error) {
 	opts := &client.ListOptions{
 		Namespace:     instance.Namespace,
@@ -420,7 +460,12 @@ func (r *reconciler) getOwnedPods(ctx context.Context, instance *workloadsv1alph
 	}
 	// The owner UID index includes non-controller references, which are not members.
 	foreign := func(pod *v1.Pod) bool { return !metav1.IsControlledBy(pod, instance) }
-	return slices.DeleteFunc(active, foreign), slices.DeleteFunc(inactive, foreign), nil
+	active, inactive = slices.DeleteFunc(active, foreign), slices.DeleteFunc(inactive, foreign)
+	// Slot labels are corrected the same way for the restart budget's live
+	// reads (listBudgetPods), so both paths identify members identically.
+	synccontrol.NormalizeGangSlots(instance, active)
+	synccontrol.NormalizeGangSlots(instance, inactive)
+	return active, inactive, nil
 }
 
 func (r *reconciler) getActiveRevisions(instance *workloadsv1alpha2.RoleInstance, revisions []*apps.ControllerRevision) (

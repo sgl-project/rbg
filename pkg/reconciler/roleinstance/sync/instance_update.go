@@ -18,6 +18,7 @@ package sync
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"time"
 
@@ -89,18 +90,25 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 	return requeueDuration.Get(), nil
 }
 
+// A missing history entry cannot establish that the Pod can update in place.
+func podRevision(pod *v1.Pod, revisions []*apps.ControllerRevision) *apps.ControllerRevision {
+	for _, r := range revisions {
+		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
+			return r
+		}
+	}
+	return nil
+}
+
 func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision, pod *v1.Pod) (time.Duration, error) {
 	logger := log.FromContext(ctx)
-	var oldRevision *apps.ControllerRevision
-	for _, r := range revisions {
-		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
-			oldRevision = r
-			break
-		}
-	}
+	oldRevision := podRevision(pod, revisions)
 	if oldRevision == nil {
+		if IsGangSchedulingEnabled(instance) {
+			return 0, fmt.Errorf("missing revision for gang member %s, retry group scaling", pod.Name)
+		}
 		logger.Info("No matching ControllerRevision found for pod, falling back to ReCreate",
 			"pod", klog.KObj(pod),
 			"revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
@@ -139,6 +147,9 @@ func (c *realControl) updatePodWithRevision(ctx context.Context, instance *workl
 		}
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodInPlace", "failed to update pod %s in-place: %v", pod.Name, res.UpdateErr)
 		return res.DelayDuration, res.UpdateErr
+	}
+	if IsGangSchedulingEnabled(instance) {
+		return 0, fmt.Errorf("in-place update declined for gang member %s, retry group scaling: %v", pod.Name, res.UpdateErr)
 	}
 	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))
 	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
