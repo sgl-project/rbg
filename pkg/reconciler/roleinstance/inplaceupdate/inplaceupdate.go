@@ -76,6 +76,13 @@ func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevi
 	}
 	for componentName := range componentRevisions {
 		rvHistory := componentRevisions[componentName]
+		// A component the old revision lacks is newly added: it has no member
+		// Pods to update in place, so it cannot block in-place updates of the
+		// existing components. Its member Pods are created by scaling. A nil
+		// old component here previously crashed the extension-spec comparison.
+		if rvHistory.oldRevision == nil {
+			continue
+		}
 		if isComponentExtensionSpecChanged(rvHistory) {
 			return false
 		}

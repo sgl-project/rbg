@@ -49,6 +49,23 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 
 	waitUpdateComponentPods := make(map[string][]*v1.Pod)
 	for i := range pods {
+		// A pending grace for a revision the target has moved past must not be
+		// applied by the ordinary Refresh below: it would write the abandoned
+		// image into the spec before the target supersedes it. This reaches
+		// Update when the gang drain barrier did not hold it (a dependency-gated
+		// scale diff creates nothing, or a drain retarget write failed and the
+		// held finalizer cleared before the retry). Retarget it exactly like
+		// the drain does; the budget guard above keeps its priority.
+		if hasSupersededGrace(instance, pods[i], updateRevision.Name) {
+			delay, err := c.retargetSupersededGrace(ctx, instance, newStatus, updateRevision, revisions, pods[i])
+			if err != nil {
+				return requeueDuration.Get(), err
+			}
+			if delay > 0 {
+				requeueDuration.Update(delay)
+			}
+			continue
+		}
 		if res := c.inplaceControl.Refresh(ctx, pods[i], coreControl.GetUpdateOptions()); res.RefreshErr != nil {
 			logger.Error(res.RefreshErr, "Instance failed to update pod condition for inplace", "pod", pods[i].Name)
 			return requeueDuration.Get(), res.RefreshErr
@@ -91,6 +108,18 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 			"no matching revision found for pod %s, falling back to recreate", pod.Name)
 		return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
 	}
+	return c.updatePodWithRevision(ctx, instance, newStatus, updateRevision, pod, oldRevision)
+}
+
+// updatePodWithRevision applies the updateRevision to the pod, diffing from the
+// given oldRevision. A gang-drain retarget passes an oldRevision synthesized
+// from the pod's serving images rather than the revision its hash claims, so
+// pending changes the target still requires are carried over.
+func (c *realControl) updatePodWithRevision(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	newStatus *workloadsv1alpha2.RoleInstanceStatus,
+	updateRevision *apps.ControllerRevision, pod *v1.Pod,
+	oldRevision *apps.ControllerRevision) (time.Duration, error) {
+	logger := log.FromContext(ctx)
 	coreControl := instancecore.New(instance)
 	opts := coreControl.GetUpdateOptions()
 	res := c.inplaceControl.Update(ctx, pod, oldRevision, updateRevision, opts)

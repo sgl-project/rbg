@@ -215,6 +215,10 @@ func classifySinglePodOperationError(operation string, err error) string {
 	if err == nil {
 		return ""
 	}
+	var refresh *synccontrol.PodRefreshError
+	if stderrors.As(err, &refresh) {
+		operation = "Update"
+	}
 	var race *synccontrol.RecreatePodConflictError
 	if stderrors.As(err, &race) {
 		return workloadsv1alpha2.ReasonPodRecreateRace

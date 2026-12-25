@@ -2433,6 +2433,97 @@ func TestLegacyBaselineStatusConverges(t *testing.T) {
 	require.True(t, r.inconsistentStatus(instance, next), "intentional clears still require a write")
 }
 
+func TestGangDrainRefreshReportsUpdateForbidden(t *testing.T) {
+	instance := newReadinessTestInstance()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	revisions := revisioncontrol.NewRevisionControl()
+	target, err := revisions.NewRevision(instance, 1, new(int32))
+	require.NoError(t, err)
+	active := newReadinessTestPod(instance, "router")
+	held := newReadinessTestPod(instance, "sidecar")
+	for i, pod := range []*v1.Pod{active, held} {
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: instance.Spec.Components[i].Name, constants.ComponentIDLabelKey: "0"}
+		instanceutil.WriteRevisionHash(pod, target.Name)
+	}
+	active.Spec.ReadinessGates = []v1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+	held.DeletionTimestamp = ptr.To(metav1.Now())
+	held.Finalizers = []string{"test.rbg.io/hold"}
+	denied := apierrors.NewForbidden(v1.Resource("pods/status"), active.Name, stderrors.New(`User "controller" cannot update resource "pods/status"`))
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).
+		WithObjects(instance, active, held).WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceUpdate: func(_ context.Context, _ client.Client, sub string, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+			require.Equal(t, "status", sub)
+			require.Equal(t, active.Name, obj.GetName())
+			return denied
+		},
+	}).Build()
+	recorder := record.NewFakeRecorder(10)
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: synccontrol.New(c, c, recorder, nil), recorder: recorder}
+	status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: target.Name}
+	result := r.syncInstance(context.Background(), instance, status, target, target, []*apps.ControllerRevision{target}, []*v1.Pod{active}, []*v1.Pod{held})
+	require.ErrorIs(t, result.err, denied)
+	require.Len(t, status.Conditions, 1)
+	require.Equal(t, workloadsv1alpha2.ReasonPodUpdateForbidden, status.Conditions[0].Reason)
+}
+
+// TestGangDrainRetargetRecordsBaselines covers the mid-drain retarget of a
+// superseded in-place update at the syncInstance level: the drain skips Update,
+// so the baselines recorded by the retarget must be propagated to the status
+// that the reconciler persists.
+func TestGangDrainRetargetRecordsBaselines(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	revisions := revisioncontrol.NewRevisionControl()
+	instance.Spec.Components[0].Template.Spec.Containers = []v1.Container{{Name: "main", Image: "nginx:2.0"}}
+	revB, err := revisions.NewRevision(instance, 1, new(int32))
+	require.NoError(t, err)
+	instance.Spec.Components[0].Template.Spec.Containers[0].Image = "nginx:3.0"
+	revC, err := revisions.NewRevision(instance, 2, new(int32))
+	require.NoError(t, err)
+	active := newReadinessTestPod(instance, "router")
+	held := newReadinessTestPod(instance, "sidecar")
+	for i, pod := range []*v1.Pod{active, held} {
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: instance.Spec.Components[i].Name, constants.ComponentIDLabelKey: "0"}
+	}
+	instanceutil.WriteRevisionHash(active, revB.Name)
+	held.DeletionTimestamp = ptr.To(metav1.Now())
+	held.Finalizers = []string{"test.rbg.io/hold"}
+	active.Spec.ReadinessGates = []v1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+	active.Status.Conditions = []v1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: v1.ConditionFalse}}
+	start := time.Now().Add(-time.Minute)
+	active.Annotations = map[string]string{
+		constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":%q,"updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"nginx:1.0"}}}`, revB.Name, start.UTC().Format(time.RFC3339)),
+		constants.InPlaceUpdateGraceKey: fmt.Sprintf(`{"revision":%q,"containerImages":{"main":"nginx:2.0"},"graceSeconds":10}`, revB.Name),
+	}
+	active.Spec.Containers = []v1.Container{{Name: "main", Image: "nginx:1.0"}}
+	active.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", Image: "nginx:1.0", ImageID: "nginx:1.0"}}
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance, active, held).
+		WithObjects(instance, active, held).Build()
+	recorder := record.NewFakeRecorder(10)
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: synccontrol.New(c, c, recorder, nil), recorder: recorder}
+	t.Cleanup(func() { instanceutil.ResourceVersionExpectations.Delete(active) })
+	status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: revC.Name}
+	result := r.syncInstance(ctx, instance, status, revB, revC, []*apps.ControllerRevision{revB, revC}, []*v1.Pod{active}, []*v1.Pod{held})
+	require.NoError(t, result.err)
+	require.Positive(t, result.requeue, "the drain must still hold creation")
+
+	// The retarget moved the survivor to C without applying B, and recorded
+	// the pre-update baseline for the retargeted container.
+	got := &v1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
+	require.Equal(t, "nginx:3.0", got.Spec.Containers[0].Image, "the survivor must retarget to C, never B")
+	require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+	require.Equal(t, instanceutil.GetShortHash(revC.Name), got.Labels[apps.ControllerRevisionHashLabelKey])
+	baselines := status.GetRestartContainerBaselines()
+	require.Contains(t, baselines, active.Name)
+	require.Equal(t, "nginx:1.0", baselines[active.Name]["main"].ImageID)
+	// The held sibling was not replaced while it drained.
+	heldStill := &v1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(held), heldStill))
+	require.Equal(t, held.UID, heldStill.UID)
+}
+
 func TestRecreatePodSupersedesOldMembers(t *testing.T) {
 	for _, scenario := range []string{"completed", "current completion", "obsolete grace", "current grace"} {
 		t.Run(scenario, func(t *testing.T) {

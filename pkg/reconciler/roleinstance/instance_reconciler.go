@@ -288,6 +288,13 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	// leaving the old value on this copy is what lets inconsistentStatus detect
 	// and persist the completion transition.
 	removeStaleRestartingCondition(instance, updateInstance)
+	// A gang-drain retarget records in-place update baselines on the revision
+	// copy (updatePod writes them into its status argument). Propagate them
+	// before the early returns below so the retargeted containers keep their
+	// crash-detection baselines even though the drain skips Update.
+	if baselines := updateInstance.Status.GetRestartContainerBaselines(); len(baselines) > 0 {
+		newStatus.SetRestartContainerBaselines(baselines)
+	}
 	if podsScaleErr != nil {
 		// KEP-502: single operation attempts are Warning Events; the current blocker
 		// fact is carried by the Progressing condition. FailedScale/FailedUpdate are
