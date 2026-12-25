@@ -476,6 +476,16 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			if !IsDesiredMember(updateInstance, pods[i]) || instanceutil.EqualToRevisionHash("", pods[i], updateRevision.Name) {
 				continue
 			}
+			// A member holding a superseded pending grace is handled by the
+			// drain refresh path (refreshDuringGangDrain): its claimed revision
+			// may be missing from the history because the target moved past
+			// it, and the retarget drops or retargets the abandoned grace
+			// without deleting the survivor mid-drain. Treating it as an
+			// unknown-revision trigger here would rebuild the gang while the
+			// sibling is still draining.
+			if hasSupersededGrace(updateInstance, pods[i], updateRevision.Name) {
+				continue
+			}
 			oldRevision := podRevision(pods[i], revisions)
 			if oldRevision == nil || !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 				// deletePods stops at the first error. Keep the trigger observable

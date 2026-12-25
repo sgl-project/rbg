@@ -2675,7 +2675,11 @@ func TestGangRollbackObservations(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			rebuild := tc.restore || tc.missing || (tc.label != "" && !tc.current && !tc.shrink)
+			// A restored component no longer forces a whole-gang rebuild: since
+			// #754 a component the old revision lacks is treated as newly added,
+			// so the existing members update in place and the new member scales in
+			// while the group stays intact.
+			rebuild := tc.missing || (tc.label != "" && !tc.current && !tc.shrink)
 			switch {
 			case rebuild:
 				require.Equal(t, 2, deletes)
@@ -2700,7 +2704,10 @@ func TestGangRollbackObservations(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, instanceutil.EqualToRevisionHash("", p, target.Name))
 				require.Equal(t, "test:a", p.Spec.Containers[0].Image)
-				if !rebuild {
+				// A restored component scales its new member in; the fake client
+				// assigns no UID on creation, so the UID check covers only the
+				// pre-existing members.
+				if !rebuild && name != ri.Name+"-sidecar-0" {
 					require.Equal(t, types.UID(name), p.UID)
 				}
 			}
