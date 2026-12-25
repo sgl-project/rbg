@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -144,7 +145,7 @@ func TestSyncRollingGroupSetScalingAdapterLabelNoRollout(t *testing.T) {
 				limits, err := resolveGroupSetRollout(set)
 				require.NoError(t, err)
 				outdated, accounting := r.classifyGroupSetChildrenForRollout(
-					map[int]*workloadsv1alpha2.RoleBasedGroup{0: child}, 1, limits, revision)
+					map[int]*workloadsv1alpha2.RoleBasedGroup{0: child}, 1, limits, revision, &groupSetBudget{serving: sets.New(child.Name)})
 				assert.Empty(t, outdated, "a controller marker is not rollout drift")
 				assert.Zero(t, accounting.servingOutdated)
 				assert.Equal(t, 1, accounting.readyBase)
@@ -1586,6 +1587,229 @@ func TestSyncRollingGroupSet_MetadataOnlyUpdateAfterRequestRemovalHoldsBudget(t 
 	changed, _ = revisionTestSync(t, r, set, current, update)
 	require.True(t, changed)
 	assert.Equal(t, []string{"test-1", "test-0"}, *updates)
+}
+
+func TestSyncRollingGroupSet_ReadyChildrenAwaitingWorkloadObservation(t *testing.T) {
+	for _, strategy := range []workloadsv1alpha2.GroupUpdateStrategyType{workloadsv1alpha2.RecreateStrategyType, workloadsv1alpha2.InPlaceUpdateStrategyType} {
+		t.Run(string(strategy), func(t *testing.T) {
+			current := &groupSetRevision{name: "v1", template: revisionTestTemplate(nil)}
+			update := &groupSetRevision{name: "v2", template: revisionTestTemplate(map[string]string{"version": "v2"})}
+			set := revisionTestRollingSet(2, update)
+			set.Spec.RolloutStrategy.Type = strategy
+			if strategy == workloadsv1alpha2.RecreateStrategyType {
+				set.Spec.RolloutStrategy.MaxUnavailable = ptr.To(intstr.FromInt32(0))
+				set.Spec.RolloutStrategy.MaxSurge = ptr.To(intstr.FromInt32(1))
+			}
+
+			// A set-only spec change can briefly leave every RBG ready but still rolling.
+			objects := make([]client.Object, 1, 3)
+			objects[0] = set
+			for i := range 2 {
+				child := revisionTestReadyChild(set, i, current)
+				child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
+					Type:   string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress),
+					Status: metav1.ConditionTrue, ObservedGeneration: child.Generation,
+				})
+				require.False(t, groupSetChildReady(child))
+				objects = append(objects, child)
+			}
+			r, updates := revisionTestRollingReconciler(t, objects...)
+			changed, children := revisionTestSync(t, r, set, current, update)
+			require.False(t, changed, "pending observation must not make all serving groups replaceable")
+			require.Len(t, children.Items, 2)
+			for i := range children.Items {
+				revisionTestMarkReady(t, r, &children.Items[i])
+			}
+			changed, children = revisionTestSync(t, r, set, current, update)
+			require.True(t, changed)
+			if strategy == workloadsv1alpha2.RecreateStrategyType {
+				require.Len(t, children.Items, 3)
+				require.Equal(t, "v2", revisionTestGetChild(t, r, set, 2).Labels[constants.GroupSetRevisionLabelKey])
+			} else {
+				require.Equal(t, []string{"test-1"}, *updates)
+			}
+		})
+	}
+}
+
+func TestSyncRollingGroupSet_ResumeWaitsForPausedGeneration(t *testing.T) {
+	current := &groupSetRevision{name: "paused", template: revisionTestTemplate(nil)}
+	update := &groupSetRevision{name: "resumed", template: current.template.DeepCopy()}
+	current.template.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+		RollingUpdate: &workloadsv1alpha2.RollingUpdate{Paused: true},
+	}
+	set := revisionTestRollingSet(2, update)
+	set.Spec.RolloutStrategy.MaxUnavailable = ptr.To(intstr.FromInt(1))
+	objects := make([]client.Object, 1, 3)
+	objects[0] = set
+	for index := range 2 {
+		child := revisionTestReadyChild(set, index, current)
+		require.NoError(t, requestGroupSetChildRollout(child))
+		child.Generation++
+		objects = append(objects, child)
+	}
+	r, updates := revisionTestRollingReconciler(t, objects...)
+	changed, _ := revisionTestSync(t, r, set, current, update)
+	require.False(t, changed, "unobserved pauses cannot release both serving groups")
+	require.Empty(t, *updates)
+}
+
+func TestSyncRollingGroupSet_ResumeHeldRoles(t *testing.T) {
+	for _, strategy := range []workloadsv1alpha2.GroupUpdateStrategyType{workloadsv1alpha2.RecreateStrategyType, workloadsv1alpha2.InPlaceUpdateStrategyType} {
+		t.Run(string(strategy), func(t *testing.T) {
+			current := &groupSetRevision{name: "v1", template: revisionTestTemplate(nil)}
+			current.template.Spec.Roles[0].Replicas = ptr.To(int32(2))
+			update := &groupSetRevision{name: "v2", template: current.template.DeepCopy()}
+			set := revisionTestRollingSet(2, update)
+			set.Spec.RolloutStrategy.Type = strategy
+			rolling := &workloadsv1alpha2.RollingUpdate{Partition: ptr.To(intstr.FromInt(1))}
+			reason, updated := constants.ProgressingReasonConverged, int32(1)
+			if strategy == workloadsv1alpha2.RecreateStrategyType {
+				set.Spec.RolloutStrategy.MaxUnavailable = ptr.To(intstr.FromInt(0))
+				set.Spec.RolloutStrategy.MaxSurge = ptr.To(intstr.FromInt(1))
+				rolling = &workloadsv1alpha2.RollingUpdate{Paused: true}
+				reason, updated = constants.ProgressingReasonPaused, 0
+			}
+			current.template.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{RollingUpdate: rolling}
+			objects := make([]client.Object, 1, 3)
+			objects[0] = set
+			for index := range 2 {
+				child := revisionTestReadyChild(set, index, current)
+				child.Status.RoleStatuses = []workloadsv1alpha2.RoleStatus{{Name: "worker", Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: updated}}
+				child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
+					Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: child.Generation,
+				}, metav1.Condition{
+					Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionFalse, ObservedGeneration: child.Generation, Reason: reason,
+				})
+				require.False(t, groupSetChildReady(child), "serving capacity must not signal rollout completion")
+				objects = append(objects, child)
+			}
+			r, updates := revisionTestRollingReconciler(t, objects...)
+			changed, children := revisionTestSync(t, r, set, current, update)
+			require.True(t, changed, "a role-level pause or partition cannot be cleared if every old group is skipped")
+			if strategy == workloadsv1alpha2.RecreateStrategyType {
+				require.Len(t, children.Items, 3)
+				surge := revisionTestGetChild(t, r, set, 2)
+				changed, _ = revisionTestSync(t, r, set, current, update)
+				require.False(t, changed, "wait for surge readiness")
+				revisionTestMarkReady(t, r, surge)
+				changed, children = revisionTestSync(t, r, set, current, update)
+				require.True(t, changed)
+				require.Len(t, children.Items, 2)
+				require.Equal(t, current.name, revisionTestGetChild(t, r, set, 0).Labels[constants.GroupSetRevisionLabelKey])
+			} else {
+				require.Equal(t, []string{"test-1"}, *updates)
+				changed, _ = revisionTestSync(t, r, set, current, update)
+				require.False(t, changed, "an unacknowledged write consumes the only slot")
+			}
+		})
+	}
+}
+
+func TestSyncRollingGroupSet_ShrinkProtectsServingGroup(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pendingRequest=%t", pending), func(t *testing.T) {
+			rev := &groupSetRevision{name: "v1", template: revisionTestTemplate(nil)}
+			set := revisionTestRollingSet(2, rev)
+			first, second := revisionTestReadyChild(set, 0, rev), revisionTestReadyChild(set, 1, rev)
+			first.Status.Conditions[0].Status = metav1.ConditionFalse
+			second.Status.Conditions[0].Status = metav1.ConditionFalse
+			last := revisionTestReadyChild(set, 2, rev)
+			last.Status.Conditions = append(last.Status.Conditions, metav1.Condition{
+				Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: last.Generation,
+			})
+			if pending {
+				require.NoError(t, requestGroupSetChildRollout(last))
+			}
+			r, _ := revisionTestRollingReconciler(t, set, first, second, last)
+			changed, children := revisionTestSync(t, r, set, rev, rev)
+			require.False(t, changed)
+			require.Len(t, children.Items, 3, "only the out-of-range group still serves")
+			revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 0))
+			changed, children = revisionTestSync(t, r, set, rev, rev)
+			require.True(t, changed)
+			require.Len(t, children.Items, 2, "the remaining groups can now cover the floor")
+		})
+	}
+}
+
+func TestGroupSetChildAvailable_OnlyStableHoldsCount(t *testing.T) {
+	rev := &groupSetRevision{name: "v1", template: revisionTestTemplate(nil)}
+	child := revisionTestReadyChild(revisionTestRollingSet(1, rev), 0, rev)
+	child.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+		RollingUpdate: &workloadsv1alpha2.RollingUpdate{Paused: true},
+	}
+	child.Status.RoleStatuses = []workloadsv1alpha2.RoleStatus{{Name: "worker", Replicas: 1, ReadyReplicas: 1}}
+	child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: child.Generation,
+	}, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionFalse, ObservedGeneration: child.Generation, Reason: constants.ProgressingReasonPaused,
+	})
+	require.True(t, groupSetChildAvailable(child))
+	require.NoError(t, requestGroupSetChildRollout(child))
+	require.False(t, groupSetChildAvailable(child), "a pause cannot acknowledge a pending request")
+	require.True(t, groupSetChildServing(child, rev.template), "a resume can count this group once")
+	stillPaused := rev.template.DeepCopy()
+	stillPaused.Spec = *child.Spec.DeepCopy()
+	require.False(t, groupSetChildServing(child, stillPaused), "metadata alone cannot release a pending slot")
+	child.Status.Conditions[0].ObservedGeneration--
+	require.False(t, groupSetChildServing(child, rev.template), "stale readiness cannot release a pending slot")
+	child.Status.Conditions[0].ObservedGeneration++
+	child.Status.ObservedRolloutRequest = child.Annotations[constants.RolloutRequestAnnotationKey]
+	child.Status.Conditions[2].ObservedGeneration--
+	require.False(t, groupSetChildAvailable(child), "a stale pause cannot release budget")
+	child.Status.Conditions[2].ObservedGeneration++
+	child.Spec.Roles = append(child.Spec.Roles, workloadsv1alpha2.RoleSpec{Name: "other", Replicas: ptr.To(int32(1))})
+	child.Status.RoleStatuses = append(child.Status.RoleStatuses, workloadsv1alpha2.RoleStatus{Name: "other", Replicas: 1, ReadyReplicas: 1})
+	require.False(t, groupSetChildAvailable(child), "another role still needs an update")
+}
+
+func TestGroupSetChildServing_SupersededBlocker(t *testing.T) {
+	target := &groupSetRevision{name: "healthy", template: revisionTestTemplate(nil)}
+	child := revisionTestReadyChild(revisionTestRollingSet(1, target), 0, target)
+	child.Spec.Roles[0].EngineRuntimes = []workloadsv1alpha2.EngineRuntime{{ProfileName: "missing-profile"}}
+	require.NoError(t, requestGroupSetChildRollout(child))
+	child.Status.RoleStatuses = []workloadsv1alpha2.RoleStatus{{Name: "worker", Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1}}
+	child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: child.Generation,
+	}, metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionTrue, ObservedGeneration: child.Generation, Reason: constants.ProgressingReasonUnclassifiedBlocker,
+	})
+
+	require.False(t, groupSetChildAvailable(child), "the pending request still holds its slot")
+	require.True(t, groupSetChildServing(child, target.template), "a correction can replace the blocked spec")
+	require.False(t, groupSetChildReady(child), "the pending request must not count as complete")
+	metadataOnly := groupSetChildTemplate(child)
+	metadataOnly.Labels = map[string]string{"revision": "next"}
+	require.False(t, groupSetChildServing(child, metadataOnly), "metadata cannot supersede a blocked spec")
+	child.Status.Conditions[2].ObservedGeneration--
+	require.False(t, groupSetChildServing(child, target.template), "an old blocker cannot release a slot")
+	child.Status.Conditions[2].ObservedGeneration++
+	child.Status.RoleStatuses[0].UpdatedReplicas = 0
+	require.False(t, groupSetChildServing(child, target.template), "a role still rolling cannot release a slot")
+	child.Status.RoleStatuses[0].UpdatedReplicas = 1
+	child.Status.RoleStatuses[0].ReadyReplicas = 0
+	require.False(t, groupSetChildServing(child, target.template), "all replicas must still be serving")
+}
+
+func TestSyncRollingGroupSet_RecreateCoversPendingRequest(t *testing.T) {
+	current := &groupSetRevision{name: "v1", template: revisionTestTemplate(nil)}
+	update := &groupSetRevision{name: "v2", template: revisionTestTemplate(map[string]string{"version": "v2"})}
+	set := revisionTestRollingSet(1, update)
+	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+	set.Spec.RolloutStrategy.MaxUnavailable = ptr.To(intstr.FromInt(0))
+	set.Spec.RolloutStrategy.MaxSurge = ptr.To(intstr.FromInt(1))
+	child := revisionTestReadyChild(set, 0, current)
+	require.NoError(t, requestGroupSetChildRollout(child))
+	r, _ := revisionTestRollingReconciler(t, set, child)
+	changed, children := revisionTestSync(t, r, set, current, update)
+	require.True(t, changed)
+	require.Len(t, children.Items, 2, "cover the only serving group before deleting it")
+	revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 1))
+	changed, children = revisionTestSync(t, r, set, current, update)
+	require.True(t, changed)
+	require.Len(t, children.Items, 1)
+	require.Equal(t, "test-1", children.Items[0].Name)
 }
 
 func TestGroupSetChildReady_RolloutRequest(t *testing.T) {
