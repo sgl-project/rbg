@@ -94,6 +94,15 @@ func BeginEngineRuntimeLabelScan() uint64 {
 	return engineRuntimeLabelConvergence.driftEpoch
 }
 
+// EngineRuntimeLabelDriftedSince reports whether label drift was recorded after
+// the scan that began at epoch. A scan that cannot complete, because an object
+// is skipped or waits for its retry, uses it to learn that it needs a rescan.
+func EngineRuntimeLabelDriftedSince(epoch uint64) bool {
+	engineRuntimeLabelConvergence.mu.RLock()
+	defer engineRuntimeLabelConvergence.mu.RUnlock()
+	return engineRuntimeLabelConvergence.driftEpoch != epoch
+}
+
 // CompleteEngineRuntimeLabelScan marks the label scan converged only when
 // no drift event arrived while it was running, and reports whether the gate
 // is converged afterwards. A false result means the scan read state that a
