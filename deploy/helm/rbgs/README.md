@@ -126,7 +126,7 @@ The chart checks the effective UID and non-root policy after inheritance.
 | `controller.podCacheScope` | Pod cache retention mode (`all` \| `filtered`) — see [Pod Cache Controls (Alpha)](#pod-cache-controls-alpha) | Unset (`all` in Alpha) |
 | `controller.watchListClient` | Enable client-go streaming lists for all informers when supported by the API server | Unset (`false` in Alpha) |
 | `controller.image.repository` | Controller image repository | `rolebasedgroup/rbgs-controller` |
-| `controller.image.tag` | Controller image tag | pinned per release in `values.yaml` (falls back to `.Chart.AppVersion` if unset) |
+| `controller.image.tag` | Controller image tag | pinned per release in `values.yaml` (falls back to `v` + `.Chart.AppVersion` if unset) |
 | `controller.image.pullPolicy` | Controller image pull policy | `IfNotPresent` |
 | `controller.imagePullSecrets` | Overrides `global.imagePullSecrets` for the controller when set | `[]` |
 | `controller.resources` | Controller container resources | see `values.yaml` |
@@ -156,7 +156,7 @@ The chart checks the effective UID and non-root policy after inheritance.
 | --- | ----------- | ------- |
 | `crdUpgrade.enabled` | Enable the CRD Upgrader Job (`pre-install,pre-upgrade` hook) | `true` |
 | `crdUpgrade.image.repository` | CRD Upgrader image repository | `rolebasedgroup/rbgs-upgrade-crd` |
-| `crdUpgrade.image.tag` | CRD Upgrader image tag | pinned per release in `values.yaml` (falls back to `.Chart.AppVersion` if unset) |
+| `crdUpgrade.image.tag` | CRD Upgrader image tag | pinned per release in `values.yaml` (falls back to `v` + `.Chart.AppVersion` if unset) |
 | `crdUpgrade.image.pullPolicy` | CRD Upgrader image pull policy | `IfNotPresent` |
 | `crdUpgrade.imagePullSecrets` | Overrides `global.imagePullSecrets` for the Job when set | `[]` |
 | `crdUpgrade.ttlSecondsAfterFinished` | Job TTL after completion | `259200` (3 days) |

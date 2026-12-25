@@ -51,7 +51,7 @@ spec:
           # The controller image ships /kubectl-rbg. This hook requires a
           # v0.10.0+ build; the release bump updates the image tags together
           # with the chart version.
-          image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag | default .Chart.AppVersion }}"
+          image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.controller.image.pullPolicy | default "IfNotPresent" }}
           {{- with .Values.controller.securityContext }}
           securityContext:

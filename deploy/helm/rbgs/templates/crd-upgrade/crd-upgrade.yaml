@@ -37,7 +37,7 @@ spec:
       serviceAccountName: rbgs-crds-upgrade
       containers:
         - name: rbgs-crds-upgrade
-          image: "{{ .Values.crdUpgrade.image.repository }}:{{ .Values.crdUpgrade.image.tag | default .Chart.AppVersion }}"
+          image: "{{ .Values.crdUpgrade.image.repository }}:{{ .Values.crdUpgrade.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.crdUpgrade.image.pullPolicy | default "IfNotPresent" }}
           {{- with .Values.controller.securityContext }}
           securityContext:
