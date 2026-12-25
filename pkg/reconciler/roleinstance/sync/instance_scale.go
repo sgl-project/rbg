@@ -106,19 +106,32 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	// A committed gang replacement drains its selected Pods before creating
 	// replacements. The plan lives in RoleInstance status, so it survives
 	// controller restarts, rollbacks and informer lag; it also keeps draining
-	// when the gang scheduling flag is no longer set. Without a cached plan no
-	// extra API read is needed: a newly committed plan is picked up on the next
-	// reconcile after the status watch event.
-	if updateInstance.Status.GangReplacement != nil {
-		deleting, err := c.reconcileGangReplacement(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods)
-		if errors.Is(err, errGangReplacementStaleGeneration) {
+	// when the gang scheduling flag is no longer set. Always discover the live
+	// plan first: a cached RoleInstance can predate a committed plan, and the
+	// ordinary topology path must not partially refill around selected members.
+	if isGangSchedulingEnabled(updateInstance) || updateInstance.Status.GangReplacement != nil {
+		fresh, err := c.liveGangInstance(ctx, updateInstance)
+		if err != nil {
+			return true, 0, err
+		}
+		if fresh.DeletionTimestamp != nil {
+			return waitForGang(updateInstance, "RoleInstance is being deleted", nil)
+		}
+		if fresh.Generation != updateInstance.Generation {
 			return waitForGang(updateInstance, "Waiting for updated RoleInstance generation", nil)
 		}
-		if deleting || err != nil {
-			if err != nil {
-				return true, 0, err
+		updateInstance.Status.GangReplacement = cloneGangPlan(fresh.Status.GangReplacement)
+		if fresh.Status.GangReplacement != nil {
+			deleting, err := c.reconcileGangReplacement(ctx, updateInstance, fresh, currentRevision, updateRevision, revisions, pods, inactivePods)
+			if errors.Is(err, errGangReplacementStaleGeneration) {
+				return waitForGang(updateInstance, "Waiting for updated RoleInstance generation", nil)
 			}
-			return waitForGang(updateInstance, "Waiting for gang members pending deletion", nil)
+			if deleting || err != nil {
+				if err != nil {
+					return true, 0, err
+				}
+				return waitForGang(updateInstance, "Waiting for gang members pending deletion", nil)
+			}
 		}
 	}
 	// Record node bindings for in-place scheduling.
@@ -158,6 +171,10 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		return true, 0, nil
 	}
 	if diffRes.toScaleNum > 0 {
+		// A reused RI still owns the draining Pods, so the foreign-owner
+		// check in createPods cannot prevent a partial gang replacement.
+		// On rollback even a Pod at the target revision may be draining.
+		// In-place updates can also fall back to group recreation.
 		if isGangSchedulingEnabled(updateInstance) || updateInstance.Status.GangReplacement != nil {
 			if handled, delay, err := c.waitBeforeGangCreate(ctx, updateInstance, updateRevision, revisions, pods, inactivePods); delay > 0 || err != nil {
 				return handled, delay, err
