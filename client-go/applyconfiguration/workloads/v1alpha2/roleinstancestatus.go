@@ -32,6 +32,7 @@ type RoleInstanceStatusApplyConfiguration struct {
 	LabelSelector                   *string                                                         `json:"labelSelector,omitempty"`
 	CurrentRevision                 *string                                                         `json:"currentRevision,omitempty"`
 	UpdateRevision                  *string                                                         `json:"updateRevision,omitempty"`
+	GangReplacement                 *GangReplacementStatusApplyConfiguration                        `json:"gangReplacement,omitempty"`
 	CollisionCount                  *int32                                                          `json:"collisionCount,omitempty"`
 	RestartContainerBaselines       map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline `json:"restartContainerBaselines,omitempty"`
 	InPlaceUpdateContainerBaselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline `json:"inPlaceUpdateContainerBaselines,omitempty"`
@@ -113,6 +114,14 @@ func (b *RoleInstanceStatusApplyConfiguration) WithCurrentRevision(value string)
 // If called multiple times, the UpdateRevision field is set to the value of the last call.
 func (b *RoleInstanceStatusApplyConfiguration) WithUpdateRevision(value string) *RoleInstanceStatusApplyConfiguration {
 	b.UpdateRevision = &value
+	return b
+}
+
+// WithGangReplacement sets the GangReplacement field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the GangReplacement field is set to the value of the last call.
+func (b *RoleInstanceStatusApplyConfiguration) WithGangReplacement(value *GangReplacementStatusApplyConfiguration) *RoleInstanceStatusApplyConfiguration {
+	b.GangReplacement = value
 	return b
 }
 

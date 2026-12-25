@@ -153,26 +153,65 @@ type instanceConditionInputs struct {
 	oldestPodCreation *metav1.Time
 }
 
+// A repair of a converged generation must keep restart detection armed.
+func alreadyConvergedAt(instance *workloadsv1alpha2.RoleInstance, target string) bool {
+	previous := &instance.Status
+	return previous.ObservedGeneration == instance.Generation &&
+		previous.CurrentRevision == target && previous.UpdateRevision == target
+}
+
+// gangReplacementPlan returns the committed replacement plan for status
+// calculations. The plan carried on newStatus was refreshed from the API by
+// Scale, so it is authoritative even when the Pod informer snapshot is stale or
+// when Scale has just cleared a completed plan.
+func gangReplacementPlan(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) *workloadsv1alpha2.GangReplacementStatus {
+	if newStatus != nil {
+		return newStatus.GangReplacement
+	}
+	return synccontrol.GangReplacementPlan(instance)
+}
+
+// gangReplacementBlocksCompletion reports whether a rollback target that
+// already matches the observed Pods must still wait for an outstanding gang
+// replacement plan. The same check gates the status counts and the phase
+// completion latch, so a failed DELETE cannot release rollout capacity or
+// advance the latch while the replacement is in progress.
+func gangReplacementBlocksCompletion(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) bool {
+	return gangReplacementPlan(instance, newStatus) != nil &&
+		newStatus.CurrentRevision == newStatus.UpdateRevision &&
+		!alreadyConvergedAt(instance, newStatus.UpdateRevision)
+}
+
 func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	operations []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) instanceConditionInputs {
 	coreControl := instancecore.New(instance)
 	componentStatuses := make(map[string]workloadsv1alpha2.RoleInstanceComponentStatus)
+	plan := gangReplacementPlan(instance, newStatus)
+	// On rollback the target can already be current. Require the counts
+	// below to confirm completion while a replacement plan is outstanding.
+	if gangReplacementBlocksCompletion(instance, newStatus) {
+		newStatus.CurrentRevision = ""
+	}
 
 	for _, pod := range pods {
 		componentStatus := componentStatuses[instanceutils.GetPodComponentName(pod)]
 		componentStatus.Size++
-		if coreControl.IsPodUpdateReady(pod, 0) {
+		ready := coreControl.IsPodUpdateReady(pod, 0)
+		if ready {
 			componentStatus.ReadyReplicas++
 			componentStatus.AvailableReplicas++
 		}
 		if instanceutils.IsPodScheduled(pod) {
 			componentStatus.ScheduledReplicas++
 		}
-		if instanceutils.EqualToRevisionHash("", pod, newStatus.UpdateRevision) {
+		// Selected members can still serve traffic after a failed DELETE, but
+		// they must not release rollout capacity even at the target revision.
+		selected := plan != nil && plan.Members[pod.Name] == string(pod.UID)
+		if !selected && instanceutils.EqualToRevisionHash("", pod, newStatus.UpdateRevision) {
 			componentStatus.UpdatedReplicas++
-		}
-		if instanceutils.EqualToRevisionHash("", pod, newStatus.UpdateRevision) && coreControl.IsPodUpdateReady(pod, 0) {
-			componentStatus.UpdatedReadyReplicas++
+			if ready {
+				componentStatus.UpdatedReadyReplicas++
+			}
 		}
 		componentStatuses[instanceutils.GetPodComponentName(pod)] = componentStatus
 	}
@@ -190,7 +229,12 @@ func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInst
 		componentSize += *component.Size
 	}
 	if newStatusUpdatedReplicas == newStatusReplicas && newStatusReplicas == componentSize {
-		newStatus.CurrentRevision = newStatus.UpdateRevision
+		// A committed gang replacement still owns the rollout: a stale Pod
+		// snapshot must not declare the target revision current before the
+		// replacement plan clears.
+		if plan == nil {
+			newStatus.CurrentRevision = newStatus.UpdateRevision
+		}
 		// Garbage-collect baselines for pods that no longer exist, and prune
 		// container entries whose container is missing from the active Pod or
 		// whose RestartCount dropped below the recorded baseline (proving the
@@ -683,6 +727,13 @@ func replaceConditionFrom(
 	}
 }
 
+// needsLiveStatusRead reports whether a status write must read the RoleInstance
+// from the API server instead of the informer cache, so budget lifecycle fields
+// and a committed gang replacement plan are never rolled back by a stale copy.
+func (r *realStatusUpdater) needsLiveStatusRead(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus, budgetManaged bool) bool {
+	return r.apiReader != nil && (budgetManaged || newStatus.GangReplacement != nil || instance.Status.GangReplacement != nil)
+}
+
 func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	observed instanceConditionInputs) error {
 	ownedTypes := controllerOwnedConditionTypes()
@@ -690,7 +741,7 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		clone := &workloadsv1alpha2.RoleInstance{}
 		reader := client.Reader(r.Client)
-		if budgetManaged && r.apiReader != nil {
+		if r.needsLiveStatusRead(instance, newStatus, budgetManaged) {
 			reader = r.apiReader
 		}
 		if err := reader.Get(ctx, types.NamespacedName{Namespace: instance.Namespace, Name: instance.Name}, clone); err != nil {
@@ -766,6 +817,10 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 			recordReadyRestartBaselines(computed, observed.pods)
 		}
 		clone.Status = *computed
+		// The gang replacement plan is written by dedicated status patches
+		// during Scale. Preserve the live value so a routine status write never
+		// clears or rolls back a concurrently updated plan.
+		clone.Status.GangReplacement = liveBudget.GangReplacement
 		// These fields belong only to the budget lifecycle, including when the
 		// informer snapshot does not know that budgeting has been enabled yet.
 		clone.Status.GroupRestartCount = liveBudget.GroupRestartCount

@@ -2772,6 +2772,584 @@ func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
 	}
 }
 
+func TestGangObservedDeletion(t *testing.T) {
+	for _, scenario := range []string{"gone", "replaced", "delayed termination", "cached failed", "cached failed replaced"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				BaseDelaySeconds: ptr.To[int32](0), MaxDelaySeconds: ptr.To[int32](0),
+				Type:          workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+			}
+			revisions := revisioncontrol.NewRevisionControl()
+			target, err := revisions.NewRevision(ri, 2, new(int32))
+			require.NoError(t, err)
+			target.Namespace = ri.Namespace
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
+			ri.Status.ObservedGeneration = ri.Generation
+			pod := func(name, revision string) *v1.Pod {
+				p := newReadinessTestPod(ri, name)
+				p.UID = types.UID(name)
+				p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: name, constants.ComponentIDLabelKey: "0"}
+				instanceutil.WriteRevisionHash(p, revision)
+				return p
+			}
+			router, sidecar := pod("router", target.Name), pod("sidecar", target.Name)
+
+			router.Status.Conditions = nil
+			if scenario == "delayed termination" {
+				ri.Status.LastReadyGeneration = ri.Generation
+			}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(ri, target, router, sidecar).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+
+			cached := &v1.PodList{Items: []v1.Pod{*router.DeepCopy(), *sidecar.DeepCopy()}}
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				List: func(ctx context.Context, b client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+					if x, ok := l.(*v1.PodList); ok && cached != nil {
+						cached.DeepCopyInto(x)
+						return nil
+					}
+					return b.List(ctx, l, opts...)
+				},
+			})
+			rec := record.NewFakeRecorder(100)
+			r := &reconciler{Client: c, scheme: scheme, recorder: rec, syncControl: synccontrol.New(c, live, rec, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+			list := func() []v1.Pod {
+				l := &v1.PodList{}
+				require.NoError(t, live.List(ctx, l))
+				return l.Items
+			}
+			run := func() *workloadsv1alpha2.RoleInstance {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				got := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, live.Get(ctx, key, got))
+				return got
+			}
+
+			require.NoError(t, live.Delete(ctx, router))
+			if scenario == "delayed termination" {
+				// Both are gone, but the watch reports the second deletion one pass later.
+				require.NoError(t, live.Delete(ctx, sidecar))
+				cached.Items = cached.Items[1:]
+				require.EqualValues(t, 1, run().Status.RestartCount)
+				cached.Items[0].DeletionTimestamp = ptr.To(metav1.Now())
+				require.EqualValues(t, 1, run().Status.RestartCount)
+				return
+			}
+			if scenario == "cached failed" || scenario == "cached failed replaced" {
+				// The informer last saw the member Failed and it is gone from the
+				// API before a deletion timestamp was ever observed.
+				cached.Items[0].Status.Phase = v1.PodFailed
+			} else {
+				cached.Items[0].DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			if scenario == "replaced" || scenario == "cached failed replaced" {
+				replacement := pod("router", target.Name)
+				replacement.UID = "replacement"
+				require.NoError(t, live.Create(ctx, replacement))
+				require.Zero(t, run().Status.RestartCount, "a live successor suppresses the stale trigger")
+				cached = nil
+				require.Zero(t, run().Status.RestartCount)
+				require.Len(t, list(), 2)
+				return
+			}
+			require.EqualValues(t, 1, run().Status.RestartCount)
+			require.Empty(t, list(), "the surviving sibling must restart")
+			cached = nil
+			require.EqualValues(t, 1, run().Status.RestartCount)
+		})
+	}
+}
+
+func TestGangReplacementReconcile(t *testing.T) {
+	for _, failDelete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete-fail-%t", failDelete), func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				MaxGroupRestarts: ptr.To[int32](0),
+			}
+			revisions := revisioncontrol.NewRevisionControl()
+			prev := ri.DeepCopy()
+			prev.Spec.Components[0].Template.Spec.NodeName = "previous-node"
+			old, err := revisions.NewRevision(prev, 1, new(int32))
+			require.NoError(t, err)
+			target, err := revisions.NewRevision(ri, 2, new(int32))
+			require.NoError(t, err)
+			old.Namespace, target.Namespace = ri.Namespace, ri.Namespace
+			ri.Generation = 2
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = old.Name, target.Name
+			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+			objects := make([]client.Object, 0, 3+len(ri.Spec.Components))
+			objects = append(objects, ri, old, target)
+			for _, component := range ri.Spec.Components {
+				p := newReadinessTestPod(ri, component.Name)
+				p.UID = types.UID(component.Name)
+				p.Labels = map[string]string{
+					constants.RoleInstanceNameLabelKey: ri.Name,
+					constants.ComponentNameLabelKey:    component.Name,
+					constants.ComponentIDLabelKey:      "0",
+				}
+				p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+				instanceutil.WriteRevisionHash(p, old.Name)
+				objects = append(objects, p)
+			}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+			injected := stderrors.New("first DELETE failed")
+			fail := failDelete
+			var creates atomic.Int32
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				Delete: func(ctx context.Context, b client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*v1.Pod); ok && fail {
+						fail = false
+						return injected
+					}
+					return b.Delete(ctx, obj, opts...)
+				},
+				Create: func(ctx context.Context, b client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*v1.Pod); !ok {
+						return b.Create(ctx, obj, opts...)
+					}
+					if obj.GetUID() == "" {
+						obj.SetUID(types.UID("new-" + obj.GetName()))
+					}
+					creates.Add(1)
+					return b.Create(ctx, obj, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(100)
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+			list := func() []v1.Pod {
+				l := &v1.PodList{}
+				require.NoError(t, live.List(ctx, l))
+				return l.Items
+			}
+			run := func(wantErr error) *workloadsv1alpha2.RoleInstance {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.ErrorIs(t, err, wantErr)
+				got := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, live.Get(ctx, key, got))
+				return got
+			}
+			setPodsReady := func() {
+				for _, pod := range list() {
+					p := &v1.Pod{}
+					require.NoError(t, live.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: pod.Name}, p))
+					p.Status = v1.PodStatus{
+						Phase: v1.PodRunning,
+						Conditions: []v1.PodCondition{
+							{Type: v1.PodReady, Status: v1.ConditionTrue},
+							{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+						},
+					}
+					require.NoError(t, live.Status().Update(ctx, p))
+				}
+			}
+
+			got := run(nil) // commit the selected identities into status
+			require.NotNil(t, got.Status.GangReplacement)
+			require.Equal(t, workloadsv1alpha2.GangReplacementPhaseDeleting, got.Status.GangReplacement.Phase)
+			require.Len(t, got.Status.GangReplacement.Members, 2)
+			require.Zero(t, creates.Load(), "no create before the delete phase finishes")
+
+			if failDelete {
+				run(injected)
+			}
+			for i := 0; i < 3 && len(list()) > 0; i++ {
+				run(nil)
+			}
+			require.Empty(t, list())
+			require.Zero(t, creates.Load())
+			run(nil) // transition to Creating and create replacements
+			if creates.Load() == 0 {
+				run(nil)
+			}
+			require.EqualValues(t, 2, creates.Load())
+			setPodsReady()
+			for i := 0; i < 3; i++ {
+				got = run(nil)
+				if got.Status.GangReplacement == nil && got.Status.CurrentRevision == target.Name {
+					break
+				}
+			}
+			require.Nil(t, got.Status.GangReplacement)
+			require.Equal(t, target.Name, got.Status.CurrentRevision)
+			require.Equal(t, target.Name, got.Status.UpdateRevision)
+			pods := list()
+			require.Len(t, pods, 2)
+			for i := range pods {
+				require.True(t, instanceutil.EqualToRevisionHash("", &pods[i], target.Name))
+			}
+			require.Zero(t, got.Status.RestartCount)
+			require.Zero(t, got.Status.GroupRestartCount)
+			require.False(t, got.Status.RestartBudgetExhausted)
+
+			// A genuine loss after the update converged still exhausts the zero budget.
+			p := &v1.Pod{}
+			require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(&pods[0]), p))
+			p.Status.Phase = v1.PodFailed
+			require.NoError(t, live.Status().Update(ctx, p))
+			require.True(t, run(nil).Status.RestartBudgetExhausted)
+		})
+	}
+}
+
+// TestGangReplacementArmedConvergedRepair covers N4: an armed, already
+// converged status with a known older member commits a gang replacement; the
+// durable Creating phase keeps the zero budget intact through the drain/refill
+// gap, and a later real loss still exhausts the budget.
+func TestGangReplacementArmedConvergedRepair(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+		MaxGroupRestarts: ptr.To[int32](0),
+	}
+	revisions := revisioncontrol.NewRevisionControl()
+	prev := ri.DeepCopy()
+	prev.Spec.Components[0].Template.Spec.NodeName = "previous-node"
+	old, err := revisions.NewRevision(prev, 1, new(int32))
+	require.NoError(t, err)
+	target, err := revisions.NewRevision(ri, 2, new(int32))
+	require.NoError(t, err)
+	old.Namespace, target.Namespace = ri.Namespace, ri.Namespace
+	ri.Generation = 1
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = target.Name, target.Name
+	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+	objects := make([]client.Object, 0, 3+len(ri.Spec.Components))
+	objects = append(objects, ri, old, target)
+	for i, component := range ri.Spec.Components {
+		p := newReadinessTestPod(ri, component.Name)
+		p.UID = types.UID(component.Name)
+		p.Labels = map[string]string{
+			constants.RoleInstanceNameLabelKey: ri.Name,
+			constants.ComponentNameLabelKey:    component.Name,
+			constants.ComponentIDLabelKey:      "0",
+		}
+		p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+		if i == 0 {
+			instanceutil.WriteRevisionHash(p, target.Name)
+		} else {
+			instanceutil.WriteRevisionHash(p, old.Name)
+		}
+		objects = append(objects, p)
+	}
+	scheme := readinessTestScheme(t)
+	require.NoError(t, apps.AddToScheme(scheme))
+	live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
+		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+	var creates atomic.Int32
+	c := interceptor.NewClient(live, interceptor.Funcs{
+		Create: func(ctx context.Context, b client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return b.Create(ctx, obj, opts...)
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			creates.Add(1)
+			return b.Create(ctx, obj, opts...)
+		},
+	})
+	newReconciler := func() *reconciler {
+		recorder := record.NewFakeRecorder(100)
+		return &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+	}
+	r := newReconciler()
+	key := client.ObjectKeyFromObject(ri)
+	t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+	run := func() *workloadsv1alpha2.RoleInstance {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		got := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, live.Get(ctx, key, got))
+		return got
+	}
+	list := func() []v1.Pod {
+		l := &v1.PodList{}
+		require.NoError(t, live.List(ctx, l))
+		return l.Items
+	}
+
+	got := run() // commit replacement; budget must stay untouched
+	require.NotNil(t, got.Status.GangReplacement)
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseDeleting, got.Status.GangReplacement.Phase)
+	require.False(t, got.Status.RestartBudgetExhausted)
+
+	run() // drain both selected Pods
+	require.Empty(t, list())
+	// A cold restart after the drain resumes from the durable Creating phase;
+	// refill must not exhaust the zero budget.
+	r = newReconciler()
+	got = run()
+	require.NotNil(t, got.Status.GangReplacement)
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseCreating, got.Status.GangReplacement.Phase)
+	require.False(t, got.Status.RestartBudgetExhausted)
+	for i := 0; i < 3 && creates.Load() < 2; i++ {
+		got = run()
+	}
+	require.EqualValues(t, 2, creates.Load(), "both replacements are created")
+	require.False(t, got.Status.RestartBudgetExhausted)
+	for i := 0; i < 2 && got.Status.GangReplacement != nil; i++ {
+		got = run()
+	}
+	require.Nil(t, got.Status.GangReplacement)
+	require.False(t, got.Status.RestartBudgetExhausted)
+	require.Len(t, list(), 2)
+
+	// A subsequent real loss exhausts the zero budget.
+	pods := list()
+	p := &v1.Pod{}
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(&pods[0]), p))
+	p.Status.Phase = v1.PodFailed
+	require.NoError(t, live.Status().Update(ctx, p))
+	require.True(t, run().Status.RestartBudgetExhausted)
+}
+
+// TestGangDeletionTerminatingMemberDoesNotSpendBudget covers a stale RI
+// snapshot while a selected member is held Terminating: the planned deletion
+// must not spend the zero restart budget.
+func TestGangDeletionTerminatingMemberDoesNotSpendBudget(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+		MaxGroupRestarts: ptr.To[int32](0),
+	}
+	revisions := revisioncontrol.NewRevisionControl()
+	prev := ri.DeepCopy()
+	prev.Spec.Components[0].Template.Spec.NodeName = "previous-node"
+	old, err := revisions.NewRevision(prev, 1, new(int32))
+	require.NoError(t, err)
+	target, err := revisions.NewRevision(ri, 2, new(int32))
+	require.NoError(t, err)
+	old.Namespace, target.Namespace = ri.Namespace, ri.Namespace
+	ri.Generation = 2
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = old.Name, target.Name
+	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+	objects := make([]client.Object, 0, 3+len(ri.Spec.Components))
+	objects = append(objects, ri, old, target)
+	pods := make([]*v1.Pod, 0, len(ri.Spec.Components))
+	for _, component := range ri.Spec.Components {
+		p := newReadinessTestPod(ri, component.Name)
+		p.UID = types.UID(component.Name)
+		p.Labels = map[string]string{
+			constants.RoleInstanceNameLabelKey: ri.Name,
+			constants.ComponentNameLabelKey:    component.Name,
+			constants.ComponentIDLabelKey:      "0",
+		}
+		p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+		instanceutil.WriteRevisionHash(p, old.Name)
+		pods = append(pods, p)
+		objects = append(objects, p)
+	}
+	scheme := readinessTestScheme(t)
+	require.NoError(t, apps.AddToScheme(scheme))
+	live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
+		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+	var stale atomic.Bool
+	var creates atomic.Int32
+	c := interceptor.NewClient(live, interceptor.Funcs{
+		Get: func(ctx context.Context, b client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if x, ok := o.(*workloadsv1alpha2.RoleInstance); ok && stale.Swap(false) {
+				ri.DeepCopyInto(x)
+				return nil
+			}
+			return b.Get(ctx, k, o, opts...)
+		},
+		Create: func(ctx context.Context, b client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return b.Create(ctx, obj, opts...)
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			creates.Add(1)
+			return b.Create(ctx, obj, opts...)
+		},
+	})
+	recorder := record.NewFakeRecorder(100)
+	r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil), revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+	key := client.ObjectKeyFromObject(ri)
+	t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+	run := func() *workloadsv1alpha2.RoleInstance {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		got := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, live.Get(ctx, key, got))
+		return got
+	}
+
+	run() // commit plan
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(pods[0]), pods[0]))
+	pods[0].Finalizers = []string{"test.rbg.io/hold"}
+	require.NoError(t, live.Update(ctx, pods[0]))
+	require.NoError(t, live.Delete(ctx, pods[0]))
+	run() // delete: pod[1] deleted, pod[0] held Terminating
+	stale.Store(true)
+	got := run() // stale RI snapshot without the plan must still not spend budget
+	require.False(t, got.Status.RestartBudgetExhausted)
+	require.Zero(t, got.Status.RestartCount)
+	require.Zero(t, got.Status.GroupRestartCount)
+	require.Zero(t, creates.Load())
+	held := &v1.Pod{}
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(pods[0]), held))
+	require.NotNil(t, held.DeletionTimestamp)
+	held.Finalizers = nil
+	require.NoError(t, live.Update(ctx, held))
+	for i := 0; i < 3; i++ {
+		got = run()
+		if creates.Load() == 2 && got.Status.GangReplacement == nil {
+			break
+		}
+	}
+	require.EqualValues(t, 2, creates.Load())
+	require.False(t, got.Status.RestartBudgetExhausted)
+	require.Zero(t, got.Status.RestartCount)
+	require.Zero(t, got.Status.GroupRestartCount)
+}
+
+func TestGangRollbackWithFailedDelete(t *testing.T) {
+	for _, policy := range []workloadsv1alpha2.RoleInstanceUpdatePolicyType{
+		workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod,
+		workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: policy}
+			revisions := revisioncontrol.NewRevisionControl()
+			a, err := revisions.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			a.Namespace = ri.Namespace
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
+			ri.Status.ObservedGeneration = 1
+			ri.Status.LastReadyGeneration = 1
+			ri.Status.LastPhaseCompleteGeneration = 1
+			ri.Generation = 2
+			ri.Spec.Components[0].Template.Annotations = map[string]string{"version": "B"}
+			ri.Spec.Components[0].Template.Spec.NodeName = "node-b"
+			objects := make([]client.Object, 0, 2+len(ri.Spec.Components))
+			objects = append(objects, ri, a)
+			for _, component := range ri.Spec.Components {
+				p := newReadinessTestPod(ri, component.Name)
+				p.UID = types.UID(component.Name)
+				p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: component.Name, constants.ComponentIDLabelKey: "0"}
+				p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+				instanceutil.WriteRevisionHash(p, a.Name)
+				objects = append(objects, p)
+			}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+			injected := stderrors.New("first DELETE failed")
+			var cachedPods *v1.PodList
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				Delete: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*v1.Pod); ok {
+						return injected
+					}
+					return base.Delete(ctx, obj, opts...)
+				},
+				List: func(ctx context.Context, base client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+					if pods, ok := l.(*v1.PodList); ok && cachedPods != nil {
+						cachedPods.DeepCopyInto(pods)
+						return nil
+					}
+					return base.List(ctx, l, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(50)
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil),
+				revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			run := func(wantErr error) *workloadsv1alpha2.RoleInstance {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.ErrorIs(t, err, wantErr)
+				got := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, live.Get(ctx, key, got))
+				return got
+			}
+			run(nil)      // commit the A -> B replacement plan in status
+			run(injected) // first DELETE fails
+			rollback := run(injected)
+			rollback.Spec.Components[0].Template.Annotations = nil
+			rollback.Spec.Components[0].Template.Spec.NodeName = ""
+			rollback.Generation++
+			require.NoError(t, live.Update(ctx, rollback))
+			// A stale Pod cache (still showing unmarked, Ready A Pods) must not let
+			// the pending plan report completion or advance the latch.
+			cachedPods = &v1.PodList{}
+			require.NoError(t, live.List(ctx, cachedPods))
+			for i := 0; i < 2; i++ {
+				got := run(injected)
+				require.Equal(t, a.Name, got.Status.UpdateRevision)
+				require.NotEqual(t, a.Name, got.Status.CurrentRevision)
+				require.EqualValues(t, 1, got.Status.LastPhaseCompleteGeneration,
+					"the pending replacement keeps the phase latch at the previous generation")
+				require.Equal(t, workloadsv1alpha2.RoleInstancePhaseUpdating, got.Status.Phase)
+				require.Len(t, got.Status.ComponentStatuses, 2)
+				for _, component := range got.Status.ComponentStatuses {
+					require.EqualValues(t, 1, component.ReadyReplicas)
+					require.Zero(t, component.UpdatedReplicas)
+					require.Zero(t, component.UpdatedReadyReplicas)
+				}
+			}
+
+			cachedPods = nil
+			pods := &v1.PodList{}
+			require.NoError(t, live.List(ctx, pods))
+			require.Len(t, pods.Items, 2)
+			for i := range pods.Items {
+				p := &pods.Items[i]
+				require.NoError(t, live.Delete(ctx, p))
+				p.UID = "new-" + p.UID
+				p.ResourceVersion = ""
+				require.NoError(t, live.Create(ctx, p))
+				updated := &v1.Pod{}
+				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(p), updated))
+				updated.Status = v1.PodStatus{
+					Phase: v1.PodRunning,
+					Conditions: []v1.PodCondition{
+						{Type: v1.PodReady, Status: v1.ConditionTrue},
+						{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+					},
+				}
+				require.NoError(t, live.Status().Update(ctx, updated))
+			}
+			done := run(nil)
+			require.Equal(t, a.Name, done.Status.CurrentRevision)
+			for _, component := range done.Status.ComponentStatuses {
+				require.EqualValues(t, 1, component.UpdatedReplicas)
+				require.EqualValues(t, 1, component.UpdatedReadyReplicas)
+			}
+			converged := run(nil)
+			require.EqualValues(t, rollback.Generation, converged.Status.LastPhaseCompleteGeneration)
+			settled := run(nil)
+			require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRunning, settled.Status.Phase)
+		})
+	}
+}
+
 func TestRecreatePodRollbackRechecksDelayedMembers(t *testing.T) {
 	for _, ordered := range []bool{false, true} {
 		name := "parallel delayed ADD"
@@ -2909,5 +3487,468 @@ func TestRecreatePodRollbackRechecksDelayedMembers(t *testing.T) {
 			}
 			require.False(t, status().RestartBudgetExhausted)
 		})
+	}
+}
+
+// TestGangReplacementDiscoversLivePlanThroughReconcile covers a cached RI that
+// predates a committed Deleting plan: the selected member must drain before
+// ordinary topology scaling can partially refill the missing slot.
+func TestGangReplacementDiscoversLivePlanThroughReconcile(t *testing.T) {
+	for _, staleCache := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stale=%t", staleCache), func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			revisions := revisioncontrol.NewRevisionControl()
+			a, err := revisions.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			a.Namespace = ri.Namespace
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
+			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+			pod := newReadinessTestPod(ri, "sidecar")
+			pod.UID = "sidecar-uid"
+			pod.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: "sidecar", constants.ComponentIDLabelKey: "0"}
+			pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+			instanceutil.WriteRevisionHash(pod, a.Name)
+			ri.Status.GangReplacement = &workloadsv1alpha2.GangReplacementStatus{
+				Phase: workloadsv1alpha2.GangReplacementPhaseDeleting,
+				Members: map[string]string{
+					instanceutil.FormatComponentPodName(ri.Name, "router", 0, ri.GetRoleTemplateType()): "old-router-uid",
+					pod.Name: string(pod.UID),
+				},
+			}
+			cachedRI := ri.DeepCopy()
+			cachedRI.Status.GangReplacement = nil
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(ri, a, pod).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+			var stale atomic.Bool
+			stale.Store(staleCache)
+			var creates atomic.Int32
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				Get: func(ctx context.Context, base client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok && stale.Swap(false) {
+						cachedRI.DeepCopyInto(obj.(*workloadsv1alpha2.RoleInstance))
+						return nil
+					}
+					return base.Get(ctx, key, obj, opts...)
+				},
+				Create: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*v1.Pod); ok {
+						creates.Add(1)
+						obj.SetUID(types.UID("new-" + obj.GetName()))
+					}
+					return base.Create(ctx, obj, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(50)
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil),
+				revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.Zero(t, creates.Load(), "the selected sibling must drain before any refill")
+			require.True(t, apierrors.IsNotFound(live.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})),
+				"the selected member must be deleted")
+			got := &workloadsv1alpha2.RoleInstance{}
+			require.NoError(t, live.Get(ctx, key, got))
+			require.NotNil(t, got.Status.GangReplacement)
+			require.Equal(t, workloadsv1alpha2.GangReplacementPhaseDeleting, got.Status.GangReplacement.Phase)
+		})
+	}
+}
+
+// TestGangRollbackWithGangDisabledConverges covers N5 through Reconcile: a
+// committed plan keeps draining and recreating after a rollback that also
+// removes the gang scheduling annotation.
+func TestGangRollbackWithGangDisabledConverges(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	revisions := revisioncontrol.NewRevisionControl()
+	a, err := revisions.NewRevision(ri, 1, new(int32))
+	require.NoError(t, err)
+	a.Namespace = ri.Namespace
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
+	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+	ri.Generation = 2
+	ri.Spec.Components[0].Template.Annotations = map[string]string{"version": "B"}
+	ri.Spec.Components[0].Template.Spec.NodeName = "node-b"
+	objects := make([]client.Object, 0, 2+len(ri.Spec.Components))
+	objects = append(objects, ri, a)
+	for _, component := range ri.Spec.Components {
+		p := newReadinessTestPod(ri, component.Name)
+		p.UID = types.UID(component.Name)
+		p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: component.Name, constants.ComponentIDLabelKey: "0"}
+		p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+		instanceutil.WriteRevisionHash(p, a.Name)
+		objects = append(objects, p)
+	}
+	scheme := readinessTestScheme(t)
+	require.NoError(t, apps.AddToScheme(scheme))
+	live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
+		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+	injected := stderrors.New("first DELETE failed")
+	failDelete := true
+	var creates atomic.Int32
+	c := interceptor.NewClient(live, interceptor.Funcs{
+		Delete: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*v1.Pod); ok && failDelete {
+				failDelete = false
+				return injected
+			}
+			return base.Delete(ctx, obj, opts...)
+		},
+		Create: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return base.Create(ctx, obj, opts...)
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			creates.Add(1)
+			return base.Create(ctx, obj, opts...)
+		},
+	})
+	recorder := record.NewFakeRecorder(50)
+	r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil),
+		revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+	key := client.ObjectKeyFromObject(ri)
+	t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+	run := func(wantErr error) *workloadsv1alpha2.RoleInstance {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.ErrorIs(t, err, wantErr)
+		got := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, live.Get(ctx, key, got))
+		return got
+	}
+	setPodsReady := func() {
+		l := &v1.PodList{}
+		require.NoError(t, live.List(ctx, l))
+		for i := range l.Items {
+			p := l.Items[i].DeepCopy()
+			p.Status = v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{
+				{Type: v1.PodReady, Status: v1.ConditionTrue},
+				{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+			}}
+			require.NoError(t, live.Status().Update(ctx, p))
+		}
+	}
+
+	got := run(nil) // commit the A -> B replacement plan in status
+	require.NotNil(t, got.Status.GangReplacement)
+	got = run(injected) // first DELETE fails while the plan stays committed
+	require.NotNil(t, got.Status.GangReplacement)
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseDeleting, got.Status.GangReplacement.Phase)
+
+	rollback := got
+	rollback.Spec.Components[0].Template.Annotations = nil
+	rollback.Spec.Components[0].Template.Spec.NodeName = ""
+	delete(rollback.Annotations, constants.RoleInstanceGangSchedulingAnnotationKey)
+	rollback.Generation++
+	require.NoError(t, live.Update(ctx, rollback))
+
+	for i := 0; i < 4 && creates.Load() < 2; i++ {
+		run(nil)
+	}
+	require.EqualValues(t, 2, creates.Load())
+	setPodsReady()
+	for i := 0; i < 6; i++ {
+		got = run(nil)
+		if got.Status.GangReplacement == nil && got.Status.CurrentRevision == a.Name && got.Status.Phase == workloadsv1alpha2.RoleInstancePhaseRunning {
+			break
+		}
+	}
+	require.Nil(t, got.Status.GangReplacement)
+	require.Equal(t, a.Name, got.Status.CurrentRevision)
+	require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRunning, got.Status.Phase)
+	require.EqualValues(t, rollback.Generation, got.Status.LastPhaseCompleteGeneration)
+	l := &v1.PodList{}
+	require.NoError(t, live.List(ctx, l))
+	require.Len(t, l.Items, 2)
+	for i := range l.Items {
+		require.True(t, strings.HasPrefix(string(l.Items[i].UID), "new-"))
+		require.True(t, instanceutil.EqualToRevisionHash("", &l.Items[i], a.Name))
+	}
+}
+
+// TestGangTemplateDeleteLabelDoesNotTriggerReplacement covers N6 through
+// Reconcile: a component template carrying the retired controller label must
+// not start any replacement, and repeated reconciles keep stable UIDs.
+func TestGangTemplateDeleteLabelDoesNotTriggerReplacement(t *testing.T) {
+	ctx := context.Background()
+	const label = "rbg.workloads.x-k8s.io/pod-gang-delete"
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	for i := range ri.Spec.Components {
+		if ri.Spec.Components[i].Template.Labels == nil {
+			ri.Spec.Components[i].Template.Labels = map[string]string{}
+		}
+		ri.Spec.Components[i].Template.Labels[label] = "true"
+	}
+	revisions := revisioncontrol.NewRevisionControl()
+	a, err := revisions.NewRevision(ri, 1, new(int32))
+	require.NoError(t, err)
+	a.Namespace = ri.Namespace
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
+	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+	objects := make([]client.Object, 0, 2+len(ri.Spec.Components))
+	objects = append(objects, ri, a)
+	for _, component := range ri.Spec.Components {
+		p := newReadinessTestPod(ri, component.Name)
+		p.UID = types.UID(component.Name)
+		p.Labels = map[string]string{
+			constants.RoleInstanceNameLabelKey: ri.Name,
+			constants.ComponentNameLabelKey:    component.Name,
+			constants.ComponentIDLabelKey:      "0",
+			label:                              "true",
+		}
+		p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+		instanceutil.WriteRevisionHash(p, a.Name)
+		objects = append(objects, p)
+	}
+	scheme := readinessTestScheme(t)
+	require.NoError(t, apps.AddToScheme(scheme))
+	live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
+		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+	var creates, deletes atomic.Int32
+	c := interceptor.NewClient(live, interceptor.Funcs{
+		Delete: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*v1.Pod); ok {
+				deletes.Add(1)
+			}
+			return base.Delete(ctx, obj, opts...)
+		},
+		Create: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); ok {
+				obj.SetUID(types.UID("new-" + obj.GetName()))
+				creates.Add(1)
+			}
+			return base.Create(ctx, obj, opts...)
+		},
+	})
+	recorder := record.NewFakeRecorder(50)
+	r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil),
+		revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+	key := client.ObjectKeyFromObject(ri)
+	t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+	run := func() *workloadsv1alpha2.RoleInstance {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		got := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, live.Get(ctx, key, got))
+		return got
+	}
+	list := func() []v1.Pod {
+		l := &v1.PodList{}
+		require.NoError(t, live.List(ctx, l))
+		return l.Items
+	}
+	setPodsReady := func() {
+		for i := range list() {
+			p := &v1.Pod{}
+			require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(&list()[i]), p))
+			p.Status = v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{
+				{Type: v1.PodReady, Status: v1.ConditionTrue},
+				{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+			}}
+			require.NoError(t, live.Status().Update(ctx, p))
+		}
+	}
+
+	initial := map[string]types.UID{}
+	for i := range list() {
+		initial[list()[i].Name] = list()[i].UID
+	}
+	for i := 0; i < 3; i++ {
+		got := run()
+		require.Nil(t, got.Status.GangReplacement)
+	}
+	require.Zero(t, creates.Load())
+	require.Zero(t, deletes.Load())
+	for name, uid := range initial {
+		p := &v1.Pod{}
+		require.NoError(t, live.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: name}, p))
+		require.Equal(t, uid, p.UID)
+	}
+
+	// Update once; the replacement group inherits the template label and must
+	// stay stable across repeated reconciles.
+	liveRI := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, live.Get(ctx, key, liveRI))
+	liveRI.Spec.Components[0].Template.Annotations = map[string]string{"version": "B"}
+	liveRI.Spec.Components[0].Template.Spec.NodeName = "node-b"
+	liveRI.Generation++
+	require.NoError(t, live.Update(ctx, liveRI))
+	for i := 0; i < 6 && creates.Load() < 2; i++ {
+		run()
+	}
+	require.EqualValues(t, 2, creates.Load())
+	setPodsReady()
+	for i := 0; i < 4; i++ {
+		if got := run(); got.Status.GangReplacement == nil {
+			break
+		}
+	}
+	refilled := list()
+	require.Len(t, refilled, 2)
+	uids := map[string]types.UID{}
+	for i := range refilled {
+		require.Equal(t, "true", refilled[i].Labels[label])
+		require.True(t, strings.HasPrefix(string(refilled[i].UID), "new-"))
+		uids[refilled[i].Name] = refilled[i].UID
+	}
+	created, deleted := creates.Load(), deletes.Load()
+	for i := 0; i < 3; i++ {
+		got := run()
+		require.Nil(t, got.Status.GangReplacement)
+	}
+	require.Equal(t, created, creates.Load())
+	require.Equal(t, deleted, deletes.Load())
+	for name, uid := range uids {
+		p := &v1.Pod{}
+		require.NoError(t, live.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: name}, p))
+		require.Equal(t, uid, p.UID)
+	}
+}
+
+// TestGangReplacementCreatingDoesNotPromoteFromStaleCache covers N2/N4 while
+// the plan is in Creating: a stale Pod snapshot showing a full target group
+// must not promote CurrentRevision or latch completion while a replacement is
+// still terminating and the live API has a missing slot.
+func TestGangReplacementCreatingDoesNotPromoteFromStaleCache(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyInPlaceIfPossible}
+	revisions := revisioncontrol.NewRevisionControl()
+	prev := ri.DeepCopy()
+	prev.Spec.Components[0].Template.Spec.NodeName = "previous-node"
+	old, err := revisions.NewRevision(prev, 1, new(int32))
+	require.NoError(t, err)
+	target, err := revisions.NewRevision(ri, 2, new(int32))
+	require.NoError(t, err)
+	old.Namespace, target.Namespace = ri.Namespace, ri.Namespace
+	ri.Generation = 2
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = old.Name, target.Name
+	ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+	objects := make([]client.Object, 0, 3+len(ri.Spec.Components))
+	objects = append(objects, ri, old, target)
+	for _, component := range ri.Spec.Components {
+		p := newReadinessTestPod(ri, component.Name)
+		p.UID = types.UID(component.Name)
+		p.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: component.Name, constants.ComponentIDLabelKey: "0"}
+		p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+		instanceutil.WriteRevisionHash(p, old.Name)
+		objects = append(objects, p)
+	}
+	scheme := readinessTestScheme(t)
+	require.NoError(t, apps.AddToScheme(scheme))
+	live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(objects...).
+		WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+	var stalePods *v1.PodList
+	var creates atomic.Int32
+	c := interceptor.NewClient(live, interceptor.Funcs{
+		List: func(ctx context.Context, base client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+			if pods, ok := l.(*v1.PodList); ok && stalePods != nil {
+				stalePods.DeepCopyInto(pods)
+				return nil
+			}
+			return base.List(ctx, l, opts...)
+		},
+		Create: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1.Pod); !ok {
+				return base.Create(ctx, obj, opts...)
+			}
+			obj.SetUID(types.UID("new-" + obj.GetName()))
+			creates.Add(1)
+			return base.Create(ctx, obj, opts...)
+		},
+	})
+	recorder := record.NewFakeRecorder(100)
+	r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil),
+		revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+	key := client.ObjectKeyFromObject(ri)
+	t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+	run := func() *workloadsv1alpha2.RoleInstance {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		got := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, live.Get(ctx, key, got))
+		return got
+	}
+	list := func() []v1.Pod {
+		l := &v1.PodList{}
+		require.NoError(t, live.List(ctx, l))
+		return l.Items
+	}
+	setPodsReady := func() {
+		for i := range list() {
+			p := &v1.Pod{}
+			require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(&list()[i]), p))
+			p.Status = v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{
+				{Type: v1.PodReady, Status: v1.ConditionTrue},
+				{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+			}}
+			require.NoError(t, live.Status().Update(ctx, p))
+		}
+	}
+
+	got := run() // commit Deleting plan
+	require.NotNil(t, got.Status.GangReplacement)
+	run() // drain selected Pods
+	require.Empty(t, list())
+	for i := 0; i < 4 && creates.Load() < 2; i++ {
+		got = run()
+	}
+	require.EqualValues(t, 2, creates.Load())
+	require.NotNil(t, got.Status.GangReplacement)
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseCreating, got.Status.GangReplacement.Phase)
+	setPodsReady()
+
+	// The cache still shows both Ready target Pods; one is actually held
+	// Terminating in the live API.
+	stalePods = &v1.PodList{Items: make([]v1.Pod, 0, 2)}
+	for _, pod := range list() {
+		stalePods.Items = append(stalePods.Items, *pod.DeepCopy())
+	}
+	held := list()[0]
+	liveHeld := &v1.Pod{}
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(&held), liveHeld))
+	liveHeld.Finalizers = []string{"test.rbg.io/hold"}
+	require.NoError(t, live.Update(ctx, liveHeld))
+	require.NoError(t, live.Delete(ctx, liveHeld))
+
+	got = run()
+	require.NotNil(t, got.Status.GangReplacement)
+	require.Equal(t, workloadsv1alpha2.GangReplacementPhaseCreating, got.Status.GangReplacement.Phase)
+	require.NotEqual(t, target.Name, got.Status.CurrentRevision)
+	require.EqualValues(t, 1, got.Status.LastPhaseCompleteGeneration)
+	require.EqualValues(t, 1, got.Status.LastReadyGeneration)
+
+	// Release the held Pod and converge.
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(&held), liveHeld))
+	liveHeld.Finalizers = nil
+	require.NoError(t, live.Update(ctx, liveHeld))
+	stalePods = nil
+	for i := 0; i < 6; i++ {
+		got = run()
+		setPodsReady()
+		if got.Status.GangReplacement == nil && got.Status.CurrentRevision == target.Name &&
+			got.Status.LastPhaseCompleteGeneration == ri.Generation {
+			break
+		}
+	}
+	require.Nil(t, got.Status.GangReplacement)
+	require.Equal(t, target.Name, got.Status.CurrentRevision)
+	require.EqualValues(t, ri.Generation, got.Status.LastPhaseCompleteGeneration)
+	require.EqualValues(t, ri.Generation, got.Status.LastReadyGeneration)
+	pods := list()
+	require.Len(t, pods, 2)
+	for i := range pods {
+		require.True(t, instanceutil.EqualToRevisionHash("", &pods[i], target.Name))
 	}
 }

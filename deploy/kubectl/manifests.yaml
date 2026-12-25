@@ -99247,6 +99247,28 @@ spec:
                 description: CurrentRevision is a hash value that changes when the
                   spec is changed.
                 type: string
+              gangReplacement:
+                description: |-
+                  GangReplacement records a committed update-triggered whole-gang replacement:
+                  the exact Pod identities selected for deletion and the phase of the
+                  replacement.
+                properties:
+                  members:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      Members maps the selected Pod names to the exact Pod UIDs that must be
+                      drained before replacements are created.
+                    type: object
+                  phase:
+                    description: Phase is the current replacement phase.
+                    enum:
+                    - Deleting
+                    - Creating
+                    type: string
+                required:
+                - phase
+                type: object
               groupRestartCount:
                 description: |-
                   GroupRestartCount is the durable number of accepted group rebuilds in
