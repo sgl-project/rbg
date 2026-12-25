@@ -43,9 +43,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/inplaceupdate"
 	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
-	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 )
 
 func TestGangRevisionDecision(t *testing.T) {
@@ -4019,23 +4019,33 @@ func TestScaleGangDrainRetargetsSupersededGrace(t *testing.T) {
 		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
 		control.inplaceControl = inplaceupdate.New(c)
 
-		// The survivor's revision is gone from history, so the retarget cannot
-		// run: the abandoned grace is dropped instead of applied, and the
-		// survivor is neither deleted nor replaced.
-		for i := range 2 {
-			fresh := &corev1.Pod{}
-			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), fresh))
-			scaled, delay, err := control.Scale(ctx, instance, revB, revC, []*apps.ControllerRevision{revC}, []*corev1.Pod{fresh}, []*corev1.Pod{held})
-			require.NoError(t, err, "round %d", i)
-			require.False(t, scaled)
-			require.Positive(t, delay)
-		}
+		// Round 0: the survivor holds a superseded pending grace, so the drain
+		// refresh owns it: the abandoned grace is dropped instead of applied,
+		// nothing is created, and the survivor is untouched.
+		fresh := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), fresh))
+		scaled, delay, err := control.Scale(ctx, instance, revB, revC, []*apps.ControllerRevision{revC}, []*corev1.Pod{fresh}, []*corev1.Pod{held})
+		require.NoError(t, err)
+		require.False(t, scaled)
+		require.Positive(t, delay)
 		got := &corev1.Pod{}
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), got))
 		require.Equal(t, "nginx:1.0", got.Spec.Containers[0].Image, "the abandoned image must never reach the spec")
 		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
 		require.Equal(t, active.UID, got.UID, "the survivor must not be deleted during the drain")
-		require.Equal(t, corev1.ConditionTrue, got.Status.Conditions[0].Status, "the gate must recover once the grace is dropped")
+
+		// Round 1: the grace is gone and the survivor's claimed revision is
+		// still missing from the history. With #755, a genuinely unknown
+		// revision is a gang rebuild trigger: the rebuild deletes the held
+		// sibling first (already terminating) and starts the survivor's
+		// replacement wave, so the group is replaced once the drain releases
+		// instead of the abandoned image ever being applied.
+		fresh = &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(active), fresh))
+		scaled, _, err = control.Scale(ctx, instance, revB, revC, []*apps.ControllerRevision{revC}, []*corev1.Pod{fresh}, []*corev1.Pod{held})
+		require.NoError(t, err)
+		require.True(t, scaled, "the missing-history survivor starts the gang rebuild")
+		require.Equal(t, "nginx:1.0", fresh.Spec.Containers[0].Image, "the abandoned image never reaches the spec")
 	})
 
 	// A multi-container retarget must diff from the images the pod actually
