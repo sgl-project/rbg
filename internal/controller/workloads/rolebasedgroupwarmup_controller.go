@@ -19,6 +19,7 @@ package workloads
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -55,6 +57,14 @@ const (
 	LabelManagedKey = constants.ManagedLabelKey
 	LabelWarmupUID  = "workloads.x-k8s.io/warmup-uid"
 	LabelNodeName   = "workloads.x-k8s.io/node-name"
+
+	// AnnotationNodeName records the full name of the Node a warmup Pod targets, on
+	// every warmup Pod this controller creates. The LabelNodeName label value is capped
+	// at 63 characters while a Node name may be up to 253, so the label is set only
+	// when the Node name is a valid label value. Pods created by earlier controllers
+	// have no annotation; their label holds the full Node name, which warmupPodNodeName
+	// falls back to.
+	AnnotationNodeName = "workloads.x-k8s.io/node-name"
 
 	// MaxRequeueDelay caps long requeue intervals to avoid workqueue scheduling drift.
 	// Even for multi-day TTLs, the controller wakes up at most every 10 minutes to recheck.
@@ -390,14 +400,14 @@ func (r *RoleBasedGroupWarmupReconciler) requeueAfterReconcile(warmup *workloads
 func countUnsucceededNodes(succeededPods, failedPods []*corev1.Pod) int32 {
 	succeededNodeSet := make(map[string]bool, len(succeededPods))
 	for _, pod := range succeededPods {
-		if nodeName, ok := pod.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(pod); nodeName != "" {
 			succeededNodeSet[nodeName] = true
 		}
 	}
 
 	unsucceededNodeSet := make(map[string]bool, len(failedPods))
 	for _, pod := range failedPods {
-		if nodeName, ok := pod.Labels[LabelNodeName]; ok && !succeededNodeSet[nodeName] {
+		if nodeName := warmupPodNodeName(pod); nodeName != "" && !succeededNodeSet[nodeName] {
 			unsucceededNodeSet[nodeName] = true
 		}
 	}
@@ -604,7 +614,7 @@ func warmupReachedTerminalState(desiredNodes map[string][]workloadsv1alpha2.Warm
 
 	terminalNodes := make(map[string]bool, len(desiredNodes))
 	for _, pod := range succeededPods {
-		if nodeName, ok := pod.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(pod); nodeName != "" {
 			if _, desired := desiredNodes[nodeName]; desired {
 				terminalNodes[nodeName] = true
 			}
@@ -658,10 +668,35 @@ func validateWarmupActions(target string, action workloadsv1alpha2.WarmupActions
 	return nil
 }
 
+// maxEchoedNodeNameLen bounds how much of an invalid Node name is echoed into the
+// Failed condition message, so an oversized entry cannot push the status update past
+// the condition message limit and leave the job non-terminal.
+const maxEchoedNodeNameLen = 64
+
+// truncatedQuote quotes s, keeping at most n bytes of it followed by "..." when longer.
+func truncatedQuote(s string, n int) string {
+	if len(s) <= n {
+		return fmt.Sprintf("%q", s)
+	}
+	return fmt.Sprintf("%q...", s[:n])
+}
+
 func validateWarmupSpec(spec workloadsv1alpha2.RoleBasedGroupWarmupSpec) error {
 	if spec.TargetNodes != nil {
 		if err := validateWarmupActions("spec.targetNodes", spec.TargetNodes.WarmupActions); err != nil {
 			return err
+		}
+		// Warmup Pods match their Node through a metadata.name field selector, which
+		// the API server validates as a Node name. The CRD accepts any string here, so
+		// reject entries that are not Node names up front instead of letting one bad
+		// entry fail every Pod Create and block the valid nodes on each retry. Names
+		// longer than the 63-character label value limit are fine: the tracking label
+		// is set only when the name fits it; the full name is recorded in AnnotationNodeName.
+		for i, nodeName := range spec.TargetNodes.NodeNames {
+			if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
+				return fmt.Errorf("spec.targetNodes.nodeNames[%d]: invalid Node name %s (length %d): %s",
+					i, truncatedQuote(nodeName, maxEchoedNodeNameLen), len(nodeName), strings.Join(errs, "; "))
+			}
 		}
 	}
 	if spec.TargetRoleBasedGroup != nil {
@@ -690,7 +725,7 @@ func (r *RoleBasedGroupWarmupReconciler) computePermanentlyFailedNodes(ctx conte
 
 	nodeFailCount := make(map[string]int)
 	for _, p := range failedPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			nodeFailCount[nodeName]++
 		}
 	}
@@ -713,12 +748,12 @@ func collectPendingNodes(
 ) []string {
 	occupiedNodes := make(map[string]bool, len(activePods)+len(succeededPods))
 	for _, p := range activePods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			occupiedNodes[nodeName] = true
 		}
 	}
 	for _, p := range succeededPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			occupiedNodes[nodeName] = true
 		}
 	}
@@ -800,7 +835,7 @@ func nextWarmupAttempts(failedPods []*corev1.Pod) map[string]int64 {
 	failedCounts := make(map[string]int64)
 	maxAttempts := make(map[string]int64)
 	for _, pod := range failedPods {
-		nodeName := pod.Labels[LabelNodeName]
+		nodeName := warmupPodNodeName(pod)
 		if nodeName == "" {
 			continue
 		}
@@ -922,22 +957,27 @@ func (r *RoleBasedGroupWarmupReconciler) failWarmupJob(ctx context.Context, warm
 	reason, message string) error {
 	logger := log.FromContext(ctx)
 
+	var deleteErrs []error
 	for _, pod := range activePods {
 		if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
 			logger.Error(err, "Failed to delete active pod on failure", "pod", klog.KObj(pod))
+			deleteErrs = append(deleteErrs, fmt.Errorf("delete active warmup pod %s/%s: %w", pod.Namespace, pod.Name, err))
 		}
+	}
+	if len(deleteErrs) > 0 {
+		return errors.Join(deleteErrs...)
 	}
 
 	succeededNodeSet := make(map[string]bool)
 	for _, p := range succeededPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			succeededNodeSet[nodeName] = true
 		}
 	}
 
 	failedNodeSet := make(map[string]bool)
 	for _, p := range failedPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			failedNodeSet[nodeName] = true
 		}
 	}
@@ -1134,6 +1174,56 @@ func (r *RoleBasedGroupWarmupReconciler) listWarmupPods(ctx context.Context, war
 	return activePods, succeededPods, failedPods, nil
 }
 
+// setWarmupPodNodeName records nodeName on a new warmup Pod: always in
+// AnnotationNodeName, and in the LabelNodeName label when it is a valid label value.
+// A longer Node name (up to 253 characters) leaves the label unset, so Pod Create
+// cannot fail on the label-value limit.
+func setWarmupPodNodeName(pod *corev1.Pod, nodeName string) {
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[AnnotationNodeName] = nodeName
+	if len(validation.IsValidLabelValue(nodeName)) == 0 {
+		pod.Labels[LabelNodeName] = nodeName
+	}
+}
+
+// warmupPodNodeName returns the name of the Node a warmup Pod targets: the
+// AnnotationNodeName annotation, or the LabelNodeName label for Pods created before
+// the annotation existed, whose label always holds the full Node name.
+func warmupPodNodeName(pod *corev1.Pod) string {
+	if nodeName := pod.Annotations[AnnotationNodeName]; nodeName != "" {
+		return nodeName
+	}
+	return pod.Labels[LabelNodeName]
+}
+
+// warmupNodeAffinity pins a warmup Pod to the Node named nodeName.
+//
+// nodeName is a Node object name: either a target Pod's spec.nodeName or an entry of
+// spec.targetNodes. The kubernetes.io/hostname label carries the kubelet's hostname
+// instead, which differs from the Node name whenever the kubelet runs with
+// --hostname-override or the cloud provider names Nodes after something other than
+// the host. Selecting on that label could then leave the Pod unschedulable (Pending
+// until the global timeout, if one is set) or, when another Node carries that
+// hostname label, run it on the wrong Node. Match the Node by metadata.name instead,
+// as the DaemonSet controller does.
+func warmupNodeAffinity(nodeName string) *corev1.Affinity {
+	return &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchFields: []corev1.NodeSelectorRequirement{{
+						Key:      metav1.ObjectNameField,
+						Operator: corev1.NodeSelectorOpIn,
+						Values:   []string{nodeName},
+					}},
+				}},
+			},
+		},
+	}
+}
+
 // buildWarmupPod constructs a Pod specification for warming up images on a specific node.
 // The Pod succeeds when all containers complete successfully.
 func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha2.RoleBasedGroupWarmup, nodeName string, actions []workloadsv1alpha2.WarmupActions) (*corev1.Pod, bool) {
@@ -1213,7 +1303,6 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 				LabelManagedKey: constants.ManagedLabelValue,
 				LabelWarmupName: warmup.Name,
 				LabelWarmupUID:  string(warmup.UID),
-				LabelNodeName:   nodeName,
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -1223,20 +1312,17 @@ func (r *RoleBasedGroupWarmupReconciler) buildWarmupPod(warmup *workloadsv1alpha
 			RestartPolicy:         corev1.RestartPolicyNever,
 			Tolerations:           warmup.Spec.Tolerations,
 			ActiveDeadlineSeconds: minimumCustomizedActionTimeout(actions),
-			NodeSelector: map[string]string{
-				"kubernetes.io/hostname": nodeName,
-			},
+			Affinity:              warmupNodeAffinity(nodeName),
 		},
 	}
+	setWarmupPodNodeName(pod, nodeName)
 	if len(customizedMappings) > 0 {
 		mappingJSON, err := marshalCustomizedActionMappings(customizedMappings)
 		if err != nil {
 			r.Recorder.Eventf(warmup, corev1.EventTypeWarning, "CustomizedActionMappingError",
 				"Failed to record customized action container mappings for node %s: %v", nodeName, err)
 		} else {
-			pod.Annotations = map[string]string{
-				AnnotationCustomizedActionContainers: string(mappingJSON),
-			}
+			pod.Annotations[AnnotationCustomizedActionContainers] = string(mappingJSON)
 		}
 	}
 
@@ -1406,14 +1492,14 @@ func (r *RoleBasedGroupWarmupReconciler) updateStatusWithTarget(ctx context.Cont
 	// Count nodes at each state (node-level, not pod-level)
 	succeededNodeSet := make(map[string]bool)
 	for _, p := range succeededPods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			succeededNodeSet[nodeName] = true
 		}
 	}
 
 	activeNodeSet := make(map[string]bool)
 	for _, p := range activePods {
-		if nodeName, ok := p.Labels[LabelNodeName]; ok {
+		if nodeName := warmupPodNodeName(p); nodeName != "" {
 			if !succeededNodeSet[nodeName] && !permanentlyFailedNodes[nodeName] {
 				activeNodeSet[nodeName] = true
 			}

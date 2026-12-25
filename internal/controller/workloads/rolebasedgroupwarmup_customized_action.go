@@ -125,7 +125,7 @@ func customizedActionMappingsFromPod(pod *corev1.Pod) ([]customizedActionContain
 
 func evaluateCustomizedActionPod(pod *corev1.Pod) workloadsv1alpha2.CustomizedActionResult {
 	result := workloadsv1alpha2.CustomizedActionResult{
-		NodeName:       pod.Labels[LabelNodeName],
+		NodeName:       warmupPodNodeName(pod),
 		PodName:        pod.Name,
 		TimeoutSeconds: pod.Spec.ActiveDeadlineSeconds,
 	}
@@ -347,7 +347,7 @@ func customizedActionDiagnosticNodes(
 		if !podHasCustomizedAction(pod) {
 			continue
 		}
-		if nodeName := pod.Labels[LabelNodeName]; nodeName != "" {
+		if nodeName := warmupPodNodeName(pod); nodeName != "" {
 			nodes[nodeName] = true
 		}
 	}
@@ -372,7 +372,7 @@ func evaluateCustomizedActionResultsForNodes(
 ) []workloadsv1alpha2.CustomizedActionResult {
 	latestPods := make(map[string]*corev1.Pod)
 	for _, pod := range pods {
-		nodeName := pod.Labels[LabelNodeName]
+		nodeName := warmupPodNodeName(pod)
 		if nodeName == "" || !customizedNodes[nodeName] || !pod.DeletionTimestamp.IsZero() {
 			continue
 		}

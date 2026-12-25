@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
@@ -96,6 +97,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 		exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
 		exclusiveBefore exclusiveTopologySnapshot
+		legacyWarmupPod types.UID
 	)
 
 	ginkgo.BeforeAll(
@@ -240,6 +242,21 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				exclusiveBefore = captureExclusiveTopology(g, f, exclusiveGroup, fromProfile().exclusiveTopologyFromLabel)
 			}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 		})
+
+	ginkgo.It(
+		fmt.Sprintf("[phase 1] creates a Warmup with an invalid nodeNames entry on %s", fromGitTag()), func() {
+			if !fromProfile().warmupNodeNameHop {
+				ginkgo.Skip(fmt.Sprintf("%s has no RoleBasedGroupWarmup API", fromGitTag()))
+			}
+			if !warmupNodeNameTargetBuilt() {
+				// Without the fixture the phase 3 warmup spec skips too.
+				ginkgo.Skip("only a source-built upgrade target (RBGS_TO_TAG) runs the warmup node-name check")
+			}
+			legacyWarmupPod = createLegacyWarmup(f, fxWarmupInvalidNodeName, warmupInvalidNodeNameEntry)
+			// The upgrade deletes this Pod on purpose; keep it out of the churn checks.
+			mutated = append(mutated, fxWarmupInvalidNodeName)
+		},
+	)
 
 	// ---------------------------------------------------------------------------
 	// Phase 2: perform the upgrade.
@@ -431,6 +448,15 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				gomega.Equal(exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
 		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 	})
+
+	ginkgo.It(
+		"[phase 3] fails a pre-upgrade Warmup whose nodeNames entry is not a Node name", func() {
+			if legacyWarmupPod == "" {
+				ginkgo.Skip("no pre-upgrade Warmup fixture")
+			}
+			expectInvalidNodeNameWarmupFailed(f, legacyWarmupPod)
+		},
+	)
 
 	ginkgo.It(
 		fmt.Sprintf("[phase 3] leaves the stored spec of %s objects as it was written", fromGitTag()), func() {
