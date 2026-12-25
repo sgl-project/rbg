@@ -257,6 +257,8 @@ spec:
 | `strategy.rollingUpdate.maxUnavailable` | intOrString | 否 | - | 协作更新过程中，单个角色允许不可用的最大实例数，百分比按各角色自身副本数换算。该值会覆盖角色自身的 `rolloutStrategy.rollingUpdate.maxUnavailable` |
 | `strategy.rollingUpdate.partition` | intOrString | 否 | - | 协作更新的分区值，百分比按各角色自身副本数换算（如 `"50%"` 在 7 副本角色上为 4，在 3 副本角色上为 2）。该值仅作为下限：若 `maxSkew` 推导出更大的分区值，以后者为准 |
 
+百分比必须写成带引号的字符串（如 `"10%"`），数量必须写成不带引号的整数（如 `1`）。这三个字段中带引号的数量（`"1"`）、负数或其他字符串会在写入策略时被拒绝。
+
 
 ### 协作升级的工作原理
 假设 Prefill 有 7 个实例，Decode 有 3 个实例，`maxSkew: "10%"`：

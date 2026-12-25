@@ -267,6 +267,8 @@ spec:
 | `strategy.rollingUpdate.maxUnavailable` | intOrString | No | - | Maximum unavailable instances allowed per role during coordinated update. Percentages are scaled against each role's own replica count. This value overrides the role's own `rolloutStrategy.rollingUpdate.maxUnavailable` |
 | `strategy.rollingUpdate.partition` | intOrString | No | - | Partition value for coordinated updates. Percentages are scaled against each role's own replica count (e.g., `"50%"` becomes 4 on a 7-replica role and 2 on a 3-replica one). It acts as a floor only: if `maxSkew` derives a larger partition, the latter wins |
 
+A percentage must be a quoted string such as `"10%"` and a count must be a plain integer such as `1`. A quoted count (`"1"`), a negative value or any other string in these three fields is rejected when the policy is written.
+
 ### How Coordinated Upgrade Works
 
 Assume Prefill has 7 instances and Decode has 3 instances, with `maxSkew: "10%"`:

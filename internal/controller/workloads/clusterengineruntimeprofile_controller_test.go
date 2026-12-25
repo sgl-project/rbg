@@ -47,7 +47,7 @@ import (
 // fake client does not maintain metadata.generation, so tests that need a
 // generation drift set the field explicitly — the reconciler only reads it.
 func controllerHarness(t *testing.T, objs ...client.Object) (
-	*ClusterEngineRuntimeProfileReconciler, *record.FakeRecorder, client.Client,
+	*ClusterEngineRuntimeProfileReconciler, *record.FakeRecorder, client.WithWatch,
 ) {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -59,12 +59,12 @@ func controllerHarness(t *testing.T, objs ...client.Object) (
 		WithStatusSubresource(&workloadsv1alpha2.ClusterEngineRuntimeProfile{}).
 		WithObjects(objs...).Build()
 	recorder := record.NewFakeRecorder(32)
-	return &ClusterEngineRuntimeProfileReconciler{Client: c, Recorder: recorder}, recorder, c
+	return newProfileReconciler(c, recorder), recorder, c
 }
 
 func cerpFor(name string) *workloadsv1alpha2.ClusterEngineRuntimeProfile {
 	return &workloadsv1alpha2.ClusterEngineRuntimeProfile{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), Generation: 1},
 		Spec:       workloadsv1alpha2.ClusterEngineRuntimeProfileSpec{UpdateStrategy: "NoUpdate"},
 	}
 }
@@ -243,6 +243,207 @@ func TestClusterEngineRuntimeProfileTracking(t *testing.T) {
 			"tracking never races the delete")
 		assert.Empty(t, drainControllerEvents(recorder))
 	})
+}
+
+func withCachedProfile(c client.WithWatch, profile *workloadsv1alpha2.ClusterEngineRuntimeProfile) client.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if p, ok := obj.(*workloadsv1alpha2.ClusterEngineRuntimeProfile); ok && key.Name == profile.Name {
+				profile.DeepCopyInto(p)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+func TestClusterEngineRuntimeProfileWaitsForStatusWrite(t *testing.T) {
+	ctx := context.Background()
+	profile := cerpFor("ik")
+	group := controllerRBG("grp", "ns", profile.Name)
+	r, _, c := controllerHarness(t, profile, group)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}
+	before := getProfile(t, ctx, c, profile.Name)
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, result, "a successful write does not schedule a scan")
+	written := getProfile(t, ctx, c, profile.Name)
+	require.NotEqual(t, before.ResourceVersion, written.ResourceVersion)
+	require.Equal(t, int32(1), written.Status.ReferenceCount)
+
+	// The RBG informer sees the deletion before the profile informer sees count=1.
+	require.NoError(t, c.Delete(ctx, group))
+	lists := 0
+	r.Client = interceptor.NewClient(withCachedProfile(c, before), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lists++
+			return c.List(ctx, list, opts...)
+		},
+	})
+	for range 2 {
+		result, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.Positive(t, result.RequeueAfter, "the delete must be retried even without a generation change")
+	}
+	require.Zero(t, lists, "skip reference scans while the profile cache is stale")
+	require.Equal(t, written.ResourceVersion, getProfile(t, ctx, c, profile.Name).ResourceVersion)
+
+	r.Client = c
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	fresh := getProfile(t, ctx, c, profile.Name)
+	assert.Zero(t, fresh.Status.ReferenceCount)
+	assert.Zero(t, fresh.Status.ReferencedGeneration)
+	assert.Nil(t, frozenCondition(t, fresh))
+
+	// A later update can overtake the status event before the next reconcile.
+	fresh.Labels = map[string]string{"tier": "gold"}
+	require.NoError(t, c.Update(ctx, fresh))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	assert.Equal(t, fresh.ResourceVersion, getProfile(t, ctx, c, profile.Name).ResourceVersion)
+	_, pending := r.pendingStatusUIDs.Load(profile.Name)
+	assert.False(t, pending)
+}
+
+func TestClusterEngineRuntimeProfileRepairsLabelsWhileWaitingForStatus(t *testing.T) {
+	ctx := context.Background()
+	for _, obj := range []client.Object{controllerRBG("rbg", "ns", "ik"), controllerRBGSet("rbgset", "ns", "ik")} {
+		t.Run(obj.GetName(), func(t *testing.T) {
+			t.Cleanup(func() { workloadsv1alpha2.SetEngineRuntimeLabelConverged(false) })
+			profile := cerpFor("ik")
+			obj.SetLabels(map[string]string{constants.HasEngineRuntimesLabelKey: constants.HasEngineRuntimesLabelValue})
+			r, _, c := controllerHarness(t, profile, obj)
+			before := getProfile(t, ctx, c, profile.Name)
+			reconcileProfile(t, ctx, r, profile.Name)
+			written := getProfile(t, ctx, c, profile.Name)
+			require.Equal(t, int32(1), written.Status.ReferenceCount)
+
+			// Removing the last reference without defaulting leaves the label behind.
+			key := client.ObjectKeyFromObject(obj)
+			require.NoError(t, c.Get(ctx, key, obj))
+			old := obj.DeepCopyObject().(client.Object)
+			handler := r.engineRuntimeProfileRequestsForRBG()
+			switch group := obj.(type) {
+			case *workloadsv1alpha2.RoleBasedGroup:
+				group.Spec.Roles[0].EngineRuntimes = nil
+			case *workloadsv1alpha2.RoleBasedGroupSet:
+				group.Spec.GroupTemplate.Spec.Roles[0].EngineRuntimes = nil
+				handler = r.engineRuntimeProfileRequestsForRBGSet()
+			}
+			require.NoError(t, c.Update(ctx, obj))
+			q := newProfileRequestQueue(t)
+			handler.Update(ctx, event.UpdateEvent{ObjectOld: old, ObjectNew: obj}, q)
+			require.Equal(t, []string{profile.Name}, drainProfileRequests(q))
+			require.False(t, workloadsv1alpha2.EngineRuntimeLabelConverged())
+
+			r.Client = withCachedProfile(c, before)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}
+			result, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Positive(t, result.RequeueAfter)
+			require.Equal(t, written.ResourceVersion, getProfile(t, ctx, c, profile.Name).ResourceVersion)
+			require.NoError(t, c.Get(ctx, key, obj))
+			assert.NotContains(t, obj.GetLabels(), constants.HasEngineRuntimesLabelKey)
+
+			// The profile can disappear before the retry gets a chance to repair the label.
+			r.Client = c
+			require.NoError(t, c.Delete(ctx, written))
+			result, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.Zero(t, result)
+			assert.True(t, workloadsv1alpha2.EngineRuntimeLabelConverged())
+		})
+	}
+}
+
+func TestClusterEngineRuntimeProfileBackfillRetriesWhileWaitingForStatus(t *testing.T) {
+	ctx := context.Background()
+	t.Cleanup(func() { workloadsv1alpha2.SetEngineRuntimeLabelConverged(false) })
+	profile := cerpFor("ik")
+	r, _, c := controllerHarness(t, profile, controllerRBG("grp", "ns", profile.Name))
+	before := getProfile(t, ctx, c, profile.Name)
+	reconcileProfile(t, ctx, r, profile.Name)
+	workloadsv1alpha2.MarkEngineRuntimeLabelDrift()
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}
+	listErr := errors.New("label scan failed")
+	r.Client = interceptor.NewClient(withCachedProfile(c, before), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if listErr != nil {
+				return listErr
+			}
+			// Invalidate this scan so label repair requests an earlier retry.
+			workloadsv1alpha2.MarkEngineRuntimeLabelDrift()
+			return c.List(ctx, list, opts...)
+		},
+	})
+	result, err := r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, listErr)
+	require.Zero(t, result)
+
+	listErr = nil
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, engineRuntimeLabelDriftRescanAfter, result.RequeueAfter)
+}
+
+func TestClusterEngineRuntimeProfileForgetsOldStatusWrite(t *testing.T) {
+	ctx := context.Background()
+	for _, scenario := range []string{"deleted", "terminating", "replaced"} {
+		t.Run(scenario, func(t *testing.T) {
+			profile := cerpFor("ik")
+			if scenario == "terminating" {
+				profile.Finalizers = []string{"test.example.com/keep"}
+			}
+			r, _, c := controllerHarness(t, profile, controllerRBG("grp", "ns", profile.Name))
+			before := getProfile(t, ctx, c, profile.Name)
+			reconcileProfile(t, ctx, r, profile.Name)
+			satisfied, _ := r.statusExpectations.IsSatisfied(before)
+			require.False(t, satisfied)
+			require.NoError(t, c.Delete(ctx, profile))
+			if scenario == "replaced" {
+				replacement := cerpFor(profile.Name)
+				replacement.UID = "replacement"
+				require.NoError(t, c.Create(ctx, replacement))
+			}
+
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)})
+			require.NoError(t, err)
+			assert.Zero(t, result)
+			satisfied, _ = r.statusExpectations.IsSatisfied(before)
+			assert.True(t, satisfied, "the old UID must be forgotten")
+			uid, pending := r.pendingStatusUIDs.Load(profile.Name)
+			if scenario == "replaced" {
+				assert.Equal(t, types.UID("replacement"), uid)
+				assert.Equal(t, int32(1), getProfile(t, ctx, c, profile.Name).Status.ReferenceCount)
+			} else {
+				assert.False(t, pending)
+			}
+		})
+	}
+}
+
+func TestClusterEngineRuntimeProfileFailedWriteDoesNotBlockRetry(t *testing.T) {
+	ctx := context.Background()
+	profile := cerpFor("ik")
+	r, _, c := controllerHarness(t, profile, controllerRBG("grp", "ns", profile.Name))
+	writeErr := errors.New("status write failed")
+	r.Client = interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			return writeErr
+		},
+	})
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}
+	_, err := r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, writeErr)
+	_, pending := r.pendingStatusUIDs.Load(profile.Name)
+	require.False(t, pending)
+	r.Client = c
+	reconcileProfile(t, ctx, r, profile.Name)
+	assert.Equal(t, int32(1), getProfile(t, ctx, c, profile.Name).Status.ReferenceCount)
 }
 
 // TestProfilesReferencedBy pins the spec-to-request mapping used by the real
@@ -698,7 +899,7 @@ func TestClusterEngineRuntimeProfileDriftWarningSurvivesBackfillFailure(t *testi
 			},
 		}).Build()
 	recorder := record.NewFakeRecorder(32)
-	r := &ClusterEngineRuntimeProfileReconciler{Client: c, Recorder: recorder}
+	r := newProfileReconciler(c, recorder)
 
 	warnings := 0
 	for i := 1; i <= 3; i++ {
@@ -842,7 +1043,7 @@ func TestClusterEngineRuntimeProfileLabelBackfillRetryBacksOffAcrossProfiles(t *
 		}).Build()
 	workloadsv1alpha2.SetEngineRuntimeLabelConverged(false)
 	t.Cleanup(func() { workloadsv1alpha2.SetEngineRuntimeLabelConverged(false) })
-	r := &ClusterEngineRuntimeProfileReconciler{Client: c, Recorder: record.NewFakeRecorder(1024)}
+	r := newProfileReconciler(c, record.NewFakeRecorder(1024))
 
 	all := func(d time.Duration) []time.Duration {
 		return []time.Duration{d, d, d, d, d}
@@ -1306,7 +1507,7 @@ func TestClusterEngineRuntimeProfileLabelBackfillWarningIsConcurrencySafe(t *tes
 	recorder := record.NewFakeRecorder(64)
 	workloadsv1alpha2.SetEngineRuntimeLabelConverged(false)
 	t.Cleanup(func() { workloadsv1alpha2.SetEngineRuntimeLabelConverged(false) })
-	r := &ClusterEngineRuntimeProfileReconciler{Client: c, Recorder: recorder}
+	r := newProfileReconciler(c, recorder)
 
 	const workers = 2
 	errs := make(chan error, workers)

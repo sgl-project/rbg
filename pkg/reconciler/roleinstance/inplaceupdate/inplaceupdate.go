@@ -76,6 +76,13 @@ func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevi
 	}
 	for componentName := range componentRevisions {
 		rvHistory := componentRevisions[componentName]
+		// A component the old revision lacks is newly added: it has no member
+		// Pods to update in place, so it cannot block in-place updates of the
+		// existing components. Its member Pods are created by scaling. A nil
+		// old component here previously crashed the extension-spec comparison.
+		if rvHistory.oldRevision == nil {
+			continue
+		}
 		if isComponentExtensionSpecChanged(rvHistory) {
 			return false
 		}
@@ -112,6 +119,13 @@ func (c *realControl) Update(ctx context.Context, pod *v1.Pod, oldRevision, newR
 	}
 	if isComponentExtensionSpecChanged(rvHistory) {
 		return podinplaceupdate.UpdateResult{}
+	}
+	// Workers also depend on the leader's Service through their immutable address env var.
+	if opts != nil && opts.RoleTemplateType == constants.LeaderWorkerSetTemplateType && componentName == string(constants.WorkerComponentType) {
+		leader, found := componentsRvHistory[string(constants.LeaderComponentType)]
+		if !found || isComponentExtensionSpecChanged(leader) {
+			return podinplaceupdate.UpdateResult{}
+		}
 	}
 	oldPodTemplateRevision, newPodTemplateRevision := rvHistory.GetOldPodTemplateRevision(), rvHistory.GetNewPodTemplateRevision()
 	changed, err := c.isPodTemplateChanged(oldPodTemplateRevision, newPodTemplateRevision)
@@ -155,6 +169,9 @@ func (c *realControl) GetUpdatedContainerNames(ctx context.Context, pod *v1.Pod,
 }
 
 func isComponentExtensionSpecChanged(rH revisionHistory) bool {
+	if rH.oldRevision == nil {
+		return true
+	}
 	oldSVCName := rH.oldRevision.componentExtensionSpecRevision["serviceName"]
 	newSVCName := rH.newRevision.componentExtensionSpecRevision["serviceName"]
 	return oldSVCName != newSVCName

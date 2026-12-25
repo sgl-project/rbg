@@ -464,7 +464,8 @@ func TestGetPatchAndRestore(t *testing.T) {
 			},
 		},
 	}
-	patchV1, _ := getRBGPatch(v1)
+	patchV1, err := getRBGPatch(v1)
+	require.NoError(t, err)
 
 	v2 := v1.DeepCopy()
 	v2.Spec.Roles[0].Replicas = ptr.To(int32(2))
@@ -478,7 +479,13 @@ func TestGetPatchAndRestore(t *testing.T) {
 			Raw: patchV1,
 		},
 	}
-	restoreV1, _ := ApplyRevision(v2, patchV1ControllerRevision)
+	// Preserve the revision hash produced by 48aea20f for this multi-role patch.
+	hash, err := hashRevision(patchV1ControllerRevision)
+	require.NoError(t, err)
+	require.Equal(t, "6cb59cd897", hash)
+
+	restoreV1, err := ApplyRevision(v2, patchV1ControllerRevision)
+	require.NoError(t, err)
 	assert.Equal(t, v2.Spec.Roles[0].Replicas, restoreV1.Spec.Roles[0].Replicas)
 	v1.Spec.Roles[0].Replicas = ptr.To(int32(2))
 	assert.True(t, reflect.DeepEqual(v1.Spec.Roles, restoreV1.Spec.Roles))

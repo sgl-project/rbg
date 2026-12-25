@@ -24,8 +24,10 @@ import (
 	"github.com/openkruise/kruise/pkg/util/requeueduration"
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -47,6 +49,23 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 
 	waitUpdateComponentPods := make(map[string][]*v1.Pod)
 	for i := range pods {
+		// A pending grace for a revision the target has moved past must not be
+		// applied by the ordinary Refresh below: it would write the abandoned
+		// image into the spec before the target supersedes it. This reaches
+		// Update when the gang drain barrier did not hold it (a dependency-gated
+		// scale diff creates nothing, or a drain retarget write failed and the
+		// held finalizer cleared before the retry). Retarget it exactly like
+		// the drain does; the budget guard above keeps its priority.
+		if hasSupersededGrace(instance, pods[i], updateRevision.Name) {
+			delay, err := c.retargetSupersededGrace(ctx, instance, newStatus, updateRevision, revisions, pods[i])
+			if err != nil {
+				return requeueDuration.Get(), err
+			}
+			if delay > 0 {
+				requeueDuration.Update(delay)
+			}
+			continue
+		}
 		if res := c.inplaceControl.Refresh(ctx, pods[i], coreControl.GetUpdateOptions()); res.RefreshErr != nil {
 			logger.Error(res.RefreshErr, "Instance failed to update pod condition for inplace", "pod", pods[i].Name)
 			return requeueDuration.Get(), res.RefreshErr
@@ -87,14 +106,20 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 			"revisionHash", pod.Labels[apps.ControllerRevisionHashLabelKey])
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "RevisionNotFound",
 			"no matching revision found for pod %s, falling back to recreate", pod.Name)
-		if err := c.Delete(ctx, pod); err != nil {
-			c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate",
-				"failed to delete pod %s for update: %v", pod.Name, err)
-			return 0, err
-		}
-		clearPodRestartBaselines(newStatus, pod.Name)
-		return 0, nil
+		return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
 	}
+	return c.updatePodWithRevision(ctx, instance, newStatus, updateRevision, pod, oldRevision)
+}
+
+// updatePodWithRevision applies the updateRevision to the pod, diffing from the
+// given oldRevision. A gang-drain retarget passes an oldRevision synthesized
+// from the pod's serving images rather than the revision its hash claims, so
+// pending changes the target still requires are carried over.
+func (c *realControl) updatePodWithRevision(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	newStatus *workloadsv1alpha2.RoleInstanceStatus,
+	updateRevision *apps.ControllerRevision, pod *v1.Pod,
+	oldRevision *apps.ControllerRevision) (time.Duration, error) {
+	logger := log.FromContext(ctx)
 	coreControl := instancecore.New(instance)
 	opts := coreControl.GetUpdateOptions()
 	res := c.inplaceControl.Update(ctx, pod, oldRevision, updateRevision, opts)
@@ -116,19 +141,32 @@ func (c *realControl) updatePod(ctx context.Context, instance *workloadsv1alpha2
 		return res.DelayDuration, res.UpdateErr
 	}
 	logger.Info("Instance can not update Pod in-place, so it will back off to ReCreate", "pod", klog.KObj(pod))
-	if err := c.Delete(ctx, pod); err != nil {
+	return 0, c.deletePodForUpdate(ctx, instance, newStatus, pod)
+}
+
+// A replacement can reuse the observed Pod's name before DELETE reaches the API server.
+func (c *realControl) deletePodForUpdate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) error {
+	if err := c.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil && !apierrors.IsNotFound(err) {
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate", "failed to delete pod %s for update: %v", pod.Name, err)
-		return 0, err
+		return err
 	}
-	clearPodRestartBaselines(newStatus, pod.Name)
-	return 0, nil
+	clearPodRestartBaselines(newStatus, pod)
+	return nil
 }
 
 // A replacement Pod must not inherit the old Pod's image-change allowance,
 // even when both Pods have a zero restart count.
-func clearPodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, podName string) {
+func clearPodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) {
 	baselines := maps.Clone(status.GetRestartContainerBaselines())
-	delete(baselines, podName)
+	if len(baselines[pod.Name]) == 0 {
+		return
+	}
+	containers := maps.Clone(baselines[pod.Name])
+	maps.DeleteFunc(containers, func(_ string, b workloadsv1alpha2.ContainerUpdateBaseline) bool {
+		return b.PodUID == "" || b.PodUID == pod.UID
+	})
+	baselines[pod.Name] = containers
 	status.SetRestartContainerBaselines(baselines)
 }
 

@@ -478,22 +478,32 @@ func gangWaveStarted(instance, fresh *workloadsv1alpha2.RoleInstance) bool {
 }
 
 // requiresGangDrain reports whether creation must wait for a terminating desired
-// member: a RecreatePod update or a committed gang replacement replaces the
-// whole group together. Ordinary in-place updates do not.
+// member: gang scheduling, a RecreatePod update, or a committed gang
+// replacement replaces or refreshes the whole group together.
 func requiresGangDrain(instance *workloadsv1alpha2.RoleInstance) bool {
-	return instance.Spec.GetUpdatePolicy().RecreatesPods() || instance.Status.GangReplacement != nil
+	return isGangSchedulingEnabled(instance) || instance.Spec.GetUpdatePolicy().RecreatesPods() || instance.Status.GangReplacement != nil
 }
 
-func (c *realControl) waitBeforeGangCreate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, active, inactive []*v1.Pod) (bool, time.Duration, error) {
+func (c *realControl) waitBeforeGangCreate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
+	active, inactive []*v1.Pod) (bool, time.Duration, error) {
 	allPods := slices.Concat(active, inactive)
 	// A reused RI still owns the draining Pods. On rollback even a Pod
 	// at the target revision may be draining.
 	if requiresGangDrain(instance) {
 		for _, pod := range inactive {
 			if pod.DeletionTimestamp != nil && IsDesiredMember(instance, pod) {
+				delay := restartWaveDrainRequeueAfter
+				if isGangSchedulingEnabled(instance) {
+					var err error
+					delay, err = c.refreshDuringGangDrain(ctx, instance, updateRevision, revisions, active)
+					if err != nil {
+						return true, 0, err
+					}
+				}
 				klog.V(4).InfoS("Waiting for terminating gang member before creating Pods",
-					"roleInstance", klog.KObj(instance), "pod", klog.KObj(pod), "requeueAfter", restartWaveDrainRequeueAfter)
-				return false, restartWaveDrainRequeueAfter, nil
+					"roleInstance", klog.KObj(instance), "pod", klog.KObj(pod), "requeueAfter", delay)
+				return false, delay, nil
 			}
 		}
 	}

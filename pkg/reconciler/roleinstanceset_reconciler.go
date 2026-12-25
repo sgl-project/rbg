@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
+	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -310,7 +312,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 		constructErr = r.constructRoleInstanceTemplateFromStandalonePattern(ctx, rbg, role, matchLabels, roleInstanceTemplateConfig)
 	case role.GetLeaderWorkerPattern() != nil:
 		roleInstanceSetLabel[constants.RoleTypeLabelKey] = string(constants.LeaderWorkerSetTemplateType)
-		constructErr = r.constructRoleInstanceTemplateByLeaderWorkerPattern(ctx, rbg, role, matchLabels, roleInstanceTemplateConfig)
+		constructErr = r.constructRoleInstanceTemplateByLeaderWorkerPattern(ctx, rbg, role, matchLabels, roleInstanceTemplateConfig, old)
 	case role.GetCustomComponentsPattern() != nil:
 		roleInstanceSetLabel[constants.RoleTypeLabelKey] = string(constants.ComponentsTemplateType)
 		constructErr = r.constructRoleInstanceTemplateByCustomComponentsPattern(ctx, rbg, role, matchLabels, roleInstanceTemplateConfig)
@@ -478,12 +480,39 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByCustomCompone
 	return nil
 }
 
+// Removing the legacy address from an existing template changes its revision.
+// Preserve it only for the same component and container, before positional env patches.
+func legacyLeaderAddresses(old *workloadsv1alpha2.RoleInstanceSet, componentType constants.ComponentType) map[string]corev1.EnvVar {
+	if old == nil || old.Labels[constants.RoleTypeLabelKey] != string(constants.LeaderWorkerSetTemplateType) {
+		return nil
+	}
+	var containers []corev1.Container
+	for i := range old.Spec.RoleInstanceTemplate.Components {
+		component := &old.Spec.RoleInstanceTemplate.Components[i]
+		if component.Name == string(componentType) {
+			containers = component.Template.Spec.Containers
+			break
+		}
+	}
+	const prefix = "$(" + constants.EnvRBGRoleInstanceName + ")-0."
+	addresses := make(map[string]corev1.EnvVar)
+	for _, container := range containers {
+		for _, env := range container.Env {
+			if env.Name == constants.EnvRBGLeaderAddress && strings.HasPrefix(env.Value, prefix) {
+				addresses[container.Name] = env
+			}
+		}
+	}
+	return addresses
+}
+
 func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByLeaderWorkerPattern(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	role *workloadsv1alpha2.RoleSpec,
 	matchLabels map[string]string,
 	roleInstanceTemplateConfig *workloadsv1alpha2client.RoleInstanceTemplateApplyConfiguration,
+	old *workloadsv1alpha2.RoleInstanceSet,
 ) error {
 	logger := log.FromContext(ctx)
 	lwp := role.GetLeaderWorkerPattern()
@@ -519,6 +548,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByLeaderWorkerP
 	}
 
 	leaderPodReconciler := NewPodReconciler(r.scheme, r.client)
+	leaderPodReconciler.legacyLeaderAddresses = legacyLeaderAddresses(old, constants.LeaderComponentType)
 	leaderPodReconciler.SetGangScheduler(r.gangScheduler)
 	leaderPodReconciler.SetRecorder(r.recorder)
 	leaderPodReconciler.SetEngineRuntimePlan(string(constants.LeaderComponentType), engineRuntimePlan)
@@ -540,6 +570,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByLeaderWorkerP
 	}
 
 	workerPodReconciler := NewPodReconciler(r.scheme, r.client)
+	workerPodReconciler.legacyLeaderAddresses = legacyLeaderAddresses(old, constants.WorkerComponentType)
 	workerPodReconciler.SetGangScheduler(r.gangScheduler)
 	workerPodReconciler.SetRecorder(r.recorder)
 	workerPodReconciler.SetEngineRuntimePlan(string(constants.WorkerComponentType), engineRuntimePlan)

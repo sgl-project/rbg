@@ -23,9 +23,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
@@ -35,10 +33,6 @@ import (
 )
 
 func TestDefaultInjector_InjectConfig(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = workloadsv1alpha2.AddToScheme(scheme)
-	_ = corev1.AddToScheme(scheme)
-
 	tests := []struct {
 		name            string
 		rbg             *workloadsv1alpha2.RoleBasedGroup
@@ -226,8 +220,7 @@ func TestDefaultInjector_InjectConfig(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(
 			tt.name, func(t *testing.T) {
-				fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-				injector := NewDefaultInjector(scheme, fakeClient)
+				injector := NewDefaultInjector()
 
 				// Execute InjectConfig method
 				err := injector.InjectConfig(context.TODO(), tt.initialPodSpec, tt.rbg, &tt.rbg.Spec.Roles[0])
@@ -257,10 +250,6 @@ func TestDefaultInjector_InjectConfig(t *testing.T) {
 }
 
 func TestDefaultInjector_InjectEnv(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = workloadsv1alpha2.AddToScheme(scheme)
-	_ = corev1.AddToScheme(scheme)
-
 	tests := []struct {
 		name            string
 		rbg             *workloadsv1alpha2.RoleBasedGroup
@@ -452,8 +441,7 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(
 			tt.name, func(t *testing.T) {
-				fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-				injector := NewDefaultInjector(scheme, fakeClient)
+				injector := NewDefaultInjector()
 
 				// Execute InjectEnv method
 				err := injector.InjectEnv(context.Background(), tt.initialPodSpec, tt.rbg, tt.role)
@@ -473,10 +461,6 @@ func TestDefaultInjector_InjectEnv(t *testing.T) {
 }
 
 func TestDefaultInjector_InjectEnv_UserEnvReferenceRBGVarsOrder(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = workloadsv1alpha2.AddToScheme(scheme)
-	_ = corev1.AddToScheme(scheme)
-
 	rbg := &workloadsv1alpha2.RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-rbg",
@@ -512,8 +496,7 @@ func TestDefaultInjector_InjectEnv_UserEnvReferenceRBGVarsOrder(t *testing.T) {
 		},
 	}
 
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-	injector := NewDefaultInjector(scheme, fakeClient)
+	injector := NewDefaultInjector()
 
 	if err := injector.InjectEnv(context.Background(), podSpec, rbg, role); err != nil {
 		t.Fatalf("InjectEnv() error = %v", err)
@@ -542,11 +525,7 @@ func TestDefaultInjector_InjectEnv_UserEnvReferenceRBGVarsOrder(t *testing.T) {
 	}
 }
 
-func TestDefaultInjector_InjectLeaderWorkerSetEnv(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = workloadsv1alpha2.AddToScheme(scheme)
-	_ = corev1.AddToScheme(scheme)
-
+func TestInjectLeaderWorkerPatternEnv(t *testing.T) {
 	rbg := &workloadsv1alpha2.RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "serving-v2hbfa5wai",
@@ -584,15 +563,13 @@ func TestDefaultInjector_InjectLeaderWorkerSetEnv(t *testing.T) {
 		},
 	}
 
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-	injector := NewDefaultInjector(scheme, fakeClient)
+	injector := NewDefaultInjector()
 
 	if err := injector.InjectEnv(context.Background(), podSpec, rbg, role); err != nil {
 		t.Fatalf("InjectEnv() error = %v", err)
 	}
-	if err := injector.InjectLeaderWorkerSetEnv(context.Background(), podSpec, rbg, role); err != nil {
-		t.Fatalf("InjectLeaderWorkerSetEnv() error = %v", err)
-	}
+	PrepareLeaderWorkerPatternEnv(podSpec, nil)
+	RemoveTemporaryLeaderAddresses(podSpec)
 
 	expectedEnvVars := []corev1.EnvVar{
 		{
@@ -636,10 +613,6 @@ func TestDefaultInjector_InjectLeaderWorkerSetEnv(t *testing.T) {
 			Value: role.Name,
 		},
 		{
-			Name:  constants.EnvRBGLeaderAddress,
-			Value: fmt.Sprintf("$(%s)-0.%s.%s", constants.EnvRBGRoleInstanceName, rbg.GetServiceName(role), rbg.Namespace),
-		},
-		{
 			Name: constants.EnvRBGIndex,
 			ValueFrom: &corev1.EnvVarSource{
 				FieldRef: &corev1.ObjectFieldSelector{
@@ -660,24 +633,25 @@ func TestDefaultInjector_InjectLeaderWorkerSetEnv(t *testing.T) {
 			Value: "existing-value",
 		},
 	}
-	roleInstanceNameIndex := -1
-	leaderAddressIndex := -1
-	for i, envVar := range podSpec.Spec.Containers[0].Env {
-		switch envVar.Name {
-		case constants.EnvRBGRoleInstanceName:
-			roleInstanceNameIndex = i
-		case constants.EnvRBGLeaderAddress:
-			leaderAddressIndex = i
-		}
-	}
-	if roleInstanceNameIndex == -1 || leaderAddressIndex == -1 {
-		t.Fatalf("expected both %s and %s in env, got: %+v", constants.EnvRBGRoleInstanceName, constants.EnvRBGLeaderAddress, podSpec.Spec.Containers[0].Env)
-	}
-	if roleInstanceNameIndex >= leaderAddressIndex {
-		t.Fatalf("expected %s to appear before %s for Kubernetes env expansion, got indexes %d and %d", constants.EnvRBGRoleInstanceName, constants.EnvRBGLeaderAddress, roleInstanceNameIndex, leaderAddressIndex)
-	}
 	if diff := cmp.Diff(expectedEnvVars, podSpec.Spec.Containers[0].Env); diff != "" {
 		t.Fatalf("Environment variables mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLeaderAddressPlaceholderStaysWithExistingContainer(t *testing.T) {
+	legacy := corev1.EnvVar{Name: constants.EnvRBGLeaderAddress, Value: "$(RBG_ROLE_INSTANCE_NAME)-0.old-svc.ns"}
+	template := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{
+		{Name: "new-sidecar"}, {Name: "main"},
+	}}}
+	PrepareLeaderWorkerPatternEnv(template, map[string]corev1.EnvVar{"main": legacy})
+	RemoveTemporaryLeaderAddresses(template)
+
+	vars := buildLwpEnv()
+	if diff := cmp.Diff(vars, template.Spec.Containers[0].Env); diff != "" {
+		t.Fatalf("new container inherited a placeholder (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(append([]corev1.EnvVar{legacy}, vars...), template.Spec.Containers[1].Env); diff != "" {
+		t.Fatalf("stored placeholder or its position changed (-want +got):\n%s", diff)
 	}
 }
 

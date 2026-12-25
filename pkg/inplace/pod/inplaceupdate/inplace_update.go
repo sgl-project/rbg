@@ -58,6 +58,7 @@ type UpdateOptions struct {
 	// ForceRecreate makes the component updater decline in-place revision changes.
 	ForceRecreate      bool
 	TargetRevision     string
+	RoleTemplateType   constants.RoleTemplateType
 	GracePeriodSeconds int32
 	AdditionalFuncs    []func(*v1.Pod)
 

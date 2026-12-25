@@ -184,3 +184,21 @@ func TestChartPodLabelMigrationSecurityContext(t *testing.T) {
 	}
 	assertHardenedContainerSecurityContext(t, spec.Containers[0])
 }
+
+// TestChartCRDUpgradeSecurityContext checks that the CRD upgrader hook Job
+// inherits the hardened controller.podSecurityContext and
+// controller.securityContext defaults. Its Pod is created before the
+// controller's, so without them an install into a namespace that enforces the
+// restricted pod security standard fails at this hook.
+func TestChartCRDUpgradeSecurityContext(t *testing.T) {
+	job := decodeJob(t, findObject(t, splitObjects(t, renderChart(t)), "Job", "rbgs-crds-upgrade-"))
+	spec := job.Spec.Template.Spec
+	if spec.SecurityContext == nil || spec.SecurityContext.SeccompProfile == nil ||
+		spec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("pod securityContext = %+v, want seccompProfile RuntimeDefault", spec.SecurityContext)
+	}
+	if len(spec.Containers) != 1 {
+		t.Fatalf("expected one crd-upgrade container, got %d", len(spec.Containers))
+	}
+	assertHardenedContainerSecurityContext(t, spec.Containers[0])
+}
