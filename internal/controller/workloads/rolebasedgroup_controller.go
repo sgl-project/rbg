@@ -388,7 +388,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 
 	// Step 4: Calculate coordination strategies for scaling and rolling update
 	// Coordination configuration is now fetched from CoordinatedPolicy CR with the same name/namespace.
-	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
+	scalingTargets, rollingUpdateStrategies, deferredRoles, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses, expectedRolesRevisionHash)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -421,7 +421,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// (a status condition is future work); the resolver and the render
 	// passes emit their events at the failure site, so the error simply
 	// fails the reconcile.
-	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies)
+	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies, deferredRoles)
 	// KEP-502: report operation failures as blockers without counting conflicts.
 	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
@@ -1140,6 +1140,7 @@ func (r *RoleBasedGroupReconciler) reconcileRoles(
 	expectedRolesRevisionHash map[string]string,
 	scalingTargets map[string]int32,
 	rollingUpdateStrategies map[string]workloadsv1alpha2.RollingUpdate,
+	deferredRoles map[string]error,
 ) error {
 	// Process roles in dependency order
 	dependencyManager := dependency.NewDefaultDependencyManager(r.scheme, r.client)
@@ -1176,6 +1177,17 @@ func (r *RoleBasedGroupReconciler) reconcileRoles(
 				err := fmt.Errorf("dependencies not met for role '%s'", role.Name)
 				r.recorder.Event(rbg, corev1.EventTypeWarning, DependencyNotMet, err.Error())
 				return err
+			}
+
+			// Without the role's rollout progress no safe partition can be written. Fail
+			// only this role, so its peers and the cleanup still run and it is retried.
+			if err := deferredRoles[role.Name]; err != nil {
+				r.recorder.Eventf(
+					rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
+					"Failed to reconcile role %s: %v", role.Name, err,
+				)
+				errs = stderrors.Join(errs, err)
+				continue
 			}
 
 			if err := r.reconcileSingleRole(roleCtx, rbg, role, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies); err != nil {
@@ -1966,16 +1978,17 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
-) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, error) {
+	expectedRolesRevisionHash map[string]string,
+) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, map[string]error, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
 	err := r.client.Get(ctx, types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}, coordinatedPolicy)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			// No CoordinatedPolicy found, return empty maps
-			return nil, nil, nil
+			return nil, nil, nil, nil
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Calculate target replicas for coordination scaling
@@ -1985,20 +1998,20 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			rbg, corev1.EventTypeWarning, FailedCalculateScaling,
 			"Failed to calculate scaling targets for %s: %v", rbg.Name, err,
 		)
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Calculate the rolling update strategy for all coordination specifications.
-	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
+	rollingUpdateStrategies, deferredRoles, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses, expectedRolesRevisionHash)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
 			"Failed to update status for %s: %v", rbg.Name, err,
 		)
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return scalingTargets, rollingUpdateStrategies, nil
+	return scalingTargets, rollingUpdateStrategies, deferredRoles, nil
 }
 
 // CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
@@ -2131,31 +2144,171 @@ func (r *RoleBasedGroupReconciler) getPodSchedulingCounts(
 }
 
 // CalculateRollingUpdateForAllCoordination calculates rolling update strategies for all coordination policies.
+// It also returns the roles that must not be written in this reconcile, with the reason.
 func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policy *workloadsv1alpha2.CoordinatedPolicy,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
-) (map[string]workloadsv1alpha2.RollingUpdate, error) {
+	expectedRolesRevisionHash map[string]string,
+) (map[string]workloadsv1alpha2.RollingUpdate, map[string]error, error) {
 	if policy == nil {
-		return nil, nil
+		return nil, nil, nil
+	}
+
+	roleStatuses, applied, err := r.observeRolloutProgress(ctx, rbg, policy, roleStatuses, expectedRolesRevisionHash)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
 	for _, policyRule := range policy.Spec.Policies {
-		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, roleStatuses)
+		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, roleStatuses, applied)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, strategyByCoord, strategyRollingUpdate)
 	}
-	return strategyRollingUpdate, nil
+	return strategyRollingUpdate, applied.deferred, nil
+}
+
+// observeRolloutProgress returns the role statuses that maxSkew pacing may rely on.
+// roleStatuses can still count instances of the previous revision as updated: before the
+// new template is applied, and until the RoleInstanceSet controller has observed it.
+//
+//   - A role whose applied template differs from the desired one has 0 updated replicas.
+//   - A role whose applied template is current but not observed yet has no usable count.
+//     It is reported as unobserved, and the rules that contain it keep the partitions
+//     already applied. The status write that observes the generation triggers the next
+//     reconcile.
+//   - A role whose RoleInstanceSet cannot be read or compared is unobserved and deferred:
+//     its own write waits for a successful retry.
+//   - A RoleInstanceSet this group may not manage counts as missing.
+//
+// It reads the RoleInstanceSets uncached, like targetRoleInstanceSet, so a lagging cache
+// cannot present the previous revision as current.
+func (r *RoleBasedGroupReconciler) observeRolloutProgress(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	policy *workloadsv1alpha2.CoordinatedPolicy,
+	roleStatuses []workloadsv1alpha2.RoleStatus,
+	expectedRolesRevisionHash map[string]string,
+) ([]workloadsv1alpha2.RoleStatus, *appliedRolloutTargets, error) {
+	pacedRoles := sets.New[string]()
+	for i := range policy.Spec.Policies {
+		if rule := &policy.Spec.Policies[i]; pacesRollout(rule) {
+			pacedRoles.Insert(rule.Roles...)
+		}
+	}
+
+	applied := &appliedRolloutTargets{
+		unobserved: sets.New[string](), targets: map[string]int32{}, deferred: map[string]error{},
+	}
+	observed := slices.Clone(roleStatuses)
+	for i := range observed {
+		status := &observed[i]
+		if !pacedRoles.Has(status.Name) {
+			continue
+		}
+		role, err := rbg.GetRole(status.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		ris := &workloadsv1alpha2.RoleInstanceSet{}
+		key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
+		err = r.apiReader.Get(ctx, key, ris)
+		if apierrors.IsNotFound(err) || (err == nil && reconciler.CheckWorkloadClaimable(ris, rbg) != nil) {
+			status.ReadyReplicas, status.UpdatedReplicas = 0, 0
+			continue
+		}
+		if err != nil {
+			applied.deferRole(role.Name, fmt.Errorf("get RoleInstanceSet of role %s: %w", role.Name, err))
+			continue
+		}
+
+		templateApplied, err := r.roleTemplateApplied(ctx, rbg, role, ris, expectedRolesRevisionHash[role.Name])
+		if err != nil {
+			applied.deferRole(role.Name, fmt.Errorf("compare the applied template of role %s: %w", role.Name, err))
+			continue
+		}
+		if !templateApplied {
+			status.UpdatedReplicas = 0
+			continue
+		}
+		isObserved := ris.Status.ObservedGeneration >= ris.Generation
+		partition, err := utils.CalculatePartitionReplicas(ris.Spec.UpdateStrategy.Partition, ris.Spec.Replicas)
+		switch {
+		case err == nil:
+			applied.targets[role.Name] = max(utils.GetRoleReplicasV2(rbg, role.Name)-int32(partition), 0)
+		case isObserved:
+			applied.targets[role.Name] = ris.Status.UpdatedReplicas
+		default:
+			// The stateful RoleInstanceSet controller never observes a partition it cannot
+			// parse, so waiting would block forever. Allow no updates, which writes a valid
+			// partition over it.
+			applied.targets[role.Name] = 0
+		}
+		if !isObserved {
+			applied.unobserved.Insert(role.Name)
+			continue
+		}
+		status.ReadyReplicas, status.UpdatedReplicas = ris.Status.ReadyReplicas, ris.Status.UpdatedReplicas
+	}
+	return observed, applied, nil
+}
+
+// roleTemplateApplied reports whether ris already carries the role's desired instance template.
+// The role revision also covers fields outside the template, such as rolloutStrategy, so a
+// different revision alone does not mean the updated instances are out of date. Counting them
+// as 0 would raise the partition and could move them back to the previous revision.
+func (r *RoleBasedGroupReconciler) roleTemplateApplied(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+	ris *workloadsv1alpha2.RoleInstanceSet,
+	expectedHash string,
+) (bool, error) {
+	if ris.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] == expectedHash {
+		return true, nil
+	}
+	workloadReconciler, err := r.getOrCreateWorkloadReconciler(ctx, role.GetWorkloadSpec())
+	if err != nil {
+		return false, err
+	}
+	matcher, ok := workloadReconciler.(*reconciler.RoleInstanceSetReconciler)
+	if !ok {
+		return false, nil
+	}
+	return matcher.TemplateMatches(ctx, rbg, role, ris)
+}
+
+// appliedRolloutTargets describes the partitions already applied with the desired templates.
+type appliedRolloutTargets struct {
+	// unobserved has the roles whose RoleInstanceSet status is older than its spec.
+	unobserved sets.Set[string]
+	// targets has the updated replicas each applied partition allows. A role whose desired
+	// template is not applied yet is absent, which allows none.
+	targets map[string]int32
+	// deferred has the unobserved roles whose applied template or partition could not be
+	// determined, with the reason. Any partition written for them could move instances.
+	deferred map[string]error
+}
+
+func (a *appliedRolloutTargets) deferRole(name string, err error) {
+	a.unobserved.Insert(name)
+	a.deferred[name] = err
+}
+
+// pacesRollout reports whether the rule limits the rollout skew between its roles.
+func pacesRollout(rule *workloadsv1alpha2.CoordinatedPolicyRule) bool {
+	return rule.Strategy.RollingUpdate != nil && rule.Strategy.RollingUpdate.MaxSkew != nil && len(rule.Roles) > 1
 }
 
 func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
+	applied *appliedRolloutTargets,
 ) (map[string]workloadsv1alpha2.RollingUpdate, error) {
 	if policyRule == nil ||
 		policyRule.Strategy.RollingUpdate == nil ||
@@ -2196,6 +2349,12 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 
 	// Calculate the next rolling target based on maxSkew.
 	nextRollingTarget := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, coordinationRoles)
+	if nextRollingTarget != nil && coordinationRoles.Intersection(applied.unobserved).Len() > 0 {
+		// The progress of at least one role is unknown, so no role may advance.
+		for role := range coordinationRoles {
+			nextRollingTarget[role] = applied.targets[role]
+		}
+	}
 
 	// Calculate the partition based one the next rolling target.
 	for _, role := range rbg.Spec.Roles {
