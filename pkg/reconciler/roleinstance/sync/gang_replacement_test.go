@@ -651,6 +651,132 @@ func TestGangReplacementTemplateLabelIgnored(t *testing.T) {
 	}
 }
 
+// TestGangReplacementDiscoversLivePlanWithStaleInstance covers a cached
+// RoleInstance that predates a committed Deleting plan while its Pod list
+// matches the API: the live plan must be discovered before ordinary scaling
+// can partially refill around a selected member.
+func TestGangReplacementDiscoversLivePlanWithStaleInstance(t *testing.T) {
+	for _, freshInstance := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fresh=%t", freshInstance), func(t *testing.T) {
+			ctx := context.Background()
+			instance, pods := restartScaleFixture()
+			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			instance.Spec.RestartPolicyConfig = nil
+			instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+			target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+			instance.Status.CurrentRevision, instance.Status.UpdateRevision = target.Name, target.Name
+			selected := pods[1]
+			selected.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+			selected.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+			instance.Status.GangReplacement = &workloadsv1alpha2.GangReplacementStatus{
+				Phase: workloadsv1alpha2.GangReplacementPhaseDeleting,
+				Members: map[string]string{
+					pods[0].Name:  string(pods[0].UID), // already gone
+					selected.Name: string(selected.UID),
+				},
+			}
+			cached := instance.DeepCopy()
+			if !freshInstance {
+				cached.Status.GangReplacement = nil
+			}
+			var deletes []types.UID
+			creates := 0
+			c, helper := restartScaleClient(t, instance, []*v1.Pod{selected}, interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*v1.Pod); ok {
+						options := (&client.DeleteOptions{}).ApplyOptions(opts)
+						require.NotNil(t, options.Preconditions)
+						deletes = append(deletes, *options.Preconditions.UID)
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*v1.Pod); ok {
+						creates++
+						obj.SetUID(types.UID("new-" + obj.GetName()))
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+			})
+			control := New(c, c, record.NewFakeRecorder(32), nil)
+			handled, delay, err := control.Scale(ctx, cached, target, target, []*apps.ControllerRevision{old, target}, []*v1.Pod{selected}, nil)
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Positive(t, delay)
+			require.Equal(t, []types.UID{selected.UID}, deletes)
+			require.Zero(t, creates, "the selected sibling must drain before any refill")
+			require.Empty(t, livePodsForTest(t, ctx, helper, instance))
+			plan := gangPlanOf(t, helper, instance)
+			require.NotNil(t, plan)
+			require.Equal(t, workloadsv1alpha2.GangReplacementPhaseDeleting, plan.Phase)
+		})
+	}
+}
+
+// TestGangReplacementStaleGenerationDuringCommit covers A -> B -> A between
+// the cached decision and each live RI read in the commit path: the stale
+// decision must be rejected and the rolled-back A Pods must keep their UIDs.
+func TestGangReplacementStaleGenerationDuringCommit(t *testing.T) {
+	for _, staleAt := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("get-%d", staleAt), func(t *testing.T) {
+			ctx := context.Background()
+			instance, pods := restartScaleFixture()
+			instance.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			instance.Spec.RestartPolicyConfig = nil
+			instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			instance.Generation = 2
+			old := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-0"}}
+			target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+			instance.Status.CurrentRevision = old.Name
+			instance.Status.UpdateRevision = target.Name
+			for _, pod := range pods {
+				pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
+				pod.Labels[apps.ControllerRevisionHashLabelKey] = "0"
+			}
+			cached := instance.DeepCopy()
+			rolledBack := instance.DeepCopy()
+			rolledBack.Generation = 3
+			rolledBack.Status.CurrentRevision, rolledBack.Status.UpdateRevision = old.Name, old.Name
+			gets, deletes := 0, 0
+			c, helper := restartScaleClient(t, instance, pods, interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok {
+						gets++
+						if gets == staleAt {
+							rolledBack.DeepCopyInto(obj.(*workloadsv1alpha2.RoleInstance))
+							return nil
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*v1.Pod); ok {
+						deletes++
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+			})
+			control := New(c, c, record.NewFakeRecorder(32), nil)
+			handled, delay, err := control.Scale(ctx, cached, old, target, []*apps.ControllerRevision{old, target}, pods, nil)
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Positive(t, delay)
+			require.Zero(t, deletes)
+			require.Nil(t, liveBudgetInstance(t, helper, instance).Status.GangReplacement)
+			current := livePodsForTest(t, ctx, helper, instance)
+			require.Len(t, current, 2)
+			uids := map[string]types.UID{}
+			for _, pod := range current {
+				uids[pod.Name] = pod.UID
+			}
+			for _, pod := range pods {
+				require.Equal(t, pod.UID, uids[pod.Name], "rolled-back A Pods keep their UIDs")
+			}
+		})
+	}
+}
+
 // TestGangReplacementStaleGenerationNotCommitted covers a cached RoleInstance
 // whose generation was superseded while the reconcile computed its target
 // revisions: no plan may be committed against the old intent.

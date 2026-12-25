@@ -67,6 +67,18 @@ func (c *realControl) readGangInstance(ctx context.Context, instance *workloadsv
 	return fresh, nil
 }
 
+// liveGangInstance returns the current RoleInstance for gang plan decisions,
+// reusing a fresh observation from the restart budget lifecycle when one was
+// already read for this reconcile.
+func (c *realControl) liveGangInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+	if observation := budgetObservationFrom(ctx); observation != nil && observation.checked &&
+		observation.uid == instance.UID && observation.generation == instance.Generation &&
+		observation.fresh != nil {
+		return observation.fresh, nil
+	}
+	return c.readGangInstance(ctx, instance)
+}
+
 // liveGangPods returns the live owned Pods when an API reader is available,
 // falling back to the supplied snapshots in unit tests without one.
 func (c *realControl) liveGangPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, fallback ...[]*v1.Pod) ([]*v1.Pod, error) {
@@ -306,13 +318,9 @@ func gangCreationComplete(instance *workloadsv1alpha2.RoleInstance, pods []*v1.P
 // survives controller restarts, rollbacks, informer lag, and the temporary loss
 // of the gang annotation. It runs regardless of the current gang flag; only new
 // batches are gated by the flag.
-func (c *realControl) reconcileGangReplacement(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+func (c *realControl) reconcileGangReplacement(ctx context.Context, instance, fresh *workloadsv1alpha2.RoleInstance,
 	currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,
 	active, inactive []*v1.Pod) (bool, error) {
-	fresh, err := c.readGangInstance(ctx, instance)
-	if err != nil {
-		return true, err
-	}
 	if fresh.Generation != instance.Generation {
 		return true, errGangReplacementStaleGeneration
 	}

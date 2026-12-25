@@ -3262,6 +3262,77 @@ func TestRecreatePodRollbackRechecksDelayedMembers(t *testing.T) {
 	}
 }
 
+// TestGangReplacementDiscoversLivePlanThroughReconcile covers a cached RI that
+// predates a committed Deleting plan: the selected member must drain before
+// ordinary topology scaling can partially refill the missing slot.
+func TestGangReplacementDiscoversLivePlanThroughReconcile(t *testing.T) {
+	for _, staleCache := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stale=%t", staleCache), func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			revisions := revisioncontrol.NewRevisionControl()
+			a, err := revisions.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			a.Namespace = ri.Namespace
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
+			ri.Status.ObservedGeneration, ri.Status.LastReadyGeneration, ri.Status.LastPhaseCompleteGeneration = 1, 1, 1
+			pod := newReadinessTestPod(ri, "sidecar")
+			pod.UID = "sidecar-uid"
+			pod.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: "sidecar", constants.ComponentIDLabelKey: "0"}
+			pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+			instanceutil.WriteRevisionHash(pod, a.Name)
+			ri.Status.GangReplacement = &workloadsv1alpha2.GangReplacementStatus{
+				Phase: workloadsv1alpha2.GangReplacementPhaseDeleting,
+				Members: map[string]string{
+					instanceutil.FormatComponentPodName(ri.Name, "router", 0, ri.GetRoleTemplateType()): "old-router-uid",
+					pod.Name: string(pod.UID),
+				},
+			}
+			cachedRI := ri.DeepCopy()
+			cachedRI.Status.GangReplacement = nil
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, &v1.Pod{}).WithObjects(ri, a, pod).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+			var stale atomic.Bool
+			stale.Store(staleCache)
+			var creates atomic.Int32
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				Get: func(ctx context.Context, base client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok && stale.Swap(false) {
+						cachedRI.DeepCopyInto(obj.(*workloadsv1alpha2.RoleInstance))
+						return nil
+					}
+					return base.Get(ctx, key, obj, opts...)
+				},
+				Create: func(ctx context.Context, base client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*v1.Pod); ok {
+						creates.Add(1)
+						obj.SetUID(types.UID("new-" + obj.GetName()))
+					}
+					return base.Create(ctx, obj, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(50)
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: synccontrol.New(c, live, recorder, nil),
+				revisionControl: revisions, apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.Zero(t, creates.Load(), "the selected sibling must drain before any refill")
+			require.True(t, apierrors.IsNotFound(live.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})),
+				"the selected member must be deleted")
+			got := &workloadsv1alpha2.RoleInstance{}
+			require.NoError(t, live.Get(ctx, key, got))
+			require.NotNil(t, got.Status.GangReplacement)
+			require.Equal(t, workloadsv1alpha2.GangReplacementPhaseDeleting, got.Status.GangReplacement.Phase)
+		})
+	}
+}
+
 // TestGangRollbackWithGangDisabledConverges covers N5 through Reconcile: a
 // committed plan keeps draining and recreating after a rollback that also
 // removes the gang scheduling annotation.
