@@ -85,7 +85,8 @@ var _ = Describe("RestartPolicy Controller Integration", func() {
 		})
 		_, err := control.Update(ctx, instance, status, target, target, nil, []*corev1.Pod{old})
 		Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected UID conflict, got %v", err)
-		Expect(status.GetRestartContainerBaselines()).To(HaveKey(old.Name))
+		Expect(status.RestartContainerBaselines).To(BeEmpty())
+		Expect(status.InPlaceUpdateContainerBaselines).To(BeEmpty())
 		live := &corev1.Pod{}
 		Expect(cli.Get(ctx, client.ObjectKeyFromObject(old), live)).To(Succeed())
 		Expect(live.UID).To(Equal(replacement.UID))

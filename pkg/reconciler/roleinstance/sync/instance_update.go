@@ -148,11 +148,44 @@ func (c *realControl) updatePodWithRevision(ctx context.Context, instance *workl
 func (c *realControl) deletePodForUpdate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) error {
 	if err := c.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil && !apierrors.IsNotFound(err) {
+		c.retireReplacedPodBaselines(ctx, instance, newStatus, pod, err)
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate", "failed to delete pod %s for update: %v", pod.Name, err)
 		return err
 	}
 	clearPodRestartBaselines(newStatus, pod)
 	return nil
+}
+
+// A conflict alone cannot distinguish a replacement from a failed delete of
+// the same Pod. Only retire UID-less entries from the original observation.
+func (c *realControl) retireReplacedPodBaselines(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
+	status *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod, err error) {
+	if !apierrors.IsConflict(err) || c.apiReader == nil || pod.UID == "" || instance.UID == "" || !metav1.IsControlledBy(pod, instance) {
+		return
+	}
+	observed := instance.Status.GetRestartContainerBaselines()[pod.Name]
+	if len(observed) == 0 {
+		return
+	}
+	live := &v1.Pod{}
+	if err := c.apiReader.Get(ctx, client.ObjectKeyFromObject(pod), live); err != nil {
+		log.FromContext(ctx).Error(err, "Could not verify Pod replacement", "pod", klog.KObj(pod))
+		return
+	}
+	if live.UID == "" || live.UID == pod.UID || !metav1.IsControlledBy(live, instance) {
+		return
+	}
+	baselines := maps.Clone(status.GetRestartContainerBaselines())
+	entries := maps.Clone(baselines[pod.Name])
+	for name, old := range observed {
+		if current, ok := entries[name]; ok && old.PodUID == "" && current == old {
+			delete(entries, name)
+		}
+	}
+	if len(entries) < len(baselines[pod.Name]) {
+		baselines[pod.Name] = entries
+		status.SetRestartContainerBaselines(baselines)
+	}
 }
 
 // A replacement Pod must not inherit the old Pod's image-change allowance,

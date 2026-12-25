@@ -1826,6 +1826,152 @@ func TestCompletedWaveGuardIgnoresNonDesiredPods(t *testing.T) {
 	require.False(t, f.guard(), "an old scale-in surplus Pod must not pin the completed wave")
 }
 
+// TestUnbudgetedWaveHandoffKeepsCompletedGuard walks the budget handoff of a
+// wave that started while the instance was unbudgeted: a spec edit enables
+// maxGroupRestarts between the wave's Pod deletions and the status PUT, so the
+// restart-effects merge persists the wave guard without a GroupRestartRevision.
+// The completed wave must then hold off missing-member detection through the
+// first budget activation, or the freshly enabled zero budget is exhausted
+// before the replacement group can start.
+func TestUnbudgetedWaveHandoffKeepsCompletedGuard(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type:          workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+		ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+	}
+	ri.Status.ObservedGeneration = ri.Generation
+	ri.Status.LastReadyGeneration = ri.Generation
+	revisions := revisioncontrol.NewRevisionControl()
+	rev, err := revisions.NewRevision(ri, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
+	a, b := newReadinessTestPod(ri, "router"), newReadinessTestPod(ri, "sidecar")
+	for i, pod := range []*v1.Pod{a, b} {
+		pod.UID = types.UID(pod.Name)
+		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+		pod.Labels = map[string]string{
+			constants.RoleInstanceNameLabelKey: ri.Name,
+			constants.ComponentNameLabelKey:    ri.Spec.Components[i].Name,
+			constants.ComponentIDLabelKey:      "0",
+		}
+		instanceutil.WriteRevisionHash(pod, rev.Name)
+	}
+	// The crash that starts the wave.
+	a.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", RestartCount: 1}}
+
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri, a, b).Build()
+	key := client.ObjectKeyFromObject(ri)
+	// The budget is enabled between the wave's Pod deletions and the status PUT.
+	writes := 0
+	writer := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes++
+			if writes == 1 {
+				live := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, inner.Get(ctx, key, live))
+				live.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](0)
+				live.Generation++
+				require.NoError(t, inner.Update(ctx, live))
+			}
+			return inner.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	// A lagging informer keeps serving the drained group while the live budget
+	// reads already see no Pods.
+	behind := true
+	cached := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if pod, ok := obj.(*v1.Pod); ok && behind {
+				for _, stale := range []*v1.Pod{a, b} {
+					if key == client.ObjectKeyFromObject(stale) {
+						stale.DeepCopyInto(pod)
+						return nil
+					}
+				}
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+	})
+	control := synccontrol.New(c, c, record.NewFakeRecorder(20), nil)
+	t.Cleanup(func() { control.ClearRestarting(ri) })
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: record.NewFakeRecorder(20)}
+	reconcilePods := func(pods []*v1.Pod) *workloadsv1alpha2.RoleInstanceStatus {
+		next := &workloadsv1alpha2.RoleInstanceStatus{
+			ObservedGeneration:  ri.Generation,
+			CurrentRevision:     rev.Name,
+			UpdateRevision:      rev.Name,
+			CollisionCount:      new(int32),
+			RestartCount:        ri.Status.RestartCount,
+			LastRestartTime:     ri.Status.LastRestartTime,
+			LastReadyGeneration: ri.Status.LastReadyGeneration,
+		}
+		res := r.syncInstance(ctx, ri, next, rev, rev, []*apps.ControllerRevision{rev}, pods, nil)
+		require.NoError(t, res.err)
+		return next
+	}
+	completedGuard := func() *workloadsv1alpha2.RoleInstanceCondition {
+		require.NoError(t, c.Get(ctx, key, ri))
+		for i := range ri.Status.Conditions {
+			if synccontrol.IsCompletedRestartCondition(ri.Status.Conditions[i]) {
+				return &ri.Status.Conditions[i]
+			}
+		}
+		return nil
+	}
+
+	// The unbudgeted wave deletes both members. The retried status write hands
+	// its committed effects to the budget-enabled live object.
+	next := reconcilePods([]*v1.Pod{a, b})
+	require.EqualValues(t, 1, next.RestartCount)
+	require.True(t, hasConditionTrue(next.Conditions, workloadsv1alpha2.RoleInstanceRestarting))
+	for _, pod := range []*v1.Pod{a, b} {
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})))
+	}
+	require.NoError(t, newStatusUpdater(writer, c).UpdateInstanceStatus(ctx, ri, next, []*v1.Pod{a, b}))
+	require.Equal(t, 2, writes, "one conflict, one merge commit, no repeated write")
+	require.NoError(t, c.Get(ctx, key, ri))
+	require.True(t, hasConditionTrue(ri.Status.Conditions, workloadsv1alpha2.RoleInstanceRestarting))
+	require.Empty(t, ri.Status.GroupRestartRevision, "the handoff guard carries no revision")
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+
+	// The budget's live drain sees no Pods and completes the wave while the
+	// informer still lists the drained group as Ready. That stale Ready snapshot
+	// latches the new generation but must keep the completed guard.
+	require.NoError(t, newStatusUpdater(cached, c).UpdateInstanceStatus(ctx, ri, reconcilePods([]*v1.Pod{a, b}), []*v1.Pod{a, b}))
+	guard := completedGuard()
+	require.NotNil(t, guard, "a stale Ready snapshot must not drop the completed handoff guard")
+	require.Equal(t, ri.Generation, ri.Status.LastReadyGeneration)
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+
+	// Once the cache empties, the completed guard holds off the missing-member
+	// fault: maxGroupRestarts=0 is not exhausted before replacements can start.
+	behind = false
+	require.NoError(t, newStatusUpdater(cached, c).UpdateInstanceStatus(ctx, ri, reconcilePods(nil), nil))
+	require.NotNil(t, completedGuard(), "the guard must survive until the replacement group is Ready")
+	require.Empty(t, ri.Status.GroupRestartRevision, "the handoff guard carries no revision")
+	require.False(t, ri.Status.RestartBudgetExhausted)
+	require.Zero(t, ri.Status.GroupRestartCount, "zero budget usage")
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+
+	// The replacement group becomes Ready after the completion and the guard
+	// is removed, leaving one recorded restart and no exhaustion.
+	replacements := []*v1.Pod{{}, {}}
+	for i, name := range []string{a.Name, b.Name} {
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ri.Namespace, Name: name}, replacements[i]))
+		replacements[i].CreationTimestamp = metav1.NewTime(guard.LastTransitionTime.Add(time.Second))
+		require.NoError(t, c.Update(ctx, replacements[i]))
+		replacements[i].Status.Phase = v1.PodRunning
+		replacements[i].Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+		require.NoError(t, c.Status().Update(ctx, replacements[i]))
+	}
+	final := reconcilePods(replacements)
+	require.NoError(t, newStatusUpdater(c, c).UpdateInstanceStatus(ctx, ri, final, replacements))
+	require.Nil(t, completedGuard(), "the recreated group becoming Ready removes the completed guard")
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+	require.False(t, ri.Status.RestartBudgetExhausted)
+}
+
 // TestPreReadyRestartBaselinePreventsDelayedRecreation verifies the full
 // activateAfter=Ready lifecycle when a container crashes before the instance
 // first becomes Ready, recovers to Ready, and later crashes again after Ready:
@@ -2033,6 +2179,466 @@ func TestCalculateStatusPrunesStaleBaselinesOnPodRecreation(t *testing.T) {
 	require.Equal(t, expectedPruned, status.InPlaceUpdateContainerBaselines, "legacy baseline mirror must be pruned in sync")
 }
 
+func TestRestartCleanupPreservesLiveReadiness(t *testing.T) {
+	ctx := context.Background()
+	for _, gate := range []workloadsv1alpha2.RoleInstanceConditionType{workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, workloadsv1alpha2.RoleInstanceCustomReady} {
+		t.Run(string(gate), func(t *testing.T) {
+			ri := newReadinessTestInstance()
+			ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{"old": {"main": {ImageID: "v1"}}})
+			ri.Status.Conditions = append(ri.Status.Conditions,
+				workloadsv1alpha2.RoleInstanceCondition{Type: workloadsv1alpha2.RoleInstanceReady, Status: v1.ConditionTrue},
+				workloadsv1alpha2.RoleInstanceCondition{Type: workloadsv1alpha2.RoleInstanceCustomReady, Status: v1.ConditionFalse, Message: "previous"},
+			)
+			live := ri.DeepCopy()
+			for i := range live.Status.Conditions {
+				cond := &live.Status.Conditions[i]
+				if cond.Type == gate {
+					cond.Status = v1.ConditionFalse
+					cond.Message = "new blocker"
+				}
+				if cond.Type == workloadsv1alpha2.RoleInstanceReady && gate == workloadsv1alpha2.RoleInstanceInPlaceUpdateReady {
+					cond.Status = v1.ConditionFalse
+				}
+			}
+			c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(live).Build()
+			next := ri.Status.DeepCopy()
+			next.SetRestartContainerBaselines(nil)
+			next.LastReadyGeneration = ri.Generation
+			updater := &realStatusUpdater{Client: c, apiReader: c}
+			require.NoError(t, updater.updateStatus(ctx, ri, next, instanceConditionInputs{}))
+			got := &workloadsv1alpha2.RoleInstance{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), got))
+			require.Empty(t, got.Status.RestartContainerBaselines)
+			require.Empty(t, got.Status.InPlaceUpdateContainerBaselines)
+			require.Equal(t, live.Status.Conditions, got.Status.Conditions)
+			require.Zero(t, got.Status.LastReadyGeneration)
+		})
+	}
+}
+
+func TestLegacyBaselineMixedUpdate(t *testing.T) {
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"deleted": {"main": {ImageID: "v1"}},
+	})
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri).Build()
+	// One fallback deletion and one successful in-place update share a status PUT.
+	next := ri.Status.DeepCopy()
+	next.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"sibling": {"main": {PodUID: "s", ImageID: "v1"}},
+	})
+	writeAcrossSpecChange(t, c, ri, next, false)
+}
+
+func TestLegacyBaselineBudgetEnabledDuringCleanup(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"deleted": {"main": {ImageID: "v1"}},
+	})
+	live := ri.DeepCopy()
+	live.Generation++
+	live.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](2)
+	live.Status.GroupRestartCount = 1
+	next := ri.Status.DeepCopy()
+	next.SetRestartContainerBaselines(nil)
+	next.CurrentRevision, next.UpdateRevision = "target", "target"
+	pods := []*v1.Pod{newReadinessTestPod(ri, "router"), newReadinessTestPod(ri, "sidecar")}
+	for i, pod := range pods {
+		pod.UID = types.UID(pod.Name)
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: ri.Spec.Components[i].Name}
+		instanceutil.WriteRevisionHash(pod, "target")
+		pod.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", RestartCount: 1}}
+	}
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(live, pods[0], pods[1]).Build()
+	require.NoError(t, newStatusUpdater(c).UpdateInstanceStatus(ctx, ri, next, pods))
+	require.NotEmpty(t, next.GetRestartContainerBaselines(), "the stale Ready snapshot must not be replayed")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), live))
+	require.Empty(t, live.Status.GetRestartContainerBaselines())
+	require.EqualValues(t, 1, live.Status.GroupRestartCount)
+}
+
+func TestLegacyBaselineAfterFallback(t *testing.T) {
+	t.Run("confirmed conflict", func(t *testing.T) { testFallbackRestart(t, true, false) })
+	t.Run("transient status rejections", func(t *testing.T) {
+		testFallbackRestart(t, true, false, apierrors.NewServiceUnavailable("unavailable"), apierrors.NewTooManyRequests("busy", 0))
+	})
+	t.Run("uncommitted status timeout", func(t *testing.T) {
+		testFallbackRestart(t, true, false, apierrors.NewTimeoutError("before update", 0))
+	})
+	t.Run("server timeout", func(t *testing.T) {
+		testFallbackRestart(t, true, false, apierrors.NewServerTimeout(workloadsv1alpha2.SchemeGroupVersion.WithResource("roleinstances").GroupResource(), "update", 0))
+	})
+	t.Run("successful delete across spec change", func(t *testing.T) { testFallbackRestart(t, false, false) })
+	t.Run("concurrent UID and sibling edits", func(t *testing.T) { testFallbackRestart(t, true, true) })
+}
+
+// Advance the backoff configuration between the status GET and PUT.
+// The fake client requires an explicit generation bump.
+func writeAcrossSpecChange(t *testing.T, c client.WithWatch, ri *workloadsv1alpha2.RoleInstance, next *workloadsv1alpha2.RoleInstanceStatus, enableBudget bool) {
+	t.Helper()
+	ctx := context.Background()
+	writes := 0
+	key := client.ObjectKeyFromObject(ri)
+	cli := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes++
+			if writes == 1 {
+				live := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, inner.Get(ctx, key, live))
+				live.Spec.RestartPolicyConfig.BaseDelaySeconds = ptr.To(live.Spec.GetBaseDelaySeconds() + 15)
+				if enableBudget {
+					live.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](2)
+				}
+				live.Generation++
+				require.NoError(t, inner.Update(ctx, live))
+				if enableBudget {
+					live.Status.GroupRestartCount = 1
+					require.NoError(t, inner.Status().Update(ctx, live))
+				}
+			}
+			err := inner.SubResource(sub).Update(ctx, obj, opts...)
+			if enableBudget && writes == 2 && err == nil {
+				// The retry committed the wave but the response was lost.
+				return apierrors.NewTimeoutError("after update", 0)
+			}
+			return err
+		},
+	})
+	updater := &realStatusUpdater{Client: cli, apiReader: c}
+	next.CurrentRevision = "stale"
+	require.NoError(t, updater.updateStatus(ctx, ri, next, instanceConditionInputs{}))
+	require.NoError(t, updater.updateStatus(ctx, ri, next, instanceConditionInputs{}))
+	require.Equal(t, 2, writes, "one conflict, one commit, no repeated write")
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(ctx, key, live))
+	require.Equal(t, ri.Status.CurrentRevision, live.Status.CurrentRevision)
+	wantConditions := slices.Clone(ri.Status.Conditions)
+	if hasConditionTrue(next.Conditions, workloadsv1alpha2.RoleInstanceRestarting) {
+		replaceConditionFrom(&wantConditions, next.Conditions, workloadsv1alpha2.RoleInstanceRestarting, nil)
+	}
+	wantJSON, err := json.Marshal(wantConditions)
+	require.NoError(t, err)
+	gotJSON, err := json.Marshal(live.Status.Conditions)
+	require.NoError(t, err)
+	require.JSONEq(t, string(wantJSON), string(gotJSON))
+	require.Equal(t, next.GetRestartContainerBaselines(), live.Status.RestartContainerBaselines)
+	require.Equal(t, next.GetRestartContainerBaselines(), live.Status.InPlaceUpdateContainerBaselines)
+	require.Equal(t, next.RestartCount, live.Status.RestartCount)
+	if next.LastRestartTime != nil {
+		require.NotNil(t, live.Status.LastRestartTime)
+		require.Equal(t, next.LastRestartTime.Unix(), live.Status.LastRestartTime.Unix())
+	}
+	if enableBudget {
+		require.EqualValues(t, 1, live.Status.GroupRestartCount)
+		require.EqualValues(t, 2, *live.Spec.RestartPolicyConfig.MaxGroupRestarts)
+	}
+	*ri = *live
+}
+
+func testFallbackRestart(t *testing.T, conflict, concurrentUpdate bool, rejections ...error) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart}
+	ri.Status.LastReadyGeneration = ri.Generation
+	ri.Status.ObservedGeneration = ri.Generation
+	revisions := revisioncontrol.NewRevisionControl()
+	target, err := revisions.NewRevision(ri, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = "old", target.Name
+	b, sibling := newReadinessTestPod(ri, "router"), newReadinessTestPod(ri, "sidecar")
+	for i, pod := range []*v1.Pod{b, sibling} {
+		pod.UID = types.UID(pod.Name)
+		pod.Labels = map[string]string{
+			constants.ComponentNameLabelKey:     ri.Spec.Components[i].Name,
+			apps.ControllerRevisionHashLabelKey: target.Name,
+		}
+		pod.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", ImageID: "v2"}}
+	}
+	a := b.DeepCopy()
+	a.UID = "old-uid"
+	a.Labels[apps.ControllerRevisionHashLabelKey] = "old"
+	a.Status.ContainerStatuses[0].ImageID = "v1"
+	ri.Status.InPlaceUpdateContainerBaselines = map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		a.Name: {"main": {ImageID: "v1"}},
+	}
+	first := a
+	if conflict {
+		first = b
+	}
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri, b).
+		WithObjects(ri, first, sibling).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if conflict && obj.GetUID() == a.UID {
+				return apierrors.NewConflict(v1.Resource("pods"), a.Name, stderrors.New("UID mismatch"))
+			}
+			return inner.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	// The informer still sees A when the direct reader can already verify B.
+	behind := true
+	cached := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if pod, ok := obj.(*v1.Pod); ok && behind && key == client.ObjectKeyFromObject(a) {
+				a.DeepCopyInto(pod)
+				return nil
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+	})
+	control := synccontrol.New(cached, c, record.NewFakeRecorder(20), nil)
+	t.Cleanup(func() { control.ClearRestarting(ri) })
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, statusUpdater: newStatusUpdater(c)}
+	stale := ri.Status.DeepCopy()
+	_, err = control.Update(ctx, ri, stale, target, target, nil, []*v1.Pod{a, sibling})
+	behind = false
+	if conflict {
+		require.True(t, apierrors.IsConflict(err), "got %v", err)
+		writer := interceptor.NewClient(c, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok && len(rejections) > 0 {
+					err := rejections[0]
+					rejections = rejections[1:]
+					return err
+				}
+				return inner.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+		require.NoError(t, newStatusUpdater(writer, c).UpdateInstanceStatus(ctx, ri, stale, []*v1.Pod{a, sibling}))
+		require.Empty(t, rejections)
+	} else {
+		require.NoError(t, err)
+		writeAcrossSpecChange(t, c, ri, stale, false)
+		require.NoError(t, c.Create(ctx, b))
+	}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(b), b))
+	require.NotEqual(t, a.UID, b.UID)
+	require.Nil(t, b.DeletionTimestamp)
+
+	pods := []*v1.Pod{b, sibling}
+	reconcilePods := func() *workloadsv1alpha2.RoleInstanceStatus {
+		next := ri.Status.DeepCopy()
+		next.ObservedGeneration = ri.Generation
+		res := r.syncInstance(ctx, ri, next, target, target, []*apps.ControllerRevision{target}, pods, nil)
+		require.NoError(t, res.err)
+		return next
+	}
+	require.NoError(t, r.statusUpdater.UpdateInstanceStatus(ctx, ri, reconcilePods(), pods))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+	require.Equal(t, target.Name, ri.Status.CurrentRevision)
+	require.True(t, hasConditionTrue(ri.Status.Conditions, workloadsv1alpha2.RoleInstanceReady))
+	if concurrentUpdate {
+		// A stale sibling edit races with B's new baseline at the same key.
+		legacy := ri.DeepCopy()
+		legacy.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			b.Name: {"main": {ImageID: "v1"}},
+		})
+		ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+			b.Name: {"main": {ImageID: "v1", PodUID: b.UID}},
+		})
+		require.NoError(t, c.Status().Update(ctx, ri))
+		late := legacy.Status.DeepCopy()
+		late.RestartContainerBaselines[sibling.Name] = map[string]workloadsv1alpha2.ContainerUpdateBaseline{"main": {ImageID: "v2"}}
+		updater := &realStatusUpdater{Client: c, apiReader: c}
+		require.NoError(t, updater.updateStatus(ctx, legacy, late, instanceConditionInputs{}))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+		require.Equal(t, b.UID, ri.Status.RestartContainerBaselines[b.Name]["main"].PodUID)
+		require.Contains(t, ri.Status.RestartContainerBaselines, sibling.Name)
+		require.Equal(t, ri.Status.RestartContainerBaselines, ri.Status.InPlaceUpdateContainerBaselines)
+		b.Status.ContainerStatuses[0].RestartCount++
+		require.NoError(t, c.Status().Update(ctx, b))
+		require.Zero(t, reconcilePods().RestartCount, "expected image restart")
+	}
+	b.Status.ContainerStatuses[0].RestartCount++
+	require.NoError(t, c.Status().Update(ctx, b))
+	wave := reconcilePods()
+	require.EqualValues(t, 1, wave.RestartCount, "B's first crash must trigger instance recreation")
+	require.NotNil(t, wave.LastRestartTime)
+	if !concurrentUpdate {
+		require.Empty(t, ri.Status.GetRestartContainerBaselines())
+	}
+	for _, pod := range pods {
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})))
+	}
+	writeAcrossSpecChange(t, c, ri, wave, !concurrentUpdate)
+}
+
+func TestLegacyBaselineWaveRecovery(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+	}
+	ri.Status.ObservedGeneration = ri.Generation
+	revisions := revisioncontrol.NewRevisionControl()
+	rev, err := revisions.NewRevision(ri, 1, new(int32))
+	require.NoError(t, err)
+	ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
+	a, b := newReadinessTestPod(ri, "router"), newReadinessTestPod(ri, "sidecar")
+	for i, pod := range []*v1.Pod{a, b} {
+		pod.UID = types.UID(pod.Name)
+		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: ri.Spec.Components[i].Name, constants.ComponentIDLabelKey: "0"}
+		instanceutil.WriteRevisionHash(pod, rev.Name)
+	}
+	a.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", RestartCount: 1}}
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		b.Name: {"main": {ImageID: "v1"}},
+	})
+	fail := true
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri, a, b).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if fail && obj.GetUID() == b.UID {
+					return stderrors.New("delete failed")
+				}
+				return inner.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	control := synccontrol.New(c, c, record.NewFakeRecorder(20), nil)
+	t.Cleanup(func() { control.ClearRestarting(ri) })
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: record.NewFakeRecorder(20)}
+	next := ri.Status.DeepCopy()
+	res := r.syncInstance(ctx, ri, next, rev, rev, []*apps.ControllerRevision{rev}, []*v1.Pod{a, b}, nil)
+	require.ErrorContains(t, res.err, "delete failed")
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(a), &v1.Pod{})))
+	require.EqualValues(t, 1, next.RestartCount)
+	writeAcrossSpecChange(t, c, ri, next, false)
+
+	// Lose the in-memory wave marker. The persisted guard must drain B before replacing A.
+	control.ClearRestarting(ri)
+	fail = false
+	_, _, err = control.Scale(ctx, ri, rev, rev, nil, []*v1.Pod{b}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, ri.Status.RestartCount)
+	for _, pod := range []*v1.Pod{a, b} {
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})))
+	}
+}
+
+func TestFallbackFailurePreservesLegacyBaseline(t *testing.T) {
+	ri := newReadinessTestInstance()
+	a := newReadinessTestPod(ri, "router")
+	a.UID = "a"
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		a.Name: {"main": {ImageID: "v1"}},
+	})
+	conflict := apierrors.NewConflict(v1.Resource("pods"), a.Name, stderrors.New("conflict"))
+	target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "target"}}
+	for _, tc := range []struct {
+		name  string
+		uid   types.UID
+		owner types.UID
+		err   error
+	}{
+		{"same pod", a.UID, ri.UID, conflict},
+		{"read failed", "b", ri.UID, conflict},
+		{"different owner", "b", "other", conflict},
+		{"ordinary failure", "b", ri.UID, stderrors.New("unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := a.DeepCopy()
+			live.UID, live.OwnerReferences[0].UID = tc.uid, tc.owner
+			c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithObjects(live).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if tc.name == "read failed" {
+							return context.DeadlineExceeded
+						}
+						return inner.Get(ctx, key, obj, opts...)
+					},
+					Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+						return tc.err
+					},
+				}).Build()
+			control := synccontrol.New(c, c, record.NewFakeRecorder(10), nil)
+			next := ri.Status.DeepCopy()
+			_, err := control.Update(context.Background(), ri, next, target, target, nil, []*v1.Pod{a})
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, ri.Status.RestartContainerBaselines, next.RestartContainerBaselines)
+			require.Equal(t, ri.Status.InPlaceUpdateContainerBaselines, next.InPlaceUpdateContainerBaselines)
+		})
+	}
+}
+
+func TestLegacyBaselineRemovalRetriesAgainstLiveStatus(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"router":  {"main": {ImageID: "v1"}, "other": {ImageID: "v1"}, "keep": {PodUID: "b"}},
+		"sibling": {"main": {ImageID: "v1"}},
+	})
+	next := ri.Status.DeepCopy()
+	next.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"router":  {"keep": {PodUID: "b"}},
+		"sibling": {"main": {ImageID: "v1"}},
+	})
+	want := map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"router":  {"main": {ImageID: "v1", PodUID: "b"}, "keep": {PodUID: "b"}},
+		"sibling": {"main": {ImageID: "v2", PodUID: "s"}},
+	}
+	reads, attempts := 0, 0
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				reads++
+				if reads == 1 {
+					return apierrors.NewTimeoutError("before live read", 0)
+				}
+				return inner.Get(ctx, key, obj, opts...)
+			},
+			SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				attempts++
+				if attempts == 1 {
+					concurrent := ri.DeepCopy()
+					require.NoError(t, inner.Get(ctx, client.ObjectKeyFromObject(ri), concurrent))
+					entries := deepCopyBaselines(want)
+					entries["router"]["other"] = workloadsv1alpha2.ContainerUpdateBaseline{ImageID: "v1"}
+					concurrent.Status.SetRestartContainerBaselines(entries)
+					concurrent.Status.LastReadyGeneration = ri.Generation
+					require.NoError(t, inner.Status().Update(ctx, concurrent))
+				}
+				return inner.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	// A cached reader serves the informer's initial snapshot while apiReader sees
+	// the concurrent edit; the unbudgeted cleanup must read through apiReader.
+	riSnapshot := ri.DeepCopy()
+	staleOn := true
+	cached := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok && staleOn {
+				riSnapshot.DeepCopyInto(obj.(*workloadsv1alpha2.RoleInstance))
+				return nil
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
+	})
+	updater := &realStatusUpdater{Client: cached, apiReader: c}
+	require.NoError(t, updater.updateStatus(ctx, ri, next, instanceConditionInputs{}))
+	require.Equal(t, 3, reads)
+	require.Equal(t, 2, attempts)
+	staleOn = false
+	stale := ri.DeepCopy()
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+	require.Equal(t, want, ri.Status.RestartContainerBaselines)
+	require.Equal(t, want, ri.Status.InPlaceUpdateContainerBaselines)
+
+	// A later write from a lagging informer must not overwrite B's baseline while recording another container's update.
+	stale.Status.LastReadyGeneration = ri.Status.LastReadyGeneration
+	late := stale.Status.DeepCopy()
+	added := workloadsv1alpha2.ContainerUpdateBaseline{ImageID: "new", PodUID: "s"}
+	late.RestartContainerBaselines["sibling"]["added"] = added
+	require.NoError(t, updater.updateStatus(ctx, stale, late, instanceConditionInputs{}))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
+	want["sibling"]["added"] = added
+	require.Equal(t, want, ri.Status.RestartContainerBaselines)
+	require.Equal(t, want, ri.Status.InPlaceUpdateContainerBaselines)
+}
+
 func TestUpdateStatusPreservesLiveBaselinesOnStaleInformer(t *testing.T) {
 	ctx := context.Background()
 	liveInstance := newReadinessTestInstance()
@@ -2100,7 +2706,7 @@ func TestFallbackCleanupOnlyRemovesUnchangedBaselines(t *testing.T) {
 		"b": {"main": {PodUID: "b"}},
 		"c": {"sidecar": {PodUID: "c"}},
 	})
-	preserveReadyStatus(cached, live, computed, false)
+	preserveReadyStatus(cached, live, computed, computed, false)
 	want := deepCopyBaselines(live.GetRestartContainerBaselines())
 	delete(want["b"], "sidecar")
 	want["c"]["sidecar"] = baseline{PodUID: "c"}
