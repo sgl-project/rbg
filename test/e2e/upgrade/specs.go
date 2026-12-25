@@ -154,7 +154,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(found).To(
 				gomega.BeTrue(), "the explicit empty strategy type was dropped instead of stored",
 			)
-			gomega.Expect(val).To(gomega.BeEmpty())
+			gomega.Expect(val).To(gomega.Equal(storedEmptyStrategyType()),
+				"the stored empty strategy type is not the value this release stores for an empty field")
 
 			// The fixture is part of the experiment, so it must converge like every
 			// other one before the snapshot is taken.
@@ -192,7 +193,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				value, found, err := firstRoleStrategyType(stored)
 				gomega.Expect(err).ToNot(gomega.HaveOccurred())
 				gomega.Expect(found).To(gomega.BeTrue(), name)
-				gomega.Expect(value).To(gomega.Equal(string(workloadsv1alpha2.LegacyRecreateUpdateStrategyType)), name)
+				gomega.Expect(value).To(gomega.Equal(string(storedLegacyStrategyType())), name)
 			}
 
 			// The set helpers only wait for the child RBGs to exist,
@@ -413,10 +414,19 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	})
 
 	ginkgo.It("[phase 3] migrates the generated exclusive topology selector", func() {
-		// Both supported from-releases seed the generated selector with the group's
-		// unique hash. The current controller uses the group UID instead, so this
-		// fixture is the one object allowed to change its revision and replace its
-		// pod during the hop.
+		// A from-release that seeds the generated selector from the group's unique hash is
+		// the one with a migration to perform: the current controller writes the same value
+		// under a different label key, so on those hops this fixture is the single object
+		// allowed to change its revision and replace its pod. The migration is a key change,
+		// not a value change: both releases derive the value from GenGroupUniqueKey(), which
+		// hashes the namespace and name, so the selector does not use the Kubernetes object UID.
+		//
+		// v0.9.0 already writes the current key, so that leg has nothing to migrate and the
+		// same object must come through untouched. The three assertions that only move on a
+		// migrated object are therefore gated on the profile: on a leg with no legacy selector
+		// they assert the opposite, which is what the leg can actually prove.
+		migrates := fromProfile().exclusiveTopologyFromLabel != constants.GroupUIDLabelKey
+
 		want := exclusiveBefore.ris.Spec.DeepCopy()
 		want.RoleInstanceTemplate.Components[0].Template.Spec.Affinity = exclusiveTopologyAffinity(
 			exclusiveGroup, constants.GroupUIDLabelKey,
@@ -425,6 +435,15 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			after := captureExclusiveTopology(g, f, exclusiveGroup, constants.GroupUIDLabelKey)
 			g.Expect(after.ris.UID).To(gomega.Equal(exclusiveBefore.ris.UID))
 			g.Expect(storedSpecDiff(want, after.ris.Spec)).To(gomega.BeEmpty())
+			if !migrates {
+				g.Expect(after.ris.Status.UpdateRevision).To(
+					gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision),
+					"this hop has no legacy selector to migrate, so the child revision must not move",
+				)
+				// Nothing about this fixture may move on a hop with no legacy selector to migrate.
+				expectExclusiveTopologyUnchanged(g, exclusiveBefore, after)
+				return
+			}
 			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision))
 			g.Expect(after.pod.UID).NotTo(gomega.Equal(exclusiveBefore.pod.UID))
 			g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(
@@ -487,13 +506,18 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		fmt.Sprintf("[phase 3] leaves the stored update strategy type of %s objects as it was written", fromGitTag()), func() {
-			// The new CRDs add an enum to the update strategy type that rejects both
-			// values these fixtures store. Any write back of the stored object --
-			// controller-driven or not -- would therefore 422 on the new CRDs and
-			// silently stop every later write to the role, while the object itself
-			// stays broken. That the values survive the upgrade untouched is what
-			// lets the mutating webhook heal them on the user's next write instead,
+			// The new CRDs add an enum to the update strategy type that rejects the raw
+			// v1alpha1 spellings. On v0.7.0 and v0.8.0 both fixtures store one, so any
+			// write back of the stored object -- controller-driven or not -- would 422 on
+			// the new CRDs and silently stop every later write to the role, while the
+			// object itself stays broken; that the values survive the upgrade untouched is
+			// what lets the mutating webhook heal them on the user's next write instead,
 			// which phase 4 exercises.
+			//
+			// A leg whose defaulter normalized the spelling on write
+			// (normalizesStrategyTypeOnWrite) stores values the enum accepts, so there is
+			// no heal to preserve and nothing here can 422: the assertion then proves the
+			// weaker, still worthwhile thing, that the hop did not rewrite what it found.
 			legacyRBG := &workloadsv1alpha2.RoleBasedGroup{}
 			gomega.Expect(
 				f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxLegacyStrategy}, legacyRBG),
@@ -502,8 +526,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(legacyRBG.Spec.Roles[0].RolloutStrategy).ToNot(gomega.BeNil())
 			gomega.Expect(legacyRBG.Spec.Roles[0].RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 			gomega.Expect(legacyRBG.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				gomega.Equal(workloadsv1alpha2.LegacyRecreateUpdateStrategyType),
-				"the stored legacy strategy type was rewritten",
+				gomega.Equal(storedLegacyStrategyType()),
+				"the stored strategy type is not the one this release stores for the legacy spelling",
 			)
 
 			empty := &unstructured.Unstructured{}
@@ -517,7 +541,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				gomega.BeTrue(), "the explicit empty strategy type was removed from the stored object",
 			)
 			gomega.Expect(val).To(
-				gomega.BeEmpty(), "the stored empty strategy type was rewritten",
+				gomega.Equal(storedEmptyStrategyType()),
+				"the stored empty strategy type is not the value this release stores for an empty field",
 			)
 		},
 	)
@@ -534,6 +559,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// on the upgraded controller's first reconcile. Asserting the healed value
 			// rather than "unchanged" keeps a second rewrite, or a rewrite to anything
 			// else, a failure.
+			//
+			// The child is normalized on every leg, by different means: on v0.7.0 and v0.8.0
+			// the upgraded controller re-applies it with the healed value, which the snapshot
+			// comparison records as a spec rewrite, and on a leg whose defaulter normalized the
+			// spelling on write (normalizesStrategyTypeOnWrite) it is stored normalized already.
+			// The child assertion is therefore the same on all three legs; only the template,
+			// which has no writer above it, keeps the release's own stored value.
 			set := &workloadsv1alpha2.RoleBasedGroupSet{}
 			gomega.Expect(
 				f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: fxLegacySet}, set),
@@ -542,8 +574,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy).ToNot(gomega.BeNil())
 			gomega.Expect(set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 			gomega.Expect(set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
-				gomega.Equal(workloadsv1alpha2.LegacyRecreateUpdateStrategyType),
-				"the stored legacy template strategy type was rewritten",
+				gomega.Equal(storedLegacyStrategyType()),
+				"the stored template strategy type is not the one this release stores for the legacy spelling",
 			)
 
 			child := &workloadsv1alpha2.RoleBasedGroup{}
@@ -555,7 +587,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			gomega.Expect(child.Spec.Roles[0].RolloutStrategy.RollingUpdate).ToNot(gomega.BeNil())
 			gomega.Expect(child.Spec.Roles[0].RolloutStrategy.RollingUpdate.Type).To(
 				gomega.Equal(workloadsv1alpha2.RecreatePodUpdateStrategyType),
-				"the stored legacy strategy type in the child RoleBasedGroup was not healed",
+				"the child RoleBasedGroup does not carry the normalized strategy type the set controller applies",
 			)
 		},
 	)
@@ -649,11 +681,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			runDetectors(fs, f, baseline, captureAll(gomega.Default, f), mark, recordedRewrites{}, nil)
 			fs.report()
 			after := captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey)
-			gomega.Expect(after.ris.Generation).To(gomega.Equal(exclusiveBaseline.ris.Generation))
-			gomega.Expect(after.ris.Status.UpdateRevision).To(gomega.Equal(exclusiveBaseline.ris.Status.UpdateRevision))
-			gomega.Expect(after.pod.UID).To(gomega.Equal(exclusiveBaseline.pod.UID))
-			gomega.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(
-				gomega.Equal(exclusiveBaseline.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
+			expectExclusiveTopologyUnchanged(gomega.Default, exclusiveBaseline, after)
 		},
 	)
 
@@ -669,6 +697,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// conversion caBundle while it replaces the CRDs.
 			mark := metav1.Now()
 			baseline := captureAll(gomega.Default, f)
+			exclusiveBaseline := captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey)
 
 			runHelmUpgrade(f)
 			waitForUpgradeReady(f, fxStandalone)
@@ -682,6 +711,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// content, so there is no per-start allowance to scale with the delta.
 			runDetectors(fs, f, baseline, captureAll(gomega.Default, f), mark, recordedRewrites{}, nil)
 			fs.report()
+			expectExclusiveTopologyUnchanged(gomega.Default, exclusiveBaseline,
+				captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey))
 		},
 	)
 
@@ -839,6 +870,15 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		"[phase 4] heals legacy update strategy types on the next write through the mutating webhook", func() {
+			// A release whose defaulter already normalized the spelling on write has
+			// nothing left for the upgraded webhook to heal: phase 1 stored the
+			// normalized value, so this spec would assert a write that changed
+			// nothing and prove nothing about the heal.
+			if fromProfile().normalizesStrategyTypeOnWrite {
+				ginkgo.Skip(fmt.Sprintf(
+					"%s stores the normalized strategy type, so the fixtures never held a legacy value to heal",
+					fromGitTag()))
+			}
 			// The stored values phase 3 confirmed cannot be written again: the new
 			// CRD enums reject both. What keeps upgraded clusters working is the
 			// mutating webhook, which normalizes a legacy value before validation.
@@ -905,6 +945,16 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// (webhooks off). The controller must normalize before comparing and before
 			// assigning into children so the healed child is left alone, and the children
 			// must stay quiet once the template itself heals.
+			//
+			// A leg whose defaulter normalized the spelling on write
+			// (normalizesStrategyTypeOnWrite) never reaches the diverged state: the
+			// template and the child are both stored normalized, so the heal step below is a
+			// no-op there. What the spec still proves on that leg is narrower, and it is what
+			// the assertions below observe: the child's generation is unchanged across the two
+			// observation windows, so the controller issued no spec write to it while it was
+			// left alone. That does not rule out a write before the first sample, or repeated
+			// writes that leave the persisted spec identical, so the claim stops at the windows
+			// rather than covering the controller's behaviour in general.
 			children := childRBGNames(f, fxLegacySet)
 			gomega.Expect(children).To(
 				gomega.HaveLen(1), "the legacy set has no child RoleBasedGroup, so there is nothing to observe",
@@ -1123,14 +1173,20 @@ func expectSetChildMaintainsDiscoveryConfig(f *framework.Framework, name string)
 	gomega.Expect(child.HasStatefulRole()).To(
 		gomega.BeTrue(), "set child %s has no stateful role, so it has no discovery ConfigMap to observe", name,
 	)
-	config := discoveryConfig(gomega.Default, f, name)
+	// The member count is checked, not just the name: a payload that lists the role with zero
+	// members would satisfy presence, and phase 4 only scales fxSet, so the missing membership
+	// of the other child would go unnoticed.
+	sizes := discoveryRoleSizes(gomega.Default, f, name)
 	for i := range child.Spec.Roles {
 		role := &child.Spec.Roles[i]
-		if workloadsv1alpha2.IsStatefulRole(role) {
-			gomega.Expect(config.Roles).To(
-				gomega.HaveKey(role.Name), "the discovery ConfigMap of %s does not list role %s", name, role.Name,
-			)
+		if !workloadsv1alpha2.IsStatefulRole(role) {
+			continue
 		}
+		expected := int(ptr.Deref(role.Replicas, 0))
+		gomega.Expect(sizes).To(
+			gomega.HaveKeyWithValue(role.Name, expected),
+			"the discovery ConfigMap of %s does not list role %s with its %d members", name, role.Name, expected,
+		)
 	}
 }
 
@@ -1386,9 +1442,16 @@ func expectSetChildDiscoveryConfigFollowsScale(f *framework.Framework, setName, 
 	gomega.Expect(f.Client.Get(f.Ctx, setKey, set)).To(gomega.Succeed())
 	gomega.Expect(set.Spec.GroupTemplate.Spec.Roles).To(gomega.HaveLen(1))
 	roleName := set.Spec.GroupTemplate.Spec.Roles[0].Name
-	gomega.Expect(discoveryConfig(gomega.Default, f, childName).Roles[roleName].Size).To(
+	gomega.Expect(discoveryRoleSizes(gomega.Default, f, childName)[roleName]).To(
 		gomega.Equal(1), "the fixture's role is expected to start with one instance",
 	)
+
+	// The format is captured before the scale and checked after it. KEP-576 keeps an existing
+	// unannotated set on the legacy content, so a replica-only update must not restamp the
+	// annotation; comparing the payload against the child's own annotation afterwards would
+	// accept a switch that moved both together, which is exactly what a defaulting bug looks
+	// like. The last snapshot comparison runs before this scale, so it cannot see it either.
+	declaredBefore, payloadBefore := discoveryConfigFormat(gomega.Default, f, childName)
 
 	ginkgo.By("scaling " + roleName + " to 2 in the template of " + setName)
 	gomega.Expect(
@@ -1410,27 +1473,145 @@ func expectSetChildDiscoveryConfigFollowsScale(f *framework.Framework, setName, 
 			child := &workloadsv1alpha2.RoleBasedGroup{}
 			g.Expect(f.Client.Get(f.Ctx, childKey, child)).To(gomega.Succeed())
 			g.Expect(child.Spec.Roles[0].Replicas).To(gomega.Equal(ptr.To(int32(2))))
-			g.Expect(discoveryConfig(g, f, childName).Roles[roleName].Size).To(
+			g.Expect(discoveryRoleSizes(g, f, childName)[roleName]).To(
 				gomega.Equal(2), "the discovery ConfigMap of %s was not updated", childName,
 			)
+			declaredAfter, payloadAfter := discoveryConfigFormat(g, f, childName)
+			g.Expect(declaredAfter).To(gomega.Equal(declaredBefore),
+				"a replica-only update changed the discovery format %s declares", childName)
+			g.Expect(payloadAfter).To(gomega.Equal(payloadBefore),
+				"a replica-only update changed the format of the discovery ConfigMap of %s", childName)
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.Succeed())
 
 }
 
-// discoveryConfig reads the discovery ConfigMap of one RoleBasedGroup, which is named
-// after the group, and parses the config.yaml its pods mount.
-func discoveryConfig(g gomega.Gomega, f *framework.Framework, rbgName string) discovery.ClusterConfig {
+// discoveryRoleSizes reads the discovery ConfigMap of one RoleBasedGroup, which is named
+// after the group, and returns the member count of every role it lists.
+//
+// The format the child is supposed to be written in comes from the child's own annotation, not
+// from the payload. Reading the payload's own apiVersion would let an unexpected format
+// migration pass: an upgraded controller that wrote the compact form for an unannotated child
+// would be decoded with the compact decoder, and the membership and scaling counts would still
+// match. An absent annotation is the pre-KEP-576 form.
+func discoveryRoleSizes(g gomega.Gomega, f *framework.Framework, rbgName string) map[string]int {
 	cm := &corev1.ConfigMap{}
 	g.Expect(
 		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, cm),
 	).To(gomega.Succeed(), "RoleBasedGroup %s has no discovery ConfigMap", rbgName)
 
-	var config discovery.ClusterConfig
-	g.Expect(yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &config)).To(
+	rbg := &workloadsv1alpha2.RoleBasedGroup{}
+	g.Expect(
+		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, rbg),
+	).To(gomega.Succeed())
+
+	declared := constants.DiscoveryConfigVersionV1Alpha1
+	if annotation := rbg.Annotations[constants.DiscoveryConfigVersionAnnotationKey]; annotation != "" {
+		declared = constants.DiscoveryConfigVersion(annotation)
+	}
+	sizes, err := discoverySizesFromPayload([]byte(cm.Data["config.yaml"]), declared)
+	g.Expect(err).ToNot(gomega.HaveOccurred(), "the discovery ConfigMap of %s is not usable", rbgName)
+	return sizes
+}
+
+// discoveryConfigFormat returns the annotation a RoleBasedGroup carries for its discovery content
+// and the format its ConfigMap is actually written in, with an absent header read as the
+// pre-KEP-576 form.
+//
+// The annotation is returned exactly as stored, not defaulted: an unannotated child that acquires
+// an explicit "v1alpha1" has changed, even though both values select the same content, and a
+// replica-only update that restamped it would otherwise pass the comparison below. The set
+// controller preserves implicit legacy children on purpose, so that restamp is a regression to
+// catch rather than a normalisation to absorb.
+func discoveryConfigFormat(
+	g gomega.Gomega, f *framework.Framework, rbgName string,
+) (declared, payload constants.DiscoveryConfigVersion) {
+	cm := &corev1.ConfigMap{}
+	g.Expect(
+		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, cm),
+	).To(gomega.Succeed(), "RoleBasedGroup %s has no discovery ConfigMap", rbgName)
+	rbg := &workloadsv1alpha2.RoleBasedGroup{}
+	g.Expect(
+		f.Client.Get(f.Ctx, client.ObjectKey{Namespace: f.Namespace, Name: rbgName}, rbg),
+	).To(gomega.Succeed())
+
+	declared = constants.DiscoveryConfigVersion(rbg.Annotations[constants.DiscoveryConfigVersionAnnotationKey])
+	var header struct {
+		APIVersion string `json:"apiVersion"`
+	}
+	g.Expect(yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &header)).To(
 		gomega.Succeed(), "the discovery ConfigMap of %s does not parse", rbgName,
 	)
-	return config
+	payload = constants.DiscoveryConfigVersion(header.APIVersion)
+	if payload == "" {
+		payload = constants.DiscoveryConfigVersionV1Alpha1
+	}
+	return declared, payload
+}
+
+// discoverySizesFromPayload decodes a discovery payload that is expected to be in the declared
+// format and returns the member count of every role.
+//
+// The pre-KEP-576 form carries no apiVersion at all, so an absent header is that form rather
+// than a mismatch; the compact KEP-576 form is the only one that names itself. A payload in the
+// other format is an error, which is the regression this guards: the counts parse either way,
+// so only the format itself can tell an unexpected migration from a correct hop.
+func discoverySizesFromPayload(data []byte, declared constants.DiscoveryConfigVersion) (map[string]int, error) {
+	var header struct {
+		APIVersion string `json:"apiVersion"`
+	}
+	if err := yaml.Unmarshal(data, &header); err != nil {
+		return nil, fmt.Errorf("discovery payload does not parse: %w", err)
+	}
+	payload := constants.DiscoveryConfigVersion(header.APIVersion)
+	if payload == "" {
+		payload = constants.DiscoveryConfigVersionV1Alpha1
+	}
+	if payload != declared {
+		return nil, fmt.Errorf(
+			"discovery payload is %q but the object declares %q", payload, declared)
+	}
+
+	if declared == constants.DiscoveryConfigVersionV1 {
+		var compact discovery.CompactConfig
+		if err := yaml.UnmarshalStrict(data, &compact); err != nil {
+			return nil, fmt.Errorf("compact discovery payload does not parse: %w", err)
+		}
+		sizes := make(map[string]int, len(compact.Roles))
+		for i := range compact.Roles {
+			sizes[compact.Roles[i].Name] = compact.Roles[i].Members
+		}
+		return sizes, nil
+	}
+
+	var config discovery.ClusterConfig
+	if err := yaml.UnmarshalStrict(data, &config); err != nil {
+		return nil, fmt.Errorf("pre-KEP-576 discovery payload does not parse: %w", err)
+	}
+	sizes := make(map[string]int, len(config.Roles))
+	for name, role := range config.Roles {
+		// KEP-576 defines size as the number of serialized address entries, so a size that
+		// disagrees with the instances describes nothing a consumer could discover. Trusting it
+		// alone would pass a payload of size 1 with no addresses at all.
+		if role.Size != len(role.Instances) {
+			return nil, fmt.Errorf(
+				"pre-KEP-576 discovery payload lists size %d for role %s but %d instances",
+				role.Size, name, len(role.Instances))
+		}
+		sizes[name] = role.Size
+	}
+	return sizes, nil
+}
+
+// podContainerRestarts returns the per-container restart counts of a pod, so a container that
+// restarted and recovered in place is visible where pod identity and the revision label are not.
+func podContainerRestarts(pod *corev1.Pod) map[string]int32 {
+	counts := make(map[string]int32, len(pod.Status.ContainerStatuses))
+	for i := range pod.Status.ContainerStatuses {
+		status := &pod.Status.ContainerStatuses[i]
+		counts[status.Name] = status.RestartCount
+	}
+	return counts
 }
 
 // childRBGNames returns the sorted names of the RoleBasedGroups a RoleBasedGroupSet owns.
@@ -1603,6 +1784,28 @@ func firstRoleStrategyType(rbg *unstructured.Unstructured) (string, bool, error)
 		return "", false, err
 	}
 	return unstructured.NestedString(role, "rolloutStrategy", "rollingUpdate", "type")
+}
+
+// storedEmptyStrategyType is the value the from-release stores for a role whose update
+// strategy type is written as the empty string. v0.7.0 and v0.8.0 had neither an enum nor
+// a defaulter on the field, so the empty string is stored exactly as written; v0.9.0 ships
+// a defaulter that maps it to InPlaceIfPossible on write.
+func storedEmptyStrategyType() string {
+	if fromProfile().normalizesStrategyTypeOnWrite {
+		return string(workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType)
+	}
+	return ""
+}
+
+// storedLegacyStrategyType is the value the from-release stores for a role written with
+// the v1alpha1 "Recreate" spelling. v0.7.0 and v0.8.0 store it verbatim; v0.9.0's
+// defaulter normalizes it to RecreatePod on write, so the legacy spelling never reaches
+// that release's etcd.
+func storedLegacyStrategyType() workloadsv1alpha2.UpdateStrategyType {
+	if fromProfile().normalizesStrategyTypeOnWrite {
+		return workloadsv1alpha2.RecreatePodUpdateStrategyType
+	}
+	return workloadsv1alpha2.LegacyRecreateUpdateStrategyType
 }
 
 // setFirstRoleStrategyType writes value to spec.roles[0].rolloutStrategy.rollingUpdate.type

@@ -177,6 +177,9 @@ func fromTag() string {
 	switch fromGitTag() {
 	case "v0.8.0":
 		return "v0.8.0-16705159"
+	case "v0.9.0":
+		// The tag the v0.9.0 chart itself pins in its values.
+		return "v0.9.0-f19ec8a4"
 	default:
 		// v0.7.0 is the default hop. An unknown tag lands here too -- fromProfile()
 		// is what reports it; this only keeps failure messages rendering until then.

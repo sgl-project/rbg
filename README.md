@@ -296,6 +296,63 @@ RBG integrates with ecosystem components for production LLM inference:
 | v0.5.0 | >=v1.28.x | >=v0.6.0 |
 | v0.4.0 | >=v1.28.x | >=v0.7.0 |
 
+### Supported Upgrade Paths
+
+The supported source for a v0.10.0 upgrade is **v0.9.0, with the
+[v1alpha1-to-v1alpha2 migration guide](doc/migration-v1alpha1-to-v1alpha2.md) completed**. A
+cluster that installed v0.7.0 or v0.8.0 and has already completed the migration upgrades directly.
+A cluster that has not, including anything from v0.6.0 or earlier, which has no
+`RoleInstanceSet`, upgrades to v0.9.0 first and then to v0.10.0.
+
+| Prerequisite | Applies when leaving | Reference |
+|:--|:--|:--|
+| Inventory the legacy workloads. Deployments and StatefulSets from v0.6.0 carry `rolebasedgroup.workloads.x-k8s.io/name`, which the v0.9.0 inventory and `CleanupOrphanedWorkloads` do not select, so record each workload's labels and owner references. Deleting them now does not stick: the v0.6.0 controller owns them and re-creates a missing one while its role is still declared. | v0.6.0 | [migration guide](doc/migration-v1alpha1-to-v1alpha2.md#1-inventory-the-affected-roles) |
+| Verify the legacy workloads are gone, after the per-role handoff has moved those roles to a RoleInstanceSet and before v0.10.0. | v0.6.0, checked at v0.9.0 | [migration guide](doc/migration-v1alpha1-to-v1alpha2.md#deployment-statefulset-and-leaderworkerset-roles) |
+| Set `sharedServiceSelection: All` on every `RoleInstanceSet` `leaderWorkerPattern` role whose worker addresses you resolve. From v0.8.0 an unset field resolves to `LeaderOnly`, so the worker Pod IPs leave the shared Service; a role that sets `All` explicitly keeps them. | v0.7.0, on any path that reaches v0.8.0 or later | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
+| Move a values file off the flat layout. Helm ignores keys it does not know, and the released v0.8.0 chart reads `controller.*` and `global.imagePullSecrets`, so a flat file, v0.8.0-alpha.2 or earlier, runs with the chart defaults. | v0.7.0 and earlier, whenever the path crosses chart v0.8.0 | [chart values](deploy/helm/rbgs/README.md#breaking-change-values-regrouped-in-chart-v080) |
+| Plan a window for the Pod replacement that follows. The worker Pods of those roles are replaced, and a role on `RecreatePod`, or on the legacy `Recreate` spelling, also rebuilds its leader, so a single instance without surge has no leader meanwhile. The controller upgrade starts no rollout by itself: the rendered template change does, on the first reconcile after it. | v0.7.0, on any path that reaches v0.8.0 or later | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
+| Plan for a gang to lose its leader too. When a gang-scheduled role cannot update a Pod in place, the controller deletes every Pod of that instance, the leader included (`pkg/reconciler/roleinstance/sync/instance_scale.go`), so `InPlaceIfPossible` does not protect it; on a path from v0.7.0 with `sharedServiceSelection: All` the new worker `serviceName` is what makes the update in-place-impossible, so a single-instance role has no leader until the gang returns. | v0.7.0, on any path that reaches v0.8.0 or later | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
+| Check placement for a role that uses exclusive topology. v0.6.0 generates the selector from `group-unique-key` and v0.7.0 and v0.8.0 from `group-unique-hash`, so a path from any of them replaces those Pods, and a group sharing its topology domain with another RBG in the same namespace can leave a replacement Pending. A v0.6.0 `InstanceSet` role has no reconciler in v0.9.0, so its Pods only move through the migration guide's per-role handoff. | v0.6.0, v0.7.0, v0.8.0 | [exclusive topology](doc/features/exclusive-topology.md#existing-workloads) |
+| Complete the migration guide, including removing the two v1alpha1-only CRDs, and drop `--enable-deprecated-workload-types` from any manager command line. The CRD removal has to wait for this hop: the guide needs v0.9.0 running, and deleting them earlier removes the `InstanceSet` objects the handoff still reads. | v0.9.0 | [migration guide](doc/migration-v1alpha1-to-v1alpha2.md), [deprecated workload types](#deprecated-workload-types) |
+
+Two things are not about a single hop. The target release needs Kubernetes 1.28 or later, as
+`doc/install.md` states, so an older control plane is upgraded first; the compatibility table above
+lists the minimum for the release it names, not for this one. And what a hop preserves depends on
+the role's `rolloutStrategy` and on which fields the revision changes, not on the change alone:
+[`doc/features/update-strategy.md`](doc/features/update-strategy.md) lists the changes each
+strategy applies in place and the ones that force a replacement. The worker `serviceName` change in
+the table above is one of the latter, which is why the gang row warns that a single-instance role
+has no leader meanwhile. A stateless role with `maxSurge` above zero can still lose an original
+RoleInstance to a scale-in during a rollout.
+
+The upgrade suite (`make test-e2e-upgrade`) can install v0.7.0, v0.8.0 or v0.9.0 as the
+from-release; set `RBGS_FROM_GIT_TAG` to pick the hop. The v0.7.0 leg exercises both multi-hop
+rewrites: the KEP-260 shared Service selector default and group-unique-hash to group-uid. The
+v0.8.0 leg exercises the second only, because v0.8.0 already resolves the shared Service
+selection to LeaderOnly but still derives the exclusive-topology selector from group-unique-hash.
+Neither of those legs expects the discovery ConfigMap of a set child to change format: a
+RoleBasedGroupSet child created before the KEP-576 annotation existed keeps its v1alpha1 content
+format, which is what the KEP requires of an existing unannotated object. The guarantee is the
+format and the membership phase 3 checks, not the bytes: another fixture can change content while
+keeping the legacy format, as `fxLwp` does, because the older builders emit one address for its
+single replica where the current one emits a component address per component. It is not about the
+ConfigMap object either: the current controller adds the `group-name` label the older releases did
+not write, so the metadata may change during the upgrade. Phase 3 checks the member count of every
+stateful role of both set children, and phase 4 scales one of them -- `fxSet` -- and checks that
+its ConfigMap keeps following the template without the format changing. The v0.9.0 leg exercises none of the rewrites: it is the
+production hop and asserts that the upgrade moves nothing.
+
+Run it against a disposable cluster with no existing RBG install: the suite installs and
+uninstalls the chart itself, and its teardown deletes the RBG CRDs, so anything else in the
+cluster that depends on them is not preserved.
+
+The suite is not a substitute for the migration guide's prerequisite. Phase 2 keeps the
+v1alpha1-only CRDs in place on purpose, verifies that the cutoff gate refuses the upgrade while
+they are there, and then disables that gate so the compatibility run can proceed; the guide
+requires those CRDs to be removed, and a cluster that has not done it is not an upgrade target.
+What the legs cover is the stability of the v1alpha2 RoleInstanceSet workloads and their
+objects across the hop, which is what a migrated cluster also runs.
+
 ---
 
 ## 🌐 Ecosystem Projects

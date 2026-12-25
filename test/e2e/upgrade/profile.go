@@ -18,6 +18,8 @@ package upgrade
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/onsi/ginkgo/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -68,6 +70,16 @@ type releaseProfile struct {
 	// See recordedRewrites.
 	rewrites recordedRewrites
 
+	// normalizesStrategyTypeOnWrite is true when the from-release already ships the
+	// mutating webhooks that map the v1alpha1 update strategy spellings to the current
+	// enum values on write. The strategy fixtures are created through the API, so on
+	// such a release they are stored already normalized: there is nothing for the
+	// upgrade to heal, and the phase-1 and phase-3 assertions have to expect the
+	// normalized values rather than the raw ones. v0.9.0 ships all three defaulters
+	// (RoleBasedGroup, RoleBasedGroupSet and RoleInstanceSet); v0.7.0 and v0.8.0 ship
+	// none.
+	normalizesStrategyTypeOnWrite bool
+
 	// exclusiveTopologyFromLabel is the generated selector key in the from-release.
 	// Its replacement is allowed to roll only the isolated exclusive-topology fixture.
 	exclusiveTopologyFromLabel string
@@ -88,20 +100,39 @@ type bundleMarker struct {
 // are release-specific, and a guessed one would either install the wrong images
 // or tolerate and require the wrong changes, both vacuously.
 func fromProfile() *releaseProfile {
-	switch fromGitTag() {
-	case "v0.7.0":
-		return v070Profile()
-	case "v0.8.0":
-		return v080Profile()
+	if profile, ok := fromProfiles[fromGitTag()]; ok {
+		return profile()
 	}
 	ginkgo.Fail(fmt.Sprintf(
-		"RBGS_FROM_GIT_TAG=%q is not a release this suite can upgrade from; known: v0.7.0, v0.8.0",
-		fromGitTag()))
+		"RBGS_FROM_GIT_TAG=%q is not a release this suite can upgrade from; known: %s",
+		fromGitTag(), strings.Join(supportedFromTags, ", ")))
 	return nil
 }
 
-// Both releases store legacy strategy values. Only the named objects below
-// may change when the upgraded controller reconciles them.
+// fromProfiles maps every release this suite can upgrade from to its profile. It is the one
+// place a release is registered: fromProfile resolves through it and supportedFromTags is
+// derived from it, so an arm cannot be added without the list, the error message and the tests
+// that check the image tags following along.
+var fromProfiles = map[string]func() *releaseProfile{
+	"v0.7.0": v070Profile,
+	"v0.8.0": v080Profile,
+	"v0.9.0": v090Profile,
+}
+
+// supportedFromTags lists the releases this suite can upgrade from, derived from the profile
+// table rather than kept beside it.
+var supportedFromTags = func() []string {
+	tags := make([]string, 0, len(fromProfiles))
+	for tag := range fromProfiles {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	return tags
+}()
+
+// v0.7.0 and v0.8.0 store legacy strategy values; v0.9.0's defaulters normalize the
+// spelling on write, which is why v090Profile does not use this. Only the named objects
+// below may change when the upgraded controller reconciles them.
 func strategyHealRewrites() recordedRewrites {
 	return recordedRewrites{
 		discoveryConfigChildren: map[string]bool{setChildName(fxSet): true, legacySetChildName(): true},
@@ -188,9 +219,10 @@ func v070Profile() *releaseProfile {
 				return crdExists(f, warmupCRDName)
 			},
 		},
-		prunesRestartPolicyConfig:  true,
-		rewrites:                   rewrites,
-		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
+		prunesRestartPolicyConfig:     true,
+		normalizesStrategyTypeOnWrite: false,
+		rewrites:                      rewrites,
+		exclusiveTopologyFromLabel:    constants.GroupUniqueHashLabelKey,
 	}
 }
 
@@ -226,9 +258,97 @@ func v080Profile() *releaseProfile {
 			description: "the update strategy type enum on CRD " + risCRDName,
 			present:     risStrategyEnumPresent,
 		},
-		prunesRestartPolicyConfig:  false,
-		rewrites:                   rewrites,
-		exclusiveTopologyFromLabel: constants.GroupUniqueHashLabelKey,
+		prunesRestartPolicyConfig:     false,
+		normalizesStrategyTypeOnWrite: false,
+		rewrites:                      rewrites,
+		exclusiveTopologyFromLabel:    constants.GroupUniqueHashLabelKey,
+	}
+}
+
+// v090Profile is the v0.9.0 -> current hop.
+//
+// This is the production hop the v0.10.0 release is expected from: v0.9.0 is the last
+// release whose chart still defaults controller.deprecatedWorkloadTypes.enabled to true,
+// so its clusters are the population the frozen-deprecated-role contract covers, and it is
+// the release doc/migration-v1alpha1-to-v1alpha2.md starts from.
+func v090Profile() *releaseProfile {
+	// Nothing in the spec is recorded, which is the point of this hop.
+	//
+	// v0.9.0 ships a defaulter for all three kinds that carry the update strategy type --
+	// RoleBasedGroup, RoleBasedGroupSet and RoleInstanceSet -- and each maps the v1alpha1
+	// spellings ("" and "Recreate") to the current enum values on write. The fixtures this hop
+	// creates through those webhooks are therefore stored normalized, so there is no spec
+	// rewrite for this hop to record: normalizesStrategyTypeOnWrite tells the phase-1 and phase-3
+	// assertions to expect that. That is a fact about the fixtures, not about every object a
+	// v0.9.0 cluster can hold: an object carried over from an earlier release without ever being
+	// rewritten can still store a legacy value. Disabling the webhooks alone is not enough to
+	// store one on a fresh v0.9.0 write, because its RoleBasedGroup, RoleBasedGroupSet and
+	// RoleInstanceSet CRDs already enforce the strategy enum, so that path needs a schema that
+	// still accepts the old spellings. The controller heals a legacy value either way: TestRoleBasedGroupSetReconciler_needsUpdate_HealsStoredLegacyStrategy
+	// covers the child RoleBasedGroup path and TestRoleInstanceSetReconciler_NormalizesLegacyUpdateStrategyType
+	// the child RoleInstanceSet path. v0.9.0 also backfills the
+	// engine-runtime label, generates the exclusive-topology selector from group-uid and
+	// already renders the KEP-576 discovery ConfigMap the current way, so none of those are
+	// rewrites either.
+	//
+	// The has-scaling-adapter label is the one thing this hop still writes: v0.9.0 does not
+	// set it at all, and the controller backfills it on the first reconcile, so fxScaling --
+	// the one fixture with an enabled scaling adapter -- carries the label afterwards on every
+	// hop. Leaving it unrecorded made phase 3 report "up-sa: false -> true" as an unrecorded
+	// metadata change on the v0.9.0 leg, which is a gap in this profile rather than a defect in
+	// the hop. The backfill is not universal: reconcileScalingAdapterLabel skips the patch when
+	// defaulting would change the stored spec, which the legacy-strategy case in
+	// TestReconcileScalingAdapterLabel covers, so the claim is scoped to the fixture here.
+	//
+	// The KEP-260 selector narrowing, the KEP-576 discovery ConfigMap rewrite and the
+	// group-unique-hash -> group-uid rename all landed before v0.9.0, so a v0.9.0 cluster
+	// upgrading to the version under test must see no rendering change at all.
+	rewrites := recordedRewrites{
+		// discoveryConfigChildren is the observation list phase 3 iterates, not a
+		// tolerated rewrite: the legacy set fixture is created on this leg like every
+		// other, and its child's ConfigMap is what the spec checks.
+		discoveryConfigChildren: map[string]bool{
+			setChildName(fxSet):  true,
+			legacySetChildName(): true,
+		},
+		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
+	}
+
+	return &releaseProfile{
+		installValues: []string{
+			// v0.9.0 uses the same controller.* layout as v0.8.0. The values are still
+			// passed explicitly, because the chart defaults to the images of its own
+			// release while the suite pins exact ones.
+			"--set", "controller.image.repository=" + fromRepo(),
+			"--set", "controller.image.tag=" + fromTag(),
+			"--set", "controller.image.pullPolicy=IfNotPresent",
+			"--set", "crdUpgrade.image.repository=" + fromCRDUpgradeRepo(),
+			"--set", "crdUpgrade.image.tag=" + fromTag(),
+			"--set", "crdUpgrade.image.pullPolicy=IfNotPresent",
+			// The v0.9.0 chart still defaults to two manager replicas without a readiness
+			// probe on the webhook port, so the Service routes to both pods while one of
+			// them is still not listening: the serving probe passes, and a phase-1 create
+			// that kube-proxy routes to the other pod gets connection refused. One replica
+			// makes the Service's endpoints all-or-nothing, which is what the probe waits
+			// for. Same reason as the v0.8.0 profile.
+			"--set", "controller.replicaCount=1",
+			"--set", "controller.features.portAllocator.enabled=true",
+		},
+		pullSecretPath: "global.imagePullSecrets",
+		// v0.9.0's bundle already carries the warmup CRD and the RoleInstanceSet strategy
+		// enum, so neither marks this hop. The DEGRADED printer column is what the version
+		// under test adds to the RoleBasedGroup CRD, and no v0.9.0 CRD has it.
+		newBundleMarker: bundleMarker{
+			description: "the DEGRADED printer column on CRD " + rbgCRDName,
+			present:     degradedColumnPresent,
+		},
+		// v0.9.0's CRDs already carry restartPolicyConfig, so there is nothing for the
+		// phase-1 prune probe to watch disappear.
+		prunesRestartPolicyConfig:     false,
+		normalizesStrategyTypeOnWrite: true,
+		rewrites:                      rewrites,
+		// v0.9.0 already generates the exclusive-topology selector from group-uid.
+		exclusiveTopologyFromLabel: constants.GroupUIDLabelKey,
 	}
 }
 
@@ -262,6 +382,42 @@ func risStrategyEnumPresent(f *framework.Framework) (bool, error) {
 		}
 		for _, value := range enum {
 			if value == string(workloadsv1alpha2.RecreatePodUpdateStrategyType) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// degradedColumnPresent reports whether the RoleBasedGroup CRD prints the DEGRADED
+// column. The column is what the version under test adds to that CRD, and no v0.9.0 CRD
+// has it, so its presence marks the new CRD bundle.
+func degradedColumnPresent(f *framework.Framework) (bool, error) {
+	crd := newCRDObject()
+	exists, err := crdExists(f, rbgCRDName)
+	if err != nil || !exists {
+		return false, err
+	}
+	if err := f.Client.Get(f.Ctx, clientObjectKey(rbgCRDName), crd); err != nil {
+		return false, err
+	}
+
+	versions, found, err := unstructured.NestedSlice(crd.Object, "spec", "versions")
+	if err != nil || !found {
+		return false, err
+	}
+	for _, item := range versions {
+		version, _ := item.(map[string]interface{})
+		columns, found, err := unstructured.NestedSlice(version, "additionalPrinterColumns")
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			continue
+		}
+		for _, column := range columns {
+			printerColumn, _ := column.(map[string]interface{})
+			if printerColumn["name"] == "DEGRADED" {
 				return true, nil
 			}
 		}
