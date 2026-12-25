@@ -2604,10 +2604,24 @@ func TestLegacyBaselineRemovalRetriesAgainstLiveStatus(t *testing.T) {
 				return inner.SubResource(sub).Update(ctx, obj, opts...)
 			},
 		}).Build()
-	updater := &realStatusUpdater{Client: c, apiReader: c}
+	// A cached reader serves the informer's initial snapshot while apiReader sees
+	// the concurrent edit; the unbudgeted cleanup must read through apiReader.
+	riSnapshot := ri.DeepCopy()
+	staleOn := true
+	cached := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok && staleOn {
+				riSnapshot.DeepCopyInto(obj.(*workloadsv1alpha2.RoleInstance))
+				return nil
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
+	})
+	updater := &realStatusUpdater{Client: cached, apiReader: c}
 	require.NoError(t, updater.updateStatus(ctx, ri, next, instanceConditionInputs{}))
 	require.Equal(t, 3, reads)
 	require.Equal(t, 2, attempts)
+	staleOn = false
 	stale := ri.DeepCopy()
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
 	require.Equal(t, want, ri.Status.RestartContainerBaselines)
