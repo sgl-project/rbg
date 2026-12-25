@@ -21,6 +21,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -64,14 +65,46 @@ var rbgBlockerFamilyPriority = []string{
 // condition-message limit and leaves room for truncation and diagnostic suffixes.
 const rbgMessageByteLimit = 32000
 
-func rbgBlockerMessage(family string, roles []string) string {
+// rbgBlockerOwnReserve is the room rbgBlockerMessage leaves for the controller's own message when
+// the two are joined, so the actionable own diagnostic keeps its bytes instead of being crowded
+// out by a long role list.
+func rbgBlockerOwnReserve(own string) int {
+	if own == "" {
+		return 0
+	}
+	return len(rbgBlockerOwnMessageSeparator) + len(own)
+}
+
+// rbgBlockerMessage summarises a blocker family over roles, leaving reserve bytes for a message
+// appended after it.
+func rbgBlockerMessage(family string, roles []string, reserve int) string {
 	sorted := sortedCopy(roles)
+	if family == constants.ProgressingReasonInvalidSpec {
+		// Only this family's summary is joined to a controller message, so only this one can have
+		// its role names mistaken for the join. The other families keep their names exactly.
+		sorted = rbgRoleNamesForSummary(sorted)
+	}
 	noun := "roles"
 	if len(sorted) == 1 {
 		noun = "role"
 	}
 	message := fmt.Sprintf("%s affects %d %s", family, len(sorted), noun)
-	budget := rbgMessageByteLimit - len(message) - 64
+	// The whole role list fits alongside the message that follows it, so no role is omitted and
+	// none of the room belongs to an omission clause. Reserving that room first would drop a role
+	// the joined text has space for and spend its bytes on "; and N more" instead, which costs
+	// the end of the diagnostic the budget was meant to keep.
+	// The shortcut only applies when a message follows the summary. A standalone summary keeps the
+	// headroom the sampling path leaves: the caller may append "; observation incomplete" to it
+	// when a child read fails, and a summary that fills the budget exactly would lose that
+	// diagnostic entirely.
+	full := ""
+	if len(sorted) > 0 {
+		full = message + " " + strings.Join(sorted, ", ")
+	}
+	if reserve > 0 && full != "" && len(full)+reserve <= rbgMessageByteLimit {
+		return full
+	}
+	budget := max(0, rbgMessageByteLimit-reserve-len(message)-64)
 	sampled := 0
 	used := 0
 	for sampled < len(sorted) {
@@ -91,14 +124,49 @@ func rbgBlockerMessage(family string, roles []string) string {
 	if sampled < len(sorted) {
 		message += fmt.Sprintf("; and %d more", len(sorted)-sampled)
 	}
+	// The omission clause can cost more than the names it replaces, and every byte it adds comes
+	// out of the diagnostic that follows. When the complete list is no longer than the form that
+	// omits it, the list is the better summary: it keeps the names and costs fewer bytes.
+	if full != "" && len(full) <= len(message) {
+		return boundConditionMessage(full)
+	}
 	return boundConditionMessage(message)
 }
 
+// rbgRoleNamesForSummary renders role names for the summary without the separator that joins the
+// summary to the controller's own message.
+//
+// The summary is composed from the observed RoleInstanceSets, which report the role name as
+// stored, so a name carrying "; " arrives whole. Admission allows such a name, but a short one
+// cannot produce a valid child name: the reachable case is a long name whose generated child name
+// is truncated before the separator. Rendering the name verbatim then puts a separator inside the
+// summary, and once the child blocker clears the boundary search reads the text after it as the
+// controller's own segment. The summary is a diagnostic, so the separator inside a name is
+// rewritten; the rewrite is lossy, and two role names can render the same.
+func rbgRoleNamesForSummary(names []string) []string {
+	rendered := make([]string, len(names))
+	for i, name := range names {
+		rendered[i] = rbgSummarySeparatorRun.ReplaceAllString(name, ";")
+	}
+	return rendered
+}
+
+// rbgSummarySeparatorRun matches the join separator together with the whole run of spaces behind
+// its semicolon. One pass consumes a run of any length, which a byte-at-a-time rewrite would not:
+// a name holding a hundred thousand spaces would cost that many passes over the name. A name with
+// no space behind the semicolon holds no separator and is left as it is.
+var rbgSummarySeparatorRun = regexp.MustCompile(`; +`)
+
 func boundConditionMessage(message string) string {
-	if len(message) <= rbgMessageByteLimit {
+	return boundConditionMessageTo(message, rbgMessageByteLimit)
+}
+
+// boundConditionMessageTo bounds message to limit bytes, marking the cut with an ellipsis.
+func boundConditionMessageTo(message string, limit int) string {
+	if len(message) <= limit {
 		return message
 	}
-	limit := rbgMessageByteLimit - len("...")
+	limit -= len(rbgConditionMessageEllipsis)
 	runes := []rune(message)
 	used := 0
 	end := 0
@@ -705,7 +773,7 @@ func restartBudgetBlockerFromObservations(
 		Status:             metav1.ConditionTrue,
 		LastTransitionTime: metav1.Now(),
 		Reason:             constants.ProgressingReasonRestartBudgetExceeded,
-		Message:            rbgBlockerMessage(constants.ProgressingReasonRestartBudgetExceeded, roles),
+		Message:            rbgBlockerMessage(constants.ProgressingReasonRestartBudgetExceeded, roles, 0),
 		ObservedGeneration: rbg.Generation,
 	}
 }
@@ -1162,15 +1230,115 @@ func rbgCurrentBlocker(
 					return family, message
 				}
 			}
-			message := rbgBlockerMessage(family, roles)
-			if own := ownMessages[family]; own != "" {
-				return family, boundConditionMessage(fmt.Sprintf("%s; %s", message, own))
+			own := ownMessages[family]
+			message := rbgBlockerMessage(family, roles, rbgBlockerOwnReserve(own))
+			if own != "" {
+				// The own message is joined whole and only the combined text is bounded, so the
+				// summary gives up room first and the controller's own diagnostic keeps every byte
+				// the budget allows. A combined text that still does not fit is cut at the tail,
+				// which costs the end of the own message; the warning gate compares the stored
+				// condition with the previous one, so the cut costs text but does not make the
+				// warning repeat.
+				return family, boundConditionMessage(message + rbgBlockerOwnMessageSeparator + own)
 			}
 			return family, message
 		}
 	}
 	return "", ""
 }
+
+// rbgBlockerOwnMessageSeparator joins the aggregated child blocker to the controller's
+// own message.
+const rbgBlockerOwnMessageSeparator = "; "
+
+// rbgConditionMessageEllipsis marks a message boundConditionMessage cut short.
+const rbgConditionMessageEllipsis = "..."
+
+// rbgBlockerMessageCarriesOwnMessage reports whether a stored blocker message carries the
+// controller's own message: as the whole text, in its bounded form, or as the tail
+// rbgCurrentBlocker appends to the child aggregate. It sits next to that composition so a
+// change to the join cannot leave a reader behind.
+//
+// The preCheck warning gate uses it to tell "the same failure" from "a new failure" while
+// the child part of the message moves underneath: a RoleInstanceSet read that fails turns
+// the aggregated message into the bare own message, and a child role list that shrinks
+// changes the aggregate, but neither changes the preCheck error.
+//
+// The joined form is bounded as one message, so an own text long enough to fill the budget is
+// cut inside itself and carries neither whole form. What survives is the start of the own
+// message, as many bytes as the summary prefix left: the comparison for that case is against
+// that budget, not against the whole failure. Without it a single oversized blocker whose
+// child part flips between the aggregate and the bare error would replay its warning on every
+// flip, which is the case the gate exists for.
+func rbgBlockerMessageCarriesOwnMessage(stored, own string) bool {
+	if stored == own || stored == boundConditionMessage(own) {
+		return true
+	}
+	// Both joined forms are only meaningful for text that starts with the child summary the
+	// writer produces. A bare validation error can carry separators of its own, and reading one
+	// of those as the join extracts a fragment of the error that a different failure can happen
+	// to start with, which would suppress a genuinely new warning.
+	if !rbgBlockerChildSummary(stored) {
+		return false
+	}
+	// The controller-owned segment has to be the whole own message, not a suffix of it: an own
+	// error can end with text that a later failure produces exactly, and a suffix match would
+	// take that for the join and suppress the new warning.
+	if boundary := rbgBlockerOwnBoundary(stored); boundary >= 0 && stored[boundary:] == own {
+		return true
+	}
+	// Only a text that was cut at the budget proves the summary prefix was the only thing in
+	// front of the own segment; a shorter text could have been cut anywhere.
+	if !strings.HasSuffix(stored, rbgConditionMessageEllipsis) ||
+		len(stored) <= rbgMessageByteLimit-utf8.UTFMax {
+		return false
+	}
+	body := strings.TrimSuffix(stored, rbgConditionMessageEllipsis)
+	boundary := rbgBlockerOwnBoundary(body)
+	if boundary < 0 {
+		return false
+	}
+	tail := body[boundary:]
+	return tail != "" && strings.HasPrefix(own, tail)
+}
+
+// rbgBlockerChildSummary reports whether text starts with the child-aggregated summary the writer
+// produces: a known blocker family, then " affects ".
+func rbgBlockerChildSummary(text string) bool {
+	for _, family := range rbgBlockerFamilyPriority {
+		if strings.HasPrefix(text, family+" affects ") {
+			return true
+		}
+	}
+	return false
+}
+
+// rbgBlockerOwnBoundary returns the index just past the separator that joins the child summary to
+// the controller's own message, or -1 when the text carries none.
+//
+// It cannot simply take the first separator. The summary is a family and a list of role names,
+// and when the own message fills the budget the role names do not fit: the writer states them as
+// "; and N more" instead, which is a separator of its own. The own message can carry separators
+// too, because a validation error echoes an annotation value verbatim. The join is therefore the
+// first separator that is not followed by the omitted-role clause.
+func rbgBlockerOwnBoundary(body string) int {
+	from := 0
+	for from < len(body) {
+		idx := strings.Index(body[from:], rbgBlockerOwnMessageSeparator)
+		if idx < 0 {
+			return -1
+		}
+		boundary := from + idx + len(rbgBlockerOwnMessageSeparator)
+		if !rbgOmittedRolesClause.MatchString(body[boundary:]) {
+			return boundary
+		}
+		from = boundary
+	}
+	return -1
+}
+
+// rbgOmittedRolesClause matches the summary's statement about the roles that did not fit.
+var rbgOmittedRolesClause = regexp.MustCompile(`^and [0-9]+ more`)
 
 // rbgOwnBlocker carries a controller-owned operation failure observed in this
 // reconcile. Unlike the entry blocker it is a current fact, so it needs no

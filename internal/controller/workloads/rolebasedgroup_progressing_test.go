@@ -2276,13 +2276,13 @@ func TestRBGRestartBudgetMessageIsBounded(t *testing.T) {
 }
 
 func TestRBGMessageFormattingIsDeterministicAndUTF8Safe(t *testing.T) {
-	message := rbgBlockerMessage("Blocker", []string{"zulu", "alpha", "mike"})
+	message := rbgBlockerMessage("Blocker", []string{"zulu", "alpha", "mike"}, 0)
 	if message != "Blocker affects 3 roles alpha, mike, zulu" {
 		t.Fatalf("message must sort roles deterministically, got %q", message)
 	}
 
 	longRoles := []string{strings.Repeat("r", 40000), strings.Repeat("r", 40000)}
-	message = rbgBlockerMessage("Blocker", longRoles)
+	message = rbgBlockerMessage("Blocker", longRoles, 0)
 	if !strings.Contains(message, "affects 2 roles") || !strings.Contains(message, "; and 2 more") {
 		t.Fatalf("message must retain the exact total and omitted counts, got %q", message)
 	}
@@ -3164,4 +3164,509 @@ func TestUpdateRBGStatusEmitsWarningOnUnknownToTrue(t *testing.T) {
 	roleStatuses[0].Replicas = 1
 	require.NoError(t, r.updateRBGStatus(ctx, rbg, roleStatuses, false, nil, nil))
 	require.Empty(t, recorder.Events)
+}
+
+func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhole(t *testing.T) {
+	// A role list large enough to spend the whole message budget on the summary, which ends with
+	// "; and N more" of its own.
+	roles := make([]string, 0, 4000)
+	for i := 0; i < 4000; i++ {
+		roles = append(roles, fmt.Sprintf("role-%04d-with-a-long-name", i))
+	}
+	own := "spec.groupTemplate.spec.roles[0]: workload type is not supported"
+
+	summary := rbgBlockerMessage(workloadconstants.ProgressingReasonInvalidSpec, roles, rbgBlockerOwnReserve(own))
+	require.Greater(t, len(summary), 1000, "the fixture has to push the summary against the budget")
+	require.Contains(t, summary, "; and ", "the summary is the truncated shape with its own separator")
+
+	joined := summary + rbgBlockerOwnMessageSeparator + boundConditionMessage(own)
+	require.LessOrEqual(t, len(joined), rbgMessageByteLimit)
+	require.True(t, strings.HasSuffix(joined, own), "the own message survives whole")
+}
+
+func TestRBGCurrentBlockerKeepsTheOwnMessageUnderAHugeRoleList(t *testing.T) {
+	// Many children report the same family, so the summary is the truncated shape that ends with
+	// "; and N more". The own message has to survive that: it is the actionable diagnostic a user
+	// reads in the condition, and cutting it would leave only the role list.
+	observations := make(map[string]risObservation, 4000)
+	for i := 0; i < 4000; i++ {
+		role := fmt.Sprintf("role-%04d-with-a-long-name", i)
+		observations[role] = risObservation{
+			generation: 3,
+			progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+				Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+				Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+			},
+		}
+	}
+	const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.Contains(t, message, "; and ", "the fixture has to push the summary against the budget")
+	require.True(t, strings.HasSuffix(message, own), "the own message survives whole")
+
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(message, 5)), storedBlocker(message, 5), own),
+		"the second reconcile stores the same blocker, so its warning is not repeated")
+}
+
+func TestRBGBlockerJoinedMessageKeepsTheOwnMessageWhenItFits(t *testing.T) {
+	// A 200-byte family summary next to a 20,000-byte controller error fits the 32,000-byte
+	// budget, so the own message has to survive whole: cutting it would drop diagnostic text the
+	// budget has room for.
+	own := "spec.groupTemplate.spec.roles[0]: " + strings.Repeat("own-detail ", 2000)
+	require.Greater(t, len(own), 20000)
+	require.Less(t, len(own), rbgMessageByteLimit, "the fixture has to fit the budget on its own")
+
+	observations := make(map[string]risObservation, 3)
+	for _, role := range []string{"prefill", "decode", "encoder"} {
+		observations[role] = risObservation{
+			generation: 3,
+			progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+				Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+				Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+			},
+		}
+	}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.Contains(t, message, "affects 3 roles", "the summary still describes the family")
+	require.True(t, strings.HasSuffix(message, rbgBlockerOwnMessageSeparator+own),
+		"the own message survives whole when the combined text fits")
+
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(message, 4)), storedBlocker(message, 4), own),
+		"an unchanged blocker does not re-fire its warning")
+}
+
+// TestRBGBlockerJoinedMessageKeepsTheOwnMessageNearTheLimit covers the case where the whole role
+// list still fits beside the diagnostic, but only just. Reserving room for an omission clause
+// before checking would drop the one role name and spend the bytes on "; and 1 more", cutting a
+// diagnostic the budget has room for.
+func TestRBGBlockerJoinedMessageKeepsTheOwnMessageNearTheLimit(t *testing.T) {
+	own := strings.Repeat("d", rbgMessageByteLimit-32)
+	observations := map[string]risObservation{"a": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.NotContains(t, message, "; and ", "the role name fits, so no role is omitted")
+	require.True(t, strings.HasSuffix(message, rbgBlockerOwnMessageSeparator+own),
+		"a diagnostic the budget has room for must not be truncated to make space for a clause")
+}
+
+// TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary covers a standalone summary that
+// fills the budget. The full-list shortcut must not apply to it: when a child read then fails the
+// caller appends "; observation incomplete", and a summary at exactly the limit loses that
+// diagnostic, which KEP-502 requires.
+func TestRBGBlockerObservationIncompleteSurvivesANearLimitSummary(t *testing.T) {
+	roles := make([]string, 761)
+	for i := range roles {
+		roles[i] = fmt.Sprintf("%040d", i)
+	}
+	summary := rbgBlockerMessage(workloadconstants.ProgressingReasonRestartBudgetExceeded, roles, 0)
+	require.Less(t, len(summary), rbgMessageByteLimit,
+		"a standalone summary keeps headroom for the suffix that follows it")
+
+	entry := &metav1.Condition{
+		Status:  metav1.ConditionTrue,
+		Reason:  workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		Message: summary,
+	}
+	retained := childDerivedBlockerForObservationFailure(entry, stderrors.New("roleinstancesets.workloads.x-k8s.io is unavailable"))
+	require.NotNil(t, retained)
+	require.LessOrEqual(t, len(retained.Message), rbgMessageByteLimit)
+	require.Contains(t, retained.Message, observationIncompleteSuffixSeparator,
+		"the incomplete-observation diagnostic has to survive a near-limit summary")
+}
+
+// TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin covers the reachable way a separator gets
+// into a role summary. A role name only has to be non-empty, so admission accepts one carrying
+// "; ", but a short name like that cannot produce a valid child name; what reaches this is a long
+// role name whose generated child name is truncated before the separator, while the summary still
+// renders the full role name. The summary is composed from the observed RoleInstanceSets, so the
+// name arrives whole and the separator would be read as the join once the child blocker cleared.
+func TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin(t *testing.T) {
+	// A 59-character group name leaves three characters for the role in the generated child name,
+	// so the truncation lands inside the role name, before the separator, and the child name stays
+	// a valid label. The names cover a single space and longer runs after the semicolon, including
+	// one long enough that a byte-at-a-time rewrite would cost a pass per space.
+	const groupName = "rbg-multirole-serving-preflight-canary-rollout-tenant-00001"
+	for _, tc := range []struct{ name, roleName string }{
+		{"single space", "preflight; canary"},
+		{"two spaces", "preflight;  canary"},
+		{"three spaces", "preflight;   canary"},
+		{"long run", "preflight;" + strings.Repeat(" ", 100000) + "canary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roleName := tc.roleName
+			role := &workloadsv1alpha2.RoleSpec{Name: roleName}
+			rbg := &workloadsv1alpha2.RoleBasedGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: groupName},
+				Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{*role}},
+			}
+			childName := rbg.GetWorkloadName(role)
+			require.NotContains(t, childName, ";", "the generated child name has to be a valid label")
+			truncatedRole := strings.TrimPrefix(childName, groupName+"-")
+			require.True(t,
+				len(truncatedRole) < len(roleName) && strings.HasPrefix(roleName, truncatedRole),
+				"the fixture has to truncate inside the role name, before the separator: %s", childName)
+
+			const own = "spec.groupTemplate.spec.roles[0]: workload type is not supported"
+			observations := map[string]risObservation{roleName: {
+				generation: 3,
+				progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+					Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+					Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+				},
+			}}
+
+			family, joined := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+				&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+			require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+
+			// The child blocker clears, so the stored message is the bare own message. That is the
+			// behaviour under test; the shape below only explains why the previous code broke it.
+			require.True(t, preCheckBlockerUnchanged(
+				rbgCarryingCondition(storedBlocker(boundConditionMessage(own), 4)),
+				storedBlocker(joined, 4), own),
+				"clearing the child blocker must not replay the unchanged warning")
+
+			require.NotContains(t, strings.TrimSuffix(joined, rbgBlockerOwnMessageSeparator+own),
+				rbgBlockerOwnMessageSeparator, "the summary must not carry the separator itself")
+		})
+	}
+}
+
+// TestRBGBlockerOtherFamiliesKeepTheRoleNameExactly covers a family whose summary is never joined
+// to a controller message. Only InvalidSpec is, so only its names are rewritten and the others
+// report the role name as stored.
+func TestRBGBlockerOtherFamiliesKeepTheRoleNameExactly(t *testing.T) {
+	message := rbgBlockerMessage(workloadconstants.ProgressingReasonRestartBudgetExceeded,
+		[]string{"preflight; canary"}, 0)
+	require.Contains(t, message, "preflight; canary")
+}
+
+// TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment covers a previous aggregate whose
+// own segment ends with text that a later failure produces exactly. A suffix match would read
+// that as the join and suppress the new warning.
+func TestPreCheckBlockerCompleteJoinComparesTheWholeOwnSegment(t *testing.T) {
+	const gang = `annotations "rbg.workloads.x-k8s.io/group-gang-scheduling" and ` +
+		`"rbg.workloads.x-k8s.io/role-instance-gang-scheduling" cannot be set simultaneously`
+	// Both blockers come from the writer, so the gate sees the conditions production would store:
+	// the previous aggregate is what rbgCurrentBlocker returns for the earlier failure, and the
+	// stored one is the bare message for the new failure.
+	observations := map[string]risObservation{"prefill": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+	earlier := "spec.groupTemplate.spec.roles[0]: unsupported workload annotation; " + gang
+	family, previous := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: earlier})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.True(t, strings.HasSuffix(previous, gang),
+		"the previous own segment ends with the new failure, which is the case under test")
+
+	require.False(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(gang, 4)), storedBlocker(previous, 4), gang),
+		"the previous own segment only ends with the new failure, it is not the failure")
+
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(rbgCarryingCondition(storedBlocker(gang, 4)), storedBlocker(previous, 4), gang,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: gang}})
+	require.Len(t, recorder.Events, 1, "the new warning has to be emitted")
+}
+
+// TestRBGBlockerOmissionClauseIsNotUsedWhenItCostsMore covers a joined message that misses the
+// budget by a byte. The omission clause is longer than the short role name it replaces, so
+// omitting the name costs the diagnostic more bytes than it saves.
+func TestRBGBlockerOmissionClauseIsNotUsedWhenItCostsMore(t *testing.T) {
+	own := strings.Repeat("d", rbgMessageByteLimit-29)
+	observations := map[string]risObservation{"a": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.NotContains(t, message, "; and ", "the clause costs more than the name it replaces")
+	require.Contains(t, message, "affects 1 role a", "the short role name is kept")
+}
+
+// TestRBGBlockerOmissionClauseTieKeepsTheName covers a role name and the omission clause of the
+// same length. Dropping the name saves nothing and costs the reader it, so the name is kept.
+func TestRBGBlockerOmissionClauseTieKeepsTheName(t *testing.T) {
+	own := strings.Repeat("d", rbgMessageByteLimit-37)
+	observations := map[string]risObservation{"worker-east": {
+		generation: 3,
+		progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+			Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+			Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+		},
+	}}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit)
+	require.NotContains(t, message, "; and ", "a tie saves no bytes, so the name stays")
+	require.Contains(t, message, "worker-east")
+}
+
+// TestPreCheckBlockerNewFailureIsNotSuppressedByASeparatorInTheStoredError covers a bare
+// validation error that was cut right after a separator of its own. The fragment behind that
+// separator is a single "a", which is also how the next failure starts, so reading it as the
+// child-summary join suppresses the warning for a genuinely new blocker.
+func TestPreCheckBlockerNewFailureIsNotSuppressedByASeparatorInTheStoredError(t *testing.T) {
+	// The stored blocker is a bare error, cut so that only "a" follows its last separator.
+	previous := strings.Repeat("x", rbgMessageByteLimit-6) + rbgBlockerOwnMessageSeparator + "a" +
+		rbgConditionMessageEllipsis
+	require.Len(t, previous, rbgMessageByteLimit)
+
+	// The new failure starts with that fragment.
+	own := `annotations "rbg.workloads.x-k8s.io/group-gang-scheduling" and ` +
+		`"rbg.workloads.x-k8s.io/role-instance-gang-scheduling" cannot be set simultaneously`
+
+	require.False(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(own, 4)), storedBlocker(previous, 4), own),
+		"a different failure is a new warning even when its text starts like the extracted fragment")
+
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(rbgCarryingCondition(storedBlocker(own, 4)), storedBlocker(previous, 4), own,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: own}})
+	require.Len(t, recorder.Events, 1, "the new warning has to be emitted")
+}
+
+func TestRBGBlockerJoinedMessageDoesNotRepeatTheWarningWhenTruncated(t *testing.T) {
+	// An own message larger than the whole budget cannot be carried at the tail of a bounded
+	// message: the composed text is cut, so the stored blocker no longer ends with the own
+	// message. The gate compares the stored condition with the previous one rather than
+	// matching the own message inside it, so the warning still does not repeat. Matching the
+	// suffix here is what used to re-fire it on every retry of an oversized aggregate.
+	own := "spec.groupTemplate.spec.roles[0]: " + strings.Repeat("own-detail ", rbgMessageByteLimit/11+64)
+	require.Greater(t, len(own), rbgMessageByteLimit, "the fixture has to exceed the whole budget")
+
+	observations := make(map[string]risObservation, 200)
+	for i := 0; i < 200; i++ {
+		observations[fmt.Sprintf("role-%03d", i)] = risObservation{
+			generation: 3,
+			progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+				Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+				Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+			},
+		}
+	}
+
+	family, message := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.LessOrEqual(t, len(message), rbgMessageByteLimit, "the composed message has to fit the budget")
+	require.Contains(t, message, "affects 200 roles", "the summary still describes the family")
+
+	require.NotContains(t, message, own,
+		"the fixture has to be truncated inside the own message for the old suffix match to fail")
+
+	// The retry persists the same blocker, so nothing is emitted: the truncation no longer
+	// decides whether the warning repeats.
+	previous := storedBlocker(message, 4)
+	rbg := rbgCarryingCondition(previous)
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(rbg, previous.DeepCopy(), own, []preCheckEvent{
+		{reason: FailedReconcileWorkload, message: "Failed to validate role role-000 declaration, err: oversized"},
+	})
+	require.Empty(t, recorder.Events,
+		"an unchanged truncated blocker must not re-fire the buffered warning")
+
+	// Control: a different failure in the same generation is a new blocker and still warns. Both
+	// sides are built by the real builder from the error that produced them; they are different
+	// texts in the same blocker family, not the same text reused.
+	const other = "spec.groupTemplate.spec.roles[1]: workload type is not supported"
+	_, changedMessage := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: other})
+	changed := storedBlocker(changedMessage, 4)
+	r.emitPreCheckEvents(rbgCarryingCondition(changed), previous.DeepCopy(), other, []preCheckEvent{
+		{reason: FailedReconcileWorkload, message: other},
+	})
+	require.Len(t, recorder.Events, 1, "a changed blocker still emits its warning")
+}
+
+// storedBlocker builds the Progressing condition the status writer persists for a
+// configuration-family blocker, which is the shape the warning gate compares.
+func storedBlocker(message string, generation int64) *metav1.Condition {
+	return &metav1.Condition{
+		Type: string(workloadsv1alpha2.RoleBasedGroupProgressing), Status: metav1.ConditionTrue,
+		Reason: workloadconstants.ProgressingReasonInvalidSpec, Message: message,
+		ObservedGeneration: generation,
+	}
+}
+
+// rbgCarryingCondition is the object a status write left carrying cond.
+func rbgCarryingCondition(cond *metav1.Condition) *workloadsv1alpha2.RoleBasedGroup {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rbg", Namespace: "default", Generation: cond.ObservedGeneration},
+	}
+	apimeta.SetStatusCondition(&rbg.Status.Conditions, *cond)
+	return rbg
+}
+
+// TestPreCheckBlockerUnchangedWithTheOmittedRoleClause covers the stored blocker the writer
+// actually produces when the controller's own message fills the budget. The summary gives up its
+// room first, so it keeps no role names and states them as "; and N more" instead -- a clause
+// that carries the separator the gate uses to find the boundary. Reading the first separator
+// there takes the clause for the join, extracts "and N more; <error>" as the start of the own
+// message, and replays every buffered warning when the child part flips between the aggregate and
+// the bare error.
+func TestPreCheckBlockerUnchangedWithTheOmittedRoleClause(t *testing.T) {
+	observations := map[string]risObservation{}
+	for _, role := range []string{"prefill", "decode"} {
+		observations[role] = risObservation{
+			generation: 3,
+			progressing: &workloadsv1alpha2.RoleInstanceSetCondition{
+				Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+				Reason: workloadconstants.ProgressingReasonInvalidSpec, ObservedGeneration: 3,
+			},
+		}
+	}
+	// Long enough to take the whole budget, and carrying a separator of its own, so the case
+	// covers both boundaries the gate has to tell apart.
+	own := `annotations "rbg.workloads.x-k8s.io/workload-type" is unsupported: ` +
+		`apps/v1/StatefulSet; detail ` + strings.Repeat("e", rbgMessageByteLimit)
+
+	family, joined := rbgCurrentBlocker(observations, rbgRuntimeFacts{}, nil,
+		&rbgOwnBlocker{reason: workloadconstants.ProgressingReasonInvalidSpec, message: own})
+	require.Equal(t, workloadconstants.ProgressingReasonInvalidSpec, family)
+	require.Contains(t, joined, "; and ", "the fixture has to keep the omitted-role clause")
+	require.True(t, strings.HasSuffix(joined, rbgConditionMessageEllipsis),
+		"the fixture has to be cut, or it does not exercise the truncated form")
+
+	bare := boundConditionMessage(own)
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(bare, 4)), storedBlocker(joined, 4), own),
+		"the child blocker clearing must not replay the warning")
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(joined, 4)), storedBlocker(bare, 4), own),
+		"the child blocker appearing must not replay the warning either")
+
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(rbgCarryingCondition(storedBlocker(bare, 4)), storedBlocker(joined, 4), own,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: own}})
+	require.Empty(t, recorder.Events, "the flap must not replay the buffered warning")
+}
+
+// TestPreCheckBlockerUnchangedAcrossAChildReadFlap pins the gate against the child part of
+// the message moving underneath an unchanged preCheck failure. The writer stores the
+// child-aggregated "<family> affects roles ...; <own>" form when the RoleInstanceSet read
+// succeeds and the bare own message when it fails, and a role list that shrinks changes the
+// aggregate; none of those flips is a new failure, so none of them may replay the warning.
+func TestPreCheckBlockerUnchangedAcrossAChildReadFlap(t *testing.T) {
+	const own = `annotations "rbg.workloads.x-k8s.io/group-gang-scheduling" and ` +
+		`"rbg.workloads.x-k8s.io/role-instance-gang-scheduling" cannot be set simultaneously`
+	aggregated := workloadconstants.ProgressingReasonInvalidSpec +
+		" affects 2 roles prefill, decode; " + own
+	shrunk := workloadconstants.ProgressingReasonInvalidSpec +
+		" affects 1 role prefill; " + own
+
+	// The retry's read failed, so it stored the bare own message over the aggregate.
+	bare := rbgCarryingCondition(storedBlocker(own, 4))
+	require.True(t, preCheckBlockerUnchanged(bare, storedBlocker(aggregated, 4), own),
+		"a read failure that drops the child aggregate must not replay the warning")
+
+	// A role list that shrank changed the aggregate but not the failure.
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(shrunk, 4)), storedBlocker(aggregated, 4), own),
+		"a changed child role list must not replay the warning")
+
+	// The buffer itself stays quiet on the flap.
+	recorder := record.NewFakeRecorder(4)
+	r := &RoleBasedGroupReconciler{recorder: recorder}
+	r.emitPreCheckEvents(bare, storedBlocker(aggregated, 4), own, []preCheckEvent{
+		{reason: InvalidGangSchedulingAnnotations, message: own},
+	})
+	require.Empty(t, recorder.Events, "the flap must not replay the buffered warning")
+
+	// An own message long enough that the joined form is cut inside it. The child part still
+	// moves underneath, so the same failure may not replay the warning: the stored text carries
+	// the start of the own message, as many bytes as the summary prefix left.
+	long := strings.Repeat("e", rbgMessageByteLimit+1000)
+	oversized := long + " and the tail the budget cuts"
+	oversizedJoined := boundConditionMessage(
+		workloadconstants.ProgressingReasonInvalidSpec + " affects 1 role prefill; " + oversized)
+	require.True(t, strings.HasSuffix(oversizedJoined, rbgConditionMessageEllipsis),
+		"the fixture has to be cut short, or it does not exercise the truncated form")
+	require.True(t, len(oversizedJoined) > rbgMessageByteLimit-utf8.UTFMax,
+		"the cut has to land at the budget")
+	oversizedBare := boundConditionMessage(oversized)
+	require.True(t, strings.HasSuffix(oversizedBare, rbgConditionMessageEllipsis))
+
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(oversizedBare, 4)), storedBlocker(oversizedJoined, 4), oversized),
+		"an oversized joined message cut inside the own text must still match the bare form")
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(oversizedJoined, 4)), storedBlocker(oversizedBare, 4), oversized),
+		"the same flap in the other direction must match too")
+
+	oversizedRecorder := record.NewFakeRecorder(4)
+	oversizedReconciler := &RoleBasedGroupReconciler{recorder: oversizedRecorder}
+	oversizedReconciler.emitPreCheckEvents(
+		rbgCarryingCondition(storedBlocker(oversizedBare, 4)), storedBlocker(oversizedJoined, 4), oversized,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: oversized}},
+	)
+	require.Empty(t, oversizedRecorder.Events, "the oversized flap must not replay the buffered warning")
+
+	// The own message can carry the separator itself: a validation error echoes an annotation
+	// value verbatim, so "apps/v1/StatefulSet; detail" puts one inside the failure. The join is
+	// still the first separator in the stored text, and reading the last one would take that
+	// echoed value for the boundary and replay the warning on every flap.
+	withSeparator := `annotations "rbg.workloads.x-k8s.io/workload-type" is unsupported: ` +
+		`apps/v1/StatefulSet; detail ` + long
+	withSeparatorJoined := boundConditionMessage(
+		workloadconstants.ProgressingReasonInvalidSpec + " affects 1 role prefill; " + withSeparator)
+	require.True(t, strings.HasSuffix(withSeparatorJoined, rbgConditionMessageEllipsis))
+	require.Greater(t, strings.Count(withSeparatorJoined, rbgBlockerOwnMessageSeparator), 1,
+		"the fixture has to carry a separator inside the own text, or it does not exercise the boundary")
+	require.True(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(boundConditionMessage(withSeparator), 4)),
+		storedBlocker(withSeparatorJoined, 4), withSeparator),
+		"a separator inside the own text must not be read as the boundary with the child summary")
+
+	// Control: a different oversized failure that diverges before the cut is a new failure.
+	diverged := "d" + long[1:] + " and the tail the budget cuts"
+	require.False(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(boundConditionMessage(diverged), 4)),
+		storedBlocker(oversizedJoined, 4), diverged),
+		"a different oversized failure is a new warning")
+
+	// Control: a different preCheck failure in the same generation is still reported.
+	other := own + "; a second, different failure"
+	require.False(t, preCheckBlockerUnchanged(
+		rbgCarryingCondition(storedBlocker(other, 4)), storedBlocker(aggregated, 4), other),
+		"a new failure is a new warning")
+	r.emitPreCheckEvents(rbgCarryingCondition(storedBlocker(other, 4)), storedBlocker(aggregated, 4), other,
+		[]preCheckEvent{{reason: InvalidGangSchedulingAnnotations, message: other}})
+	require.Len(t, recorder.Events, 1, "a new failure must still emit")
 }
