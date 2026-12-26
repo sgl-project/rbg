@@ -80,8 +80,11 @@ func rbgBlockerOwnReserve(own string) int {
 func rbgBlockerMessage(family string, roles []string, reserve int) string {
 	sorted := sortedCopy(roles)
 	if family == constants.ProgressingReasonInvalidSpec {
-		// Only this family's summary is joined to a controller message, so only this one can have
-		// its role names mistaken for the join. The other families keep their names exactly.
+		// Only InvalidSpec needs its role names rewritten: the preCheck warning gate parses the
+		// stored message of this family to tell an unchanged failure from a new one, so a role
+		// name that reads like the join separator would replay a warning that did not change.
+		// Other families are joined to controller messages as well, but nothing parses their
+		// text, so they keep the role names exactly as stored.
 		sorted = rbgRoleNamesForSummary(sorted)
 	}
 	noun := "roles"

@@ -3351,9 +3351,10 @@ func TestRBGBlockerRoleNameSeparatorDoesNotMimicTheJoin(t *testing.T) {
 	}
 }
 
-// TestRBGBlockerOtherFamiliesKeepTheRoleNameExactly covers a family whose summary is never joined
-// to a controller message. Only InvalidSpec is, so only its names are rewritten and the others
-// report the role name as stored.
+// TestRBGBlockerOtherFamiliesKeepTheRoleNameExactly covers a family whose summary is never parsed
+// back. Other families are joined to controller messages too, but the preCheck warning gate only
+// reads InvalidSpec messages, so only those role names are rewritten and the rest report the name
+// as stored.
 func TestRBGBlockerOtherFamiliesKeepTheRoleNameExactly(t *testing.T) {
 	message := rbgBlockerMessage(workloadconstants.ProgressingReasonRestartBudgetExceeded,
 		[]string{"preflight; canary"}, 0)
