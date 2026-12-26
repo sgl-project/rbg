@@ -27,17 +27,20 @@ import (
 	"strings"
 	"time"
 
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
 const groupSetReplicasAnnotation = constants.RBGPrefix + "groupset-observed-replicas"
@@ -108,18 +111,125 @@ func groupSetNameOrdinal(set *workloadsv1alpha2.RoleBasedGroupSet, child *worklo
 	return index, err == nil && index >= 0 && strconv.Itoa(index) == suffix
 }
 
+// Metadata-only writes keep the old generation. Only the echoed request proves completion.
+func groupSetRequestPending(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	request, ok := child.Annotations[constants.RolloutRequestAnnotationKey]
+	return ok && child.Status.ObservedRolloutRequest != request
+}
+
 func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
 	if !child.DeletionTimestamp.IsZero() || child.Status.ObservedGeneration < child.Generation ||
-		!meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) {
-		return false
-	}
-	// Metadata-only writes keep the old generation, so only the echoed request proves the child
-	// rolled out the object the set last wrote.
-	if request, ok := child.Annotations[constants.RolloutRequestAnnotationKey]; ok && child.Status.ObservedRolloutRequest != request {
+		!meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) || groupSetRequestPending(child) {
 		return false
 	}
 	rolling := meta.FindStatusCondition(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress))
 	return rolling == nil || (rolling.ObservedGeneration >= child.Generation && rolling.Status == metav1.ConditionFalse)
+}
+
+// A role pause or partition can leave old replicas serving indefinitely. Count
+// that capacity only when the child has observed its target and stopped updating.
+// Completion and status still require groupSetChildReady.
+func groupSetChildAvailable(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	return groupSetChildReady(child) || (!groupSetRequestPending(child) && groupSetChildServing(child, nil))
+}
+
+func currentGroupSetChildCondition(child *workloadsv1alpha2.RoleBasedGroup, kind workloadsv1alpha2.RoleBasedGroupConditionType) *metav1.Condition {
+	condition := meta.FindStatusCondition(child.Status.Conditions, string(kind))
+	if condition == nil || condition.ObservedGeneration != child.Generation {
+		return nil
+	}
+	return condition
+}
+
+// A replacement can release a stable pause or supersede a blocked template.
+// Neither case acknowledges the rollout request or makes the child complete.
+func groupSetChildServing(child *workloadsv1alpha2.RoleBasedGroup, target *workloadsv1alpha2.RoleBasedGroupTemplateSpec) bool {
+	if !child.DeletionTimestamp.IsZero() || child.Status.ObservedGeneration != child.Generation {
+		return false
+	}
+	ready := currentGroupSetChildCondition(child, workloadsv1alpha2.RoleBasedGroupReady)
+	rolling := currentGroupSetChildCondition(child, workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress)
+	progress := currentGroupSetChildCondition(child, workloadsv1alpha2.RoleBasedGroupProgressing)
+	if ready == nil || ready.Status != metav1.ConditionTrue || rolling == nil || rolling.Status != metav1.ConditionTrue || progress == nil {
+		return false
+	}
+	blocked := target != nil && groupSetChildBlocked(progress)
+	if blocked {
+		// A blocked request may never be acknowledged. Only a different spec can
+		// supersede it: a metadata-only write would leave this generation current.
+		if groupSetRequestPending(child) && apiequality.Semantic.DeepEqual(groupSetChildTemplate(child).Spec, target.Spec) {
+			return false
+		}
+	} else if progress.Status != metav1.ConditionFalse ||
+		(progress.Reason != constants.ProgressingReasonPaused && progress.Reason != constants.ProgressingReasonConverged) {
+		return false
+	}
+	var next workloadsv1alpha2.RoleBasedGroup
+	if target != nil {
+		next.Spec = target.Spec
+	}
+	held := false
+	for i := range child.Spec.Roles {
+		role := &child.Spec.Roles[i]
+		status, found := child.GetRoleStatus(role.Name)
+		if !found || role.Replicas == nil || status.Replicas != *role.Replicas || status.ReadyReplicas != status.Replicas {
+			return false
+		}
+		if status.UpdatedReplicas == status.Replicas {
+			continue
+		}
+		remaining := int(status.Replicas - status.UpdatedReplicas)
+		if !roleHoldsReplicas(role, remaining) {
+			return false
+		}
+		if target == nil {
+			held = true
+			continue
+		}
+		if nextRole, err := next.GetRole(role.Name); err != nil || !roleHoldsReplicas(nextRole, remaining) {
+			held = true
+		}
+	}
+	return blocked || held
+}
+
+func roleHoldsReplicas(role *workloadsv1alpha2.RoleSpec, remaining int) bool {
+	if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil {
+		return false
+	}
+	strategy := role.RolloutStrategy.RollingUpdate
+	partition, err := utils.CalculatePartitionReplicas(strategy.Partition, role.Replicas)
+	return err == nil && (strategy.Paused || remaining <= partition)
+}
+
+func groupSetChildBlocked(progress *metav1.Condition) bool {
+	return progress != nil && progress.Status == metav1.ConditionTrue && isRBGBlockerFamily(progress.Reason)
+}
+
+func groupSetChildNeedsCoverage(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	if !meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) {
+		return false
+	}
+	return child.Status.ObservedGeneration < child.Generation || groupSetRequestPending(child) ||
+		groupSetChildBlocked(currentGroupSetChildCondition(child, workloadsv1alpha2.RoleBasedGroupProgressing))
+}
+
+type groupSetBudget struct {
+	serving sets.Set[string]
+	floor   int
+}
+
+func (b *groupSetBudget) reserve(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	if b.serving.Has(child.Name) {
+		if b.serving.Len() <= b.floor {
+			return false
+		}
+		b.serving.Delete(child.Name)
+		return true
+	}
+	// A delayed observation must not make a serving group disposable.
+	return b.serving.Len() >= b.floor ||
+		!meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))
 }
 
 // requestGroupSetChildRollout must be applied to every budgeted write of an existing child, so the
@@ -301,7 +411,7 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 	current, update *groupSetRevision, limits groupSetRolloutLimits,
 ) (bool, error) {
 	replicas := int(*set.Spec.Replicas)
-	existing, ready, changed, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, replicas, limits)
+	existing, budget, changed, err := r.deleteOutOfRangeGroupSetChildren(ctx, set, children, replicas, limits)
 	if err != nil || changed {
 		return changed, err
 	}
@@ -357,7 +467,7 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 		return true, nil
 	}
 
-	outdated, accounting := r.classifyGroupSetChildrenForRollout(existing, replicas, limits, update)
+	outdated, accounting := r.classifyGroupSetChildrenForRollout(existing, replicas, limits, update, &budget)
 
 	if !limits.inPlaceUpdate {
 		changed, err = r.warmUpGroupSetSurge(ctx, set, existing, replicas, limits, update, accounting, capacity)
@@ -366,7 +476,7 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 		}
 	}
 
-	updated, err := r.rolloutGroupSetChildren(ctx, set, children, existing, outdated, ready, replicas, limits, update)
+	updated, err := r.rolloutGroupSetChildren(ctx, set, children, existing, outdated, budget, replicas, limits, update)
 	return changed || updated, err
 }
 
@@ -404,17 +514,16 @@ func convergeTemplateOwnedAnnotations(
 // deleteOutOfRangeGroupSetChildren repairs the ordinal label of a child whose name still maps to an
 // ordinal below replicas+maxSurge, removes the other children with a broken ordinal label or an
 // ordinal at or above replicas+maxSurge, and returns the remaining children by ordinal plus the
-// ready count the delete budget below is measured against.
+// remaining availability budget.
 func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
 	replicas int, limits groupSetRolloutLimits,
-) (map[int]*workloadsv1alpha2.RoleBasedGroup, int, bool, error) {
-	minimumReady := max(0, replicas-limits.maxUnavailable)
+) (map[int]*workloadsv1alpha2.RoleBasedGroup, groupSetBudget, bool, error) {
+	budget := groupSetBudget{serving: sets.New[string](), floor: max(0, replicas-limits.maxUnavailable)}
 	existing := make(map[int]*workloadsv1alpha2.RoleBasedGroup, len(children.Items))
-	ready := 0
 	for i := range children.Items {
-		if groupSetChildReady(&children.Items[i]) {
-			ready++
+		if groupSetChildAvailable(&children.Items[i]) {
+			budget.serving.Insert(children.Items[i].Name)
 		}
 	}
 	changed := false
@@ -427,20 +536,16 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 			if nameIndex, ok := groupSetNameOrdinal(set, child); ok && nameIndex < replicas+limits.maxSurge {
 				repaired, err := r.restoreGroupSetChildIdentity(ctx, child, set.Name, strconv.Itoa(nameIndex))
 				if err != nil {
-					return existing, ready, changed, err
+					return existing, budget, changed, err
 				}
 				changed = changed || repaired
 				continue
 			}
 		}
 		if !valid || index >= replicas+limits.maxSurge {
-			isReady := groupSetChildReady(child)
-			if child.DeletionTimestamp.IsZero() && (!isReady || ready > minimumReady) {
+			if child.DeletionTimestamp.IsZero() && budget.reserve(child) {
 				if err := r.deleteRollingGroupSetChild(ctx, child); err != nil {
-					return existing, ready, changed, err
-				}
-				if isReady {
-					ready--
+					return existing, budget, changed, err
 				}
 				changed = true
 			}
@@ -448,7 +553,7 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 		}
 		existing[index] = child
 	}
-	return existing, ready, changed, nil
+	return existing, budget, changed, nil
 }
 
 // fillMissingGroupSetBaseOrdinals creates the base groups whose ordinals are not currently
@@ -508,26 +613,34 @@ type groupSetSurgeAccounting struct {
 	// readyBase counts the base groups ready now. Every other replica has already spent part of the
 	// unavailable budget, whether it is a failure, a termination or an update in flight.
 	readyBase int
+	// A blocked or unacknowledged group may still be serving.
+	coverDeficit bool
 }
 
 func (r *RoleBasedGroupSetReconciler) classifyGroupSetChildrenForRollout(
 	existing map[int]*workloadsv1alpha2.RoleBasedGroup, replicas int,
-	limits groupSetRolloutLimits, update *groupSetRevision,
+	limits groupSetRolloutLimits, update *groupSetRevision, budget *groupSetBudget,
 ) ([]*workloadsv1alpha2.RoleBasedGroup, groupSetSurgeAccounting) {
 	var outdated []*workloadsv1alpha2.RoleBasedGroup
-	accounting := groupSetSurgeAccounting{}
+	var accounting groupSetSurgeAccounting
 	for index, child := range existing {
-		isBase := index < replicas
-		if isBase && groupSetChildReady(child) {
-			accounting.readyBase++
+		replace := index >= limits.partition && child.DeletionTimestamp.IsZero() && !r.groupSetMatchesRevision(child, update)
+		if replace {
+			outdated = append(outdated, child)
 		}
-		if index < limits.partition || !child.DeletionTimestamp.IsZero() || r.groupSetMatchesRevision(child, update) {
+		if index >= replicas {
 			continue
 		}
-		outdated = append(outdated, child)
-		// A group that is already down frees its own slot, so only a serving group needs surge.
-		if isBase && groupSetChildReady(child) {
-			accounting.servingOutdated++
+		if replace && !budget.serving.Has(child.Name) && groupSetChildServing(child, update.template) {
+			budget.serving.Insert(child.Name)
+		}
+		if budget.serving.Has(child.Name) {
+			accounting.readyBase++
+			if replace {
+				accounting.servingOutdated++
+			}
+		} else if replace && groupSetChildNeedsCoverage(child) {
+			accounting.coverDeficit = true
 		}
 	}
 	return outdated, accounting
@@ -541,7 +654,7 @@ func (r *RoleBasedGroupSetReconciler) warmUpGroupSetSurge(
 	// Surge must cover both the serving batch and any existing deficit below the availability floor.
 	floor := max(0, replicas-limits.maxUnavailable)
 	needed := 0
-	if accounting.servingOutdated > 0 {
+	if accounting.servingOutdated > 0 || accounting.coverDeficit {
 		needed = min(limits.maxSurge, max(0, accounting.servingOutdated+floor-accounting.readyBase))
 	}
 	for index := range existing {
@@ -567,9 +680,8 @@ func (r *RoleBasedGroupSetReconciler) warmUpGroupSetSurge(
 func (r *RoleBasedGroupSetReconciler) rolloutGroupSetChildren(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
 	existing map[int]*workloadsv1alpha2.RoleBasedGroup, outdated []*workloadsv1alpha2.RoleBasedGroup,
-	ready, replicas int, limits groupSetRolloutLimits, update *groupSetRevision,
+	budget groupSetBudget, replicas int, limits groupSetRolloutLimits, update *groupSetRevision,
 ) (bool, error) {
-	minimumReady := max(0, replicas-limits.maxUnavailable)
 	reclaimSurge := r.groupSetPartitionReady(set, children, update, limits.partition)
 	if reclaimSurge {
 		outdated = nil
@@ -586,19 +698,16 @@ func (r *RoleBasedGroupSetReconciler) rolloutGroupSetChildren(
 	})
 	changed := false
 	for _, child := range outdated {
-		isReady := groupSetChildReady(child)
-		if isReady && ready <= minimumReady {
+		inPlace := !reclaimSurge && (limits.inPlaceUpdate || groupSetOnlyReplicasChanged(child, update.template))
+		if !budget.reserve(child) {
 			continue
 		}
-		if !reclaimSurge && (limits.inPlaceUpdate || groupSetOnlyReplicasChanged(child, update.template)) {
+		if inPlace {
 			if err := r.updateRollingGroupSetChild(ctx, set, child, update); err != nil {
 				return changed, err
 			}
 		} else if err := r.deleteRollingGroupSetChild(ctx, child); err != nil {
 			return changed, err
-		}
-		if isReady {
-			ready--
 		}
 		changed = true
 	}
