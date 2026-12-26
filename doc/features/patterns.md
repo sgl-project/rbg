@@ -10,6 +10,35 @@ In v1alpha2, RoleBasedGroup supports three workload patterns for different deplo
 | `leaderWorkerPattern` | Leader + workers per instance | Tensor parallelism, multi-node inference |
 | `customComponentsPattern` | Heterogeneous pod groups | Disaggregated inference, custom pod compositions |
 
+## Shared headless Service
+
+RoleBasedGroup chooses the shared Service name and Pod selector for each role. It writes both to
+`RoleInstanceSet.spec.sharedHeadlessService`. The `annotationKeys` list selects which annotations
+to copy from the set. The optional `annotations` map preserves explicit role values that differ
+from the set's defaults, including empty strings. RoleInstanceSet derives the Service labels from
+its selector and the role size from its replica count. This configuration sits outside
+`spec.roleInstanceTemplate` and its revision.
+
+RoleInstanceSet repairs selector changes in place and recreates a deleted Service under the
+saved name. It manages only that name. Other Services can share the same owner without blocking
+repair. If the target is being deleted or does not belong to this set, the controller retries
+without taking it over. Instance reconciliation and dependent roles can proceed during retries.
+
+If a referenced annotation is missing from the set, repair preserves its value on the existing
+Service. A recreated Service omits that key until the annotation returns. Explicit overrides,
+including empty strings, still apply.
+
+A set without a delegation or controller owner leaves Services alone. The Service name is
+immutable while delegated. Removing the delegation stops repair and leaves the Service in place.
+A subsequent delegation can name a different Service. For RoleBasedGroup-managed sets, let the
+parent maintain the delegation so that existing Pods keep their DNS names.
+
+For `leaderWorkerPattern`, `sharedServiceSelection` defaults to `LeaderOnly`. Set it to `All` to include
+workers. Changing this policy also changes the worker component's `serviceName` and can trigger a
+rollout. Other patterns select all role Pods. RoleInstance uses each component's `serviceName` for Pod
+DNS. A custom component can specify its own Service without transferring management of that Service
+to the RoleInstanceSet.
+
 ## standalonePattern
 
 The simplest pattern where each instance is a single pod. Suitable for:

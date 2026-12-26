@@ -231,6 +231,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &workloadsv1alpha2.ScalingCoordinationStrategyApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("SchedulingCoordinationStrategy"):
 		return &workloadsv1alpha2.SchedulingCoordinationStrategyApplyConfiguration{}
+	case v1alpha2.SchemeGroupVersion.WithKind("SharedHeadlessServiceSpec"):
+		return &workloadsv1alpha2.SharedHeadlessServiceSpecApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("StandalonePattern"):
 		return &workloadsv1alpha2.StandalonePatternApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("TemplateRef"):

@@ -74,7 +74,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		pending *workloadsv1alpha2.RoleBasedGroup
 
 		// before is the pre-upgrade snapshot every phase 3 assertion compares against.
-		before map[string]RBGSnapshot
+		before                  map[string]RBGSnapshot
+		rewrites                recordedRewrites
+		expectSharedServiceSpec bool
+		standaloneServiceBefore corev1.Service
 		// preUpgradeMark bounds the event search: only pod-removal events recorded
 		// after this point can have been caused by the upgrade.
 		preUpgradeMark metav1.Time
@@ -227,6 +230,17 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 			reportProblems("the pre-upgrade baseline is not ready", baselineProblems(before))
 
+			group := findFixture(rbgs, fxStandalone)
+			role := &group.Spec.Roles[0]
+			key := client.ObjectKey{Namespace: f.Namespace, Name: group.GetServiceName(role)}
+			gomega.Expect(f.Client.Get(f.Ctx, key, &standaloneServiceBefore)).To(gomega.Succeed())
+			for k, v := range group.GetCommonLabelsFromRole(role) {
+				gomega.Expect(standaloneServiceBefore.Labels).To(gomega.HaveKeyWithValue(k, v))
+			}
+			for k, v := range group.GetCommonAnnotationsFromRole(role) {
+				gomega.Expect(standaloneServiceBefore.Annotations).To(gomega.HaveKeyWithValue(k, v))
+			}
+
 			ginkgo.By(fmt.Sprintf("captured %d RoleBasedGroups before the upgrade", len(before)))
 			printSnapshots(before)
 
@@ -353,6 +367,11 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// The readiness gate needs an object that already exists and is readable
 			// through the only served version (v1alpha2).
 			waitForUpgradeReady(f, fxStandalone)
+			rewrites = fromProfile().rewrites
+			expectSharedServiceSpec = targetHasSharedServiceSpec(f)
+			if expectSharedServiceSpec {
+				gomega.Expect(rewrites.recordSharedServiceSpecs(f.Namespace, before)).To(gomega.Succeed())
+			}
 		},
 	)
 
@@ -373,11 +392,18 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			after := waitQuiesced(f, mutated...)
 
 			fs := &findings{}
-			runDetectors(fs, f, before, after, preUpgradeMark, fromProfile().rewrites, mutated)
+			runDetectors(fs, f, before, after, preUpgradeMark, rewrites, mutated)
 			fs.report()
 			expectMigratedPodLabels(after)
 		},
 	)
+
+	ginkgo.It("[phase 3] preserves the shared Service labels and annotations", func() {
+		after := &corev1.Service{}
+		gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(&standaloneServiceBefore), after)).To(gomega.Succeed())
+		gomega.Expect(after.Labels).To(gomega.Equal(standaloneServiceBefore.Labels))
+		gomega.Expect(after.Annotations).To(gomega.Equal(standaloneServiceBefore.Annotations))
+	})
 
 	ginkgo.It("[phase 3] stops serving v1alpha1 after the upgrade", func() {
 		// The four dual-version CRDs are the upgrade contract: their v1alpha1
@@ -418,6 +444,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// fixture is the one object allowed to change its revision and replace its
 		// pod during the hop.
 		want := exclusiveBefore.ris.Spec.DeepCopy()
+		gomega.Expect(want.SharedHeadlessService).To(gomega.BeNil())
+		if expectSharedServiceSpec {
+			want.SharedHeadlessService = expectedSharedServiceSpec(exclusiveGroup, &exclusiveGroup.Spec.Roles[0])
+		}
 		want.RoleInstanceTemplate.Components[0].Template.Spec.Affinity = exclusiveTopologyAffinity(
 			exclusiveGroup, constants.GroupUIDLabelKey,
 		)
@@ -566,7 +596,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// contract is that each child's ConfigMap exists and continues to follow
 			// its spec. The legacy child's strategy and revision changes are
 			// checked separately by the snapshot detectors.
-			expectSetChildrenMaintainDiscoveryConfig(f, before, fromProfile().rewrites.discoveryConfigChildren)
+			expectSetChildrenMaintainDiscoveryConfig(f, before, rewrites.discoveryConfigChildren)
 		},
 	)
 
@@ -831,7 +861,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			checkSameRBGSet(fs, baseline, after)
 			checkNoPodChurn(fs, baseline, after)
 			checkNoRestarts(fs, baseline, after)
-			checkOwnersStable(fs, baseline, after, fromProfile().rewrites.specRewrites)
+			checkOwnersStable(fs, baseline, after, rewrites.specRewrites)
 			checkDiscoveryConfigVersionStable(fs, baseline, after)
 			fs.report()
 		},

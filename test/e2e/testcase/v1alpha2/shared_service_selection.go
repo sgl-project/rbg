@@ -20,11 +20,13 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,6 +40,61 @@ import (
 
 func RunSharedServiceSelectionTestCases(f *framework.Framework) {
 	ginkgo.Describe("shared service selection", ginkgo.Label("feature"), func() {
+		ginkgo.It("should let the RoleInstanceSet repair and recreate its shared headless Service", func() {
+			rbg := wrappersv2.BuildBasicRoleBasedGroup("shared-service-repair", f.Namespace).Obj()
+			f.RegisterDebugFn(func() {
+				dumpDebugInfo(f, rbg)
+				dumpSharedServiceSelectionDebugInfo(f, rbg, rbg.Spec.Roles[0].Name)
+			})
+			gomega.Expect(f.Client.Create(f.Ctx, rbg)).Should(gomega.Succeed())
+			f.ExpectRbgV2Equal(rbg)
+
+			role := &rbg.Spec.Roles[0]
+			ris := &workloadsv1alpha2.RoleInstanceSet{}
+			risKey := client.ObjectKey{Namespace: f.Namespace, Name: rbg.GetWorkloadName(role)}
+			gomega.Expect(f.Client.Get(f.Ctx, risKey, ris)).Should(gomega.Succeed())
+			owner := metav1.NewControllerRef(ris, pkgutils.GetRoleInstanceSetGVK())
+			svcName := rbg.GetServiceName(role)
+			selector := map[string]string{
+				constants.GroupNameLabelKey: rbg.Name,
+				constants.RoleNameLabelKey:  role.Name,
+			}
+			svc := expectServiceSelector(f, f.Namespace, svcName, selector)
+			// Remove this exception when the release matrix drops this pre-delegation image.
+			if ris.Spec.SharedHeadlessService == nil {
+				deploy, err := f.Clientset.AppsV1().Deployments(controllerNamespace()).Get(
+					f.Ctx, "rbgs-controller-manager", metav1.GetOptions{},
+				)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				for _, container := range deploy.Spec.Template.Spec.Containers {
+					if strings.HasSuffix(container.Image, "/rbgs-controller:v0.10.0-90a23da2") {
+						owner.Controller = nil
+						gomega.Expect(svc.OwnerReferences).To(gomega.ContainElement(*owner))
+						ginkgo.Skip("Verified the legacy Service owner. Controller v0.10.0-90a23da2 predates RIS repair and recreation.")
+					}
+				}
+			}
+			gomega.Expect(ris.Spec.SharedHeadlessService).NotTo(gomega.BeNil())
+			gomega.Expect(ris.Spec.SharedHeadlessService.Name).To(gomega.Equal(svcName))
+			gomega.Expect(ris.Spec.SharedHeadlessService.Selector).To(gomega.Equal(selector))
+			gomega.Expect(metav1.GetControllerOf(svc)).Should(gomega.Equal(owner))
+
+			ginkgo.By("Changing only the Service selector and waiting for in-place repair")
+			svc.Spec.Selector[constants.RoleNameLabelKey] = "wrong-role"
+			gomega.Expect(f.Client.Update(f.Ctx, svc)).Should(gomega.Succeed())
+			gomega.Expect(svc.Spec.Selector).ShouldNot(gomega.Equal(selector))
+			repaired := expectServiceSelector(f, f.Namespace, svcName, selector)
+			gomega.Expect(repaired.UID).Should(gomega.Equal(svc.UID))
+
+			ginkgo.By("Deleting the Service and waiting for a new one under the same name")
+			gomega.Expect(f.Client.Delete(f.Ctx, repaired, client.Preconditions{UID: &repaired.UID})).Should(gomega.Succeed())
+			recreated := expectServiceSelector(f, f.Namespace, svcName, selector)
+			gomega.Expect(recreated.UID).ShouldNot(gomega.Equal(svc.UID))
+			gomega.Expect(metav1.GetControllerOf(recreated)).Should(gomega.Equal(owner))
+			gomega.Expect(recreated.Spec.ClusterIP).Should(gomega.Equal(corev1.ClusterIPNone))
+			gomega.Expect(recreated.Spec.PublishNotReadyAddresses).Should(gomega.BeTrue())
+		})
+
 		ginkgo.It("should follow the policy round trip between LeaderOnly and All", func() {
 			role := wrappersv2.BuildLeaderWorkerRole("decode").Obj()
 			role.LeaderWorkerPattern.Template = &corev1.PodTemplateSpec{
@@ -174,10 +231,14 @@ func expectServiceSelector(
 ) *corev1.Service {
 	logger := log.FromContext(f.Ctx).WithValues("service", client.ObjectKey{Namespace: namespace, Name: name})
 
-	svc := &corev1.Service{}
+	var svc *corev1.Service
 	gomega.Eventually(func() bool {
+		svc = &corev1.Service{}
 		if err := f.Client.Get(f.Ctx, client.ObjectKey{Namespace: namespace, Name: name}, svc); err != nil {
 			logger.Error(err, "failed to get service")
+			return false
+		}
+		if svc.DeletionTimestamp != nil {
 			return false
 		}
 		if !reflect.DeepEqual(svc.Spec.Selector, expectedSelector) {
@@ -191,7 +252,7 @@ func expectServiceSelector(
 		return true
 	}, testutils.Timeout, testutils.Interval).Should(gomega.BeTrue())
 
-	return svc.DeepCopy()
+	return svc
 }
 
 func expectLeaderWorkerPods(

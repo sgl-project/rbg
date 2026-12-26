@@ -220,6 +220,46 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+              sharedHeadlessService:
+                description: |-
+                  SharedHeadlessService describes the headless Service managed for this set, outside
+                  the instance revision. If absent, the controller leaves Services alone.
+                properties:
+                  annotationKeys:
+                    description: AnnotationKeys selects annotations to copy from the
+                      set's metadata.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      Annotations overrides copied values when the role and set differ.
+                      The controller always derives role size from the replica count.
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  name:
+                    description: Name preserves the DNS binding across Service deletion
+                      and recreation.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: the shared Service name is immutable
+                      rule: self == oldSelf
+                  selector:
+                    additionalProperties:
+                      type: string
+                    description: Selector is the final Pod selector resolved by RoleBasedGroup.
+                    minProperties: 2
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - name
+                - selector
+                type: object
               updateStrategy:
                 description: |-
                   UpdateStrategy indicates the UpdateStrategy that will be employed to
