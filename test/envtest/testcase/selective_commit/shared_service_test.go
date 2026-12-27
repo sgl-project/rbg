@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
@@ -491,7 +492,8 @@ func TestCustomSharedServiceBinding(t *testing.T) {
 	}
 }
 
-func TestIndependentServiceDelegation(t *testing.T) {
+func newIndependentServiceEnvtest(t *testing.T) (client.Client, *workloadsv1alpha2.RoleInstanceSet) {
+	t.Helper()
 	_, file, _, _ := runtime.Caller(0)
 	crd := filepath.Join(filepath.Dir(file), "../../../../config/crd/bases/workloads.x-k8s.io_roleinstancesets.yaml")
 	c := startEnvtest(t, &envtest.Environment{CRDDirectoryPaths: []string{crd}, ErrorIfCRDPathMissing: true})
@@ -521,6 +523,12 @@ func TestIndependentServiceDelegation(t *testing.T) {
 	}
 	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "main", ServiceName: "user-managed"}}
 	require.NoError(t, c.Create(ctx, set, client.FieldOwner("example-controller")))
+	return c, set
+}
+
+func TestIndependentServiceDelegation(t *testing.T) {
+	c, set := newIndependentServiceEnvtest(t)
+	ctx := t.Context()
 	services := roleinstanceset.NewServiceReconciler(c, c)
 	require.NoError(t, services.Reconcile(ctx, set))
 	key := client.ObjectKey{Namespace: set.Namespace, Name: "custom-dns"}
@@ -556,6 +564,69 @@ func TestIndependentServiceDelegation(t *testing.T) {
 	require.True(t, metav1.IsControlledBy(got, set))
 	require.NoError(t, c.Get(ctx, key, got))
 	require.Equal(t, old.ResourceVersion, got.ResourceVersion)
+}
+
+type serviceWriteClient struct {
+	client.Client
+	beforeWrite func()
+}
+
+func (c serviceWriteClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	c.beforeWrite()
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c serviceWriteClient) Apply(ctx context.Context, obj apiruntime.ApplyConfiguration, opts ...client.ApplyOption) error {
+	c.beforeWrite()
+	return c.Client.Apply(ctx, obj, opts...)
+}
+
+func TestSharedServiceReplacementBeforeWrite(t *testing.T) {
+	for _, operation := range []string{"create", "apply"} {
+		t.Run(operation, func(t *testing.T) {
+			c, set := newIndependentServiceEnvtest(t)
+			ctx := t.Context()
+			key := client.ObjectKey{Namespace: set.Namespace, Name: set.Spec.SharedHeadlessService.Name}
+			owned := &corev1.Service{}
+			if operation == "apply" {
+				require.NoError(t, roleinstanceset.NewServiceReconciler(c, c).Reconcile(ctx, set))
+				require.NoError(t, c.Get(ctx, key, owned))
+				require.True(t, metav1.IsControlledBy(owned, set))
+				owned.Spec.Selector = map[string]string{"app": "drifted"}
+				require.NoError(t, c.Update(ctx, owned))
+			}
+
+			// A non-controller owner allows an unguarded apply to take over the Service.
+			foreign := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: key.Name, Namespace: key.Namespace,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: workloadsv1alpha2.GroupVersion.String(), Kind: "RoleInstanceSet", Name: "other", UID: "other-uid",
+					}},
+					Labels:      map[string]string{"app": "other"},
+					Annotations: map[string]string{"example.org/shared": "other"},
+				},
+				Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{"app": "other"}},
+			}
+			writer := serviceWriteClient{Client: c, beforeWrite: func() {
+				if operation == "apply" {
+					require.NoError(t, c.Delete(ctx, owned))
+				}
+				require.NoError(t, c.Create(ctx, foreign))
+			}}
+			err := roleinstanceset.NewServiceReconciler(writer, c).Reconcile(ctx, set)
+			require.NotEmpty(t, foreign.UID, "expected a Service write attempt")
+			require.NotEqual(t, owned.UID, foreign.UID)
+			got := &corev1.Service{}
+			require.NoError(t, c.Get(ctx, key, got))
+			require.Equal(t, foreign, got)
+			if operation == "create" {
+				require.True(t, apierrors.IsAlreadyExists(err), "%v", err)
+			} else {
+				require.True(t, apierrors.IsConflict(err), "%v", err)
+			}
+		})
+	}
 }
 
 func TestSharedServiceRequiresUpdatedCRD(t *testing.T) {
