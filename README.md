@@ -186,6 +186,22 @@ spec:
 
 ---
 
+### Coordinating workload versions
+
+Set `spec.version: v1` on a v1alpha2 RoleBasedGroup to label Pods across all
+roles with `rbg.workloads.x-k8s.io/version-group=v1`. Use a Kubernetes label
+value and change it only when workers need a separate compatibility group.
+Omitting the field leaves existing workloads unchanged. Clearing it rolls
+back the injected label.
+
+When only the Prefill image changes, bumping the version also moves Decode
+through the usual rolling update. With the default strategy, Decode updates
+its label in place. Explicit recreation strategies still apply. Configure a
+`CoordinatedPolicy` with `rollingUpdate.maxSkew` to bound progress across roles.
+Without it, roles roll independently. The policy does not guarantee a ready
+pair per version. For sgl-router discovery, provide a Service per role and
+version with matching selectors and version labels.
+
 ## 🖥️ CLI Tool
 
 kubectl-rbg is a CLI tool for managing RBG resources and LLM deployments.

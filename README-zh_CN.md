@@ -183,6 +183,17 @@ spec:
 
 ---
 
+### 协调工作负载版本
+
+在 v1alpha2 RoleBasedGroup 上设置 `spec.version: v1`，各角色的 Pod 就会带上
+`rbg.workloads.x-k8s.io/version-group=v1`。版本号需符合 Kubernetes 标签值格式。
+仅在新旧 worker 需要隔离时修改版本号。未设置该字段的已有工作负载不受影响，清空字段会随滚动更新移除注入的标签。
+
+即使只修改 Prefill 镜像，提升版本号也会让 Decode 参与滚动更新。默认策略下 Decode 原地更新标签，
+显式配置的重建策略仍然生效。可通过 `CoordinatedPolicy` 的 `rollingUpdate.maxSkew`
+约束角色间的进度差，否则各角色独立滚更。协调策略不保证每个版本始终有可用的 P/D 组合。
+使用 sgl-router 服务发现时，需为每个角色的每个版本分别配置 Service，并设置对应的选择器和版本标签。
+
 ## 🖥️ CLI 工具
 
 kubectl-rbg 是管理 RBG 资源和 LLM 部署的 CLI 工具。

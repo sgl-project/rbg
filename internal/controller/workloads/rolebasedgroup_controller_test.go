@@ -411,6 +411,44 @@ func TestRBGPredicateExclusiveTopologyAnnotation(t *testing.T) {
 	}
 }
 
+func TestVersionChangeStartsCoordinatedRolloutAtZero(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	ris := reconciler.NewRoleInstanceSetReconciler(scheme, c)
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("pd", "default").WithRoles([]workloadsv1alpha2.RoleSpec{
+		wrappersv2.BuildStandaloneRole("prefill").WithReplicas(4).Obj(),
+		wrappersv2.BuildStandaloneRole("decode").WithReplicas(4).Obj(),
+	}).Obj()
+	rbg.Spec.Version = "v2"
+	statuses := make([]workloadsv1alpha2.RoleStatus, 0, len(rbg.Spec.Roles))
+	for i := range rbg.Spec.Roles {
+		role := &rbg.Spec.Roles[i]
+		set := &workloadsv1alpha2.RoleInstanceSet{}
+		set.Name, set.Namespace = rbg.GetWorkloadName(role), rbg.Namespace
+		set.Labels = map[string]string{constants.GroupNameLabelKey: rbg.Name, constants.VersionGroupLabelKey: "v1"}
+		set.Status.Replicas, set.Status.ReadyReplicas, set.Status.UpdatedReplicas = 4, 4, 4
+		require.NoError(t, c.Create(context.Background(), set))
+		status, err := ris.ConstructRoleStatus(context.Background(), rbg, role)
+		require.NoError(t, err)
+		require.Equal(t, int32(4), status.ReadyReplicas)
+		require.Zero(t, status.UpdatedReplicas)
+		statuses = append(statuses, status)
+	}
+	rule := &workloadsv1alpha2.CoordinatedPolicyRule{
+		Roles: []string{"prefill", "decode"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: ptr.To(intstr.FromInt(1))},
+		},
+	}
+	strategies, err := (&RoleBasedGroupReconciler{}).calculateRollingUpdateForPolicyRule(rbg, rule, statuses)
+	require.NoError(t, err)
+	// Either role can win the tie, but only one replica should be released.
+	require.ElementsMatch(t, []int{3, 4}, []int{
+		strategies["prefill"].Partition.IntValue(), strategies["decode"].Partition.IntValue(),
+	})
+}
+
 func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 	type testCase struct {
 		name            string

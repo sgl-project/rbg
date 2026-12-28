@@ -176,7 +176,11 @@ func ApplyRevision(
 		}
 	}
 	str := &bytes.Buffer{}
-	err := unstructured.UnstructuredJSONScheme.Encode(rbg, str)
+	// A revision predating spec.version omits it. Do not inherit the live
+	// version when restoring that revision via strategic merge.
+	base := *rbg
+	base.Spec.Version = ""
+	err := unstructured.UnstructuredJSONScheme.Encode(&base, str)
 	if err != nil {
 		return nil, err
 	}
@@ -351,6 +355,7 @@ func GetRolesRevisionHash(revision *appsv1.ControllerRevision) (map[string]strin
 		}
 	}
 
+	version, _ := spec["version"].(string)
 	for _, r := range roles {
 		roleMap, ok := r.(map[string]interface{})
 		if !ok {
@@ -370,9 +375,8 @@ func GetRolesRevisionHash(revision *appsv1.ControllerRevision) (map[string]strin
 		}
 
 		hf := fnv.New32a()
-		if len(roleBytes) > 0 {
-			hf.Write(roleBytes)
-		}
+		hf.Write([]byte(version))
+		hf.Write(roleBytes)
 
 		// Look for templateRef in v1alpha2 paths (Pattern and TemplateSource are inline):
 		// - standalonePattern.templateRef
@@ -476,6 +480,9 @@ func getRBGPatch(rbg *workloadsv1alpha2.RoleBasedGroup) ([]byte, error) {
 		roleTemplatesPatch = append(roleTemplatesPatch, roleTemplates...)
 	}
 	specCopy["roleTemplates"] = roleTemplatesPatch
+	if clone.Spec.Version != "" {
+		specCopy["version"] = clone.Spec.Version
+	}
 
 	objCopy["spec"] = specCopy
 

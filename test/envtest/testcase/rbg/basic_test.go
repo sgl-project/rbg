@@ -28,6 +28,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -54,6 +55,78 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 
 	AfterEach(func() {
 		testutil.DeleteNamespace(testNs)
+	})
+
+	It("rolls version labels through coordinated partitions without replacing Decode Pods", func() {
+		ctx, c := testutil.Ctx, testutil.K8sClient
+		rbg := wrappersv2.BuildBasicRoleBasedGroup("pd", testNs).WithRoles([]workloadsv1alpha2.RoleSpec{
+			wrappersv2.BuildStandaloneRole("prefill").WithReplicas(2).Obj(),
+			wrappersv2.BuildStandaloneRole("decode").WithReplicas(2).Obj(),
+		}).Obj()
+		rbg.Spec.Version = "v1"
+		Expect(c.Create(ctx, rbg)).To(Succeed())
+		policy := &workloadsv1alpha2.CoordinatedPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: rbg.Name, Namespace: testNs},
+			Spec: workloadsv1alpha2.CoordinatedPolicySpec{Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
+				Name: "pd", Roles: []string{"prefill", "decode"},
+				Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+					RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+						MaxSkew: ptr.To(intstr.FromInt(1)), Partition: ptr.To(intstr.FromInt(1)),
+					},
+				},
+			}}},
+		}
+		Expect(c.Create(ctx, policy)).To(Succeed())
+
+		const newImage = "example.org/prefill:v2"
+		images := map[string]string{"v1": rbg.Spec.Roles[0].StandalonePattern.Template.Spec.Containers[0].Image, "v2": newImage}
+		decodeUIDs := map[string]types.UID{}
+		waitVersions := func(versions ...string) {
+			Eventually(func(g Gomega) {
+				pods := &corev1.PodList{}
+				g.Expect(c.List(ctx, pods, client.InNamespace(testNs))).To(Succeed())
+				g.Expect(pods.Items).To(HaveLen(4))
+				byRole := map[string][]string{}
+				for i := range pods.Items {
+					p := &pods.Items[i]
+					role := p.Labels[constants.RoleNameLabelKey]
+					version, labeled := p.Labels[constants.VersionGroupLabelKey]
+					g.Expect(labeled).To(Equal(version != ""))
+					if role == "prefill" && version != "" {
+						g.Expect(p.Spec.Containers[0].Image).To(Equal(images[version]))
+					}
+					if role == "decode" {
+						if uid, found := decodeUIDs[p.Name]; found {
+							g.Expect(p.UID).To(Equal(uid))
+						} else {
+							decodeUIDs[p.Name] = p.UID
+						}
+					}
+					g.Expect(testutil.UpdatePodStatusOnConflict(ctx, p, func(pod *corev1.Pod) bool {
+						if testutil.ShouldSkipPodStatusUpdate(pod) {
+							return true
+						}
+						testutil.SetPodRunningAndReady(pod)
+						return false
+					})).To(Succeed())
+					byRole[role] = append(byRole[role], version)
+				}
+				g.Expect(byRole["prefill"]).To(ConsistOf(versions))
+				g.Expect(byRole["decode"]).To(ConsistOf(versions))
+				g.Expect(decodeUIDs).To(HaveLen(2))
+			}, timeout, interval).Should(Succeed())
+		}
+		waitVersions("v1", "v1")
+		before := rbg.DeepCopy()
+		rbg.Spec.Version = "v2"
+		rbg.Spec.Roles[0].StandalonePattern.Template.Spec.Containers[0].Image = newImage
+		Expect(c.Patch(ctx, rbg, client.MergeFrom(before))).To(Succeed())
+		waitVersions("v1", "v2")
+		policy.Spec.Policies[0].Strategy.RollingUpdate.Partition = ptr.To(intstr.FromInt(0))
+		Expect(c.Update(ctx, policy)).To(Succeed())
+		waitVersions("v2", "v2")
+		Expect(c.Patch(ctx, rbg, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"version":null}}`)))).To(Succeed())
+		waitVersions("", "")
 	})
 
 	It("rewrites RoleInstanceSet affinity when only the exclusive topology annotation changes", func() {

@@ -425,6 +425,35 @@ func TestListRevisionsAndFindHighestIntegration(t *testing.T) {
 	assert.Equal(t, "revision-3", highest.Name)
 }
 
+func TestVersionRevisionRollback(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{}
+	rbg.Spec.Roles = []workloadsv1alpha2.RoleSpec{
+		{Name: "prefill", Replicas: ptr.To(int32(2))},
+		{Name: "decode", Replicas: ptr.To(int32(2))},
+	}
+	revision := func(version string) *appsv1.ControllerRevision {
+		rbg.Spec.Version = version
+		raw, err := getRBGPatch(rbg)
+		require.NoError(t, err)
+		return &appsv1.ControllerRevision{Data: runtime.RawExtension{Raw: raw}}
+	}
+	legacy, first, second := revision(""), revision("v1"), revision("v2")
+	require.NotContains(t, string(legacy.Data.Raw), `"version"`)
+	oldHashes, err := GetRolesRevisionHash(first)
+	require.NoError(t, err)
+	newHashes, err := GetRolesRevisionHash(second)
+	require.NoError(t, err)
+	for _, role := range rbg.Spec.Roles {
+		require.NotEqual(t, oldHashes[role.Name], newHashes[role.Name])
+	}
+	for version, rev := range map[string]*appsv1.ControllerRevision{"": legacy, "v1": first} {
+		restored, err := ApplyRevision(rbg, rev)
+		require.NoError(t, err)
+		require.Equal(t, version, restored.Spec.Version)
+		require.Equal(t, "v2", rbg.Spec.Version)
+	}
+}
+
 func TestGetPatchAndRestore(t *testing.T) {
 	v1 := &workloadsv1alpha2.RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{

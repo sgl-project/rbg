@@ -20,6 +20,7 @@ package v1alpha2
 // RoleBasedGroupSpecApplyConfiguration represents a declarative configuration of the RoleBasedGroupSpec type for use
 // with apply.
 type RoleBasedGroupSpecApplyConfiguration struct {
+	Version       *string                          `json:"version,omitempty"`
 	Roles         []RoleSpecApplyConfiguration     `json:"roles,omitempty"`
 	RoleTemplates []RoleTemplateApplyConfiguration `json:"roleTemplates,omitempty"`
 }
@@ -28,6 +29,14 @@ type RoleBasedGroupSpecApplyConfiguration struct {
 // apply.
 func RoleBasedGroupSpec() *RoleBasedGroupSpecApplyConfiguration {
 	return &RoleBasedGroupSpecApplyConfiguration{}
+}
+
+// WithVersion sets the Version field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Version field is set to the value of the last call.
+func (b *RoleBasedGroupSpecApplyConfiguration) WithVersion(value string) *RoleBasedGroupSpecApplyConfiguration {
+	b.Version = &value
+	return b
 }
 
 // WithRoles adds the given value to the Roles field in the declarative configuration

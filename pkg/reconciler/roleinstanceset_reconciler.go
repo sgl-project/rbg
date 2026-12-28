@@ -316,6 +316,8 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 		return nil, constructErr
 	}
 
+	applyWorkloadVersion(rbg.Spec.Version, roleInstanceSetLabel, roleInstanceTemplateConfig)
+
 	// Allocate RoleScoped ports and add to annotations.
 	// todo: Move this to RoleInstanceSet mutating webhook. Handle it only when created, not updated
 	if portallocator.IsEnabled() {
@@ -410,6 +412,18 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	}
 
 	return roleInstanceSetConfig, nil
+}
+
+// The set label identifies the target for coordination. The component template
+// pins replacement Pods to their own revision while a partition is held.
+func applyWorkloadVersion(version string, setLabels map[string]string, template *workloadsv1alpha2client.RoleInstanceTemplateApplyConfiguration) {
+	if version == "" {
+		return
+	}
+	setLabels[constants.VersionGroupLabelKey] = version
+	for i := range template.Components {
+		template.Components[i].Template.WithLabels(map[string]string{constants.VersionGroupLabelKey: version})
+	}
 }
 
 func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByCustomComponentsPattern(
@@ -668,9 +682,15 @@ func (r *RoleInstanceSetReconciler) ConstructRoleStatus(
 	if checkWorkloadClaimable(roleInstanceSet, rbg) != nil {
 		return workloadsv1alpha2.RoleStatus{Name: role.Name}, nil
 	}
-	return ConstructWorkloadRoleStatus(ctx, rbg, role,
+	status := ConstructWorkloadRoleStatus(ctx, rbg, role,
 		roleInstanceSet.Status.Replicas, roleInstanceSet.Status.ReadyReplicas, roleInstanceSet.Status.UpdatedReplicas,
-		roleInstanceSet.Generation, roleInstanceSet.Status.ObservedGeneration), nil
+		roleInstanceSet.Generation, roleInstanceSet.Status.ObservedGeneration)
+	// Coordination runs before the new template is applied. Old ready capacity
+	// still serves traffic, but it cannot release the new version's partition.
+	if roleInstanceSet.Labels[constants.VersionGroupLabelKey] != rbg.Spec.Version {
+		status.UpdatedReplicas = 0
+	}
+	return status, nil
 }
 
 func (r *RoleInstanceSetReconciler) CheckWorkloadReady(

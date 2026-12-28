@@ -41896,6 +41896,13 @@ spec:
                         - name
                         x-kubernetes-list-type: map
                         x-kubernetes-preserve-unknown-fields: true
+                      version:
+                        description: |-
+                          Version is the user-defined compatibility version shared by all roles.
+                          When non-empty, Pods carry the rbg.workloads.x-k8s.io/version-group label.
+                        maxLength: 63
+                        pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9_.]*[a-zA-Z0-9])?)?$
+                        type: string
                     required:
                     - roles
                     type: object
