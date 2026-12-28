@@ -62,7 +62,7 @@ type TemplateRef struct {
 // RoleBasedGroupSpec defines the desired state of RoleBasedGroup.
 type RoleBasedGroupSpec struct {
 	// Version is the user-defined compatibility version shared by all roles.
-	// When non-empty, Pods carry the rbg.workloads.x-k8s.io/version-group label.
+	// When non-empty, Pods carry the rbg.workloads.x-k8s.io/group-version label.
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern="^([a-zA-Z0-9]([-a-zA-Z0-9_.]*[a-zA-Z0-9])?)?$"

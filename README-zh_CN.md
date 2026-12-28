@@ -186,7 +186,7 @@ spec:
 ### 协调工作负载版本
 
 在 v1alpha2 RoleBasedGroup 上设置 `spec.version: v1`，各角色的 Pod 就会带上
-`rbg.workloads.x-k8s.io/version-group=v1`。版本号需符合 Kubernetes 标签值格式。
+`rbg.workloads.x-k8s.io/group-version=v1`。版本号需符合 Kubernetes 标签值格式。
 仅在新旧 worker 需要隔离时修改版本号。未设置该字段的已有工作负载不受影响，清空字段会随滚动更新移除注入的标签。
 
 即使只修改 Prefill 镜像，提升版本号也会让 Decode 参与滚动更新。默认策略下 Decode 原地更新标签，

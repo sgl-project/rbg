@@ -90,7 +90,7 @@ var _ = Describe("RoleBasedGroup Controller", func() {
 				for i := range pods.Items {
 					p := &pods.Items[i]
 					role := p.Labels[constants.RoleNameLabelKey]
-					version, labeled := p.Labels[constants.VersionGroupLabelKey]
+					version, labeled := p.Labels[constants.GroupVersionLabelKey]
 					g.Expect(labeled).To(Equal(version != ""))
 					if role == "prefill" && version != "" {
 						g.Expect(p.Spec.Containers[0].Image).To(Equal(images[version]))

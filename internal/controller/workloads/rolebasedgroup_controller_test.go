@@ -426,7 +426,7 @@ func TestVersionChangeStartsCoordinatedRolloutAtZero(t *testing.T) {
 		role := &rbg.Spec.Roles[i]
 		set := &workloadsv1alpha2.RoleInstanceSet{}
 		set.Name, set.Namespace = rbg.GetWorkloadName(role), rbg.Namespace
-		set.Labels = map[string]string{constants.GroupNameLabelKey: rbg.Name, constants.VersionGroupLabelKey: "v1"}
+		set.Labels = map[string]string{constants.GroupNameLabelKey: rbg.Name, constants.GroupVersionLabelKey: "v1"}
 		set.Status.Replicas, set.Status.ReadyReplicas, set.Status.UpdatedReplicas = 4, 4, 4
 		require.NoError(t, c.Create(context.Background(), set))
 		status, err := ris.ConstructRoleStatus(context.Background(), rbg, role)

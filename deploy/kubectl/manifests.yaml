@@ -49969,7 +49969,7 @@ spec:
               version:
                 description: |-
                   Version is the user-defined compatibility version shared by all roles.
-                  When non-empty, Pods carry the rbg.workloads.x-k8s.io/version-group label.
+                  When non-empty, Pods carry the rbg.workloads.x-k8s.io/group-version label.
                 maxLength: 63
                 pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9_.]*[a-zA-Z0-9])?)?$
                 type: string
@@ -92198,7 +92198,7 @@ spec:
                       version:
                         description: |-
                           Version is the user-defined compatibility version shared by all roles.
-                          When non-empty, Pods carry the rbg.workloads.x-k8s.io/version-group label.
+                          When non-empty, Pods carry the rbg.workloads.x-k8s.io/group-version label.
                         maxLength: 63
                         pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9_.]*[a-zA-Z0-9])?)?$
                         type: string

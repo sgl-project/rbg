@@ -189,7 +189,7 @@ spec:
 ### Coordinating workload versions
 
 Set `spec.version: v1` on a v1alpha2 RoleBasedGroup to label Pods across all
-roles with `rbg.workloads.x-k8s.io/version-group=v1`. Use a Kubernetes label
+roles with `rbg.workloads.x-k8s.io/group-version=v1`. Use a Kubernetes label
 value and change it only when workers need a separate compatibility group.
 Omitting the field leaves existing workloads unchanged. Clearing it rolls
 back the injected label.

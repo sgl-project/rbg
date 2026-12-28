@@ -420,9 +420,9 @@ func applyWorkloadVersion(version string, setLabels map[string]string, template 
 	if version == "" {
 		return
 	}
-	setLabels[constants.VersionGroupLabelKey] = version
+	setLabels[constants.GroupVersionLabelKey] = version
 	for i := range template.Components {
-		template.Components[i].Template.WithLabels(map[string]string{constants.VersionGroupLabelKey: version})
+		template.Components[i].Template.WithLabels(map[string]string{constants.GroupVersionLabelKey: version})
 	}
 }
 
@@ -687,7 +687,7 @@ func (r *RoleInstanceSetReconciler) ConstructRoleStatus(
 		roleInstanceSet.Generation, roleInstanceSet.Status.ObservedGeneration)
 	// Coordination runs before the new template is applied. Old ready capacity
 	// still serves traffic, but it cannot release the new version's partition.
-	if roleInstanceSet.Labels[constants.VersionGroupLabelKey] != rbg.Spec.Version {
+	if roleInstanceSet.Labels[constants.GroupVersionLabelKey] != rbg.Spec.Version {
 		status.UpdatedReplicas = 0
 	}
 	return status, nil

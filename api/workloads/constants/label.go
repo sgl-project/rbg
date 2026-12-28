@@ -55,8 +55,8 @@ const (
 	// RoleBasedGroup Roles's template.
 	GroupRevisionLabelKey = RBGPrefix + "group-revision"
 
-	// VersionGroupLabelKey identifies compatible Pods across roles.
-	VersionGroupLabelKey = RBGPrefix + "version-group"
+	// GroupVersionLabelKey identifies compatible Pods across roles.
+	GroupVersionLabelKey = RBGPrefix + "group-version"
 
 	// GroupUniqueHashLabelKey is the legacy exclusive-topology selector key.
 	GroupUniqueHashLabelKey = RBGPrefix + "group-unique-hash"
