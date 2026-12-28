@@ -58,6 +58,31 @@ func TestRoleInstanceSetOwnershipChangeEnqueuesRBG(t *testing.T) {
 	require.False(t, predicate.Update(event.UpdateEvent{ObjectOld: owned, ObjectNew: owned.DeepCopy()}))
 }
 
+func TestRoleInstanceSetIdentityChangeEnqueuesRBG(t *testing.T) {
+	group := newProgressingRBG()
+	group.UID = "group"
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	set.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(group, workloadsv1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"))}
+	set.Labels = map[string]string{
+		workloadconstants.GroupNameLabelKey: group.Name,
+		workloadconstants.RoleNameLabelKey:  "prefill",
+		workloadconstants.RoleTypeLabelKey:  string(workloadconstants.PodTemplateTemplateType),
+		"example.org/unrelated":             "value",
+	}
+	for key := range set.Labels {
+		changed := set.DeepCopy()
+		delete(changed.Labels, key)
+		require.Equal(t, key != "example.org/unrelated", WorkloadPredicate().Update(event.UpdateEvent{ObjectOld: set, ObjectNew: changed}), key)
+	}
+	set.Spec.SharedHeadlessService = &workloadsv1alpha2.SharedHeadlessServiceSpec{AnnotationKeys: []string{"team"}}
+	set.Annotations = map[string]string{"team": "", "unrelated": "value"}
+	for key := range set.Annotations {
+		changed := set.DeepCopy()
+		delete(changed.Annotations, key)
+		require.Equal(t, key == "team", WorkloadPredicate().Update(event.UpdateEvent{ObjectOld: set, ObjectNew: changed}), key)
+	}
+}
+
 func newProgressingRBG() *workloadsv1alpha2.RoleBasedGroup {
 	replicas := int32(2)
 	return &workloadsv1alpha2.RoleBasedGroup{

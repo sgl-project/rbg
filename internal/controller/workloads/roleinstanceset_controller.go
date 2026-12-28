@@ -18,6 +18,7 @@ package workloads
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -43,6 +44,8 @@ import (
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode"
 	"sigs.k8s.io/rbgs/pkg/utils"
 )
+
+const sharedServiceMaxRetryDelay = 5 * time.Second
 
 type RoleInstanceSetReconciler struct {
 	statelessMode reconcile.Reconciler
@@ -72,6 +75,7 @@ func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler,
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=roleinstances,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=roleinstances/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
 
 func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
@@ -88,6 +92,25 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		return reconcile.Result{}, err
 	}
 
+	serviceErr := roleinstanceset.NewServiceReconciler(r.client, r.apiReader).Reconcile(ctx, set)
+	result, err := r.reconcileInstances(ctx, request, set)
+	if serviceErr == nil {
+		return result, err
+	}
+	// An unowned Service can be invisible to the cache even when it is deleted.
+	if err == nil && result.IsZero() && stderrors.Is(serviceErr, roleinstanceset.ErrSharedServiceConflict) {
+		result.RequeueAfter = sharedServiceMaxRetryDelay
+	}
+	// Keep earlier instance retries without delaying Service repair for a long readiness wait.
+	if err == nil && !result.IsZero() {
+		result.RequeueAfter = min(result.RequeueAfter, sharedServiceMaxRetryDelay)
+		ctrl.LoggerFrom(ctx).Error(serviceErr, "Will retry shared Service", "requeueAfter", result.RequeueAfter)
+		return result, nil
+	}
+	return reconcile.Result{}, stderrors.Join(serviceErr, err)
+}
+
+func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, request reconcile.Request, set *v1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 	// Clean up RoleInstances that belong to a different pattern than the current one.
 	// This handles the case where the pattern annotation is changed (stateful ↔ stateless),
 	// leaving behind instances from the old pattern that the new reconciler won't manage.
@@ -269,6 +292,8 @@ func (r *RoleInstanceSetReconciler) SetupWithManager(mgr ctrl.Manager, options c
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(options).
 		For(&v1alpha2.RoleInstanceSet{}, builder.WithPredicates(roleInstanceSetOwnStatusPredicate())).
+		// Older Services reference the set without the controller bit.
+		Owns(&corev1.Service{}, builder.MatchEveryOwner).
 		Owns(&v1alpha2.RoleInstance{}).
 		Watches(&v1alpha2.RoleInstance{}, statelessmode.NewRoleInstanceEventHandler(mgr.GetClient())).
 		Complete(r)
@@ -295,13 +320,14 @@ func roleInstanceSetOwnStatusPredicate() predicate.Funcs {
 }
 
 // onlyStatusChanged reports whether an update left the spec, generation,
-// labels, annotations, finalizers, and deletion timestamp untouched: only the
+// labels, annotations, owners, finalizers, and deletion timestamp untouched: only the
 // controller-written status can have changed.
 func onlyStatusChanged(oldSet, newSet *v1alpha2.RoleInstanceSet) bool {
 	return oldSet.Generation == newSet.Generation &&
 		equality.Semantic.DeepEqual(oldSet.Spec, newSet.Spec) &&
 		equality.Semantic.DeepEqual(oldSet.Labels, newSet.Labels) &&
 		equality.Semantic.DeepEqual(oldSet.Annotations, newSet.Annotations) &&
+		equality.Semantic.DeepEqual(oldSet.OwnerReferences, newSet.OwnerReferences) &&
 		slices.Equal(oldSet.Finalizers, newSet.Finalizers) &&
 		equality.Semantic.DeepEqual(oldSet.DeletionTimestamp, newSet.DeletionTimestamp)
 }

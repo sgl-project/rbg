@@ -18,21 +18,20 @@ package reconciler
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	metaapplyv1 "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/util/csaupgrade"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -64,7 +63,7 @@ func NewRoleInstanceSetReconciler(scheme *runtime.Scheme, client client.Client) 
 	}
 }
 
-// SetAPIReader supplies uncached reads for conditional membership commitment.
+// SetAPIReader supplies uncached reads for conditional membership commitment and legacy Service ownership.
 func (r *RoleInstanceSetReconciler) SetAPIReader(reader client.Reader) {
 	if reader != nil {
 		r.apiReader = reader
@@ -93,28 +92,16 @@ func (r *RoleInstanceSetReconciler) Reconciler(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
 	rollingUpdateStrategy *workloadsv1alpha2.RollingUpdate, revisionKey string,
 ) error {
-	workload, err := r.reconcileRoleInstanceSet(ctx, rbg, role, rollingUpdateStrategy, revisionKey)
-	if err != nil {
-		return err
-	}
-	return NewServiceReconciler(r.client).reconcileHeadlessService(ctx, rbg, role, workload)
-}
-
-func (r *RoleInstanceSetReconciler) reconcileRoleInstanceSet(
-	ctx context.Context,
-	rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
-	rollingUpdateStrategy *workloadsv1alpha2.RollingUpdate, revisionKey string,
-) (*workloadsv1alpha2.RoleInstanceSet, error) {
 	logger := log.FromContext(ctx)
 	logger.V(1).Info("start to reconciling roleinstanceset workload")
 	if err := workloadsv1alpha2.ValidateRoleExcludedOrdinals(rbg, role); err != nil {
-		return nil, err
+		return err
 	}
 
 	rollingStrategy, err := validateRolloutStrategy(role.RolloutStrategy, int(*role.Replicas))
 	if err != nil {
 		logger.Error(err, "Invalid rollout strategy")
-		return nil, err
+		return err
 	}
 	role.RolloutStrategy = rollingStrategy
 
@@ -123,11 +110,11 @@ func (r *RoleInstanceSetReconciler) reconcileRoleInstanceSet(
 	// Choose the writer from an uncached read of the committed child record.
 	err = r.apiReader.Get(ctx, types.NamespacedName{Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace}, oldRoleInstanceSet)
 	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, err
+		return err
 	}
 	if err == nil {
 		if err := checkWorkloadClaimable(oldRoleInstanceSet, rbg); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	// Feature roles use one conditional writer for the complete child target.
@@ -141,97 +128,92 @@ func (r *RoleInstanceSetReconciler) reconcileRoleInstanceSet(
 	// Fold that ownership before ordinary SSA so omitted fields can be removed.
 	if oldRoleInstanceSet.ResourceVersion != "" {
 		if err := r.upgradeRoleInstanceSetOwnership(ctx, oldRoleInstanceSet); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
 	roleInstanceSetApplyConfig, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, role, rollingUpdateStrategy, revisionKey, oldRoleInstanceSet)
 	if err != nil {
 		logger.Error(err, "Failed to construct roleInstanceSet apply configuration")
-		return nil, err
-	}
-	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(roleInstanceSetApplyConfig)
-	if err != nil {
-		logger.Error(err, "Converting obj apply configuration to json.")
-		return nil, err
-	}
-
-	newRoleInstanceSet := &workloadsv1alpha2.RoleInstanceSet{}
-	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(obj, newRoleInstanceSet); err != nil {
-		return nil, fmt.Errorf("convert roleInstanceSet ApplyConfig to roleInstanceSet error: %s", err.Error())
+		return err
 	}
 	if oldRoleInstanceSet.ResourceVersion == "" {
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(roleInstanceSetApplyConfig)
+		if err != nil {
+			return err
+		}
+		created := &workloadsv1alpha2.RoleInstanceSet{}
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj, created); err != nil {
+			return fmt.Errorf("convert RoleInstanceSet apply configuration: %w", err)
+		}
 		// Create-only cannot overwrite a concurrently created sparse target.
-		if err := r.client.Create(ctx, newRoleInstanceSet, client.FieldOwner(utils.FieldManager)); err != nil {
-			return nil, err
+		if err := r.createRoleInstanceSet(ctx, created); err != nil {
+			return err
 		}
-		if err := r.upgradeRoleInstanceSetOwnership(ctx, newRoleInstanceSet); err != nil {
-			return nil, err
-		}
-		return newRoleInstanceSet, nil
+		return r.upgradeRoleInstanceSetOwnership(ctx, created)
 	}
-	// A concurrent membership commit must invalidate this ordinary update.
-	// Force apply alone could let replicas move ahead of the committed record.
-	roleInstanceSetApplyConfig.WithResourceVersion(oldRoleInstanceSet.ResourceVersion)
-
+	// A stale apply must neither overwrite a membership change nor recreate a deleted set.
+	roleInstanceSetApplyConfig.WithUID(oldRoleInstanceSet.UID).WithResourceVersion(oldRoleInstanceSet.ResourceVersion)
 	roleHashKey := fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)
-	revisionHashEqual := oldRoleInstanceSet.Labels[roleHashKey] == newRoleInstanceSet.Labels[roleHashKey]
-	if !revisionHashEqual {
-		logger.Info(
-			fmt.Sprintf(
-				"roleInstanceSet hash not equal, old: %s, new: %s",
-				oldRoleInstanceSet.Labels[roleHashKey], newRoleInstanceSet.Labels[roleHashKey],
-			),
-		)
+	if previous := oldRoleInstanceSet.Labels[roleHashKey]; previous != revisionKey {
+		logger.Info("RoleInstanceSet revision changed", "old", previous, "new", revisionKey)
 	}
-
-	applied, err := utils.ApplyObjectConfiguration(
-		ctx, r.client, roleInstanceSetApplyConfig, utils.ApplySpec,
-	)
-	if err != nil {
-		logger.Error(err, "Failed to patch roleInstanceSet apply configuration")
-		return nil, err
-	}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(applied.Object, newRoleInstanceSet); err != nil {
-		return nil, fmt.Errorf("convert applied RoleInstanceSet to typed object: %w", err)
-	}
-	return newRoleInstanceSet, nil
+	_, err = utils.ApplyObjectConfiguration(ctx, r.client, roleInstanceSetApplyConfig, utils.ApplySpec)
+	return err
 }
 
-// upgradeRoleInstanceSetOwnership transfers only the controller's main-resource
-// Update ownership to Apply. It must run only on the ordinary path, after sparse
-// membership has been cleared. The helper's patch guards resourceVersion; also
-// guard UID so a same-name replacement cannot inherit the migration.
+// Reject an outdated CRD instead of silently pruning spec.sharedHeadlessService.
+func (r *RoleInstanceSetReconciler) createRoleInstanceSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet) error {
+	return r.client.Create(ctx, set, client.FieldOwner(utils.FieldManager), client.FieldValidation(metav1.FieldValidationStrict))
+}
+
+// Only migrate on the ordinary path, after sparse membership has been cleared.
 func (r *RoleInstanceSetReconciler) upgradeRoleInstanceSetOwnership(
 	ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet,
 ) error {
-	patch, err := csaupgrade.UpgradeManagedFieldsPatch(set, sets.New(utils.FieldManager), utils.FieldManager)
-	if err != nil || patch == nil {
+	uid := set.UID
+	if err := utils.UpgradeApplyOwnership(ctx, r.client, set); err != nil {
 		return err
 	}
-	var operations []map[string]interface{}
-	if err = json.Unmarshal(patch, &operations); err != nil {
-		return err
-	}
-	operations = append([]map[string]interface{}{{
-		"op": "test", "path": "/metadata/uid", "value": set.UID,
-	}}, operations...)
-	patch, err = json.Marshal(operations)
-	if err != nil {
-		return err
-	}
-	updated := set.DeepCopy()
-	if err = r.client.Patch(ctx, updated, client.RawPatch(types.JSONPatchType, patch)); err != nil {
-		return err
-	}
-	if updated.UID != set.UID {
+	if set.UID != uid {
 		return apierrors.NewConflict(workloadsv1alpha2.GroupVersion.WithResource("roleinstancesets").GroupResource(),
 			set.Name, fmt.Errorf("child identity changed during managed-fields migration"))
 	}
-	// Continue SSA with the migrated response's resource version, never the
-	// snapshot that preceded the ownership write.
-	*set = *updated
 	return nil
+}
+
+func sharedServiceSelector(groupName string, role *workloadsv1alpha2.RoleSpec) (map[string]string, error) {
+	selector := map[string]string{constants.GroupNameLabelKey: groupName, constants.RoleNameLabelKey: role.Name}
+	switch role.GetSharedServiceSelection() {
+	case workloadsv1alpha2.SharedServiceSelectionLeaderOnly:
+		selector[constants.ComponentNameLabelKey] = string(constants.LeaderComponentType)
+	case workloadsv1alpha2.SharedServiceSelectionAll:
+	default:
+		return nil, fmt.Errorf("unknown shared Service selection policy for role %q", role.Name)
+	}
+	return selector, nil
+}
+
+// Reference values already stored on the set. Keep a literal only where a
+// set-specific default or allocation would change the role's value.
+func sharedServiceAnnotations(role, set map[string]string) ([]string, map[string]string) {
+	keys := make([]string, 0, len(role))
+	var overrides map[string]string
+	for key, value := range role {
+		if constants.IsSystemManagedRoleAnnotation(key) {
+			continue
+		}
+		if stored, ok := set[key]; ok && stored == value {
+			keys = append(keys, key)
+			continue
+		}
+		if overrides == nil {
+			overrides = make(map[string]string)
+		}
+		overrides[key] = value
+	}
+	slices.Sort(keys)
+	return keys, overrides
 }
 
 func restartPolicyConfigRequiresBlock(raw *workloadsv1alpha2.RestartPolicyConfig) bool {
@@ -246,7 +228,17 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	revisionKey string,
 	old *workloadsv1alpha2.RoleInstanceSet,
 ) (*workloadsv1alpha2client.RoleInstanceSetApplyConfiguration, error) {
+	svcName, err := utils.ResolveHeadlessServiceName(ctx, r.client, r.apiReader, rbg, role, old)
+	if err != nil {
+		return nil, err
+	}
+	selector, err := sharedServiceSelector(rbg.Name, role)
+	if err != nil {
+		return nil, err
+	}
 	matchLabels := rbg.GetCommonLabelsFromRole(role)
+	roleInstanceSetAnnotation := rbg.GetCommonAnnotationsFromRole(role)
+
 	// set revision label
 	roleInstanceSetLabel := maps.Clone(matchLabels)
 	roleInstanceSetLabel[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] = revisionKey
@@ -260,7 +252,6 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	}
 
 	// set default instance pattern annotation to Stateful only if not explicitly set in role.Annotations
-	roleInstanceSetAnnotation := maps.Clone(rbg.GetCommonAnnotationsFromRole(role))
 	if role.Annotations[constants.RoleInstancePatternKey] == "" {
 		roleInstanceSetAnnotation[constants.RoleInstancePatternKey] = string(constants.StatefulPattern)
 	}
@@ -309,13 +300,13 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	switch {
 	case role.GetStandalonePattern() != nil:
 		roleInstanceSetLabel[constants.RoleTypeLabelKey] = string(constants.PodTemplateTemplateType)
-		constructErr = r.constructRoleInstanceTemplateFromStandalonePattern(ctx, rbg, role, matchLabels, roleInstanceTemplateConfig)
+		constructErr = r.constructRoleInstanceTemplateFromStandalonePattern(ctx, rbg, role, svcName, matchLabels, roleInstanceTemplateConfig)
 	case role.GetLeaderWorkerPattern() != nil:
 		roleInstanceSetLabel[constants.RoleTypeLabelKey] = string(constants.LeaderWorkerSetTemplateType)
-		constructErr = r.constructRoleInstanceTemplateByLeaderWorkerPattern(ctx, rbg, role, matchLabels, roleInstanceTemplateConfig, old)
+		constructErr = r.constructRoleInstanceTemplateByLeaderWorkerPattern(ctx, rbg, role, svcName, matchLabels, roleInstanceTemplateConfig, old)
 	case role.GetCustomComponentsPattern() != nil:
 		roleInstanceSetLabel[constants.RoleTypeLabelKey] = string(constants.ComponentsTemplateType)
-		constructErr = r.constructRoleInstanceTemplateByCustomComponentsPattern(ctx, rbg, role, matchLabels, roleInstanceTemplateConfig)
+		constructErr = r.constructRoleInstanceTemplateByCustomComponentsPattern(ctx, rbg, role, svcName, matchLabels, roleInstanceTemplateConfig)
 
 	default:
 		constructErr = fmt.Errorf("no valid pattern found for role %s", role.Name)
@@ -341,12 +332,19 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	}
 
 	// 2. construct roleinstanceset configuration
+	keys, overrides := sharedServiceAnnotations(role.Annotations, roleInstanceSetAnnotation)
+	service := workloadsv1alpha2client.SharedHeadlessServiceSpec().
+		WithName(svcName).
+		WithSelector(selector).
+		WithAnnotationKeys(keys...).
+		WithAnnotations(overrides)
 	roleInstanceSetConfig := workloadsv1alpha2client.RoleInstanceSet(rbg.GetWorkloadName(role), rbg.Namespace).
 		WithSpec(
 			workloadsv1alpha2client.RoleInstanceSetSpec().
 				WithSelector(metaapplyv1.LabelSelector().WithMatchLabels(maps.Clone(matchLabels))).
 				WithReplicas(*role.Replicas).
 				WithRoleInstanceTemplate(roleInstanceTemplateConfig).
+				WithSharedHeadlessService(service).
 				WithMinReadySeconds(role.MinReadySeconds).
 				WithPodManagementPolicy(role.PodManagementPolicy),
 		).
@@ -418,6 +416,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByCustomCompone
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	role *workloadsv1alpha2.RoleSpec,
+	svcName string,
 	matchLabels map[string]string,
 	roleInstanceTemplateConfig *workloadsv1alpha2client.RoleInstanceTemplateApplyConfiguration,
 ) error {
@@ -458,18 +457,14 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByCustomCompone
 		if err != nil {
 			return err
 		}
-		// construct service name
-		svcName := component.ServiceName
-		if svcName == "" {
-			svcName, err = utils.GetCompatibleHeadlessServiceName(ctx, r.client, rbg, role)
-			if err != nil {
-				return err
-			}
+		componentService := component.ServiceName
+		if componentService == "" {
+			componentService = svcName
 		}
 		roleInstanceTemplateConfig.
 			WithComponents(workloadsv1alpha2client.RoleInstanceComponent().
 				WithName(component.Name).
-				WithServiceName(svcName).
+				WithServiceName(componentService).
 				WithSize(ptr.Deref(component.Size, 1)).
 				WithAnnotations(component.Annotations).
 				WithLabels(component.Labels).
@@ -483,13 +478,18 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByCustomCompone
 // Removing the legacy address from an existing template changes its revision.
 // Preserve it only for the same component and container, before positional env patches.
 func legacyLeaderAddresses(old *workloadsv1alpha2.RoleInstanceSet, componentType constants.ComponentType) map[string]corev1.EnvVar {
-	if old == nil || old.Labels[constants.RoleTypeLabelKey] != string(constants.LeaderWorkerSetTemplateType) {
+	if old == nil {
 		return nil
 	}
 	var containers []corev1.Container
 	for i := range old.Spec.RoleInstanceTemplate.Components {
 		component := &old.Spec.RoleInstanceTemplate.Components[i]
 		if component.Name == string(componentType) {
+			// A label-only repair must retain the address in an existing leader/worker template.
+			if old.Labels[constants.RoleTypeLabelKey] != string(constants.LeaderWorkerSetTemplateType) &&
+				component.Template.Labels[constants.ComponentNameLabelKey] != component.Name {
+				return nil
+			}
 			containers = component.Template.Spec.Containers
 			break
 		}
@@ -510,6 +510,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByLeaderWorkerP
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	role *workloadsv1alpha2.RoleSpec,
+	svcName string,
 	matchLabels map[string]string,
 	roleInstanceTemplateConfig *workloadsv1alpha2client.RoleInstanceTemplateApplyConfiguration,
 	old *workloadsv1alpha2.RoleInstanceSet,
@@ -584,11 +585,6 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByLeaderWorkerP
 		return err
 	}
 
-	svcName, err := utils.GetCompatibleHeadlessServiceName(ctx, r.client, rbg, role)
-	if err != nil {
-		return err
-	}
-
 	workerSize := utils.NonZeroValue(*lwp.Size - 1)
 	workerComponentConfig := workloadsv1alpha2client.RoleInstanceComponent().
 		WithName(string(constants.WorkerComponentType)).
@@ -623,14 +619,10 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateFromStandaloneP
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	role *workloadsv1alpha2.RoleSpec,
+	svcName string,
 	matchLabels map[string]string,
 	roleInstanceTemplateConfig *workloadsv1alpha2client.RoleInstanceTemplateApplyConfiguration,
 ) error {
-	svcName, err := utils.GetCompatibleHeadlessServiceName(ctx, r.client, rbg, role)
-	if err != nil {
-		return err
-	}
-
 	engineRuntimePlan, err := discovery.ResolveEngineRuntimes(ctx, r.client, r.recorder, rbg, role)
 	if err != nil {
 		return err

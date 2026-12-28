@@ -76,6 +76,50 @@ func TestReconcileDiscoveryConfigMap(t *testing.T) {
 	t.Run("skips stateless-only RBGs", testDiscoveryConfigSkipsStatelessOnly)
 }
 
+func TestDiscoveryUsesLiveLegacyServiceWhenRemovingOverride(t *testing.T) {
+	for _, version := range []constants.DiscoveryConfigVersion{constants.DiscoveryConfigVersionV1Alpha1, constants.DiscoveryConfigVersionV1} {
+		t.Run(string(version), func(t *testing.T) {
+			ctx := t.Context()
+			role := wrappersv2.BuildStandaloneRole("worker").Obj()
+			role.Pattern = workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
+				Components: []workloadsv1alpha2.InstanceComponent{{Name: "main", Template: wrappersv2.BuildBasicPodTemplateSpec()}},
+			}}
+			rbg := wrappersv2.BuildBasicRoleBasedGroup("test", "default").WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
+			rbg.SetDiscoveryConfigVersion(version)
+			set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+				Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(&role), UID: "set-uid",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, utils.GetRbgGVK())},
+			}}
+			set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "main", ServiceName: "external"}}
+			owner := metav1.NewControllerRef(set, utils.GetRoleInstanceSetGVK())
+			owner.Controller = nil
+			svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+				Namespace: set.Namespace, Name: set.Name, OwnerReferences: []metav1.OwnerReference{*owner},
+			}}
+			r, live := discoveryTestReconciler(t, set, svc)
+			r.apiReader = live
+			setReads := 0
+			r.client = interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
+						setReads++
+					}
+					if _, ok := obj.(*corev1.Service); ok {
+						return apierrors.NewNotFound(corev1.Resource("services"), key.Name)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			require.NoError(t, r.reconcileDiscoveryConfigMap(ctx, rbg))
+			require.Equal(t, 1, setReads, "DNS, membership and size checks must use the same set")
+			cm := &corev1.ConfigMap{}
+			require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(rbg), cm))
+			require.Contains(t, cm.Data[discoveryConfigKey], "."+set.Name)
+			require.NotContains(t, cm.Data[discoveryConfigKey], "."+rbg.GetServiceName(&role))
+		})
+	}
+}
+
 func testDiscoveryConfigMissingVersion(t *testing.T) {
 	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").Obj()
 	r, c := discoveryTestReconciler(t, rbg)

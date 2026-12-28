@@ -81,6 +81,8 @@ helm upgrade --install rbgs https://github.com/sgl-project/rbg/releases/download
 
 For detailed instructions, see [Installation Guide](doc/install.md).
 
+[Upgrade the RoleInstanceSet CRD first](doc/install.md#shared-headless-service-upgrade). The first normal reconciliation of each role adds `spec.sharedHeadlessService`, increasing the set's generation once without changing its instance revision.
+
 Existing `RecreatePod` users should [upgrade CRDs before the controller](doc/install.md#upgrade-note-for-existing-recreatepod-users). The upgrade alone does not trigger a rollout. Subsequent eligible updates preserve the RoleInstance UID.
 
 #### Deprecated workload types

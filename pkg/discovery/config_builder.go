@@ -19,6 +19,7 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"strconv"
@@ -26,7 +27,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,9 +41,16 @@ import (
 )
 
 type ConfigBuilder struct {
-	client client.Client
-	rbg    *workloadsv1alpha2.RoleBasedGroup
-	role   *workloadsv1alpha2.RoleSpec
+	client        client.Client
+	serviceReader client.Reader
+	rbg           *workloadsv1alpha2.RoleBasedGroup
+	role          *workloadsv1alpha2.RoleSpec
+}
+
+// WithServiceReader bypasses the group-label cache filter for legacy Service lookups.
+func (b *ConfigBuilder) WithServiceReader(reader client.Reader) *ConfigBuilder {
+	b.serviceReader = reader
+	return b
 }
 
 func NewConfigBuilder(
@@ -104,21 +111,74 @@ type CompactComponent struct {
 	Base   string `json:"base"`
 }
 
+// LegacyPlan resolves DNS and membership once for the size guard and enumeration.
+// It references the caller's role specs, which must stay unchanged until Build returns.
+type LegacyPlan struct {
+	group GroupInfo
+	roles []roleDiscovery
+}
+
+type roleDiscovery struct {
+	role         *workloadsv1alpha2.RoleSpec
+	workloadName string
+	serviceName  string
+	members      int
+	excluded     string
+}
+
+func (b *ConfigBuilder) resolveRole(ctx context.Context, role *workloadsv1alpha2.RoleSpec) (roleDiscovery, error) {
+	set, err := utils.DiscoveryRoleInstanceSet(ctx, b.client, b.rbg, role)
+	if err != nil {
+		return roleDiscovery{}, err
+	}
+	service, err := utils.ResolveHeadlessServiceName(ctx, b.client, b.serviceReader, b.rbg, role, set)
+	if err != nil {
+		return roleDiscovery{}, fmt.Errorf("role %s: resolve compatible headless service: %w", role.Name, err)
+	}
+	members, excluded, err := b.memberSummary(role, set)
+	if err != nil {
+		return roleDiscovery{}, err
+	}
+	return roleDiscovery{
+		role:         role,
+		workloadName: b.rbg.GetWorkloadName(role),
+		serviceName:  service,
+		members:      members,
+		excluded:     excluded,
+	}, nil
+}
+
+// PrepareLegacy resolves each role once, before allocating any per-member data.
+func (b *ConfigBuilder) PrepareLegacy(ctx context.Context) (*LegacyPlan, error) {
+	plan := &LegacyPlan{
+		group: GroupInfo{Name: b.rbg.Name, Size: len(b.rbg.Spec.Roles), Roles: b.getRoleNames()},
+		roles: make([]roleDiscovery, len(b.rbg.Spec.Roles)),
+	}
+	for i := range b.rbg.Spec.Roles {
+		resolved, err := b.resolveRole(ctx, &b.rbg.Spec.Roles[i])
+		if err != nil {
+			return nil, err
+		}
+		plan.roles[i] = resolved
+	}
+	return plan, nil
+}
+
 func (b *ConfigBuilder) Build(ctx context.Context) ([]byte, error) {
-	roles, err := b.buildRolesInfo(ctx)
+	plan, err := b.PrepareLegacy(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return plan.Build()
+}
 
-	config := ClusterConfig{
-		Group: GroupInfo{
-			Name:  b.rbg.Name,
-			Size:  len(b.rbg.Spec.Roles),
-			Roles: b.getRoleNames(),
-		},
-		Roles: roles,
+// Build enumerates the roles previously resolved by PrepareLegacy.
+func (p *LegacyPlan) Build() ([]byte, error) {
+	roles, err := p.buildRolesInfo()
+	if err != nil {
+		return nil, err
 	}
-	return yaml.Marshal(config)
+	return yaml.Marshal(ClusterConfig{Group: p.group, Roles: roles})
 }
 
 // BuildCompact serializes the KEP-576 v1 content. The controller must pass an
@@ -145,22 +205,11 @@ func (b *ConfigBuilder) BuildCompact(ctx context.Context) ([]byte, error) {
 }
 
 func (b *ConfigBuilder) buildCompactRole(ctx context.Context, role *workloadsv1alpha2.RoleSpec) (*CompactRole, error) {
-	serviceName, err := utils.GetCompatibleHeadlessServiceName(ctx, b.client, b.rbg, role)
-	if err != nil {
-		return nil, fmt.Errorf("role %s: resolve compatible headless service: %w", role.Name, err)
-	}
-
-	members, excludedOrdinals, err := b.memberSummary(ctx, role)
+	resolved, err := b.resolveRole(ctx, role)
 	if err != nil {
 		return nil, err
 	}
-
-	ports := make(map[string]int32, len(role.ServicePorts))
-	for _, port := range role.ServicePorts {
-		ports[generatePortKey(port)] = port.Port
-	}
-
-	components, err := compactComponents(b.rbg.GetWorkloadName(role), role, serviceName)
+	components, err := compactComponents(resolved.workloadName, role, resolved.serviceName)
 	if err != nil {
 		return nil, err
 	}
@@ -170,9 +219,9 @@ func (b *ConfigBuilder) buildCompactRole(ctx context.Context, role *workloadsv1a
 
 	return &CompactRole{
 		Name:             role.Name,
-		Members:          members,
-		ExcludedOrdinals: excludedOrdinals,
-		Ports:            ports,
+		Members:          resolved.members,
+		ExcludedOrdinals: resolved.excluded,
+		Ports:            discoveryPorts(role.ServicePorts),
 		Components:       components,
 	}, nil
 }
@@ -277,59 +326,50 @@ func (b *ConfigBuilder) getRoleNames() []string {
 	return names
 }
 
-func (b *ConfigBuilder) buildRolesInfo(ctx context.Context) (RolesInfo, error) {
-	roles := make(RolesInfo)
-	for _, role := range b.rbg.Spec.Roles {
-		instances, err := b.buildInstances(ctx, &role)
+func (p *LegacyPlan) buildRolesInfo() (RolesInfo, error) {
+	roles := make(RolesInfo, len(p.roles))
+	for _, resolved := range p.roles {
+		instances, err := resolved.buildInstances()
 		if err != nil {
 			return nil, err
 		}
-		roles[role.Name] = RoleInstances{
-			Size:      len(instances),
-			Instances: instances,
-		}
+		roles[resolved.role.Name] = RoleInstances{Size: len(instances), Instances: instances}
 	}
 	return roles, nil
 }
 
-func (b *ConfigBuilder) buildInstances(ctx context.Context, role *workloadsv1alpha2.RoleSpec) ([]Instance, error) {
-	serviceName, err := utils.GetCompatibleHeadlessServiceName(ctx, b.client, b.rbg, role)
-	if err != nil {
-		return nil, fmt.Errorf("role %s: resolve compatible headless service: %w", role.Name, err)
-	}
-
-	portMap := make(map[string]int32, len(role.ServicePorts))
-	for _, port := range role.ServicePorts {
-		portMap[generatePortKey(port)] = port.Port
-	}
-
-	workloadName := b.rbg.GetWorkloadName(role)
-	// A pattern with no component addresses cannot emit instances; skip the
-	// ordinal expansion so huge replica counts never allocate a member list.
-	if addressesPerMember, _ := legacyAddressMetrics(workloadName, role, serviceName, 0); addressesPerMember == 0 {
+func (r roleDiscovery) buildInstances() ([]Instance, error) {
+	// Skip ordinal expansion for zero-address roles, even at huge replica counts.
+	if count, _ := legacyAddressMetrics(r.workloadName, r.role, r.serviceName, 0); count == 0 {
 		return nil, nil
 	}
-
-	members, err := b.memberOrdinals(ctx, role)
+	excluded, err := ordinals.Parse(r.excluded)
 	if err != nil {
 		return nil, err
 	}
+	members, err := excluded.Members(r.members)
+	if err != nil {
+		return nil, err
+	}
+	ports := discoveryPorts(r.role.ServicePorts)
 	var instances []Instance
 	for _, i := range members {
-		addresses := memberAddresses(workloadName, role, serviceName, i)
-
-		for _, addr := range addresses {
-			inst := Instance{Address: addr}
-			if len(portMap) > 0 {
-				inst.Ports = make(map[string]int32, len(portMap))
-				for k, v := range portMap {
-					inst.Ports[k] = v
-				}
-			}
-			instances = append(instances, inst)
+		for _, addr := range memberAddresses(r.workloadName, r.role, r.serviceName, i) {
+			instances = append(instances, Instance{Address: addr, Ports: maps.Clone(ports)})
 		}
 	}
 	return instances, nil
+}
+
+func discoveryPorts(ports []corev1.ServicePort) map[string]int32 {
+	if len(ports) == 0 {
+		return nil
+	}
+	result := make(map[string]int32, len(ports))
+	for _, port := range ports {
+		result[generatePortKey(port)] = port.Port
+	}
+	return result
 }
 
 func generatePortKey(port corev1.ServicePort) string {
@@ -339,9 +379,7 @@ func generatePortKey(port corev1.ServicePort) string {
 	return fmt.Sprintf("port%d", port.Port)
 }
 
-// memberAddresses returns the v1alpha1 instance addresses for one selected
-// member ordinal. It is shared by the enumeration and the size estimator so
-// their address sets cannot drift.
+// memberAddresses returns the v1alpha1 addresses for one selected member.
 func memberAddresses(
 	workloadName string,
 	role *workloadsv1alpha2.RoleSpec,
@@ -539,35 +577,27 @@ const legacyRoleOverheadBytes = 1 << 8
 // It lets the controller reject an oversized rollback before allocating the
 // full instance list.
 func (b *ConfigBuilder) LegacySizeUpperBound(ctx context.Context) (int64, error) {
-	total := int64(legacyDocumentOverheadBytes) +
-		int64(len(b.rbg.Spec.Roles))*int64(legacyRoleOverheadBytes)
-	for i := range b.rbg.Spec.Roles {
-		role := &b.rbg.Spec.Roles[i]
-		if !workloadsv1alpha2.IsStatefulRole(role) {
+	plan, err := b.PrepareLegacy(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return plan.SizeUpperBound()
+}
+
+// SizeUpperBound estimates the v1alpha1 content without enumerating members.
+func (p *LegacyPlan) SizeUpperBound() (int64, error) {
+	total := int64(legacyDocumentOverheadBytes) + int64(len(p.roles))*int64(legacyRoleOverheadBytes)
+	for _, r := range p.roles {
+		if r.members == 0 {
 			continue
 		}
-		members, excludedOrdinals, err := b.memberSummary(ctx, role)
+		excluded, err := ordinals.Parse(r.excluded)
 		if err != nil {
-			return 0, fmt.Errorf("role %s: summarize membership: %w", role.Name, err)
+			return 0, fmt.Errorf("role %s: parse excluded ordinals: %w", r.role.Name, err)
 		}
-		if members == 0 {
-			continue
-		}
-		excluded, err := ordinals.Parse(excludedOrdinals)
-		if err != nil {
-			return 0, fmt.Errorf("role %s: parse excluded ordinals: %w", role.Name, err)
-		}
-		maxOrdinal := int64(members) + int64(excluded.Count()) - 1
-		serviceName, err := utils.GetCompatibleHeadlessServiceName(ctx, b.client, b.rbg, role)
-		if err != nil {
-			return 0, fmt.Errorf("role %s: resolve compatible headless service: %w", role.Name, err)
-		}
-		workloadName := b.rbg.GetWorkloadName(role)
-		count, entryBytes := legacyAddressMetrics(workloadName, role, serviceName, maxOrdinal)
-		if count == 0 {
-			continue
-		}
-		total = saturatingAdd(total, saturatingMul(int64(members), entryBytes))
+		maxOrdinal := int64(r.members) + int64(excluded.Count()) - 1
+		_, entryBytes := legacyAddressMetrics(r.workloadName, r.role, r.serviceName, maxOrdinal)
+		total = saturatingAdd(total, saturatingMul(int64(r.members), entryBytes))
 	}
 	return total, nil
 }
@@ -610,114 +640,41 @@ func semanticallyEqualConfigmap(old, new *corev1.ConfigMap) (bool, string) {
 	return diff == "", diff
 }
 
-// Discovery follows the committed child target, not live Pods or the exclusion
-// input. Before initial child creation it uses the same initial planner.
-func (b *ConfigBuilder) memberOrdinals(ctx context.Context, role *workloadsv1alpha2.RoleSpec) ([]int, error) {
-	dense := func() ([]int, error) { return (ordinals.Ranges{}).Members(int(*role.Replicas)) }
-	invalidInput := workloadsv1alpha2.ValidateRoleExcludedOrdinals(b.rbg, role) != nil
-	// v0.10.0 reconciles only RoleInstanceSet, so membership planning needs no
-	// workload-kind branch: every role here is native, and only stateful ones
-	// carry committed sparse membership.
-	if !workloadsv1alpha2.IsStatefulRole(role) {
-		return dense()
-	}
-	set := &workloadsv1alpha2.RoleInstanceSet{}
-	err := b.client.Get(ctx, client.ObjectKey{Namespace: b.rbg.Namespace, Name: b.rbg.GetWorkloadName(role)}, set)
-	_, present := role.Annotations[constants.ExcludedOrdinalsAnnotationKey]
-	if apierrors.IsNotFound(err) {
-		// Never plan new membership from invalid input. Existing roles below
-		// keep publishing their committed target until the input is repaired.
-		if invalidInput {
-			return nil, nil
-		}
-		if !present {
-			return dense()
-		}
-		e, err := ordinals.Parse(role.Annotations[constants.ExcludedOrdinalsAnnotationKey])
-		if err != nil {
-			return nil, err
-		}
-		return ordinals.Select(nil, int(*role.Replicas), e)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if invalidInput || present || set.Annotations[constants.CommittedSkipOrdinalsAnnotationKey] != "" {
-		owner := metav1.GetControllerOf(set)
-		// Discovery runs before role reconciliation. Allow the same dense
-		// orphan that the selective writer can claim, without adopting it here.
-		// Sparse membership must never be inherited from an ownerless child.
-		denseOrphan := owner == nil &&
-			set.Annotations[constants.CommittedSkipOrdinalsAnnotationKey] == "" &&
-			set.Labels[constants.GroupNameLabelKey] == b.rbg.Name
-		if !denseOrphan && (owner == nil || owner.UID != b.rbg.UID) {
-			return nil, fmt.Errorf("discovery RIS %s has a different controller owner", set.Name)
-		}
-		return set.CommittedOrdinals()
-	}
-	return dense()
-}
-
-// memberSummary is the range-jumping counterpart of memberOrdinals: it returns
-// the selected member count and the canonical excluded-ordinal record without
-// materializing the member list. It intentionally mirrors the decisions in
-// memberOrdinals; tests cross-check the two representations stay equivalent.
-func (b *ConfigBuilder) memberSummary(ctx context.Context, role *workloadsv1alpha2.RoleSpec) (int, string, error) {
+// Both formats use committed membership when the role has selective scaling.
+// A new set has no committed target, so only valid input can seed its members.
+func (b *ConfigBuilder) memberSummary(role *workloadsv1alpha2.RoleSpec, set *workloadsv1alpha2.RoleInstanceSet) (int, string, error) {
 	replicas := int(*role.Replicas)
-	dense := func() (int, string, error) { return replicas, "", nil }
-	invalidInput := workloadsv1alpha2.ValidateRoleExcludedOrdinals(b.rbg, role) != nil
-	// Same decision as memberOrdinals, minus materializing the member list.
 	if !workloadsv1alpha2.IsStatefulRole(role) {
-		return dense()
+		return replicas, "", nil
 	}
-	set := &workloadsv1alpha2.RoleInstanceSet{}
-	err := b.client.Get(ctx, client.ObjectKey{Namespace: b.rbg.Namespace, Name: b.rbg.GetWorkloadName(role)}, set)
-	_, present := role.Annotations[constants.ExcludedOrdinalsAnnotationKey]
-	if apierrors.IsNotFound(err) {
-		// Never plan new membership from invalid input. Existing roles below
-		// keep publishing their committed target until the input is repaired.
-		if invalidInput {
+	invalid := workloadsv1alpha2.ValidateRoleExcludedOrdinals(b.rbg, role) != nil
+	record, present := role.Annotations[constants.ExcludedOrdinalsAnnotationKey]
+	key := constants.ExcludedOrdinalsAnnotationKey
+	if set == nil {
+		if invalid {
 			return 0, "", nil
 		}
-		if !present {
-			return dense()
+	} else {
+		key = constants.CommittedSkipOrdinalsAnnotationKey
+		record = set.Annotations[key]
+		if !invalid && !present && record == "" {
+			return replicas, "", nil
 		}
-		excluded, err := ordinals.Parse(role.Annotations[constants.ExcludedOrdinalsAnnotationKey])
-		if err != nil {
-			return 0, "", fmt.Errorf("role %s: parse %s: %w", role.Name, constants.ExcludedOrdinalsAnnotationKey, err)
-		}
-		record, err := ordinals.Summarize(replicas, excluded)
-		if err != nil {
-			return 0, "", fmt.Errorf("role %s: summarize membership: %w", role.Name, err)
-		}
-		return replicas, record, nil
-	}
-	if err != nil {
-		return 0, "", err
-	}
-	if invalidInput || present || set.Annotations[constants.CommittedSkipOrdinalsAnnotationKey] != "" {
-		owner := metav1.GetControllerOf(set)
-		// Mirror memberOrdinals: a dense orphan may be projected, but sparse
-		// membership must never be inherited from an ownerless child.
-		denseOrphan := owner == nil &&
-			set.Annotations[constants.CommittedSkipOrdinalsAnnotationKey] == "" &&
-			set.Labels[constants.GroupNameLabelKey] == b.rbg.Name
+		owner := metav1.GetControllerOfNoCopy(set)
+		// The selective writer can reclaim a dense orphan, never a sparse one.
+		denseOrphan := owner == nil && record == "" && set.Labels[constants.GroupNameLabelKey] == b.rbg.Name
 		if !denseOrphan && (owner == nil || owner.UID != b.rbg.UID) {
 			return 0, "", fmt.Errorf("discovery RIS %s has a different controller owner", set.Name)
 		}
-		committed := 0
-		if set.Spec.Replicas != nil {
-			committed = int(*set.Spec.Replicas)
-		}
-		skips, err := ordinals.Parse(set.Annotations[constants.CommittedSkipOrdinalsAnnotationKey])
-		if err != nil {
-			return 0, "", fmt.Errorf("role %s: invalid %s: %w", role.Name, constants.CommittedSkipOrdinalsAnnotationKey, err)
-		}
-		record, err := ordinals.Summarize(committed, skips)
-		if err != nil {
-			return 0, "", fmt.Errorf("role %s: summarize committed membership: %w", role.Name, err)
-		}
-		return committed, record, nil
+		replicas = int(ptr.Deref(set.Spec.Replicas, 0))
 	}
-	return dense()
+	excluded, err := ordinals.Parse(record)
+	if err != nil {
+		return 0, "", fmt.Errorf("role %s: invalid %s: %w", role.Name, key, err)
+	}
+	summary, err := ordinals.Summarize(replicas, excluded)
+	if err != nil {
+		return 0, "", fmt.Errorf("role %s: summarize membership: %w", role.Name, err)
+	}
+	return replicas, summary, nil
 }

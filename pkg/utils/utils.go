@@ -29,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/csaupgrade"
 	"k8s.io/utils/integer"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -63,6 +65,28 @@ const (
 )
 
 type ApplyTarget string
+
+// UpgradeApplyOwnership moves rbg's Update ownership to Apply so later applies
+// can prune omitted fields. The generated patch guards resourceVersion. The UID
+// test prevents a same-name replacement from inheriting the migration.
+// A successful patch refreshes obj's resourceVersion and managedFields in place.
+func UpgradeApplyOwnership(ctx context.Context, c client.Client, obj client.Object) error {
+	patch, err := csaupgrade.UpgradeManagedFieldsPatch(obj, sets.New(FieldManager), FieldManager)
+	if err != nil || patch == nil {
+		return err
+	}
+	var operations []map[string]any
+	if err := json.Unmarshal(patch, &operations); err != nil {
+		return err
+	}
+	operations = append([]map[string]any{{
+		"op": "test", "path": "/metadata/uid", "value": obj.GetUID(),
+	}}, operations...)
+	if patch, err = json.Marshal(operations); err != nil {
+		return err
+	}
+	return c.Patch(ctx, obj, client.RawPatch(types.JSONPatchType, patch))
+}
 
 // ApplyObjectConfiguration applies the configuration and returns
 // the object populated by the API server. Callers can use the returned identity

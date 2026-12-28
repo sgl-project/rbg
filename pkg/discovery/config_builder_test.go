@@ -47,6 +47,18 @@ func TestConfigBuilder_Build(t *testing.T) {
 	_ = corev1.AddToScheme(schema)
 	_ = workloadsv1alpha2.AddToScheme(schema)
 
+	legacySet := func(role string) *workloadsv1alpha2.RoleInstanceSet {
+		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+			Name: "test-cluster-" + role, Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadsv1alpha2.GroupVersion.String(), Kind: "RoleBasedGroup",
+				Name: "test-cluster", UID: "group-uid", Controller: ptr.To(true),
+			}},
+		}}
+		set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: role, ServiceName: set.Name}}
+		return set
+	}
+
 	tests := []struct {
 		name     string
 		client   client.Client
@@ -120,24 +132,15 @@ roles:
 			wantErr: false,
 		},
 		{
-			name: "config with oldSvc",
+			name: "config with legacy service names while Services are missing",
 			client: fake.NewClientBuilder().WithScheme(schema).WithRuntimeObjects(
-				&corev1.Service{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-cluster-leader",
-						Namespace: "default",
-					},
-				}, &corev1.Service{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-cluster-worker",
-						Namespace: "default",
-					},
-				},
+				legacySet("leader"), legacySet("worker"),
 			).Build(),
 			rbg: &workloadsv1alpha2.RoleBasedGroup{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-cluster",
 					Namespace: "default",
+					UID:       "group-uid",
 				},
 				Spec: workloadsv1alpha2.RoleBasedGroupSpec{
 					Roles: []workloadsv1alpha2.RoleSpec{
@@ -841,13 +844,14 @@ func TestConfigBuilder_MemberSummaryMatchesMemberOrdinals(t *testing.T) {
 			builder := NewConfigBuilder(fake.NewClientBuilder().WithScheme(schema).Build(), rbg, nil)
 			role := &rbg.Spec.Roles[0]
 
-			members, err := builder.memberOrdinals(context.Background(), role)
+			exclusions, err := ordinals.Parse(record)
 			require.NoError(t, err)
-			count, excluded, err := builder.memberSummary(context.Background(), role)
+			members, err := ordinals.Select(nil, int(replicas), exclusions)
 			require.NoError(t, err)
-
-			require.Equal(t, len(members), count)
-			require.Equal(t, ordinals.Record(members), excluded)
+			resolved, err := builder.resolveRole(t.Context(), role)
+			require.NoError(t, err)
+			require.Equal(t, len(members), resolved.members)
+			require.Equal(t, ordinals.Record(members), resolved.excluded)
 		})
 	}
 }
@@ -889,13 +893,17 @@ func TestConfigBuilder_MemberSummaryMatchesCommittedChild(t *testing.T) {
 				fake.NewClientBuilder().WithScheme(schema).WithObjects(set).Build(), rbg, nil)
 			role := &rbg.Spec.Roles[0]
 
-			members, err := builder.memberOrdinals(context.Background(), role)
+			members, err := set.CommittedOrdinals()
 			require.NoError(t, err)
-			count, excluded, err := builder.memberSummary(context.Background(), role)
+			resolved, err := builder.resolveRole(t.Context(), role)
 			require.NoError(t, err)
-
-			require.Equal(t, len(members), count)
-			require.Equal(t, ordinals.Record(members), excluded)
+			if record == "" {
+				require.Equal(t, int(replicas), resolved.members, "dense roles follow the parent target")
+				require.Empty(t, resolved.excluded)
+				return
+			}
+			require.Equal(t, len(members), resolved.members)
+			require.Equal(t, ordinals.Record(members), resolved.excluded)
 		})
 	}
 }
@@ -1305,7 +1313,9 @@ func TestConfigBuilder_buildRolesInfo(t *testing.T) {
 		rbg:    rbg,
 	}
 
-	rolesInfo, err := b.buildRolesInfo(context.Background())
+	plan, err := b.PrepareLegacy(t.Context())
+	require.NoError(t, err)
+	rolesInfo, err := plan.buildRolesInfo()
 	if err != nil {
 		t.Errorf("buildRolesInfo() error = %v", err)
 	}
@@ -1503,7 +1513,9 @@ func TestConfigBuilder_buildInstances(t *testing.T) {
 		role:   role,
 	}
 
-	instances, err := b.buildInstances(context.Background(), role)
+	resolved, err := b.resolveRole(t.Context(), role)
+	require.NoError(t, err)
+	instances, err := resolved.buildInstances()
 	if err != nil {
 		t.Errorf("buildInstances() error = %v", err)
 	}

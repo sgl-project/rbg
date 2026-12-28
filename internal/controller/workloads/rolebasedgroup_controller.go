@@ -18,7 +18,6 @@ package workloads
 
 import (
 	"context"
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"maps"
@@ -44,7 +43,6 @@ import (
 	coreapplyv1 "k8s.io/client-go/applyconfigurations/core/v1"
 	metaapplyv1 "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/util/csaupgrade"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/lru"
@@ -189,7 +187,6 @@ func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.Sched
 // +kubebuilder:rbac:groups="",resources=pods/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;get;list;patch;update;watch
-// +kubebuilder:rbac:groups="",resources=services,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch
@@ -725,7 +722,7 @@ func (r *RoleBasedGroupReconciler) isRecoverableDiscoveryRollback(
 	}
 
 	statefulOnly := statefulOnlyDiscoveryRBG(rbg)
-	builder := discovery.NewConfigBuilder(r.client, statefulOnly, nil)
+	builder := discovery.NewConfigBuilder(r.client, statefulOnly, nil).WithServiceReader(reader)
 	freshData, err := builder.BuildCompact(ctx)
 	if err != nil {
 		return false
@@ -901,8 +898,11 @@ func (r *RoleBasedGroupReconciler) reconcileDiscoveryConfigMap(
 	// future or invalid version must fail the reconcile instead of being
 	// silently interpreted as v1alpha1.
 	version := rbg.GetDiscoveryConfigVersion()
+	selectedVersion := version
 	switch version {
-	case "", constants.DiscoveryConfigVersionV1Alpha1, constants.DiscoveryConfigVersionV1:
+	case "":
+		selectedVersion = constants.DiscoveryConfigVersionV1Alpha1
+	case constants.DiscoveryConfigVersionV1Alpha1, constants.DiscoveryConfigVersionV1:
 	default:
 		return fmt.Errorf(
 			"%w: unsupported %s value %q; supported values are v1alpha1 and v1",
@@ -914,27 +914,18 @@ func (r *RoleBasedGroupReconciler) reconcileDiscoveryConfigMap(
 		return nil
 	}
 
-	builder := discovery.NewConfigBuilder(r.client, statefulOnlyDiscoveryRBG(rbg), nil)
-
-	// Select the content version. Existing objects without the annotation keep
-	// v1alpha1. Any value other than v1alpha1 and v1 fails the reconcile instead
-	// of silently downgrading content, which also keeps an older controller from
-	// rewriting content written by a future version.
-	selectedVersion := constants.DiscoveryConfigVersionV1Alpha1
-	compact := false
-	switch version {
-	case "", constants.DiscoveryConfigVersionV1Alpha1:
-	case constants.DiscoveryConfigVersionV1:
-		selectedVersion = version
-		compact = true
-	}
+	builder := discovery.NewConfigBuilder(r.client, statefulOnlyDiscoveryRBG(rbg), nil).WithServiceReader(r.apiReader)
 
 	var configData []byte
 	var err error
-	if compact {
+	if selectedVersion == constants.DiscoveryConfigVersionV1 {
 		configData, err = builder.BuildCompact(ctx)
 	} else {
-		if upperBound, estimateErr := builder.LegacySizeUpperBound(ctx); estimateErr != nil {
+		plan, planErr := builder.PrepareLegacy(ctx)
+		if planErr != nil {
+			return planErr
+		}
+		if upperBound, estimateErr := plan.SizeUpperBound(); estimateErr != nil {
 			return estimateErr
 		} else if upperBound > int64(maxDiscoveryConfigMapBytes)*legacyMemorySafetyFactor {
 			return fmt.Errorf(
@@ -942,7 +933,7 @@ func (r *RoleBasedGroupReconciler) reconcileDiscoveryConfigMap(
 				errOversizedDiscoveryConfig, upperBound, int64(maxDiscoveryConfigMapBytes)*legacyMemorySafetyFactor,
 			)
 		}
-		configData, err = builder.Build(ctx)
+		configData, err = plan.Build()
 	}
 	if err != nil {
 		return err
@@ -1004,7 +995,7 @@ func (r *RoleBasedGroupReconciler) applyDiscoveryConfigMap(
 		if err := r.client.Create(ctx, created, client.FieldOwner(utils.FieldManager)); err != nil {
 			return err
 		}
-		return upgradeDiscoveryConfigMapOwnership(ctx, r.client, created)
+		return utils.UpgradeApplyOwnership(ctx, r.client, created)
 	}
 	if err != nil {
 		return err
@@ -1025,7 +1016,7 @@ func (r *RoleBasedGroupReconciler) applyDiscoveryConfigMap(
 	}
 	if discoveryConfigMapCurrent(existing, rbg, configData) {
 		if !hasDiscoveryConfigApplyOwnership(existing) {
-			return upgradeDiscoveryConfigMapOwnership(ctx, r.client, existing)
+			return utils.UpgradeApplyOwnership(ctx, r.client, existing)
 		}
 		// The cache was behind.
 		return nil
@@ -1067,28 +1058,6 @@ func hasDiscoveryConfigApplyOwnership(cm *corev1.ConfigMap) bool {
 		}
 	}
 	return false
-}
-
-// upgradeDiscoveryConfigMapOwnership moves the create's Update ownership to
-// Apply, as the RoleInstanceSet reconciler does, so that later applies can
-// prune fields they stop sending. The helper's patch guards resourceVersion;
-// the UID test keeps a same-name replacement from inheriting the migration.
-func upgradeDiscoveryConfigMapOwnership(ctx context.Context, c client.Client, cm *corev1.ConfigMap) error {
-	patch, err := csaupgrade.UpgradeManagedFieldsPatch(cm, sets.New(utils.FieldManager), utils.FieldManager)
-	if err != nil || patch == nil {
-		return err
-	}
-	var operations []map[string]interface{}
-	if err := json.Unmarshal(patch, &operations); err != nil {
-		return err
-	}
-	operations = append([]map[string]interface{}{{
-		"op": "test", "path": "/metadata/uid", "value": cm.UID,
-	}}, operations...)
-	if patch, err = json.Marshal(operations); err != nil {
-		return err
-	}
-	return c.Patch(ctx, cm, client.RawPatch(types.JSONPatchType, patch))
 }
 
 // isAdoptableDiscoveryConfigMap recognizes the ownerless ConfigMap left behind
@@ -1859,7 +1828,6 @@ func (r *RoleBasedGroupReconciler) SetupWithManager(mgr ctrl.Manager, options co
 		WithOptions(options).
 		For(&workloadsv1alpha2.RoleBasedGroup{}, builder.WithPredicates(RBGPredicate())).
 		Owns(&workloadsv1alpha2.RoleInstanceSet{}, builder.WithPredicates(WorkloadPredicate())).
-		Owns(&corev1.Service{}).
 		Owns(&corev1.ConfigMap{}, builder.WithPredicates(discoveryConfigMapPredicate())).
 		Owns(&workloadsv1alpha2.RoleBasedGroupScalingAdapter{}, builder.MatchEveryOwner, builder.WithPredicates(RBGScalingAdapterPredicate())).
 		Watches(&workloadsv1alpha2.RoleBasedGroup{}, handler.Funcs{
@@ -2483,10 +2451,16 @@ func WorkloadPredicate() predicate.Funcs {
 			targetGVK := utils.GetRbgGVK()
 			oldOwned := hasValidOwnerRef(e.ObjectOld, targetGVK)
 			newOwned := hasValidOwnerRef(e.ObjectNew, targetGVK)
-			if _, ok := e.ObjectNew.(*workloadsv1alpha2.RoleInstanceSet); ok && (oldOwned || newOwned) {
+			if set, ok := e.ObjectNew.(*workloadsv1alpha2.RoleInstanceSet); ok && (oldOwned || newOwned) {
 				// Ownership is an input to RBG's status aggregation. Enqueue
 				// adoption and release even if the RIS spec and status are unchanged.
 				if !reflect.DeepEqual(metav1.GetControllerOfNoCopy(e.ObjectOld), metav1.GetControllerOfNoCopy(e.ObjectNew)) {
+					return true
+				}
+				// Delegated metadata can drift without changing the RIS generation.
+				old, ok := e.ObjectOld.(*workloadsv1alpha2.RoleInstanceSet)
+				if !ok || old.Labels[constants.RoleTypeLabelKey] != set.Labels[constants.RoleTypeLabelKey] ||
+					!utils.SharedServiceMetadataEqual(old, set) {
 					return true
 				}
 			}

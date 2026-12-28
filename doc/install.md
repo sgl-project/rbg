@@ -8,6 +8,23 @@ Installing RBG to a Kubernetes Cluster
 - Kubernetes cluster has at least 1 node with 1+ CPUs and 1G of memory available for the RoleBasedGroup controller manager Deployment to run on.
 - The kubectl command-line tool has communication with your cluster.  Learn how to [install the Kubernetes tools](https://kubernetes.io/docs/tasks/tools/).
 
+## Shared headless Service upgrade
+
+Upgrade the RoleInstanceSet CRD before the controller. The default Helm CRD Upgrader runs first.
+If you manage CRDs manually, [install the new CRDs](#manual-crd-installation-alternative) before
+starting the new controller. Writes to an old schema can fail with an unknown `spec.sharedHeadlessService` field.
+
+RoleBasedGroup writes [`spec.sharedHeadlessService`](features/patterns.md#shared-headless-service)
+when it next reconciles each role. With an unchanged role, this increases the RoleInstanceSet
+generation once and preserves the Service name, instance template and revision. A dependency
+can delay this first write. Until then, the new controller leaves the existing Service untouched
+and cannot recreate it if deleted. Once the field is present, Service repair continues even
+when a dependency blocks a later role update.
+
+For a canary, compare the Service UID and selector, Pod UIDs and revision labels before and after
+the upgrade. Check that the set has the new field and that `status.observedGeneration` has caught
+up with `metadata.generation`.
+
 ## Upgrade note for existing RecreatePod users
 
 Upgrade CRDs before the controller. Installing both alone does not trigger a rollout. During a
