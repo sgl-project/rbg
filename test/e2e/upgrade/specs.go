@@ -78,7 +78,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		before                  map[string]RBGSnapshot
 		rewrites                recordedRewrites
 		expectSharedServiceSpec bool
-		standaloneServiceBefore corev1.Service
+		standaloneServiceBefore *corev1.Service
 		// preUpgradeMark bounds the event search: only pod-removal events recorded
 		// after this point can have been caused by the upgrade.
 		preUpgradeMark metav1.Time
@@ -232,16 +232,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 			reportProblems("the pre-upgrade baseline is not ready", baselineProblems(before))
 
-			group := findFixture(rbgs, fxStandalone)
-			role := &group.Spec.Roles[0]
-			key := client.ObjectKey{Namespace: f.Namespace, Name: group.GetServiceName(role)}
-			gomega.Expect(f.Client.Get(f.Ctx, key, &standaloneServiceBefore)).To(gomega.Succeed())
-			for k, v := range group.GetCommonLabelsFromRole(role) {
-				gomega.Expect(standaloneServiceBefore.Labels).To(gomega.HaveKeyWithValue(k, v))
-			}
-			for k, v := range group.GetCommonAnnotationsFromRole(role) {
-				gomega.Expect(standaloneServiceBefore.Annotations).To(gomega.HaveKeyWithValue(k, v))
-			}
+			standaloneServiceBefore = captureStandaloneService(f, findFixture(rbgs, fxStandalone))
 
 			ginkgo.By(fmt.Sprintf("captured %d RoleBasedGroups before the upgrade", len(before)))
 			printSnapshots(before)
@@ -417,7 +408,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It("[phase 3] preserves the shared Service labels and annotations", func() {
 		after := &corev1.Service{}
-		gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(&standaloneServiceBefore), after)).To(gomega.Succeed())
+		gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(standaloneServiceBefore), after)).To(gomega.Succeed())
 		gomega.Expect(after.Labels).To(gomega.Equal(standaloneServiceBefore.Labels))
 		gomega.Expect(after.Annotations).To(gomega.Equal(standaloneServiceBefore.Annotations))
 	})
@@ -1105,6 +1096,21 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			).Should(gomega.Succeed())
 		},
 	)
+}
+
+func captureStandaloneService(f *framework.Framework, group *workloadsv1alpha2.RoleBasedGroup) *corev1.Service {
+	ginkgo.GinkgoHelper()
+	role := &group.Spec.Roles[0]
+	key := client.ObjectKey{Namespace: f.Namespace, Name: group.GetServiceName(role)}
+	svc := &corev1.Service{}
+	gomega.Expect(f.Client.Get(f.Ctx, key, svc)).To(gomega.Succeed())
+	for k, v := range group.GetCommonLabelsFromRole(role) {
+		gomega.Expect(svc.Labels).To(gomega.HaveKeyWithValue(k, v))
+	}
+	for k, v := range group.GetCommonAnnotationsFromRole(role) {
+		gomega.Expect(svc.Annotations).To(gomega.HaveKeyWithValue(k, v))
+	}
+	return svc
 }
 
 // runPruneProbe is the phase-1 spec body that proves the fixtures are being written
