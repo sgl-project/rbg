@@ -153,7 +153,7 @@ test-e2e-cutoff: ## Run the v1alpha1-cutoff e2e suite.
 # no deprecated workload type or compatibility annotation. CI's matrix passes
 # the tag and image explicitly.
 .PHONY: test-e2e-upgrade
-test-e2e-upgrade: ## Run the upgrade-compatibility e2e suite (RBGS_FROM_GIT_TAG=v0.8.0 for that hop; default v0.7.0).
+test-e2e-upgrade: ## Run the upgrade-compatibility e2e suite (RBGS_FROM_GIT_TAG picks the hop: v0.7.0 default, v0.8.0, v0.9.0).
 	# 60m, not 40m: the five readiness gates can spend 5m each on top of the
 	# from-release install, fixture startup, the helm upgrade, the settle window and
 	# phase 4. A go test timeout that fires first reports a panic instead of the
