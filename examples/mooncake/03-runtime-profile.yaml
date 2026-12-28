@@ -10,7 +10,7 @@ spec:
       env:
         - name: POD_IP
           valueFrom:
-            fieldRef: { fieldPath: status.podIP }
+            fieldRef: {fieldPath: status.podIP}
         - name: LIFECYCLE_RI_NAME
           valueFrom:
             fieldRef:
@@ -24,8 +24,8 @@ spec:
           mountPath: /etc/mooncake
           readOnly: true
       resources:
-        requests: { cpu: "50m", memory: "64Mi" }
-        limits: { cpu: "500m", memory: "128Mi" }
+        requests: {cpu: "50m", memory: "64Mi"}
+        limits: {cpu: "500m", memory: "128Mi"}
   volumes:
     - name: mooncake-runtime-events
       configMap:

@@ -7,16 +7,16 @@ spec:
     - name: mooncake-master
       replicas: 1
       servicePorts:
-        - { name: rpc, port: 50051 }
-        - { name: metadata, port: 8080 }
-        - { name: admin, port: 9003 }
+        - {name: rpc, port: 50051}
+        - {name: metadata, port: 8080}
+        - {name: admin, port: 9003}
       standalonePattern:
         template:
           spec:
             containers:
               - name: mooncake
                 image: kvcacheai/mooncake:0.3.14
-                command: [ mooncake_master ]
+                command: [mooncake_master]
                 args:
                   - --rpc_address
                   - $(POD_IP)
@@ -32,21 +32,21 @@ spec:
                 env:
                   - name: POD_IP
                     valueFrom:
-                      fieldRef: { fieldPath: status.podIP }
+                      fieldRef: {fieldPath: status.podIP}
                 ports:
-                  - { name: rpc, containerPort: 50051 }
-                  - { name: metadata, containerPort: 8080 }
-                  - { name: admin, containerPort: 9003 }
+                  - {name: rpc, containerPort: 50051}
+                  - {name: metadata, containerPort: 8080}
+                  - {name: admin, containerPort: 9003}
                 readinessProbe:
-                  tcpSocket: { port: 8080 }
+                  tcpSocket: {port: 8080}
                   periodSeconds: 10
                 resources:
-                  requests: { cpu: "1", memory: "1Gi" }
-                  limits: { memory: "2Gi" }
+                  requests: {cpu: "1", memory: "1Gi"}
+                  limits: {memory: "2Gi"}
 
     - name: mooncake-store
       replicas: 3
-      dependencies: [ mooncake-master ]
+      dependencies: [mooncake-master]
       rolloutStrategy:
         type: RollingUpdate
         rollingUpdate:
@@ -83,23 +83,23 @@ spec:
             containers:
               - name: mooncake
                 image: kvcacheai/mooncake:0.3.14
-                command: [ python3, -m, mooncake.mooncake_store_service ]
-                args: [ --port, "8088" ]
+                command: [python3, -m, mooncake.mooncake_store_service]
+                args: [--port, "8088"]
                 env:
                   - name: POD_IP
                     valueFrom:
-                      fieldRef: { fieldPath: status.podIP }
-                  - { name: MOONCAKE_MASTER, value: "s-mooncake-service-mooncake-master:50051" }
-                  - { name: MOONCAKE_TE_META_DATA_SERVER, value: "http://s-mooncake-service-mooncake-master:8080/metadata" }
-                  - { name: MOONCAKE_GLOBAL_SEGMENT_SIZE, value: "2gb" }
-                  - { name: MOONCAKE_LOCAL_BUFFER_SIZE, value: "0" }
-                  - { name: MOONCAKE_PROTOCOL, value: tcp }
-                  - { name: MOONCAKE_LOCAL_HOSTNAME, value: "$(POD_IP)" }
+                      fieldRef: {fieldPath: status.podIP}
+                  - {name: MOONCAKE_MASTER, value: "s-mooncake-service-mooncake-master:50051"}
+                  - {name: MOONCAKE_TE_META_DATA_SERVER, value: "http://s-mooncake-service-mooncake-master:8080/metadata"}
+                  - {name: MOONCAKE_GLOBAL_SEGMENT_SIZE, value: "2gb"}
+                  - {name: MOONCAKE_LOCAL_BUFFER_SIZE, value: "0"}
+                  - {name: MOONCAKE_PROTOCOL, value: tcp}
+                  - {name: MOONCAKE_LOCAL_HOSTNAME, value: "$(POD_IP)"}
                 ports:
-                  - { name: http, containerPort: 8088 }
+                  - {name: http, containerPort: 8088}
                 readinessProbe:
-                  tcpSocket: { port: 8088 }
+                  tcpSocket: {port: 8088}
                   periodSeconds: 10
                 resources:
-                  requests: { cpu: "1", memory: "4Gi" }
-                  limits: { memory: "4Gi" }
+                  requests: {cpu: "1", memory: "4Gi"}
+                  limits: {memory: "4Gi"}
