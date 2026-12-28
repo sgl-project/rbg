@@ -132,7 +132,7 @@ roles:
 			wantErr: false,
 		},
 		{
-			name: "config with legacy service names while Services are missing",
+			name: "ignore unprefixed component names while Services are missing",
 			client: fake.NewClientBuilder().WithScheme(schema).WithRuntimeObjects(
 				legacySet("leader"), legacySet("worker"),
 			).Build(),
@@ -180,19 +180,19 @@ roles:
 roles:
   leader:
     instances:
-    - address: test-cluster-leader-0.test-cluster-leader
+    - address: test-cluster-leader-0.s-test-cluster-leader
       ports:
         api: 6443
     size: 1
   worker:
     instances:
-    - address: test-cluster-worker-0.test-cluster-worker
+    - address: test-cluster-worker-0.s-test-cluster-worker
       ports:
         http: 8080
-    - address: test-cluster-worker-1.test-cluster-worker
+    - address: test-cluster-worker-1.s-test-cluster-worker
       ports:
         http: 8080
-    - address: test-cluster-worker-2.test-cluster-worker
+    - address: test-cluster-worker-2.s-test-cluster-worker
       ports:
         http: 8080
     size: 3

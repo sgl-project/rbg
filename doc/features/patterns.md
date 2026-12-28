@@ -12,7 +12,8 @@ In v1alpha2, RoleBasedGroup supports three workload patterns for different deplo
 
 ## Shared headless Service
 
-RoleBasedGroup chooses the shared Service name and Pod selector for each role. It writes both to
+RoleBasedGroup names each shared headless Service `s-<group>-<role>` and chooses its Pod selector.
+It truncates the name to 63 characters and trims trailing hyphens. It writes the name and selector to
 `RoleInstanceSet.spec.sharedHeadlessService`. The `annotationKeys` list selects which annotations
 to copy from the set. The optional `annotations` map preserves explicit role values that differ
 from the set's defaults, including empty strings. RoleInstanceSet derives the Service labels from

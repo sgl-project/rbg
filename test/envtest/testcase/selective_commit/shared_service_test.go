@@ -73,7 +73,6 @@ func TestSharedServiceUpgrade(t *testing.T) {
 			bound, other := "s-"+name+"-worker", name+"-worker"
 			annotations := map[string]string{}
 			if name == "selective" {
-				bound, other = other, bound
 				annotations[constants.ExcludedOrdinalsAnnotationKey] = "1"
 			}
 			if name == "large" || name == "selective" {
@@ -138,9 +137,6 @@ func TestSharedServiceUpgrade(t *testing.T) {
 			}
 			var version string
 			for round := range 2 {
-				discovery, err := utils.GetCompatibleHeadlessServiceName(ctx, c, parent, &role)
-				require.NoError(t, err)
-				require.Equal(t, bound, discovery)
 				sync(c)
 				after := get()
 				require.Equal(t, before.UID, after.UID)
@@ -229,14 +225,15 @@ func TestSharedServiceUpgradeWithOtherOwnedName(t *testing.T) {
 			parent.SetGroupVersionKind(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))
 			key := client.ObjectKey{Namespace: parent.Namespace, Name: parent.GetWorkloadName(&role)}
 			bound, other := parent.GetServiceName(&role), key.Name
+			initial := bound
 			if name == "legacy" {
-				bound, other = other, bound
+				initial = other
 			}
 			dispatch := func(writer client.Client) {
 				r := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), writer)
 				require.NoError(t, r.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "stable"))
 			}
-			dispatch(legacySetClient{Client: c, serviceName: bound})
+			dispatch(legacySetClient{Client: c, serviceName: initial})
 			before := &workloadsv1alpha2.RoleInstanceSet{}
 			require.NoError(t, c.Get(ctx, key, before))
 			require.Nil(t, before.Spec.SharedHeadlessService)
@@ -270,6 +267,10 @@ func TestSharedServiceUpgradeWithOtherOwnedName(t *testing.T) {
 			require.NoError(t, c.Get(ctx, key, set))
 			require.NotNil(t, set.Spec.SharedHeadlessService)
 			require.Equal(t, bound, set.Spec.SharedHeadlessService.Name)
+			if name == "legacy" {
+				require.Equal(t, other, before.Spec.RoleInstanceTemplate.Components[0].ServiceName)
+				before.Spec.RoleInstanceTemplate.Components[0].ServiceName = bound
+			}
 			require.Equal(t, before.Spec.RoleInstanceTemplate, set.Spec.RoleInstanceTemplate)
 			if original != nil {
 				require.NoError(t, c.Delete(ctx, original))
@@ -414,6 +415,12 @@ func TestCustomSharedServiceBinding(t *testing.T) {
 				saved.Name = key.Name
 				set.Spec.SharedHeadlessService = saved
 				require.NoError(t, c.Update(ctx, set))
+				require.ErrorContains(t, r.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "new"), "immutable")
+				builder := discovery.NewConfigBuilder(c, parent, nil)
+				for _, build := range []func(context.Context) ([]byte, error){builder.Build, builder.BuildCompact} {
+					_, err := build(ctx)
+					require.ErrorContains(t, err, "immutable")
+				}
 				require.ErrorIs(t, services.Reconcile(ctx, set), roleinstanceset.ErrSharedServiceConflict)
 				got := &corev1.Service{}
 				require.NoError(t, c.Get(ctx, key, got))

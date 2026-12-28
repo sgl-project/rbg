@@ -14,7 +14,18 @@ Upgrade the RoleInstanceSet CRD before the controller. The default Helm CRD Upgr
 If you manage CRDs manually, [install the new CRDs](#manual-crd-installation-alternative) before
 starting the new controller. Writes to an old schema can fail with an unknown `spec.sharedHeadlessService` field.
 
-RoleBasedGroup writes [`spec.sharedHeadlessService`](features/patterns.md#shared-headless-service)
+`s-<group>-<role>` is now the only default for RoleBasedGroup-managed shared Services.
+Before upgrading, check `spec.sharedHeadlessService.name`, component `serviceName` values,
+Pod subdomains and clients for unprefixed names, even if the Service is missing. Explicit
+custom component overrides are unaffected.
+
+If a role uses the old default, plan a maintenance window to recreate the workload and update
+clients. Without a saved binding, reconciliation changes the component template and can roll
+Pods while discovery already advertises the new suffix. With an unprefixed immutable binding,
+role reconciliation and discovery generation fail until the binding is corrected. The controller
+does not delete the old Service as part of the name change.
+
+For roles already using the prefixed name, RoleBasedGroup writes [`spec.sharedHeadlessService`](features/patterns.md#shared-headless-service)
 when it next reconciles each role. With an unchanged role, this increases the RoleInstanceSet
 generation once and preserves the Service name, instance template and revision. A dependency
 can delay this first write. Until then, the new controller leaves the existing Service untouched
