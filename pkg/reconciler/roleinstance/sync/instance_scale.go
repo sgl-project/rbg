@@ -103,6 +103,37 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		}
 		return true, RestartBudgetRequeueAfter, nil
 	}
+	// A committed gang replacement drains its selected Pods before creating
+	// replacements. The plan lives in RoleInstance status, so it survives
+	// controller restarts, rollbacks and informer lag; it also keeps draining
+	// when the gang scheduling flag is no longer set. Always discover the live
+	// plan first: a cached RoleInstance can predate a committed plan, and the
+	// ordinary topology path must not partially refill around selected members.
+	if isGangSchedulingEnabled(updateInstance) || updateInstance.Status.GangReplacement != nil {
+		fresh, err := c.liveGangInstance(ctx, updateInstance)
+		if err != nil {
+			return true, 0, err
+		}
+		if fresh.DeletionTimestamp != nil {
+			return waitForGang(updateInstance, "RoleInstance is being deleted", nil)
+		}
+		if fresh.Generation != updateInstance.Generation {
+			return waitForGang(updateInstance, "Waiting for updated RoleInstance generation", nil)
+		}
+		updateInstance.Status.GangReplacement = cloneGangPlan(fresh.Status.GangReplacement)
+		if fresh.Status.GangReplacement != nil {
+			deleting, err := c.reconcileGangReplacement(ctx, updateInstance, fresh, currentRevision, updateRevision, revisions, pods, inactivePods)
+			if errors.Is(err, errGangReplacementStaleGeneration) {
+				return waitForGang(updateInstance, "Waiting for updated RoleInstance generation", nil)
+			}
+			if deleting || err != nil {
+				if err != nil {
+					return true, 0, err
+				}
+				return waitForGang(updateInstance, "Waiting for gang members pending deletion", nil)
+			}
+		}
+	}
 	// Record node bindings for in-place scheduling.
 	// Piggybacks on the already-fetched pods — no additional API calls.
 	RecordNodeBindings(c.bindings, updateInstance, pods)
@@ -114,6 +145,15 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	// Backoff requeue: delay not elapsed, skip all scaling and just requeue.
 	if diffRes.requeueAfter > 0 {
 		return false, diffRes.requeueAfter, nil
+	}
+	if diffRes.gangReplacement {
+		// Always stop here, even on a failed commit. Update must never fall
+		// through to individual Pod deletion for this batch.
+		err := c.startGangReplacement(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods)
+		if errors.Is(err, errGangReplacementStaleGeneration) {
+			return waitForGang(updateInstance, "Waiting for updated RoleInstance generation", nil)
+		}
+		return waitForGang(updateInstance, "Waiting for gang replacement deletion", err)
 	}
 	if diffRes.toDeleteNum > 0 {
 		scaled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod)
@@ -135,17 +175,9 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// check in createPods cannot prevent a partial gang replacement.
 		// On rollback even a Pod at the target revision may be draining.
 		// In-place updates can also fall back to group recreation.
-		if isGangSchedulingEnabled(updateInstance) {
-			for _, pod := range inactivePods {
-				if pod.DeletionTimestamp != nil && IsDesiredMember(updateInstance, pod) {
-					delay, err := c.refreshDuringGangDrain(ctx, updateInstance, updateRevision, revisions, pods)
-					if err != nil {
-						return true, 0, err
-					}
-					klog.V(4).InfoS("Waiting for terminating gang member before creating Pods",
-						"roleInstance", klog.KObj(updateInstance), "pod", klog.KObj(pod), "requeueAfter", delay)
-					return false, delay, nil
-				}
+		if isGangSchedulingEnabled(updateInstance) || updateInstance.Status.GangReplacement != nil {
+			if handled, delay, err := c.waitBeforeGangCreate(ctx, updateInstance, updateRevision, revisions, pods, inactivePods); delay > 0 || err != nil {
+				return handled, delay, err
 			}
 		}
 		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name)
@@ -368,8 +400,9 @@ func (c *realControl) dropSupersededGrace(ctx context.Context, pod *v1.Pod) erro
 }
 
 type expectationDiff struct {
-	toDeleteNum int
-	toDeletePod []*v1.Pod
+	gangReplacement bool
+	toDeleteNum     int
+	toDeletePod     []*v1.Pod
 
 	toScaleNum     int
 	toScaleRoleIDS map[string]sets.Set[int32]
@@ -443,8 +476,11 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// already deleting the whole pre-restart generation, and a delete-all diff
 	// here would bypass the issued/terminating filter and the drain requeue
 	// below. The decision is re-evaluated once the wave releases.
-	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) {
+	if holdCreations == 0 && isGangSchedulingEnabled(updateInstance) && updateInstance.Status.GangReplacement == nil {
 		for i := range pods {
+			if !IsDesiredMember(updateInstance, pods[i]) {
+				continue
+			}
 			oldRevision := currentRevision
 			for _, r := range revisions {
 				if instanceutil.EqualToRevisionHash("", pods[i], r.Name) {
@@ -455,7 +491,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 			if !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 				c.recorder.Event(updateInstance, v1.EventTypeNormal, "ReCreateInstance", fmt.Sprintf("component %s can't inplace updated, "+
 					"recreate all pods of instance: %v", instanceutil.GetPodComponentName(pods[i]), klog.KObj(updateInstance)))
-				return &expectationDiff{toDeleteNum: len(pods), toDeletePod: pods}, nil
+				return &expectationDiff{gangReplacement: true}, nil
 			}
 		}
 	}
@@ -612,6 +648,13 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 			return &expectationDiff{requeueAfter: RestartBudgetRequeueAfter}, err
 		}
 	}
+	// A live restart can select UIDs the Pod informer has never seen.
+	if isGangSchedulingEnabled(instance) && gangWaveStarted(instance, fresh) {
+		if observed, err := c.gangMembersObserved(ctx, instance, allPods); err != nil || !observed {
+			klog.V(4).InfoS("Waiting for gang restart members in Pod cache", "roleInstance", klog.KObj(instance), "requeueAfter", restartWaveDrainRequeueAfter)
+			return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, err
+		}
+	}
 	// Release the guard against actual Pod state, never the pending synthetic list.
 	waveOpen := c.releaseCompletedRestartWave(instance, fresh, allPods)
 	if delay := c.checkRestartBackoff(instance, fresh, activePods, inactivePods); delay > 0 {
@@ -631,11 +674,26 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 			}
 			return &expectationDiff{toDeleteNum: len(livePods), toDeletePod: livePods, waveStarted: true}, nil
 		}
+		wavePods := allPods
+		observed := allPods
+		if isGangSchedulingEnabled(instance) {
+			live, trigger, confirmed, err := c.confirmGangRestart(ctx, instance, allPods)
+			if err != nil || !confirmed {
+				klog.V(4).InfoS("Waiting for gang restart observations to agree", "roleInstance", klog.KObj(instance), "requeueAfter", restartWaveDrainRequeueAfter)
+				return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, err
+			}
+			// The watch may still deliver a termination or failure for a member
+			// that has already disappeared from LIST. Absorb it in this wave,
+			// but only issue deletes against confirmed identities.
+			wavePods = slices.Concat(allPods, trigger)
+			observed = trigger
+			allPods = live
+		}
 		// Name the trigger before the wave marks the instance as restarting, which
 		// disarms the missing-member check.
-		reason, podName := recreateTriggerReason(instance, allPods, instance.Status.GetRestartContainerBaselines())
+		reason, podName := recreateTriggerReason(instance, observed, instance.Status.GetRestartContainerBaselines())
 		setRestartingCondition(instance)
-		rememberRestartWave(instance, allPods)
+		rememberRestartWave(instance, wavePods)
 		updateRestartTracking(instance)
 		c.recorder.Event(instance, v1.EventTypeNormal, "ReCreateInstance",
 			fmt.Sprintf("RestartPolicy is %s, recreate all pods of instance: %v (reason=%s, pod=%s, restartCount=%d)",
@@ -1516,6 +1574,12 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 		return false
 	}
 
+	if instance.Status.GangReplacement != nil {
+		// A committed gang replacement owns the whole group's lifecycle until
+		// its replacements have been created; neither its delete nor create
+		// phase may spend the restart budget.
+		return false
+	}
 	for _, p := range pods {
 		if hasTriggerPolicyIgnore(p) {
 			continue

@@ -3612,20 +3612,24 @@ func TestScaleGangCommandChangeWaitsForLastMember(t *testing.T) {
 	target := gangWorkerRevision("revision-2", "nginx:2.0", "new")
 	for _, pod := range pods {
 		pod.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+		pod.Labels[constants.RoleInstanceNameLabelKey] = instance.Name
 	}
 	pods[1].Finalizers = []string{"test.rbg.io/hold"}
 	c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
 	control.inplaceControl = inplaceupdate.New(c)
 	scaled, _, err := control.Scale(ctx, instance, old, target, nil, pods, nil)
 	require.NoError(t, err)
-	require.True(t, scaled)
+	require.True(t, scaled, "the gang replacement plan is committed before any DELETE")
+	scaled, _, err = control.Scale(ctx, instance, old, target, nil, pods, nil)
+	require.NoError(t, err)
+	require.True(t, scaled, "the committed plan drains the selected members")
 	held := &corev1.Pod{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), held))
 	require.NotNil(t, held.DeletionTimestamp)
 	require.Equal(t, pods[1].UID, held.UID)
 	scaled, delay, err := control.Scale(ctx, instance, old, target, nil, nil, []*corev1.Pod{held})
 	require.NoError(t, err)
-	require.False(t, scaled)
+	require.True(t, scaled)
 	require.Positive(t, delay)
 	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pods[0]), &corev1.Pod{})))
 

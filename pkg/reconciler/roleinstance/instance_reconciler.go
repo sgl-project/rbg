@@ -151,6 +151,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		LastRestartTime:             instance.Status.LastRestartTime,
 		LastReadyGeneration:         instance.Status.LastReadyGeneration,
 		LastPhaseCompleteGeneration: lastConfirmedPhaseGeneration(instance),
+		GangReplacement:             instance.Status.GangReplacement.DeepCopy(),
 	}
 	// A target can return before its last rollout completed (C -> A -> B -> A).
 	// A skipped generation can also hide a successful Pod delete or in-place update.
@@ -177,6 +178,13 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	*newStatus.CollisionCount = collisionCount
 
 	res := r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
+	// A spare target revision can match every observed Pod while a committed
+	// gang replacement is still draining or creating its replacements. Clear
+	// completion before the phase machine runs so the latch does not advance
+	// while the replacement plan is outstanding.
+	if gangReplacementBlocksCompletion(instance, &newStatus) {
+		newStatus.CurrentRevision = ""
+	}
 
 	phaseFacts := r.phaseFacts(instance, &newStatus, filteredPods)
 	newStatus.Phase = nextRoleInstancePhase(instance.Status.Phase, phaseFacts)
@@ -279,6 +287,13 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
 	// Scale reconciles the budget on the revision copy before status is calculated.
 	instance.Status.RestartBudgetExhausted = updateInstance.Status.RestartBudgetExhausted
+	// Carry the gang replacement plan observed by Scale into the status being
+	// computed so completion guards and counts see the authoritative plan.
+	if updateInstance.Status.GangReplacement != nil {
+		newStatus.GangReplacement = updateInstance.Status.GangReplacement.DeepCopy()
+	} else {
+		newStatus.GangReplacement = nil
+	}
 	// Remove a stale Restarting condition from the informer copy when the
 	// revision-patched copy (synced with the fresh API state) holds none:
 	// setInstanceConditions carries conditions not present in newStatus forward
