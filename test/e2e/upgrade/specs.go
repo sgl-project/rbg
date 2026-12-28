@@ -236,12 +236,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			role := &group.Spec.Roles[0]
 			key := client.ObjectKey{Namespace: f.Namespace, Name: group.GetServiceName(role)}
 			gomega.Expect(f.Client.Get(f.Ctx, key, &standaloneServiceBefore)).To(gomega.Succeed())
-			for k, v := range group.GetCommonLabelsFromRole(role) {
-				gomega.Expect(standaloneServiceBefore.Labels).To(gomega.HaveKeyWithValue(k, v))
-			}
-			for k, v := range group.GetCommonAnnotationsFromRole(role) {
-				gomega.Expect(standaloneServiceBefore.Annotations).To(gomega.HaveKeyWithValue(k, v))
-			}
+			expectMetadataSubset(standaloneServiceBefore.Labels, group.GetCommonLabelsFromRole(role))
+			expectMetadataSubset(standaloneServiceBefore.Annotations, group.GetCommonAnnotationsFromRole(role))
 
 			ginkgo.By(fmt.Sprintf("captured %d RoleBasedGroups before the upgrade", len(before)))
 			printSnapshots(before)
@@ -1105,6 +1101,13 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			).Should(gomega.Succeed())
 		},
 	)
+}
+
+func expectMetadataSubset(actual, expected map[string]string) {
+	ginkgo.GinkgoHelper()
+	for k, v := range expected {
+		gomega.Expect(actual).To(gomega.HaveKeyWithValue(k, v))
+	}
 }
 
 // runPruneProbe is the phase-1 spec body that proves the fixtures are being written
