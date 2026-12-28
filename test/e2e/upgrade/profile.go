@@ -441,7 +441,14 @@ func v090Profile() *releaseProfile {
 		// phase-1 prune probe to watch disappear.
 		prunesRestartPolicyConfig:     false,
 		normalizesStrategyTypeOnWrite: true,
-		rewrites:                      rewrites,
+		// The warmup node-name hop applies to v0.9.0 for the same two reasons it applies to
+		// v0.8.0: the release has the Warmup API and pins its Pods with a
+		// kubernetes.io/hostname nodeSelector (rolebasedgroupwarmup_controller.go:1233 at
+		// v0.9.0), and its validateWarmupSpec checks only the actions, so any nodeNames
+		// string is stored. The nodeName validation that makes such an entry
+		// InvalidWarmupSpec landed after v0.9.0, which is the upgrade this hop measures.
+		warmupNodeNameHop: true,
+		rewrites:          rewrites,
 		// v0.9.0 already generates the exclusive-topology selector from group-uid.
 		exclusiveTopologyFromLabel: constants.GroupUIDLabelKey,
 	}

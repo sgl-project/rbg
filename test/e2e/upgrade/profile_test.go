@@ -82,6 +82,8 @@ func TestV090ProfileRecordsOnlyScalingAdapterLabelBackfill(t *testing.T) {
 
 	require.True(t, profile.normalizesStrategyTypeOnWrite,
 		"v0.9.0 stores the normalized strategy type, so the fixtures are created already normalized")
+	require.True(t, profile.warmupNodeNameHop,
+		"v0.9.0 has the Warmup API and pins warmup Pods by hostname label, so the #726 node-name hop applies")
 	require.False(t, profile.prunesRestartPolicyConfig,
 		"v0.9.0's CRDs already carry restartPolicyConfig")
 	require.Equal(t, "global.imagePullSecrets", profile.pullSecretPath)
