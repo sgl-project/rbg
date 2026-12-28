@@ -65,51 +65,62 @@ const settleDuration = 30 * time.Second
 // experiment and share fixtures, so they must run in order and none of them may be
 // run in isolation.
 func RunUpgradeSpecs(f *framework.Framework) {
-	var (
-		rbgs             []*workloadsv1alpha2.RoleBasedGroup
-		rbgSet           *workloadsv1alpha2.RoleBasedGroupSet
-		engineRuntimeSet *workloadsv1alpha2.RoleBasedGroupSet
-		// pending never becomes ready, so it is kept out of the rbgs list: phase 1
-		// treats that list uniformly and this is not a plain ready-by-the-end
-		// RoleBasedGroup.
-		pending *workloadsv1alpha2.RoleBasedGroup
+	state := &upgradeState{}
 
-		// before is the pre-upgrade snapshot every phase 3 assertion compares against.
-		before                  map[string]RBGSnapshot
-		rewrites                recordedRewrites
-		expectSharedServiceSpec bool
-		standaloneServiceBefore corev1.Service
-		// preUpgradeMark bounds the event search: only pod-removal events recorded
-		// after this point can have been caused by the upgrade.
-		preUpgradeMark metav1.Time
-		// mutated collects RBGs whose churn a spec asked for -- phase 2's mid-rollout
-		// fixture and the objects phase 4 disturbs -- so the "everything else is still
-		// untouched" checks can exclude them.
-		mutated []string
-		// midRollPodsBefore are the mid-rollout fixture's pods as they were before phase 2
-		// started rolling it. Every one of them must be gone once the partition is lifted
-		// and the rollout converges, which is the only way to tell a finished rollout from
-		// a stalled one.
-		midRollPodsBefore map[string]PodFacts
-		// midRollPodsAtPartition are the same pods once the rollout has halted at the
-		// partition, immediately before helm runs: the instances still at the old revision
-		// plus the ones already replaced. The upgrade must leave all of them alone, which
-		// is a claim midRollPodsBefore cannot express because part of that set is meant to
-		// have been replaced by then.
-		midRollPodsAtPartition map[string]PodFacts
+	registerUpgradeHooks(f, state)
+	registerPreUpgradeSpecs(f, state)
+	registerUpgradeExecutionSpecs(f, state)
+	registerPostUpgradeSpecs(f, state)
+	registerRecoverySpecs(f, state)
+}
 
-		exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
-		exclusiveBefore exclusiveTopologySnapshot
-		legacyWarmupPod types.UID
-	)
+// upgradeState holds fixtures and observations shared by the ordered specs.
+type upgradeState struct {
+	rbgs             []*workloadsv1alpha2.RoleBasedGroup
+	rbgSet           *workloadsv1alpha2.RoleBasedGroupSet
+	engineRuntimeSet *workloadsv1alpha2.RoleBasedGroupSet
+	// pending never becomes ready, so it is kept out of the rbgs list: phase 1
+	// treats that list uniformly and this is not a plain ready-by-the-end
+	// RoleBasedGroup.
+	pending *workloadsv1alpha2.RoleBasedGroup
 
+	// before is the pre-upgrade snapshot every phase 3 assertion compares against.
+	before                  map[string]RBGSnapshot
+	rewrites                recordedRewrites
+	expectSharedServiceSpec bool
+	standaloneServiceBefore corev1.Service
+	// preUpgradeMark bounds the event search: only pod-removal events recorded
+	// after this point can have been caused by the upgrade.
+	preUpgradeMark metav1.Time
+	// mutated collects RBGs whose churn a spec asked for -- phase 2's mid-rollout
+	// fixture and the objects phase 4 disturbs -- so the "everything else is still
+	// untouched" checks can exclude them.
+	mutated []string
+	// midRollPodsBefore are the mid-rollout fixture's pods as they were before phase 2
+	// started rolling it. Every one of them must be gone once the partition is lifted
+	// and the rollout converges, which is the only way to tell a finished rollout from
+	// a stalled one.
+	midRollPodsBefore map[string]PodFacts
+	// midRollPodsAtPartition are the same pods once the rollout has halted at the
+	// partition, immediately before helm runs: the instances still at the old revision
+	// plus the ones already replaced. The upgrade must leave all of them alone, which
+	// is a claim midRollPodsBefore cannot express because part of that set is meant to
+	// have been replaced by then.
+	midRollPodsAtPartition map[string]PodFacts
+
+	exclusiveGroup  *workloadsv1alpha2.RoleBasedGroup
+	exclusiveBefore exclusiveTopologySnapshot
+	legacyWarmupPod types.UID
+}
+
+func registerUpgradeHooks(f *framework.Framework, state *upgradeState) {
 	ginkgo.BeforeAll(
 		func() {
-			rbgs = buildFixtures(f.Namespace)
-			rbgSet = buildSetFixture(f.Namespace)
-			engineRuntimeSet = buildEngineRuntimeSetFixture(f.Namespace)
-			pending = buildPendingFixture(f.Namespace)
-			exclusiveGroup = createExclusiveTopologyFixture(f, fromProfile().exclusiveTopologyFromLabel)
+			state.rbgs = buildFixtures(f.Namespace)
+			state.rbgSet = buildSetFixture(f.Namespace)
+			state.engineRuntimeSet = buildEngineRuntimeSetFixture(f.Namespace)
+			state.pending = buildPendingFixture(f.Namespace)
+			state.exclusiveGroup = createExclusiveTopologyFixture(f, fromProfile().exclusiveTopologyFromLabel)
 		},
 	)
 
@@ -119,15 +130,14 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	ginkgo.AfterEach(
 		func() {
 			if ginkgo.CurrentSpecReport().Failed() {
-				dumpUpgradeDebugInfo(f, &before)
+				dumpUpgradeDebugInfo(f, &state.before)
 			}
 		},
 	)
+}
 
-	// ---------------------------------------------------------------------------
-	// Phase 1: build the "already running on the from-release" world.
-	// ---------------------------------------------------------------------------
-
+// Phase 1 establishes the baseline on the old release.
+func registerPreUpgradeSpecs(f *framework.Framework, state *upgradeState) {
 	ginkgo.It(
 		fmt.Sprintf("[phase 1] rejects fields the %s CRDs do not know", fromGitTag()),
 		func() { runPruneProbe(f) },
@@ -169,24 +179,24 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		fmt.Sprintf("[phase 1] creates RoleBasedGroups on %s and waits for every role to be ready", fromGitTag()), func() {
-			for _, rbg := range rbgs {
+			for _, rbg := range state.rbgs {
 				ginkgo.By("creating " + rbg.Name)
 				gomega.Expect(f.Client.Create(f.Ctx, rbg)).To(gomega.Succeed())
 			}
 			legacySet := buildLegacySetFixture(f.Namespace)
 			gomega.Expect(f.Client.Create(f.Ctx, legacySet)).To(gomega.Succeed())
-			gomega.Expect(f.Client.Create(f.Ctx, rbgSet)).To(gomega.Succeed())
-			gomega.Expect(f.Client.Create(f.Ctx, engineRuntimeSet)).To(gomega.Succeed())
-			gomega.Expect(f.Client.Create(f.Ctx, pending)).To(gomega.Succeed())
+			gomega.Expect(f.Client.Create(f.Ctx, state.rbgSet)).To(gomega.Succeed())
+			gomega.Expect(f.Client.Create(f.Ctx, state.engineRuntimeSet)).To(gomega.Succeed())
+			gomega.Expect(f.Client.Create(f.Ctx, state.pending)).To(gomega.Succeed())
 
-			for _, rbg := range rbgs {
+			for _, rbg := range state.rbgs {
 				ginkgo.By("waiting for " + rbg.Name + " to be ready")
 				f.ExpectRbgV2Equal(rbg)
 			}
-			f.ExpectRbgV2ScalingAdapterEqual(findFixture(rbgs, fxScaling))
+			f.ExpectRbgV2ScalingAdapterEqual(findFixture(state.rbgs, fxScaling))
 			f.ExpectRbgSetV2Equal(legacySet)
-			f.ExpectRbgSetV2Equal(rbgSet)
-			f.ExpectRbgSetV2Equal(engineRuntimeSet)
+			f.ExpectRbgSetV2Equal(state.rbgSet)
+			f.ExpectRbgSetV2Equal(state.engineRuntimeSet)
 
 			// Read back both sources of the legacy spelling before the upgrade.
 			for _, name := range []string{fxLegacyStrategy, legacySetChildName()} {
@@ -216,7 +226,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// pod. Without that it would contribute nothing to compare, and "the upgrade
 			// left the Pending pod alone" would be a claim about an empty set.
 			ginkgo.By("waiting for " + fxPending + " to have a Pending pod")
-			waitForPendingPod(f, pending)
+			waitForPendingPod(f, state.pending)
 		},
 	)
 
@@ -224,27 +234,23 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		"[phase 1] records the running pods", func() {
 			// Marked before the snapshot, not after, so no removal event can slip
 			// into the untracked window between the two.
-			preUpgradeMark = metav1.Now()
+			state.preUpgradeMark = metav1.Now()
 			ginkgo.By(fmt.Sprintf("waiting for the old controller to settle for %s", settleDuration))
-			before = waitQuiesced(f)
+			state.before = waitQuiesced(f)
 
-			gomega.Expect(before).ToNot(gomega.BeEmpty(), "no RoleBasedGroups were captured")
+			gomega.Expect(state.before).ToNot(gomega.BeEmpty(), "no RoleBasedGroups were captured")
 
-			reportProblems("the pre-upgrade baseline is not ready", baselineProblems(before))
+			reportProblems("the pre-upgrade baseline is not ready", baselineProblems(state.before))
 
-			group := findFixture(rbgs, fxStandalone)
+			group := findFixture(state.rbgs, fxStandalone)
 			role := &group.Spec.Roles[0]
 			key := client.ObjectKey{Namespace: f.Namespace, Name: group.GetServiceName(role)}
-			gomega.Expect(f.Client.Get(f.Ctx, key, &standaloneServiceBefore)).To(gomega.Succeed())
-			for k, v := range group.GetCommonLabelsFromRole(role) {
-				gomega.Expect(standaloneServiceBefore.Labels).To(gomega.HaveKeyWithValue(k, v))
-			}
-			for k, v := range group.GetCommonAnnotationsFromRole(role) {
-				gomega.Expect(standaloneServiceBefore.Annotations).To(gomega.HaveKeyWithValue(k, v))
-			}
+			gomega.Expect(f.Client.Get(f.Ctx, key, &state.standaloneServiceBefore)).To(gomega.Succeed())
+			expectMetadataSubset(state.standaloneServiceBefore.Labels, group.GetCommonLabelsFromRole(role))
+			expectMetadataSubset(state.standaloneServiceBefore.Annotations, group.GetCommonAnnotationsFromRole(role))
 
-			ginkgo.By(fmt.Sprintf("captured %d RoleBasedGroups before the upgrade", len(before)))
-			printSnapshots(before)
+			ginkgo.By(fmt.Sprintf("captured %d RoleBasedGroups before the upgrade", len(state.before)))
+			printSnapshots(state.before)
 
 		},
 	)
@@ -253,7 +259,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		fmt.Sprintf("[phase 1] records a running group using the %s exclusive topology selector", fromGitTag()),
 		func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				exclusiveBefore = captureExclusiveTopology(g, f, exclusiveGroup, fromProfile().exclusiveTopologyFromLabel)
+				state.exclusiveBefore = captureExclusiveTopology(g, f, state.exclusiveGroup, fromProfile().exclusiveTopologyFromLabel)
 			}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 		})
 
@@ -266,16 +272,15 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				// Without the fixture the phase 3 warmup spec skips too.
 				ginkgo.Skip("only a source-built upgrade target (RBGS_TO_TAG) runs the warmup node-name check")
 			}
-			legacyWarmupPod = createLegacyWarmup(f, fxWarmupInvalidNodeName, warmupInvalidNodeNameEntry)
+			state.legacyWarmupPod = createLegacyWarmup(f, fxWarmupInvalidNodeName, warmupInvalidNodeNameEntry)
 			// The upgrade deletes this Pod on purpose; keep it out of the churn checks.
-			mutated = append(mutated, fxWarmupInvalidNodeName)
+			state.mutated = append(state.mutated, fxWarmupInvalidNodeName)
 		},
 	)
+}
 
-	// ---------------------------------------------------------------------------
-	// Phase 2: perform the upgrade.
-	// ---------------------------------------------------------------------------
-
+// Phase 2 exercises the cutoff gate and upgrades the release.
+func registerUpgradeExecutionSpecs(f *framework.Framework, state *upgradeState) {
 	ginkgo.It(
 		"[phase 2] rejects the upgrade with the cutoff gate while pre-cutoff state remains", func() {
 			// The default hop keeps exactly the state the gate exists to reject:
@@ -329,10 +334,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// deliberately slow rollout against helm was the earlier approach and it could
 			// only report the overlap afterwards, because how long helm takes is not
 			// something this suite controls.
-			target := findFixture(rbgs, fxMidRoll)
-			mutated = append(mutated, target.Name)
-			midRollPodsBefore = listPodFactsForRole(gomega.Default, f, target, midRollRole)
-			gomega.Expect(midRollPodsBefore).To(gomega.HaveLen(midRollReplicas))
+			target := findFixture(state.rbgs, fxMidRoll)
+			state.mutated = append(state.mutated, target.Name)
+			state.midRollPodsBefore = listPodFactsForRole(gomega.Default, f, target, midRollRole)
+			gomega.Expect(state.midRollPodsBefore).To(gomega.HaveLen(midRollReplicas))
 
 			ginkgo.By("starting a rollout of " + target.Name)
 			startMidRollout(f, target)
@@ -345,7 +350,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 					// Counted by UID, not by name: a RoleInstanceSet gives its pods stable
 					// names, so a replaced pod comes back under the name it had and
 					// counting names would report a rollout that never started.
-					g.Expect(countSurvivors(midRollPodsBefore, pods)).To(
+					g.Expect(countSurvivors(state.midRollPodsBefore, pods)).To(
 						gomega.Equal(midRollPartition),
 						"the rollout did not halt at the partition",
 					)
@@ -354,7 +359,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 					}
 				}, utils.Timeout, utils.Interval,
 			).Should(gomega.Succeed())
-			midRollPodsAtPartition = listPodFactsForRole(gomega.Default, f, target, midRollRole)
+			state.midRollPodsAtPartition = listPodFactsForRole(gomega.Default, f, target, midRollRole)
 
 			if job := runHelmUpgrade(f); job != nil {
 				logs := podLabelMigrationLogs(f, job.Name)
@@ -374,7 +379,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// and the failure cannot say which: the upgrade rolled instances the partition
 			// had pinned, or the partition never pinned them.
 			gomega.Expect(
-				countSurvivors(midRollPodsBefore, listPodFactsForRole(gomega.Default, f, target, midRollRole)),
+				countSurvivors(state.midRollPodsBefore, listPodFactsForRole(gomega.Default, f, target, midRollRole)),
 			).To(
 				gomega.Equal(midRollPartition),
 				"instances that partition %d should have pinned at the old revision were rolled, either by "+
@@ -384,18 +389,17 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// The readiness gate needs an object that already exists and is readable
 			// through the only served version (v1alpha2).
 			waitForUpgradeReady(f, fxStandalone)
-			rewrites = fromProfile().rewrites
-			expectSharedServiceSpec = targetHasSharedServiceSpec(f)
-			if expectSharedServiceSpec {
-				gomega.Expect(rewrites.recordSharedServiceSpecs(f.Namespace, before)).To(gomega.Succeed())
+			state.rewrites = fromProfile().rewrites
+			state.expectSharedServiceSpec = targetHasSharedServiceSpec(f)
+			if state.expectSharedServiceSpec {
+				gomega.Expect(state.rewrites.recordSharedServiceSpecs(f.Namespace, state.before)).To(gomega.Succeed())
 			}
 		},
 	)
+}
 
-	// ---------------------------------------------------------------------------
-	// Phase 3: the actual claim.
-	// ---------------------------------------------------------------------------
-
+// Phase 3 verifies that the upgrade preserved existing workloads.
+func registerPostUpgradeSpecs(f *framework.Framework, state *upgradeState) {
 	ginkgo.It(
 		"[phase 3] leaves every pod that was already running untouched", func() {
 			// The comparison below is only meaningful once the controller has stopped
@@ -406,10 +410,10 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// The mid-rollout fixture is excluded from the quiescence check: it is
 			// legitimately moving, so leaving it in would never let the wait succeed.
 			ginkgo.By(fmt.Sprintf("waiting for two samples %s apart to agree", settleDuration))
-			after := waitQuiesced(f, mutated...)
+			after := waitQuiesced(f, state.mutated...)
 
 			fs := &findings{}
-			runDetectors(fs, f, before, after, preUpgradeMark, rewrites, mutated)
+			runDetectors(fs, f, state.before, after, state.preUpgradeMark, state.rewrites, state.mutated)
 			fs.report()
 			expectMigratedPodLabels(after)
 		},
@@ -417,9 +421,9 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It("[phase 3] preserves the shared Service labels and annotations", func() {
 		after := &corev1.Service{}
-		gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(&standaloneServiceBefore), after)).To(gomega.Succeed())
-		gomega.Expect(after.Labels).To(gomega.Equal(standaloneServiceBefore.Labels))
-		gomega.Expect(after.Annotations).To(gomega.Equal(standaloneServiceBefore.Annotations))
+		gomega.Expect(f.Client.Get(f.Ctx, client.ObjectKeyFromObject(&state.standaloneServiceBefore), after)).To(gomega.Succeed())
+		gomega.Expect(after.Labels).To(gomega.Equal(state.standaloneServiceBefore.Labels))
+		gomega.Expect(after.Annotations).To(gomega.Equal(state.standaloneServiceBefore.Annotations))
 	})
 
 	ginkgo.It("[phase 3] stops serving v1alpha1 after the upgrade", func() {
@@ -460,31 +464,31 @@ func RunUpgradeSpecs(f *framework.Framework) {
 		// unique hash. The current controller uses the group UID instead, so this
 		// fixture is the one object allowed to change its revision and replace its
 		// pod during the hop.
-		want := exclusiveBefore.ris.Spec.DeepCopy()
+		want := state.exclusiveBefore.ris.Spec.DeepCopy()
 		gomega.Expect(want.SharedHeadlessService).To(gomega.BeNil())
-		if expectSharedServiceSpec {
-			want.SharedHeadlessService = expectedSharedServiceSpec(exclusiveGroup, &exclusiveGroup.Spec.Roles[0])
+		if state.expectSharedServiceSpec {
+			want.SharedHeadlessService = expectedSharedServiceSpec(state.exclusiveGroup, &state.exclusiveGroup.Spec.Roles[0])
 		}
 		want.RoleInstanceTemplate.Components[0].Template.Spec.Affinity = exclusiveTopologyAffinity(
-			exclusiveGroup, constants.GroupUIDLabelKey,
+			state.exclusiveGroup, constants.GroupUIDLabelKey,
 		)
 		gomega.Eventually(func(g gomega.Gomega) {
-			after := captureExclusiveTopology(g, f, exclusiveGroup, constants.GroupUIDLabelKey)
-			g.Expect(after.ris.UID).To(gomega.Equal(exclusiveBefore.ris.UID))
+			after := captureExclusiveTopology(g, f, state.exclusiveGroup, constants.GroupUIDLabelKey)
+			g.Expect(after.ris.UID).To(gomega.Equal(state.exclusiveBefore.ris.UID))
 			g.Expect(storedSpecDiff(want, after.ris.Spec)).To(gomega.BeEmpty())
-			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(exclusiveBefore.ris.Status.UpdateRevision))
-			g.Expect(after.pod.UID).NotTo(gomega.Equal(exclusiveBefore.pod.UID))
+			g.Expect(after.ris.Status.UpdateRevision).NotTo(gomega.Equal(state.exclusiveBefore.ris.Status.UpdateRevision))
+			g.Expect(after.pod.UID).NotTo(gomega.Equal(state.exclusiveBefore.pod.UID))
 			g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(
-				gomega.Equal(exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
+				gomega.Equal(state.exclusiveBefore.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
 		}, utils.Timeout, utils.Interval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It(
 		"[phase 3] fails a pre-upgrade Warmup whose nodeNames entry is not a Node name", func() {
-			if legacyWarmupPod == "" {
+			if state.legacyWarmupPod == "" {
 				ginkgo.Skip("no pre-upgrade Warmup fixture")
 			}
-			expectInvalidNodeNameWarmupFailed(f, legacyWarmupPod)
+			expectInvalidNodeNameWarmupFailed(f, state.legacyWarmupPod)
 		},
 	)
 
@@ -622,7 +626,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// contract is that each child's ConfigMap exists and continues to follow
 			// its spec. The legacy child's strategy and revision changes are
 			// checked separately by the snapshot detectors.
-			expectSetChildrenMaintainDiscoveryConfig(f, before, rewrites.discoveryConfigChildren)
+			expectSetChildrenMaintainDiscoveryConfig(f, state.before, state.rewrites.discoveryConfigChildren)
 		},
 	)
 
@@ -646,11 +650,11 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// the rollout on the floor -- or advanced currentRevision while the partition
 			// was still in force, so the remaining instances no longer look out of date --
 			// passes the first claim and fails this one.
-			target := findFixture(rbgs, fxMidRoll)
+			target := findFixture(state.rbgs, fxMidRoll)
 
 			ginkgo.By("checking the upgrade left the half-rolled pods untouched")
 			fs := &findings{}
-			atPartition := roleSnapshot(target.Name, midRollRole, midRollPodsAtPartition)
+			atPartition := roleSnapshot(target.Name, midRollRole, state.midRollPodsAtPartition)
 			nowSnap := roleSnapshot(
 				target.Name, midRollRole, listPodFactsForRole(gomega.Default, f, target, midRollRole),
 			)
@@ -668,7 +672,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 				func(g gomega.Gomega) {
 					pods := listPodFactsForRole(g, f, target, midRollRole)
 					g.Expect(pods).To(gomega.HaveLen(midRollReplicas))
-					g.Expect(countSurvivors(midRollPodsBefore, pods)).To(
+					g.Expect(countSurvivors(state.midRollPodsBefore, pods)).To(
 						gomega.BeZero(), "the rollout is stuck part-way through",
 					)
 					for name, facts := range pods {
@@ -694,7 +698,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// tolerated: a controller start rewrites no spec content.
 			mark := metav1.Now()
 			baseline := captureAll(gomega.Default, f)
-			exclusiveBaseline := captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey)
+			exclusiveBaseline := captureExclusiveTopology(gomega.Default, f, state.exclusiveGroup, constants.GroupUIDLabelKey)
 
 			restartController(f, fxStandalone)
 
@@ -704,7 +708,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			fs := &findings{}
 			runDetectors(fs, f, baseline, captureAll(gomega.Default, f), mark, recordedRewrites{}, nil)
 			fs.report()
-			after := captureExclusiveTopology(gomega.Default, f, exclusiveGroup, constants.GroupUIDLabelKey)
+			after := captureExclusiveTopology(gomega.Default, f, state.exclusiveGroup, constants.GroupUIDLabelKey)
 			gomega.Expect(after.ris.Generation).To(gomega.Equal(exclusiveBaseline.ris.Generation))
 			gomega.Expect(after.ris.Status.UpdateRevision).To(gomega.Equal(exclusiveBaseline.ris.Status.UpdateRevision))
 			gomega.Expect(after.pod.UID).To(gomega.Equal(exclusiveBaseline.pod.UID))
@@ -742,22 +746,16 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	)
 
 	runPodCacheRollbackSpec(f)
+}
 
-	// ---------------------------------------------------------------------------
-	// Phase 4: the upgraded controller is not merely quiet -- it still works.
-	//
-	// "Nothing churned" is also true of a controller that crashed on startup or
-	// silently stopped reconciling these objects, which would be a worse outcome
-	// than a rollout. These specs rule that out. Each one disturbs an RBG on
-	// purpose, so that RBG is added to `mutated` and excluded from the later
-	// "everything else is still untouched" check.
-	// ---------------------------------------------------------------------------
-
+// Phase 4 deliberately disturbs workloads to verify that reconciliation still works.
+// Track each affected group so later stability checks exclude it.
+func registerRecoverySpecs(f *framework.Framework, state *upgradeState) {
 	ginkgo.It(
 		"[phase 4] still recreates a pod that is deleted after the upgrade", func() {
-			target := findFixture(rbgs, fxDeploy)
+			target := findFixture(state.rbgs, fxDeploy)
 			roleName := target.Spec.Roles[0].Name
-			mutated = append(mutated, target.Name)
+			state.mutated = append(state.mutated, target.Name)
 
 			podsBefore := listPodFactsForRole(gomega.Default, f, target, roleName)
 			gomega.Expect(podsBefore).ToNot(gomega.BeEmpty())
@@ -797,9 +795,9 @@ func RunUpgradeSpecs(f *framework.Framework) {
 
 	ginkgo.It(
 		fmt.Sprintf("[phase 4] still scales a role that %s created", fromGitTag()), func() {
-			target := findFixture(rbgs, fxStandalone)
+			target := findFixture(state.rbgs, fxStandalone)
 			roleName := target.Spec.Roles[0].Name
-			mutated = append(mutated, target.Name)
+			state.mutated = append(state.mutated, target.Name)
 
 			ginkgo.By("scaling " + roleName + " to 3")
 			scaleRole(f, target, roleName, 3)
@@ -827,8 +825,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// not simply an upgraded controller that never rolls anything. The change
 			// goes into the shared roleTemplate, which only the dependent role
 			// references, so the sibling role must not move.
-			target := findFixture(rbgs, fxDeps)
-			mutated = append(mutated, target.Name)
+			target := findFixture(state.rbgs, fxDeps)
+			state.mutated = append(state.mutated, target.Name)
 
 			beforeA := listPodFactsForRole(gomega.Default, f, target, roleA)
 			beforeB := listPodFactsForRole(gomega.Default, f, target, roleB)
@@ -882,12 +880,12 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			)
 
 			ginkgo.By("checking every other RoleBasedGroup is still untouched")
-			after := exclude(captureAll(gomega.Default, f), mutated...)
-			baseline := exclude(before, mutated...)
+			after := exclude(captureAll(gomega.Default, f), state.mutated...)
+			baseline := exclude(state.before, state.mutated...)
 			checkSameRBGSet(fs, baseline, after)
 			checkNoPodChurn(fs, baseline, after)
 			checkNoRestarts(fs, baseline, after)
-			checkOwnersStable(fs, baseline, after, rewrites.specRewrites)
+			checkOwnersStable(fs, baseline, after, state.rewrites.specRewrites)
 			checkDiscoveryConfigVersionStable(fs, baseline, after)
 			fs.report()
 		},
@@ -905,7 +903,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// Both writes change the stored spec, so each fixture may roll its pod;
 			// both are added to `mutated` for the untouched checks.
 			heal := func(name string) {
-				mutated = append(mutated, name)
+				state.mutated = append(state.mutated, name)
 				key := client.ObjectKey{Namespace: f.Namespace, Name: name}
 				ginkgo.By("annotating " + name + " through the mutating webhook")
 				gomega.Expect(
@@ -1010,8 +1008,8 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			)
 
 			ginkgo.By("healing the set's template with a metadata-only write")
-			mutated = append(mutated, fxLegacySet)
-			mutated = append(mutated, childName)
+			state.mutated = append(state.mutated, fxLegacySet)
+			state.mutated = append(state.mutated, childName)
 			setKey := client.ObjectKey{Namespace: f.Namespace, Name: fxLegacySet}
 			gomega.Expect(
 				retry.RetryOnConflict(
@@ -1070,7 +1068,7 @@ func RunUpgradeSpecs(f *framework.Framework) {
 			// A shallow check on purpose: the point is that the upgraded controller serves
 			// and reconciles this API. Whether warmup itself works is the main e2e
 			// suite's question.
-			target := findFixture(rbgs, fxSts)
+			target := findFixture(state.rbgs, fxSts)
 			warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
 				ObjectMeta: metav1.ObjectMeta{Namespace: f.Namespace, Name: "up-warmup"},
 				Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
@@ -1107,10 +1105,16 @@ func RunUpgradeSpecs(f *framework.Framework) {
 	)
 }
 
+func expectMetadataSubset(actual, expected map[string]string) {
+	ginkgo.GinkgoHelper()
+	for k, v := range expected {
+		gomega.Expect(actual).To(gomega.HaveKeyWithValue(k, v))
+	}
+}
+
 // runPruneProbe is the phase-1 spec body that proves the fixtures are being written
 // against the old schema: it writes a field the from-release CRDs do not know and
-// observes the apiserver pruning it. Extracted from RunUpgradeSpecs because the
-// profile gate below is what tips that function over the gocyclo budget.
+// observes the apiserver pruning it.
 func runPruneProbe(f *framework.Framework) {
 	if !fromProfile().prunesRestartPolicyConfig {
 		// The probe watches a field the old CRDs prune. v0.8.0 already knows
