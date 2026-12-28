@@ -25,6 +25,7 @@ import (
 	"github.com/appscode/jsonpatch"
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/klog/v2"
 	inplaceapi "sigs.k8s.io/rbgs/api/workloads/pub/inplace_update"
@@ -126,9 +127,28 @@ func defaultCalculateInPlaceUpdateSpec(oldRevision, newRevision *apps.Controller
 		updateSpec.ContainerImages[oldTemp.Spec.Containers[idx].Name] = jsonPatchOperation.Value.(string)
 	}
 	if metadataChanged {
-		oldBytes, _ := json.Marshal(v1.Pod{ObjectMeta: oldTemp.ObjectMeta})
-		newBytes, _ := json.Marshal(v1.Pod{ObjectMeta: newTemp.ObjectMeta})
-		patchBytes, err := strategicpatch.CreateTwoWayMergePatch(oldBytes, newBytes, &v1.Pod{})
+		oldMeta, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&oldTemp.ObjectMeta)
+		if err != nil {
+			return nil
+		}
+		newMeta, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&newTemp.ObjectMeta)
+		if err != nil {
+			return nil
+		}
+		// omitempty turns removal of the last template key into deletion of
+		// the entire map. Diff against an explicit empty map instead, so only
+		// template keys are removed and live Pod identity and injected keys survive.
+		for _, key := range []string{"labels", "annotations"} {
+			if oldMeta[key] != nil && newMeta[key] == nil {
+				newMeta[key] = map[string]interface{}{}
+			}
+		}
+		patch, err := strategicpatch.CreateTwoWayMergeMapPatch(
+			strategicpatch.JSONMap{"metadata": oldMeta}, strategicpatch.JSONMap{"metadata": newMeta}, &v1.Pod{})
+		if err != nil {
+			return nil
+		}
+		patchBytes, err := json.Marshal(patch)
 		if err != nil {
 			return nil
 		}

@@ -3318,6 +3318,7 @@ func TestGangRollbackObservations(t *testing.T) {
 				}
 			}
 			if tc.missing {
+				require.Equal(t, map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}, ri.Annotations)
 				checkGangReplacementRestart(t, r, ri, status, target)
 			}
 		})
@@ -3981,8 +3982,9 @@ func TestRecreatePodRollbackRechecksDelayedMembers(t *testing.T) {
 }
 
 func TestArmedGangRebuild(t *testing.T) {
-	for _, held := range []bool{false, true} {
-		t.Run(fmt.Sprintf("terminating=%t", held), func(t *testing.T) {
+	for _, tc := range []struct{ held, handoff bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		held := tc.held
+		t.Run(fmt.Sprintf("terminating=%t/handoff=%t", held, tc.handoff), func(t *testing.T) {
 			ctx := context.Background()
 			ri := newReadinessTestInstance()
 			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
@@ -4036,6 +4038,11 @@ func TestArmedGangRebuild(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, pods)
 			control.ClearRestarting(ri) // The pre-delete snapshot can still report Ready.
+			if tc.handoff {
+				// Lose all process-local state between DELETE and the next Scale.
+				control.ClearRestarting(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ri.Namespace, Name: ri.Name}})
+				r.syncControl = synccontrol.New(c, c, recorder, nil)
+			}
 			if held {
 				require.Len(t, inactive, 1)
 				run()
@@ -4045,7 +4052,57 @@ func TestArmedGangRebuild(t *testing.T) {
 				require.Empty(t, inactive)
 			}
 			run()
+			require.Equal(t, map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}, ri.Annotations)
 			checkGangReplacementRestart(t, r, ri, status, target)
 		})
 	}
+}
+
+func TestGangRemoveLastTemplateLabel(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	for i := range ri.Spec.Components {
+		ri.Spec.Components[i].Template.Spec.Containers = []v1.Container{{Name: "main", Image: "test:a"}}
+	}
+	ri.Spec.Components[1].Template.Labels = map[string]string{"team": "blue"}
+	rc := revisioncontrol.NewRevisionControl()
+	old, err := rc.NewRevision(ri, 1, new(int32))
+	require.NoError(t, err)
+	ri.Spec.Components[1].Template.Labels = nil
+	target, err := rc.NewRevision(ri, 2, new(int32))
+	require.NoError(t, err)
+	scheme := readinessTestScheme(t)
+	require.NoError(t, apps.AddToScheme(scheme))
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).WithObjects(ri)
+	pods := make([]*v1.Pod, 0, len(ri.Spec.Components))
+	for i, component := range ri.Spec.Components {
+		p := newReadinessTestPod(ri, component.Name)
+		p.UID = types.UID(p.Name)
+		p.Labels = instanceutil.InitComponentPodLabels(ri.Name, component.Name, 0, ri.GetRoleTemplateType())
+		if i == 1 {
+			p.Labels["team"] = "blue"
+		}
+		p.Spec = *component.Template.Spec.DeepCopy()
+		instanceutil.WriteRevisionHash(p, old.Name)
+		builder.WithObjects(p)
+		pods = append(pods, p)
+	}
+	c := builder.Build()
+	control := synccontrol.New(c, c, record.NewFakeRecorder(20), nil)
+	history := []*apps.ControllerRevision{old, target}
+	_, err = control.Update(ctx, ri, ri.Status.DeepCopy(), old, target, history, pods)
+	require.NoError(t, err)
+	for i, p := range pods {
+		got := &v1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(p), got))
+		require.Equal(t, p.UID, got.UID)
+		require.NotContains(t, got.Labels, "team")
+		require.Subset(t, got.Labels, instanceutil.InitComponentPodLabels(ri.Name, ri.Spec.Components[i].Name, 0, ri.GetRoleTemplateType()))
+		require.True(t, instanceutil.EqualToRevisionHash("", got, target.Name))
+		pods[i] = got
+	}
+	scaled, _, err := control.Scale(ctx, ri, old, target, history, pods, nil)
+	require.NoError(t, err)
+	require.False(t, scaled)
 }

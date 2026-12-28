@@ -5772,6 +5772,30 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		_ = blocked
 	}
 
+	t.Run("cannot checkpoint plan leaves every member untouched", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := armedBudgetFixture(t)
+		injected := fmt.Errorf("plan write rejected")
+		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+			Patch: func(ctx context.Context, cc client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetAnnotations()[gangPlanKey] != "" {
+					return injected
+				}
+				return cc.Patch(ctx, obj, patch, opts...)
+			},
+		})
+		handled, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, pods, nil)
+		require.True(t, handled)
+		require.ErrorIs(t, err, injected)
+		require.Nil(t, gangDeletesFor(instance))
+		for _, pod := range pods {
+			got := &corev1.Pod{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+			require.Nil(t, got.DeletionTimestamp)
+			require.Equal(t, pod.UID, got.UID)
+		}
+	})
+
 	t.Run("applied then timeout resolves to a planned loss", func(t *testing.T) {
 		ctx := context.Background()
 		instance, pods := armedBudgetFixture(t)
@@ -6108,6 +6132,66 @@ func TestAmbiguousDeleteError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.ambiguous, ambiguousDeleteError(tc.err))
+		})
+	}
+}
+
+func TestParallelGangCreationTracksSuccessfulSlots(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			ri, pods := restartScaleFixture()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.Components[0].Size = ptr.To[int32](7)
+			t.Cleanup(func() { plannedGangDeletes.Delete(instanceKey(ri)) })
+			rememberGangDeletes(ri, pods)
+			// Synchronize the four workers of the third batch just before they
+			// return, so no worker finishes recording before its peers start.
+			arrived := make(chan struct{}, 4)
+			release := make(chan struct{})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			go func() {
+				for range 4 {
+					select {
+					case <-arrived:
+					case <-ctx.Done():
+						return
+					}
+				}
+				close(release)
+			}()
+			c, control := restartScaleClient(t, ri, nil, interceptor.Funcs{
+				Create: func(ctx context.Context, cc client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if obj.GetName() < "restart-scale-worker-3" {
+						return cc.Create(ctx, obj, opts...)
+					}
+					var err error
+					if partial && obj.GetName() == "restart-scale-worker-6" {
+						err = fmt.Errorf("injected create error")
+					} else {
+						err = cc.Create(ctx, obj, opts...)
+					}
+					arrived <- struct{}{}
+					select {
+					case <-release:
+						return err
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			})
+			scaled, err := control.createPods(ctx, ri, map[string]sets.Set[int32]{"worker": sets.New[int32](0, 1, 2, 3, 4, 5, 6)}, "revision-1")
+			require.NoError(t, ctx.Err())
+			require.Equal(t, partial, err != nil)
+			require.True(t, scaled)
+			live := &corev1.PodList{}
+			require.NoError(t, c.List(ctx, live))
+			d := gangDeletesFor(ri)
+			require.NotNil(t, d)
+			require.Len(t, d.replacements, len(live.Items))
+			for _, pod := range live.Items {
+				require.True(t, d.replacements[pod.Name])
+			}
 		})
 	}
 }

@@ -26,7 +26,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -98,6 +97,9 @@ func previousIncarnationPod(pod *v1.Pod, instance *workloadsv1alpha2.RoleInstanc
 
 func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
+	if err := c.restoreGangPlan(ctx, updateInstance); err != nil {
+		return true, 0, err
+	}
 	allPods := append(slices.Clone(pods), inactivePods...)
 	observeGangReplacements(updateInstance, allPods)
 	// Settle ambiguous gang-delete outcomes and unobserved replacement losses
@@ -111,6 +113,11 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	}
 	if err := c.resolveGangReplacementLoss(ctx, updateInstance, present); err != nil {
 		return true, 0, err
+	}
+	if updateInstance.Annotations[gangPlanKey] != "" {
+		if err := c.saveGangPlan(ctx, updateInstance, nil); err != nil {
+			return true, 0, err
+		}
 	}
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), allPods); blocked || err != nil {
@@ -135,7 +142,16 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// deletePods records the accepted and uncertain gang-delete outcomes
 		// itself; the handled prefix only decides whether the rebuild wave
 		// started (blocking Update) and which trigger to name.
+		if diffRes.gangRebuild {
+			if err := c.saveGangPlan(ctx, updateInstance, diffRes.toDeletePod); err != nil {
+				return true, 0, err
+			}
+		}
 		handled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod, diffRes.gangRebuild, diffRes.gangRebuildTrigger)
+		if diffRes.gangRebuild && updateInstance.Annotations[gangPlanKey] != "" {
+			// Drop rejected, unattempted and first-time NotFound slots.
+			scaleErr = errors.Join(scaleErr, c.saveGangPlan(ctx, updateInstance, nil))
+		}
 		// A started wave counts as handled even when its first DELETE fails: the
 		// reconciler must propagate the restart tracking (RestartCount /
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
@@ -170,6 +186,9 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 			}
 		}
 		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name)
+		if scaled && updateInstance.Annotations[gangPlanKey] != "" {
+			scaleErr = errors.Join(scaleErr, c.saveGangPlan(ctx, updateInstance, nil))
+		}
 		return scaled, 0, scaleErr
 	}
 	return false, 0, nil
@@ -898,15 +917,28 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 		toCreatePodNum++
 		podsCreationChan <- p
 	}
-	var created int64
-	_, err := instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
+	var createdSlots chan string
+	if IsGangSchedulingEnabled(updateInstance) && updateInstance.Spec.GetRestartPolicy() == workloadsv1alpha2.RecreateRoleInstanceOnPodRestart {
+		createdSlots = make(chan string, toCreatePodNum)
+	}
+	created, err := instanceutil.DoItSlowly(toCreatePodNum, initialBatchSize, func() error {
 		pod := <-podsCreationChan
 		if createErr := c.createOnePod(ctx, updateInstance, pod); createErr != nil {
 			return createErr
 		}
-		atomic.AddInt64(&created, 1)
+		if createdSlots != nil {
+			createdSlots <- pod.Name
+		}
 		return nil
 	})
+	// DoItSlowly joins every worker even on partial failure. Only the
+	// reconcile goroutine may mutate the shared per-instance slot maps.
+	if createdSlots != nil {
+		close(createdSlots)
+		for slot := range createdSlots {
+			rememberGangReplacement(updateInstance, slot)
+		}
+	}
 	if len(foreignPodErrs) > 0 {
 		errs := append([]error{}, foreignPodErrs...)
 		if err != nil {
@@ -1132,12 +1164,6 @@ func (c *realControl) createOnePod(ctx context.Context, instance *workloadsv1alp
 			c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedCreate", "failed to create pod %s: %v", pod.Name, err)
 		}
 		return err
-	}
-	// A created replacement puts the slot under live-read surveillance: if it
-	// disappears before the informer ever shows it, the absence is confirmed
-	// live and charged as a real loss.
-	if IsGangSchedulingEnabled(instance) {
-		rememberGangReplacement(instance, pod.Name)
 	}
 	c.recorder.Eventf(instance, v1.EventTypeNormal, "SuccessfulCreate", "succeed to create pod %s", pod.Name)
 	return nil
@@ -2008,7 +2034,7 @@ func updateRestartTracking(instance *workloadsv1alpha2.RoleInstance) {
 
 // A Ready snapshot can outlive the DELETEs it triggered. Track only handled
 // members, separately from restart waves, until their replacements appear.
-// Like delete expectations, this evidence is local to the controller process.
+// The durable plan restores pending deletes across controller handoff.
 type gangDeletes struct {
 	owner      types.UID
 	generation int64
@@ -2220,6 +2246,9 @@ func (c *realControl) resolveGangDeletes(ctx context.Context, instance *workload
 			// Terminating or already replaced: the issued request took effect.
 			delete(d.uncertain, name)
 			confirmGangDelete(instance, d, name, uid)
+			if pod.UID != uid {
+				d.replacements[name] = true
+			}
 		}
 	}
 	if len(d.pods) == 0 && len(d.uncertain) == 0 && len(d.replacements) == 0 {

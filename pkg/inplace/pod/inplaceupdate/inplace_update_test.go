@@ -431,3 +431,31 @@ func TestRefresh(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveTemplateMetadataPreservesPodIdentity(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		t.Run(fmt.Sprintf("retain-other-label=%t", keep), func(t *testing.T) {
+			old := &apps.ControllerRevision{Data: runtime.RawExtension{Raw: []byte(`{"spec":{"template":{"metadata":{"labels":{"team":"blue"},"annotations":{"note":"old"}}}}}`)}}
+			next := &apps.ControllerRevision{Data: runtime.RawExtension{Raw: []byte(`{"spec":{"template":{}}}`)}}
+			if keep {
+				old.Data.Raw = []byte(`{"spec":{"template":{"metadata":{"labels":{"team":"blue","keep":"yes"},"annotations":{"note":"old"}}}}}`)
+				next.Data.Raw = []byte(`{"spec":{"template":{"metadata":{"labels":{"keep":"yes"}}}}}`)
+			}
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "original", Labels: map[string]string{"team": "blue", apps.ControllerRevisionHashLabelKey: "target", constants.ComponentIDLabelKey: "0", constants.RoleInstanceNameLabelKey: "gang"}, Annotations: map[string]string{"note": "old", "injected": "value"}}}
+			if keep {
+				pod.Labels["keep"] = "yes"
+			}
+			want := pod.DeepCopy()
+			delete(want.Labels, "team")
+			delete(want.Annotations, "note")
+			spec := defaultCalculateInPlaceUpdateSpec(old, next, nil)
+			if spec == nil {
+				t.Fatal("expected in-place metadata update")
+			}
+			got, err := defaultPatchUpdateSpecToPod(pod, spec)
+			if err != nil || !reflect.DeepEqual(want.ObjectMeta, got.ObjectMeta) {
+				t.Fatalf("metadata after patch %s: got %v, error %v", spec.MetaDataPatch, got, err)
+			}
+		})
+	}
+}
