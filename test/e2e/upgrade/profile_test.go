@@ -130,6 +130,34 @@ func TestSharedServiceUpgradeRecording(t *testing.T) {
 		require.NotEmpty(t, compareWithExpected(fxLegacyStrategy, key, old, drift, rec.specRewrites))
 		require.NotEmpty(t, compareWithExpected(fxLegacyStrategy, key, want, drift, nil))
 	}
+
+	// v0.9.0 is the hop whose specRewrites map has no entries of its own: its defaulters
+	// store the strategy type normalized, so the shared Service spec is the only rewrite
+	// recorded here, and it is assigned into the profile's map rather than a strategy heal
+	// being looked up in it. A nil map panics on that assignment, which is what makes this
+	// subtest the regression for the initialization.
+	t.Run("v0.9.0", func(t *testing.T) {
+		rec := v090Profile().rewrites
+		require.NotNil(t, rec.specRewrites,
+			"recordSharedServiceSpecs assigns into this map, so it cannot be nil on a hop with no heals")
+		require.NoError(t, rec.recordSharedServiceSpecs("ns", before))
+
+		key := "RoleInstanceSet/" + legacyStrategyRISName()
+		old := map[string]any{"updateStrategy": map[string]any{"type": "RecreatePod"}}
+		want := map[string]any{
+			"updateStrategy": map[string]any{"type": "RecreatePod"},
+			"sharedHeadlessService": map[string]any{
+				"name":     sharedServiceName(fxLegacyStrategy, legacyStrategyRole),
+				"selector": map[string]any{constants.GroupNameLabelKey: fxLegacyStrategy, constants.RoleNameLabelKey: legacyStrategyRole},
+			},
+		}
+		require.Empty(t, compareWithExpected(fxLegacyStrategy, key, old, want, rec.specRewrites))
+		require.NotEmpty(t, compareWithExpected(fxLegacyStrategy, key, old, old, rec.specRewrites),
+			"the recorded Service spec has to show up as a change")
+		drift := runtime.DeepCopyJSON(want)
+		drift["sharedHeadlessService"].(map[string]any)["selector"].(map[string]any)[constants.ComponentNameLabelKey] = "leader"
+		require.NotEmpty(t, compareWithExpected(fxLegacyStrategy, key, old, drift, rec.specRewrites))
+	})
 }
 
 func TestExpectedSharedServiceAnnotations(t *testing.T) {

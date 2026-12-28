@@ -400,6 +400,13 @@ func v090Profile() *releaseProfile {
 			legacySetChildName(): true,
 		},
 		scalingAdapterLabelPins: map[string]bool{fxScaling: true},
+		// specRewrites has to be initialized even though nothing is recorded in it:
+		// when the target CRD carries RoleInstanceSet.spec.sharedHeadlessService,
+		// phase 2 adds one entry per RoleInstanceSet with
+		// recordSharedServiceSpecs, which assigns into this map. A nil map panics on
+		// that write, so the empty map is the difference between a recorded Service
+		// spec and a crashed phase 2.
+		specRewrites: map[string]func(map[string]any) error{},
 	}
 
 	return &releaseProfile{
