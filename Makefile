@@ -108,7 +108,7 @@ test-e2e-matrix-coverage: ## Verify that the E2E matrix slices cover the legacy 
 # - CERT_MANAGER_INSTALL_SKIP=true
 # No quotes in the value: the recipe already single-quotes it, and nested quotes would let
 # the shell split the go test command at the filter's `&&`.
-E2E_LABEL_FILTER ?= !volcano && !scheduler-plugins && !v1alpha1
+E2E_LABEL_FILTER ?= !volcano && !scheduler-plugins
 E2E_TIMEOUT ?= 45m
 E2E_FAIL_FAST ?= true
 # The e2e pods run nginx:latest unless E2E_DEFAULT_IMAGE is set; hack/preload-e2e-images.sh

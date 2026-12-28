@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-const defaultFilter = "!volcano && !scheduler-plugins && !v1alpha1"
+const defaultFilter = "!volcano && !scheduler-plugins"
 
 const manifestMatrix = "e2e-manifest-matrix"
 

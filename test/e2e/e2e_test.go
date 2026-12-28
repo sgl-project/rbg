@@ -19,7 +19,6 @@ package e2e
 import (
 	"testing"
 
-	testcasev1alpha1 "sigs.k8s.io/rbgs/test/e2e/testcase/v1alpha1"
 	testcasev1alpha2 "sigs.k8s.io/rbgs/test/e2e/testcase/v1alpha2"
 
 	"github.com/onsi/ginkgo/v2"
@@ -49,24 +48,6 @@ func TestE2E(t *testing.T) {
 	ginkgo.AfterEach(
 		func() {
 			f.AfterEach()
-		},
-	)
-
-	// Historical v1alpha1 tests are excluded by the default label filter because
-	// v0.10.0 no longer serves that endpoint. They remain useful only when running
-	// against an older release that still serves v1alpha1.
-	ginkgo.Describe(
-		"[v1alpha1] Run role based controller e2e tests",
-		ginkgo.Label("v1alpha1", "compat"),
-		func() {
-			testcasev1alpha1.RunRbgControllerTestCases(f)
-			testcasev1alpha1.RunControllerRevisionTestCases(f)
-			testcasev1alpha1.RunRbgScalingAdapterControllerTestCases(f)
-			testcasev1alpha1.RunStandaloneRoleInstanceSetTestCases(f)
-			testcasev1alpha1.RunStandaloneRoleInstanceSetDefaultTestCases(f)
-			testcasev1alpha1.RunLeaderWorkerRoleInstanceSetTestCases(f)
-			testcasev1alpha1.RunRbgSetControllerTestCases(f)
-			testcasev1alpha1.RunRoleTemplateTestCases(f)
 		},
 	)
 

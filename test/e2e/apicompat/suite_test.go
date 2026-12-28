@@ -16,9 +16,7 @@ limitations under the License.
 
 // Package apicompat is a standalone e2e suite for the v0.10.0 v1alpha1 cutoff.
 //
-// It cannot live in the main test/e2e suite: the historical v1alpha1-labelled specs
-// cannot run against an unserved v1alpha1 endpoint. So this is its own go-test
-// entrypoint with its own Kind cluster in CI.
+// CI runs this suite on a dedicated Kind cluster with the cutoff release installed.
 //
 // Because the validating webhook is cluster-scoped, the assertions only make sense
 // against a release actually enforcing the cutoff. A BeforeSuite preflight fails fast

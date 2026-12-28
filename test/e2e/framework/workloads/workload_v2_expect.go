@@ -398,7 +398,7 @@ func (s *StatefulSetCheckerV2) ExpectTopologyAffinityV2(
 }
 
 // ============================================================
-// semanticallyEqualAffinityV2 — same logic as v1alpha1 but uses v1alpha2 label keys
+// semanticallyEqualAffinityV2 — uses v1alpha2 label keys
 // ============================================================
 
 func semanticallyEqualAffinityV2(affinity *corev1.Affinity, topologyKey string, uniqueKey string) error {
