@@ -8,6 +8,14 @@ Verify your effective values after upgrading:
   helm -n {{ .Release.Namespace }} get values {{ .Release.Name }}
 {{- end }}
 
+{{- $features := .Values.controller.features | default dict }}
+{{- $gang := $features.gangScheduling | default dict }}
+{{- if or (hasKey $gang "schedulerName") (hasKey $gang "schedulerProfileName") }}
+WARNING: controller.features.gangScheduling.schedulerName and schedulerProfileName
+are deprecated. Migrate to controller.features.gangScheduling.name as described
+in the chart README. An explicit name overrides both deprecated values.
+{{- end }}
+
 Check the controller:
   kubectl -n {{ .Release.Namespace }} get deploy rbgs-controller-manager
   kubectl -n {{ .Release.Namespace }} get pods -l control-plane=rbgs-controller

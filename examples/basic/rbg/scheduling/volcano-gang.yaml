@@ -3,7 +3,7 @@
 # All-or-nothing: the scheduler only places the group if all pods can be allocated.
 #
 # IMPORTANT: To use Volcano gang scheduling, the controller must be configured with:
-#   --scheduler-name=volcano (or set schedulerName: volcano in Helm values.yaml)
+#   --scheduler-name=volcano (Helm: controller.features.gangScheduling.name=volcano)
 # This ensures the controller creates Volcano PodGroup CRs and injects required annotations.
 #
 # Optional annotations for Volcano PodGroup configuration:

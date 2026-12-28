@@ -13,7 +13,7 @@
 #
 # REQUIREMENTS:
 #   1. The controller must run with --scheduler-name=volcano
-#      (Helm: controller.features.gangScheduling.schedulerName).
+#      (Helm: controller.features.gangScheduling.name).
 #   2. Volcano >= 1.14, because per-role minimums are implemented with the
 #      PodGroup subGroupPolicy field. scheduler-plugins supports basic gang only.
 #   3. The CoordinatedPolicy must have the same name and namespace as the

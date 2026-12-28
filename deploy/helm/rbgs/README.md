@@ -144,8 +144,7 @@ The chart checks the effective UID and non-root policy after inheritance.
 | `controller.pprof.enabled` | Enable the pprof profiling server | `false` |
 | `controller.pprof.bindAddress` | Address the pprof endpoint binds to | `":6060"` |
 | `controller.pprof.containerPort` | Container port exposed for pprof | `6060` |
-| `controller.features.gangScheduling.schedulerName` | Gang scheduling scheduler: `scheduler-plugins` \| `volcano` | `scheduler-plugins` |
-| `controller.features.gangScheduling.schedulerProfileName` | kube-scheduler profile running the coscheduling plugin, injected as `pod.spec.schedulerName` (`scheduler-plugins` only; empty leaves it untouched) | `""` |
+| `controller.features.gangScheduling.name` | Pod scheduler name for all roles in a gang-enabled RBG. Use `volcano` for Volcano or a scheduler-plugins profile such as `scheduler-plugins-scheduler`. Use `""` to preserve the role template. | `null` |
 | `controller.features.portAllocator.enabled` | Enable dynamic port allocation to pods | `false` |
 | `controller.features.portAllocator.strategy` | Port allocation strategy (`random`) | `random` |
 | `controller.features.portAllocator.startPort` | Starting port of the allocatable range | `30000` |
@@ -219,6 +218,23 @@ RoleBasedGroup can drop them. Write those fields only once the upgrade has compl
 ClusterEngineRuntimeProfile update or delete can be rejected while the upgrade itself is in
 progress — the new webhook entry is served only by the new controller — so retry it once the
 upgrade has completed.
+
+### Migrating gang scheduling settings
+
+Under `controller.features.gangScheduling`, `name` replaces the deprecated
+`schedulerName` and `schedulerProfileName` keys. Omit `name` or leave it null to
+keep both legacy settings on upgrade. An explicit string overrides both keys,
+including values inherited through `--reuse-values`.
+
+| Previous settings | New setting |
+| --- | --- |
+| `schedulerName: volcano` | `name: volcano` |
+| `schedulerName: scheduler-plugins` with a profile | Set `name` to the profile, e.g. `name: scheduler-plugins-scheduler` |
+| `schedulerName: scheduler-plugins` without a profile | `name: ""` |
+
+With an empty name, the role template or cluster default must select a scheduler
+running Coscheduling. The literal `name: scheduler-plugins` selects a profile named
+`scheduler-plugins`. The name `volcano` is reserved for Volcano.
 
 ### Breaking change: values regrouped in chart v0.8.0
 
