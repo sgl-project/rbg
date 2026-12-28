@@ -326,8 +326,11 @@ RoleBasedGroupSet 子对象会保留其 v1alpha1 内容格式，这正是该 KEP
 为每个组件生成一个地址。这也不是针对 ConfigMap 对象本身：当前控制器会补上旧版本没有写入的
 `group-name` 标签，因此升级过程中其元数据可能变化。阶段 3 检查两个 set 子对象中每个有状态角色
 的成员数量，阶段 4 只对 `fxSet` 执行扩容，并检查其 ConfigMap 继续跟随模板且格式未发生变化。
-v0.9.0 这一跳不触发其中任何一项：它是生产升级路径，用于验证升级后不会移动任何工作负载
-（仅回填 has-scaling-adapter 标签）。
+v0.9.0 这一跳不触发上述任何一项跨版本重写：它是生产升级路径，升级在此写入的只是每一跳都会补上的
+`RoleInstanceSet.spec.sharedHeadlessService`（每个 set 一个字段，只会让该 set 的 generation 前进，
+不会移动任何 Pod）以及 has-scaling-adapter 标签回填。它同样适用 warmup 节点名这一跳：v0.9.0 用
+`kubernetes.io/hostname` nodeSelector 固定 warmup Pod，且不校验任何 `nodeNames` 条目，因此它创建的
+Warmup 若带有主机名形式的条目，升级后的控制器读取时会以 `InvalidWarmupSpec` 失败，并删除该 Pod。
 
 请在一个可丢弃、且没有既有 RBG 安装的集群上运行：测试套件会自行安装和卸载 chart，并在清理阶段
 删除 RBG 的 CRD，因此集群中依赖这些 CRD 的其他内容不会被保留。

@@ -341,8 +341,13 @@ single replica where the current one emits a component address per component. It
 ConfigMap object either: the current controller adds the `group-name` label the older releases did
 not write, so the metadata may change during the upgrade. Phase 3 checks the member count of every
 stateful role of both set children, and phase 4 scales one of them -- `fxSet` -- and checks that
-its ConfigMap keeps following the template without the format changing. The v0.9.0 leg exercises none of the rewrites: it is the
-production hop and asserts that the upgrade moves nothing.
+its ConfigMap keeps following the template without the format changing. The v0.9.0 leg exercises none of the multi-hop
+rewrites: it is the production hop, and what the upgrade writes there is what every hop adds,
+`RoleInstanceSet.spec.sharedHeadlessService` -- one field per set, which advances that set's
+generation and moves no Pod -- plus the `has-scaling-adapter` label backfill. It is also subject
+to the warmup node-name hop: v0.9.0 pins warmup Pods with a `kubernetes.io/hostname` nodeSelector
+and validates no `nodeNames` entry, so a Warmup it created with a hostname-style entry fails with
+`InvalidWarmupSpec` once the upgraded controller reads it, and its Pod is deleted.
 
 Run it against a disposable cluster with no existing RBG install: the suite installs and
 uninstalls the chart itself, and its teardown deletes the RBG CRDs, so anything else in the
