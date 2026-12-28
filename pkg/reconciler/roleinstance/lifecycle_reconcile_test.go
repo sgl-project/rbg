@@ -1878,3 +1878,106 @@ func TestDeletingInstanceCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncConfiguredSignalsWithoutRecord(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	hook := func(key string) *workloadsv1alpha2.RoleInstanceLifecycleHook {
+		return &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{key: "yes"}}
+	}
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: hook("drain"), PreRecover: hook("recover"), PostReady: hook("ready"), PreDelete: hook("delete"),
+	}
+	ri.Labels = map[string]string{"ready": "", "recover": "current"}
+	pod := lifecycleTestPod(ri)
+	pod.Labels["recover"] = "old"
+	pod.Labels["drain"] = "yes"
+	pod.Labels["app"] = "keep"
+	patches := 0
+	c := interceptor.NewClient(newLifecycleTestClient(t, ri, pod), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	control := roleinstancelifecycle.NewHookControl(c)
+	sync := func() {
+		t.Helper()
+		require.NoError(t, control.SyncAfterStatus(ctx, ri, ri.Spec.Lifecycle, []*v1.Pod{pod}))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	}
+	sync()
+	require.NotContains(t, pod.Labels, "drain")
+	require.Contains(t, pod.Labels, "ready")
+	require.Empty(t, pod.Labels["ready"])
+	require.Equal(t, "current", pod.Labels["recover"])
+	require.Equal(t, "keep", pod.Labels["app"])
+	require.NotContains(t, ri.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
+	sync()
+	require.Equal(t, 1, patches, "one batched repair and no writes once converged")
+
+	// A later Pod event must still be repaired without any active hook.
+	pod.Labels["delete"] = "yes"
+	require.NoError(t, c.Update(ctx, pod))
+	sync()
+	require.NotContains(t, pod.Labels, "delete")
+	require.Equal(t, 2, patches)
+}
+
+func TestFastPostReadyAckBeforePodWatch(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.Components[0].Labels = map[string]string{"route": "normal"}
+	hook := &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"route": "register"}}
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PostReady: hook}
+	pod := lifecycleTestPod(ri)
+	pod.Labels[constants.ComponentNameLabelKey] = "router"
+	pod.Labels["route"] = "normal"
+	stale := pod.DeepCopy()
+	c := newLifecycleTestClient(t, ri, pod)
+	ri = requireLifecycleInstance(t, c, ri)
+	control := roleinstancelifecycle.NewHookControl(c)
+	require.NoError(t, control.PublishHook(ctx, ri, constants.RoleInstanceHookStatePostReady, hook))
+	require.NoError(t, control.SyncAfterStatus(ctx, ri, ri.Spec.Lifecycle, []*v1.Pod{pod}))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	require.Equal(t, "register", pod.Labels["route"])
+
+	delete(ri.Labels, "route")
+	require.NoError(t, c.Update(ctx, ri))
+	require.NoError(t, control.SyncAfterStatus(ctx, ri, ri.Spec.Lifecycle, []*v1.Pod{stale}))
+	require.Empty(t, roleinstancelifecycle.HookState(ri))
+	require.NotContains(t, ri.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
+
+	// The Pod watch catches up after the signal record and hook state are gone.
+	require.NoError(t, control.SyncAfterStatus(ctx, ri, ri.Spec.Lifecycle, []*v1.Pod{pod}))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	require.Equal(t, "normal", pod.Labels["route"])
+}
+
+func TestSyncConfiguredSignalsWithRetiredKey(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"new": "yes"}},
+	}
+	ri.Labels = map[string]string{"old": "yes", "new": "yes"}
+	ri.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "old"}
+	pod := lifecycleTestPod(ri)
+	pod.Labels["old"] = "yes"
+	c := newLifecycleTestClient(t, ri, pod)
+	ri = requireLifecycleInstance(t, c, ri)
+	control := roleinstancelifecycle.NewHookControl(c)
+	require.NoError(t, control.SyncRuntimeLabels(ctx, ri, ri.Spec.Lifecycle, []*v1.Pod{pod}))
+	ri = requireLifecycleInstance(t, c, ri)
+	require.NotContains(t, ri.Labels, "old")
+	require.NotContains(t, ri.Annotations, constants.RoleInstanceLifecycleHookSignalLabelKeys)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	require.NotContains(t, pod.Labels, "old")
+	require.Equal(t, "yes", pod.Labels["new"])
+
+	// A spec admitted without validation must not take over a member identity label.
+	ri.Spec.Lifecycle.PreUpdate.SignalLabels = map[string]string{constants.RoleInstanceNameLabelKey: "invalid"}
+	require.NoError(t, control.SyncRuntimeLabels(ctx, ri, ri.Spec.Lifecycle, []*v1.Pod{pod}))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	require.Equal(t, ri.Name, pod.Labels[constants.RoleInstanceNameLabelKey])
+}

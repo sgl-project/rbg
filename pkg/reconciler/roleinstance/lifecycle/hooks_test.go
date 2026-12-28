@@ -68,7 +68,7 @@ func TestHookControlEnterAndCleanup(t *testing.T) {
 	if err := control.PublishHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook); err != nil {
 		t.Fatal(err)
 	}
-	if err := control.mirrorSignalLabels(ctx, instance, []*corev1.Pod{pod}); err != nil {
+	if err := control.SyncRuntimeLabels(ctx, instance, lifecycle, []*corev1.Pod{pod}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(instance), instance); err != nil {
@@ -298,11 +298,12 @@ func TestHookControlMirrorsEmptyValuedSignal(t *testing.T) {
 	hook := &workloadsv1alpha2.RoleInstanceLifecycleHook{
 		SignalLabels: map[string]string{"example.com/drain": ""},
 	}
+	lifecycle := &workloadsv1alpha2.RoleInstanceLifecycle{PreUpdate: hook}
 	control := NewHookControl(c)
 	if err := control.PublishHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook); err != nil {
 		t.Fatal(err)
 	}
-	if err := control.mirrorSignalLabels(ctx, instance, []*corev1.Pod{pod}); err != nil {
+	if err := control.SyncRuntimeLabels(ctx, instance, lifecycle, []*corev1.Pod{pod}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -373,7 +374,7 @@ func TestHookControlRestoresTemplateLabelOnRelease(t *testing.T) {
 	if err := control.PublishHook(ctx, instance, constants.RoleInstanceHookStatePreUpdate, hook); err != nil {
 		t.Fatal(err)
 	}
-	if err := control.mirrorSignalLabels(ctx, instance, []*corev1.Pod{pod}); err != nil {
+	if err := control.SyncRuntimeLabels(ctx, instance, lifecycle, []*corev1.Pod{pod}); err != nil {
 		t.Fatal(err)
 	}
 	storedPod := &corev1.Pod{}

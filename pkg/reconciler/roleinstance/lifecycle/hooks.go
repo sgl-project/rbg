@@ -219,10 +219,8 @@ func (c *HookControl) RemovePreDeleteFinalizer(
 	return true, nil
 }
 
-// SyncRuntimeLabels removes stale protocol labels, mirrors current signal
-// labels onto member Pods, and shrinks the key record only after both the
-// RoleInstance label and all Pod mirrors are absent. A nil lifecycle means no
-// hooks are configured, so every recorded protocol label is stale.
+// SyncRuntimeLabels reconciles all configured signal keys from RI labels on
+// every pass. The durable record additionally tracks cleanup across config changes.
 func (c *HookControl) SyncRuntimeLabels(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
@@ -233,41 +231,53 @@ func (c *HookControl) SyncRuntimeLabels(
 		return nil
 	}
 	recorded := recordedSignalKeys(instance)
-	if len(recorded) == 0 {
+	// Admission can be bypassed. An invalid spec must not claim Pod labels,
+	// but we can still retire previously recorded signals.
+	if workloadsv1alpha2.ValidateRoleInstanceLifecycle("spec.lifecycle", lifecycle, nil) != nil {
+		lifecycle = nil
+	}
+	if len(recorded) == 0 && !workloadsv1alpha2.HasRoleInstanceLifecycleHooks(lifecycle) {
 		return nil
 	}
 	configured := activeSignals(HookState(instance), lifecycle)
-
-	base := instance.DeepCopy()
-	changed := false
+	var base *workloadsv1alpha2.RoleInstance
 	for key := range recorded {
 		if value, active := configured[key]; active && value == instance.Labels[key] {
 			continue
 		}
 		if _, exists := instance.Labels[key]; exists {
+			if base == nil {
+				base = instance.DeepCopy()
+			}
 			delete(instance.Labels, key)
-			changed = true
 		}
 	}
-	if changed {
+	if base != nil {
 		if err := c.Patch(ctx, instance,
 			client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
 	}
-	return c.mirrorSignalLabels(ctx, instance, pods)
+	return c.mirrorSignalLabels(ctx, instance, pods, lifecycle, recorded)
 }
 
 func (c *HookControl) mirrorSignalLabels(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
 	pods []*v1.Pod,
+	lifecycle *workloadsv1alpha2.RoleInstanceLifecycle,
+	recorded map[string]struct{},
 ) error {
-	recorded := recordedSignalKeys(instance)
-	if len(recorded) == 0 {
-		return nil
+	// Spec-only keys participate in drift repair without expanding the
+	// record or rearming acknowledged hooks.
+	keys := maps.Clone(recorded)
+	for _, name := range workloadsv1alpha2.LifecycleHookNames() {
+		if hook := workloadsv1alpha2.RoleInstanceLifecycleHookFor(lifecycle, name); hook != nil {
+			for key := range hook.SignalLabels {
+				keys[key] = struct{}{}
+			}
+		}
 	}
-
 	remaining := make(map[string]struct{}, len(recorded))
 	for key := range recorded {
 		if _, exists := instance.Labels[key]; exists {
@@ -281,25 +291,27 @@ func (c *HookControl) mirrorSignalLabels(
 			continue
 		}
 		labels := make(map[string]any)
-		// A partially acknowledged key can be absent from the durable record
-		// while its hook is still active. Repair visible Pod drift without
-		// repeatedly patching keys that have already been cleared.
-		for key := range activeSignals(HookState(instance), instance.Spec.Lifecycle) {
-			if _, present := pod.Labels[key]; present {
-				if _, exists := instance.Labels[key]; !exists {
-					setRestoredSignalLabel(instance, pod, key, labels)
-				}
-			}
-		}
-		for key := range recorded {
+		for key := range keys {
 			value, exists := instance.Labels[key]
-			if !exists {
-				// RI acknowledgements can overtake the Pod watch. Restore the
-				// template value (or remove the key) even if the cached Pod
-				// predates our last write.
-				setRestoredSignalLabel(instance, pod, key, labels)
-			} else if old, present := pod.Labels[key]; !present || old != value {
-				labels[key] = value
+			old, present := pod.Labels[key]
+			if exists {
+				if !present || old != value {
+					labels[key] = value
+				}
+				continue
+			}
+			// An ACK can overtake the Pod watch. Confirm cleanup of recorded
+			// keys even when the cached Pod predates our last mirror write.
+			_, retiring := recorded[key]
+			if !present && !retiring {
+				continue
+			}
+			if restore, ok := signalRestoreValue(instance, pod, key); ok {
+				if retiring || old != restore {
+					labels[key] = restore
+				}
+			} else {
+				labels[key] = nil
 			}
 		}
 		if len(labels) == 0 {
@@ -351,24 +363,6 @@ func (c *HookControl) mirrorSignalLabels(
 	}
 	return c.Patch(ctx, instance,
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
-}
-
-// setRestoredSignalLabel schedules the Pod mirror patch for a released signal
-// key. A key that collides with a label in the member's component template
-// must restore the template value instead of deleting the label.
-func setRestoredSignalLabel(
-	instance *workloadsv1alpha2.RoleInstance,
-	pod *v1.Pod,
-	key string,
-	labels map[string]any,
-) {
-	if value, restore := signalRestoreValue(instance, pod, key); restore {
-		if old, present := pod.Labels[key]; !present || old != value {
-			labels[key] = value
-		}
-		return
-	}
-	labels[key] = nil
 }
 
 // signalRestoreValue returns the Pod template label value a released signal

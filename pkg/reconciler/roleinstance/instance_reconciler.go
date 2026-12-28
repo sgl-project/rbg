@@ -177,7 +177,8 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 	phaseFacts := r.phaseFacts(instance, &newStatus, filteredPods, inactivePods...)
 	lifecyclePods := filteredPods
-	if instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "" && len(inactivePods) > 0 {
+	if len(inactivePods) > 0 && (workloadsv1alpha2.HasRoleInstanceLifecycleHooks(instance.Spec.Lifecycle) ||
+		instance.Annotations[constants.RoleInstanceLifecycleHookSignalLabelKeys] != "") {
 		lifecyclePods = slices.Concat(filteredPods, inactivePods)
 	}
 	lifecycleResult, err := r.prepareLifecycleOperation(ctx, instance, &newStatus, phaseFacts, lifecyclePods)
