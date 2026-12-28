@@ -1,0 +1,105 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: mooncake-service
+spec:
+  roles:
+    - name: mooncake-master
+      replicas: 1
+      servicePorts:
+        - { name: rpc, port: 50051 }
+        - { name: metadata, port: 8080 }
+        - { name: admin, port: 9003 }
+      standalonePattern:
+        template:
+          spec:
+            containers:
+              - name: mooncake
+                image: kvcacheai/mooncake:0.3.14
+                command: [ mooncake_master ]
+                args:
+                  - --rpc_address
+                  - $(POD_IP)
+                  - --rpc_port
+                  - "50051"
+                  - --http_metadata_server_host
+                  - $(POD_IP)
+                  - --http_metadata_server_port
+                  - "8080"
+                  - --enable_http_metadata_server
+                  - --metrics_port
+                  - "9003"
+                env:
+                  - name: POD_IP
+                    valueFrom:
+                      fieldRef: { fieldPath: status.podIP }
+                ports:
+                  - { name: rpc, containerPort: 50051 }
+                  - { name: metadata, containerPort: 8080 }
+                  - { name: admin, containerPort: 9003 }
+                readinessProbe:
+                  tcpSocket: { port: 8080 }
+                  periodSeconds: 10
+                resources:
+                  requests: { cpu: "1", memory: "1Gi" }
+                  limits: { memory: "2Gi" }
+
+    - name: mooncake-store
+      replicas: 3
+      dependencies: [ mooncake-master ]
+      rolloutStrategy:
+        type: RollingUpdate
+        rollingUpdate:
+          type: RecreatePod
+          maxUnavailable: 1
+          maxSurge: 0
+      lifecycle:
+        preUpdate:
+          signalLabels:
+            mooncake.runtime/store: drain
+        preDelete:
+          signalLabels:
+            mooncake.runtime/store: drain
+        postReady:
+          signalLabels:
+            mooncake.runtime/segment: verify
+      # Only Store pods receive the sidecar. Keep the Master endpoint local to this RBG.
+      engineRuntimes:
+        - profileName: mooncake-runtime-v0-1-0
+          component: mooncake-store
+          targetContainers:
+            - name: mooncake-runtime
+              extraPatches:
+                - jsonPatch:
+                    op: add
+                    path: /env/-
+                    value:
+                      name: MOONCAKE_MASTER_ADMIN_URL
+                      value: "http://s-mooncake-service-mooncake-master:9003"
+      standalonePattern:
+        template:
+          spec:
+            serviceAccountName: mooncake-runtime
+            containers:
+              - name: mooncake
+                image: kvcacheai/mooncake:0.3.14
+                command: [ python3, -m, mooncake.mooncake_store_service ]
+                args: [ --port, "8088" ]
+                env:
+                  - name: POD_IP
+                    valueFrom:
+                      fieldRef: { fieldPath: status.podIP }
+                  - { name: MOONCAKE_MASTER, value: "s-mooncake-service-mooncake-master:50051" }
+                  - { name: MOONCAKE_TE_META_DATA_SERVER, value: "http://s-mooncake-service-mooncake-master:8080/metadata" }
+                  - { name: MOONCAKE_GLOBAL_SEGMENT_SIZE, value: "2gb" }
+                  - { name: MOONCAKE_LOCAL_BUFFER_SIZE, value: "0" }
+                  - { name: MOONCAKE_PROTOCOL, value: tcp }
+                  - { name: MOONCAKE_LOCAL_HOSTNAME, value: "$(POD_IP)" }
+                ports:
+                  - { name: http, containerPort: 8088 }
+                readinessProbe:
+                  tcpSocket: { port: 8088 }
+                  periodSeconds: 10
+                resources:
+                  requests: { cpu: "1", memory: "4Gi" }
+                  limits: { memory: "4Gi" }
