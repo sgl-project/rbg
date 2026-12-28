@@ -167,10 +167,17 @@ func (r *RoleInstanceSetReconciler) createRoleInstanceSet(ctx context.Context, s
 	return r.client.Create(ctx, set, client.FieldOwner(utils.FieldManager), client.FieldValidation(metav1.FieldValidationStrict))
 }
 
-func roleLifecycleApplyConfiguration(lifecycle *workloadsv1alpha2.RoleInstanceLifecycle) *workloadsv1alpha2client.RoleInstanceLifecycleApplyConfiguration {
-	if lifecycle == nil {
-		return nil
+func applyRoleLifecycle(lifecycle *workloadsv1alpha2.RoleInstanceLifecycle, labels map[string]string,
+	template *workloadsv1alpha2client.RoleInstanceTemplateApplyConfiguration,
+) {
+	if !workloadsv1alpha2.HasRoleInstanceLifecycleHooks(lifecycle) {
+		return
 	}
+	// Route the RoleInstanceSet validating webhook only to sets that use the
+	// new lifecycle feature: the label lands in the same write as the
+	// lifecycle configuration, so ordinary writes from an old controller
+	// never depend on webhook availability during a mixed version rollout.
+	labels[constants.RoleInstanceLifecycleConfiguredLabelKey] = constants.RoleInstanceLifecycleConfiguredLabelValue
 	config := workloadsv1alpha2client.RoleInstanceLifecycle()
 	if lifecycle.PreUpdate != nil {
 		config.WithPreUpdate(workloadsv1alpha2client.RoleInstanceLifecycleHook().WithSignalLabels(lifecycle.PreUpdate.SignalLabels))
@@ -184,7 +191,7 @@ func roleLifecycleApplyConfiguration(lifecycle *workloadsv1alpha2.RoleInstanceLi
 	if lifecycle.PreDelete != nil {
 		config.WithPreDelete(workloadsv1alpha2client.RoleInstanceLifecycleHook().WithSignalLabels(lifecycle.PreDelete.SignalLabels))
 	}
-	return config
+	template.WithLifecycle(config)
 }
 
 // upgradeRoleInstanceSetOwnership transfers only the controller's main-resource
@@ -274,14 +281,6 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 		roleInstanceSetLabel[constants.RBGOwnerUIDLabelKey] = string(rbg.UID)
 	}
 
-	// Route the RoleInstanceSet validating webhook only to sets that use the
-	// new lifecycle feature: the label lands in the same write as the
-	// lifecycle configuration, so ordinary writes from an old controller
-	// never depend on webhook availability during a mixed version rollout.
-	if workloadsv1alpha2.HasRoleInstanceLifecycleHooks(role.Lifecycle) {
-		roleInstanceSetLabel[constants.RoleInstanceLifecycleConfiguredLabelKey] = constants.RoleInstanceLifecycleConfiguredLabelValue
-	}
-
 	// set default instance pattern annotation to Stateful only if not explicitly set in role.Annotations
 	if role.Annotations[constants.RoleInstancePatternKey] == "" {
 		roleInstanceSetAnnotation[constants.RoleInstancePatternKey] = string(constants.StatefulPattern)
@@ -327,9 +326,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	} else {
 		roleInstanceTemplateConfig.WithRestartPolicy(role.GetRestartPolicy())
 	}
-	if workloadsv1alpha2.HasRoleInstanceLifecycleHooks(role.Lifecycle) {
-		roleInstanceTemplateConfig.WithLifecycle(roleLifecycleApplyConfiguration(role.Lifecycle))
-	}
+	applyRoleLifecycle(role.Lifecycle, roleInstanceSetLabel, roleInstanceTemplateConfig)
 	var constructErr error
 	switch {
 	case role.GetStandalonePattern() != nil:
