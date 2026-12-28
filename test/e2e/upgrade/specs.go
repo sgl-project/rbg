@@ -491,7 +491,14 @@ func registerPostUpgradeSpecs(f *framework.Framework, state *upgradeState) {
 					gomega.Equal(state.exclusiveBefore.ris.Status.UpdateRevision),
 					"this hop has no legacy selector to migrate, so the child revision must not move",
 				)
-				// Nothing about this fixture may move on a hop with no legacy selector to migrate.
+				// Nothing about this fixture may move on a hop with no legacy selector to migrate,
+				// except the one spec field the target adds: when its CRD carries
+				// RoleInstanceSet.spec.sharedHeadlessService, the controller writes it into the
+				// child and that write is the only difference the hop is allowed to make.
+				if state.expectSharedServiceSpec {
+					expectExclusiveTopologyGainedSharedService(g, state.exclusiveBefore, after)
+					return
+				}
 				expectExclusiveTopologyUnchanged(g, state.exclusiveBefore, after)
 				return
 			}

@@ -49,8 +49,27 @@ type exclusiveTopologySnapshot struct {
 // compared: a phase can rewrite a Pod annotation, add a ControllerRevision or move the child's role
 // revision label while the child's own revision and the Pod's hash stay put.
 func expectExclusiveTopologyUnchanged(g gomega.Gomega, before, after exclusiveTopologySnapshot) {
-	g.Expect(after.ris.UID).To(gomega.Equal(before.ris.UID))
+	expectExclusiveTopologyStable(g, before, after)
 	g.Expect(after.ris.Generation).To(gomega.Equal(before.ris.Generation))
+}
+
+// expectExclusiveTopologyGainedSharedService is the first-upgrade variant for a target whose
+// CRD carries RoleInstanceSet.spec.sharedHeadlessService. The upgraded controller writes that
+// field into the child, and a spec write is what the generation counts, so it advances by
+// exactly one. Everything else in the snapshot still has to be identical: the field describes
+// the Service, not the pod template, so the child's revision, the Pod, its hash, its restarts
+// and its metadata all stay put. The second run of the same upgrade adds no field and is
+// asserted with expectExclusiveTopologyUnchanged, where the generation is strict again.
+func expectExclusiveTopologyGainedSharedService(g gomega.Gomega, before, after exclusiveTopologySnapshot) {
+	expectExclusiveTopologyStable(g, before, after)
+	g.Expect(after.ris.Generation).To(gomega.Equal(before.ris.Generation+1),
+		"the shared Service spec is one write to the child, so its generation advances by exactly one")
+}
+
+// expectExclusiveTopologyStable is everything expectExclusiveTopologyUnchanged checks except the
+// generation, which the two callers above treat differently.
+func expectExclusiveTopologyStable(g gomega.Gomega, before, after exclusiveTopologySnapshot) {
+	g.Expect(after.ris.UID).To(gomega.Equal(before.ris.UID))
 	g.Expect(after.ris.Status.UpdateRevision).To(gomega.Equal(before.ris.Status.UpdateRevision))
 	g.Expect(after.pod.UID).To(gomega.Equal(before.pod.UID))
 	g.Expect(after.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(
