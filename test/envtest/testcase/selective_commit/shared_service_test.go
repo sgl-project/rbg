@@ -48,19 +48,72 @@ import (
 	wrappers "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
-// Persist the pre-delegation shape on the first write, including the legacy
-// component subdomain when the role used an unprefixed Service.
+// Seed a historical component subdomain with or without a saved delegation.
 type legacySetClient struct {
 	client.Client
 	serviceName string
+	delegated   bool
 }
 
 func (c legacySetClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
 	if set, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
-		set.Spec.SharedHeadlessService = nil
+		if c.delegated {
+			set.Spec.SharedHeadlessService.Name = c.serviceName
+		} else {
+			set.Spec.SharedHeadlessService = nil
+		}
 		set.Spec.RoleInstanceTemplate.Components[0].ServiceName = c.serviceName
 	}
 	return c.Client.Create(ctx, obj, opts...)
+}
+
+func TestSharedServiceUpgradeWithImmutableLegacyBinding(t *testing.T) {
+	require.NoError(t, workloadsv1alpha2.AddToScheme(clientgoscheme.Scheme))
+	c := newEnvtestClient(t)
+	ctx := t.Context()
+	role := wrappers.BuildStandaloneRole("worker").Obj()
+	parent := wrappers.BuildBasicRoleBasedGroup("demo", "default").WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
+	require.NoError(t, c.Create(ctx, parent))
+	parent.SetGroupVersionKind(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))
+
+	// A controller running #769 could persist the historical name before the cutover.
+	key := client.ObjectKey{Namespace: parent.Namespace, Name: "demo-worker"}
+	legacy := legacySetClient{Client: c, serviceName: key.Name, delegated: true}
+	old := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), legacy)
+	require.NoError(t, old.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "stable"))
+	before := &workloadsv1alpha2.RoleInstanceSet{}
+	require.NoError(t, c.Get(ctx, key, before))
+	require.Equal(t, key.Name, before.Spec.SharedHeadlessService.Name)
+	require.Equal(t, key.Name, before.Spec.RoleInstanceTemplate.Components[0].ServiceName)
+	services := roleinstanceset.NewServiceReconciler(c, c)
+	require.NoError(t, services.Reconcile(ctx, before))
+	original := &corev1.Service{}
+	require.NoError(t, c.Get(ctx, key, original))
+	require.True(t, metav1.IsControlledBy(original, before))
+
+	current := client.ObjectKey{Namespace: key.Namespace, Name: "s-demo-worker"}
+	r := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), c)
+	builder := discovery.NewConfigBuilder(c, parent, nil)
+	for range 2 {
+		for _, build := range []func(context.Context) ([]byte, error){builder.Build, builder.BuildCompact} {
+			data, err := build(ctx)
+			require.NoError(t, err)
+			require.Contains(t, string(data), "."+current.Name)
+			require.NotContains(t, string(data), "."+key.Name)
+		}
+		err := r.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "stable")
+		require.True(t, apierrors.IsInvalid(err), "%v", err)
+		require.ErrorContains(t, err, "immutable")
+		set := &workloadsv1alpha2.RoleInstanceSet{}
+		require.NoError(t, c.Get(ctx, key, set))
+		require.Equal(t, before.Spec.SharedHeadlessService, set.Spec.SharedHeadlessService)
+		require.Equal(t, before.Spec.RoleInstanceTemplate, set.Spec.RoleInstanceTemplate)
+		require.NoError(t, services.Reconcile(ctx, set))
+		got := &corev1.Service{}
+		require.NoError(t, c.Get(ctx, key, got))
+		require.Equal(t, original.ResourceVersion, got.ResourceVersion)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, current, &corev1.Service{})))
+	}
 }
 
 func TestSharedServiceUpgrade(t *testing.T) {
