@@ -5772,13 +5772,13 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		_ = blocked
 	}
 
-	t.Run("cannot checkpoint plan leaves every member untouched", func(t *testing.T) {
+	t.Run("planned rebuild needs no RoleInstance metadata patch", func(t *testing.T) {
 		ctx := context.Background()
 		instance, pods := armedBudgetFixture(t)
-		injected := fmt.Errorf("plan write rejected")
-		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
+		injected := fmt.Errorf("unexpected RoleInstance patch")
+		_, control := restartScaleClient(t, instance, pods, interceptor.Funcs{
 			Patch: func(ctx context.Context, cc client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				if obj.GetAnnotations()[gangPlanKey] != "" {
+				if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok {
 					return injected
 				}
 				return cc.Patch(ctx, obj, patch, opts...)
@@ -5786,14 +5786,14 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		})
 		handled, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, pods, nil)
 		require.True(t, handled)
-		require.ErrorIs(t, err, injected)
-		require.Nil(t, gangDeletesFor(instance))
+		require.NoError(t, err)
 		for _, pod := range pods {
-			got := &corev1.Pod{}
-			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
-			require.Nil(t, got.DeletionTimestamp)
-			require.Equal(t, pod.UID, got.UID)
+			require.True(t, plannedGangLoss(instance, pod.Name, pod.UID))
 		}
+		handled, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, nil, nil)
+		require.NoError(t, err)
+		require.True(t, handled)
+		require.False(t, instance.Status.RestartBudgetExhausted)
 	})
 
 	t.Run("applied then timeout resolves to a planned loss", func(t *testing.T) {

@@ -4025,15 +4025,16 @@ func TestArmedGangRebuild(t *testing.T) {
 			})
 			r := &reconciler{Client: c, apiReader: c, revisionControl: rc, syncControl: control, recorder: recorder}
 			status := ri.Status.DeepCopy()
-			run := func() {
+			run := func(wantExhausted bool) {
 				pods, inactive, err := r.getOwnedPods(ctx, ri)
 				require.NoError(t, err)
 				require.NoError(t, r.syncInstance(ctx, ri, status, target, target, []*apps.ControllerRevision{target}, pods, inactive).err)
 				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ri), ri))
-				require.False(t, ri.Status.RestartBudgetExhausted)
+				require.Equal(t, map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}, ri.Annotations)
+				require.Equal(t, wantExhausted, ri.Status.RestartBudgetExhausted)
 				require.Zero(t, ri.Status.GroupRestartCount)
 			}
-			run()
+			run(false)
 			pods, inactive, err := r.getOwnedPods(ctx, ri)
 			require.NoError(t, err)
 			require.Empty(t, pods)
@@ -4042,17 +4043,19 @@ func TestArmedGangRebuild(t *testing.T) {
 				// Lose all process-local state between DELETE and the next Scale.
 				control.ClearRestarting(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ri.Namespace, Name: ri.Name}})
 				r.syncControl = synccontrol.New(c, c, recorder, nil)
+				// Without deletion evidence the missing member trips the zero budget.
+				run(true)
+				return
 			}
 			if held {
 				require.Len(t, inactive, 1)
-				run()
+				run(false)
 				inactive[0].Finalizers = nil
 				require.NoError(t, c.Update(ctx, inactive[0]))
 			} else {
 				require.Empty(t, inactive)
 			}
-			run()
-			require.Equal(t, map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}, ri.Annotations)
+			run(false)
 			checkGangReplacementRestart(t, r, ri, status, target)
 		})
 	}

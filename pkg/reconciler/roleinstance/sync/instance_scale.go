@@ -97,9 +97,6 @@ func previousIncarnationPod(pod *v1.Pod, instance *workloadsv1alpha2.RoleInstanc
 
 func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
-	if err := c.restoreGangPlan(ctx, updateInstance); err != nil {
-		return true, 0, err
-	}
 	allPods := append(slices.Clone(pods), inactivePods...)
 	observeGangReplacements(updateInstance, allPods)
 	// Settle ambiguous gang-delete outcomes and unobserved replacement losses
@@ -113,11 +110,6 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	}
 	if err := c.resolveGangReplacementLoss(ctx, updateInstance, present); err != nil {
 		return true, 0, err
-	}
-	if updateInstance.Annotations[gangPlanKey] != "" {
-		if err := c.saveGangPlan(ctx, updateInstance, nil); err != nil {
-			return true, 0, err
-		}
 	}
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
 	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), allPods); blocked || err != nil {
@@ -142,16 +134,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		// deletePods records the accepted and uncertain gang-delete outcomes
 		// itself; the handled prefix only decides whether the rebuild wave
 		// started (blocking Update) and which trigger to name.
-		if diffRes.gangRebuild {
-			if err := c.saveGangPlan(ctx, updateInstance, diffRes.toDeletePod); err != nil {
-				return true, 0, err
-			}
-		}
 		handled, scaleErr := c.deletePods(ctx, updateInstance, diffRes.toDeletePod, diffRes.gangRebuild, diffRes.gangRebuildTrigger)
-		if diffRes.gangRebuild && updateInstance.Annotations[gangPlanKey] != "" {
-			// Drop rejected, unattempted and first-time NotFound slots.
-			scaleErr = errors.Join(scaleErr, c.saveGangPlan(ctx, updateInstance, nil))
-		}
 		// A started wave counts as handled even when its first DELETE fails: the
 		// reconciler must propagate the restart tracking (RestartCount /
 		// LastRestartTime) written by updateRestartTracking, otherwise the API
@@ -186,9 +169,6 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 			}
 		}
 		scaled, scaleErr := c.createPods(ctx, updateInstance, diffRes.toScaleRoleIDS, updateRevision.Name)
-		if scaled && updateInstance.Annotations[gangPlanKey] != "" {
-			scaleErr = errors.Join(scaleErr, c.saveGangPlan(ctx, updateInstance, nil))
-		}
 		return scaled, 0, scaleErr
 	}
 	return false, 0, nil
@@ -2034,7 +2014,8 @@ func updateRestartTracking(instance *workloadsv1alpha2.RoleInstance) {
 
 // A Ready snapshot can outlive the DELETEs it triggered. Track only handled
 // members, separately from restart waves, until their replacements appear.
-// The durable plan restores pending deletes across controller handoff.
+// This evidence is process-local. After a leader change, the restart policy
+// may count a pending deletion as a failure.
 type gangDeletes struct {
 	owner      types.UID
 	generation int64
