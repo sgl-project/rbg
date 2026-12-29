@@ -293,8 +293,8 @@ jobs:
         if: always()
         run: kind delete cluster --name "rbgs-${{ matrix.group }}-e2e" || true
 
-  e2e-manifest:
-    name: Manifest installation e2e
+  e2e-manifest-matrix:
+    name: Manifest installation e2e (${{ matrix.group }})
     needs:
       - check-changes
       - build-images
@@ -302,6 +302,19 @@ jobs:
     if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # These three slow groups each take about as long as the remaining specs combined.
+        include:
+          - group: lifecycle
+            filter: "lifecycle && !volcano && !scheduler-plugins && !v1alpha1"
+          - group: rollout
+            filter: "rollout && !lifecycle && !volcano && !scheduler-plugins && !v1alpha1"
+          - group: update
+            filter: "update && !rollout && !lifecycle && !volcano && !scheduler-plugins && !v1alpha1"
+          - group: remaining
+            filter: "!lifecycle && !rollout && !update && !volcano && !scheduler-plugins && !v1alpha1"
     steps:
       - name: Checkout code
         uses: actions/checkout@v5.0.0
@@ -322,7 +335,7 @@ jobs:
         uses: ./.github/actions/setup-e2e-cluster
         with:
           go_version: ${{ env.GO_VERSION }}
-          cluster_name: rbgs-manifest-e2e
+          cluster_name: rbgs-manifest-${{ matrix.group }}-e2e
           install_mode: manifest
           image_tag: ${{ env.E2E_IMAGE_TAG }}
           scheduler: default
@@ -331,10 +344,10 @@ jobs:
           kind_version: ${{ env.KIND_VERSION }}
           dependencies_dir: _artifacts/e2e-dependencies
 
-      - name: Run manifest installation e2e
+      - name: Run manifest installation e2e ${{ matrix.group }} slice
         run: |
           make test-e2e \
-            E2E_LABEL_FILTER='!volcano && !scheduler-plugins && !v1alpha1' \
+            E2E_LABEL_FILTER='${{ matrix.filter }}' \
             E2E_TIMEOUT=45m \
             E2E_FAIL_FAST=false
 
@@ -347,13 +360,13 @@ jobs:
           kubectl describe pods -n rbgs-system -l control-plane=rbgs-controller || true
           echo "=== Events ==="
           kubectl get events -A --sort-by='.lastTimestamp' | tail -100 || true
-          kind export logs /tmp/kind-manifest-logs --name rbgs-manifest-e2e || true
+          kind export logs /tmp/kind-manifest-logs --name "rbgs-manifest-${{ matrix.group }}-e2e" || true
 
       - name: Upload Ginkgo reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-manifest-reports
+          name: e2e-manifest-${{ matrix.group }}-reports
           path: test/e2e/artifacts
           retention-days: 7
           if-no-files-found: warn
@@ -362,14 +375,25 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-manifest-kind-logs
+          name: e2e-manifest-${{ matrix.group }}-kind-logs
           path: /tmp/kind-manifest-logs
           retention-days: 7
           if-no-files-found: warn
 
       - name: Cleanup
         if: always()
-        run: kind delete cluster --name rbgs-manifest-e2e || true
+        run: kind delete cluster --name "rbgs-manifest-${{ matrix.group }}-e2e" || true
+
+  # Keep the original check name and surface a failure from any slice.
+  e2e-manifest:
+    name: Manifest installation e2e
+    needs: [check-changes, e2e-manifest-matrix]
+    if: ${{ !cancelled() && needs.check-changes.outputs.should_run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check all manifest slices passed
+        run: test "${{ needs.e2e-manifest-matrix.result }}" = success
 
   e2e-v1alpha1-cutoff:
     name: v1alpha1 cutoff e2e
