@@ -503,7 +503,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByCustomCompone
 					constants.ComponentSizeLabelKey: fmt.Sprintf("%d", ptr.Deref(component.Size, 1)),
 				})))
 	}
-	return nil
+	return validateRoleVersions(roleInstanceTemplateConfig.Components)
 }
 
 // Removing the legacy address from an existing template changes its revision.
@@ -643,7 +643,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateByLeaderWorkerP
 				})),
 			workerComponentConfig,
 		)
-	return nil
+	return validateRoleVersions(roleInstanceTemplateConfig.Components)
 }
 
 func (r *RoleInstanceSetReconciler) constructRoleInstanceTemplateFromStandalonePattern(
