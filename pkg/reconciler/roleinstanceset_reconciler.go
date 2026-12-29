@@ -228,10 +228,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	revisionKey string,
 	old *workloadsv1alpha2.RoleInstanceSet,
 ) (*workloadsv1alpha2client.RoleInstanceSetApplyConfiguration, error) {
-	svcName, err := utils.SharedServiceName(rbg, role, old)
-	if err != nil {
-		return nil, err
-	}
+	svcName := rbg.GetServiceName(role)
 	selector, err := sharedServiceSelector(rbg.Name, role)
 	if err != nil {
 		return nil, err

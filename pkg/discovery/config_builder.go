@@ -124,10 +124,6 @@ func (b *ConfigBuilder) resolveRole(ctx context.Context, role *workloadsv1alpha2
 	if err != nil {
 		return roleDiscovery{}, err
 	}
-	service, err := utils.SharedServiceName(b.rbg, role, set)
-	if err != nil {
-		return roleDiscovery{}, fmt.Errorf("role %s: %w", role.Name, err)
-	}
 	members, excluded, err := b.memberSummary(role, set)
 	if err != nil {
 		return roleDiscovery{}, err
@@ -135,7 +131,7 @@ func (b *ConfigBuilder) resolveRole(ctx context.Context, role *workloadsv1alpha2
 	return roleDiscovery{
 		role:         role,
 		workloadName: b.rbg.GetWorkloadName(role),
-		serviceName:  service,
+		serviceName:  b.rbg.GetServiceName(role),
 		members:      members,
 		excluded:     excluded,
 	}, nil

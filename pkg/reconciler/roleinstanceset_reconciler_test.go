@@ -358,8 +358,9 @@ func TestRoleInstanceSetReconciler_IgnoresUnprefixedService(t *testing.T) {
 	require.Equal(t, "s-group-worker", set.Spec.RoleInstanceTemplate.Components[0].ServiceName)
 
 	set.Spec.SharedHeadlessService.Name = legacy
-	_, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, &role, nil, "rev-1", set)
-	require.ErrorContains(t, err, "immutable")
+	config, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, &role, nil, "rev-1", set)
+	require.NoError(t, err)
+	require.Equal(t, "s-group-worker", *config.Spec.SharedHeadlessService.Name)
 }
 
 func TestRoleInstanceSetReconciler_ComponentServiceOverride(t *testing.T) {

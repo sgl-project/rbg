@@ -18,7 +18,6 @@ package utils
 
 import (
 	"context"
-	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,17 +57,6 @@ func DiscoveryRoleInstanceSet(
 		return nil, client.IgnoreNotFound(err)
 	}
 	return set, nil
-}
-
-// SharedServiceName refuses to publish a new DNS suffix for an immutable binding.
-func SharedServiceName(
-	rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, set *workloadsv1alpha2.RoleInstanceSet,
-) (string, error) {
-	name := rbg.GetServiceName(role)
-	if set != nil && set.Spec.SharedHeadlessService != nil && set.Spec.SharedHeadlessService.Name != name {
-		return "", fmt.Errorf("RoleInstanceSet %s has immutable shared Service name %q, expected %q", set.Name, set.Spec.SharedHeadlessService.Name, name)
-	}
-	return name, nil
 }
 
 // ServiceOwnedBySet also accepts the non-controller reference written by older RBGs.

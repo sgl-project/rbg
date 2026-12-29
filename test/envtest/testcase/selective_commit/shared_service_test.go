@@ -384,7 +384,7 @@ func TestCustomSharedServiceBinding(t *testing.T) {
 			switch name {
 			case "selective":
 				role.Annotations = map[string]string{constants.ExcludedOrdinalsAnnotationKey: "1"}
-			case "standalone", "only-override", "missing-only", "rebind":
+			case "standalone", "only-override", "missing-only":
 				role.CustomComponentsPattern.Components = components[:1]
 			case "peer-first":
 				components[0], components[1] = components[1], components[0]
@@ -415,11 +415,15 @@ func TestCustomSharedServiceBinding(t *testing.T) {
 				saved.Name = key.Name
 				set.Spec.SharedHeadlessService = saved
 				require.NoError(t, c.Update(ctx, set))
-				require.ErrorContains(t, r.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "new"), "immutable")
+				err := r.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "new")
+				require.True(t, apierrors.IsInvalid(err), "%v", err)
+				require.ErrorContains(t, err, "immutable")
 				builder := discovery.NewConfigBuilder(c, parent, nil)
 				for _, build := range []func(context.Context) ([]byte, error){builder.Build, builder.BuildCompact} {
-					_, err := build(ctx)
-					require.ErrorContains(t, err, "immutable")
+					data, err := build(ctx)
+					require.NoError(t, err)
+					require.Contains(t, string(data), "."+sharedKey.Name)
+					require.Contains(t, string(data), "."+external.Name)
 				}
 				require.ErrorIs(t, services.Reconcile(ctx, set), roleinstanceset.ErrSharedServiceConflict)
 				got := &corev1.Service{}

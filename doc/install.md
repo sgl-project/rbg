@@ -21,9 +21,9 @@ custom component overrides are unaffected.
 
 If a role uses the old default, plan a maintenance window to recreate the workload and update
 clients. Without a saved binding, reconciliation changes the component template and can roll
-Pods while discovery already advertises the new suffix. With an unprefixed immutable binding,
-role reconciliation and discovery generation fail until the binding is corrected. The controller
-does not delete the old Service as part of the name change.
+Pods while discovery already advertises the new suffix. If a set has an unprefixed immutable
+binding, discovery still advertises the new suffix, but the API server rejects the set update.
+The controller does not delete the old Service as part of the name change.
 
 For roles already using the prefixed name, RoleBasedGroup writes [`spec.sharedHeadlessService`](features/patterns.md#shared-headless-service)
 when it next reconciles each role. With an unchanged role, this increases the RoleInstanceSet
