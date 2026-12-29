@@ -307,6 +307,19 @@ must be `False` with `observedGeneration >= metadata.generation`; a missing
 condition retains the legacy fallback, but never bypasses a pending request.
 Ready base and surge groups both contribute to serving capacity.
 
+A lifecycle-only write can advance a child's generation while it continues
+serving. Hold that child until it observes the marked generation. Once it
+reports Ready and acknowledges any rollout request, it counts toward serving
+capacity even if its downstream rollout is still in progress. Only strictly
+ready children count toward stable capacity, status and partition completion.
+
+Use the same floor for both counts. Replacing a stable child consumes one
+unit of each, while replacing a serving-only child consumes only serving
+capacity. Check the floor only for counts the operation reduces. Reserve
+each accepted change before considering the next child. For surge sizing,
+compute the deficit for each count with eligible outdated base targets and
+take the larger deficit. One ready surge contributes to both counts.
+
 Both strategies use authoritative API reads and an availability floor of
 `max(0, replicas - maxUnavailable)`. Acting on a ready outdated group consumes
 budget; an already-unready outdated group does not. Skip a budget-blocked
