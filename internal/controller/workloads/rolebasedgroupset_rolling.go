@@ -40,6 +40,8 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
+const groupSetLifecycleGenerationAnnotation = constants.RBGPrefix + "groupset-lifecycle-generation"
+
 const groupSetReplicasAnnotation = constants.RBGPrefix + "groupset-observed-replicas"
 
 type groupSetRolloutLimits struct {
@@ -108,7 +110,28 @@ func groupSetNameOrdinal(set *workloadsv1alpha2.RoleBasedGroupSet, child *worklo
 	return index, err == nil && index >= 0 && strconv.Itoa(index) == suffix
 }
 
-func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
+// pendingLifecycleGeneration reports a lifecycle snapshot write the child has
+// not observed yet. Once observed, the child's own readiness and rollout
+// status are authoritative, so the normal rollout budget governs it.
+func pendingLifecycleGeneration(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	return child.Status.ObservedGeneration < child.Generation &&
+		child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10)
+}
+
+// lifecycleGenerationProtected reports a lifecycle-marked child that still
+// serves traffic or has not observed the write, so live lifecycle changes keep
+// syncing to it without advancing its workload.
+func lifecycleGenerationProtected(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	return !groupSetChildReady(child) &&
+		child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) &&
+		(child.Status.ObservedGeneration < child.Generation ||
+			meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)))
+}
+
+// groupSetChildServing reports that the child has observed its generation and
+// reports Ready, regardless of whether a downstream rollout condition has
+// settled.
+func groupSetChildServing(child *workloadsv1alpha2.RoleBasedGroup) bool {
 	if !child.DeletionTimestamp.IsZero() || child.Status.ObservedGeneration < child.Generation ||
 		!meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady)) {
 		return false
@@ -118,8 +141,26 @@ func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
 	if request, ok := child.Annotations[constants.RolloutRequestAnnotationKey]; ok && child.Status.ObservedRolloutRequest != request {
 		return false
 	}
+	return true
+}
+
+func groupSetChildReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	if !groupSetChildServing(child) {
+		return false
+	}
 	rolling := meta.FindStatusCondition(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress))
 	return rolling == nil || (rolling.ObservedGeneration >= child.Generation && rolling.Status == metav1.ConditionFalse)
+}
+
+// groupSetChildBudgetReady reports whether the child consumes rollout budget
+// as a serving replica. A lifecycle-observed child that reports Ready still
+// serves while its downstream rollout condition settles.
+func groupSetChildBudgetReady(child *workloadsv1alpha2.RoleBasedGroup) bool {
+	if groupSetChildReady(child) {
+		return true
+	}
+	return child.Annotations[groupSetLifecycleGenerationAnnotation] == strconv.FormatInt(child.Generation, 10) &&
+		groupSetChildServing(child)
 }
 
 // requestGroupSetChildRollout must be applied to every budgeted write of an existing child, so the
@@ -312,15 +353,14 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 		return changed, err
 	}
 
-	// Unversioned and template-owned annotations must converge even on settled
-	// or partition-held groups.
+	// Live settings must converge even on settled or partition-held groups.
 	for i := range children.Items {
 		child := &children.Items[i]
 		if !child.DeletionTimestamp.IsZero() {
 			continue
 		}
 		updated := child.DeepCopy()
-		annotationChanged := false
+		childChanged := false
 		for key, value := range set.Spec.GroupTemplate.Annotations {
 			if !liveTemplateAnnotation(key) {
 				continue
@@ -332,21 +372,37 @@ func (r *RoleBasedGroupSetReconciler) syncRollingGroupSet(
 				updated.Annotations = make(map[string]string)
 			}
 			updated.Annotations[key] = value
-			annotationChanged = true
+			childChanged = true
 		}
 		if convergeTemplateOwnedAnnotations(set, updated) {
-			annotationChanged = true
+			childChanged = true
 		}
-		if r.groupSetMatchesRevision(child, update) {
+		matches := r.groupSetMatchesRevision(child, update)
+		index, valid := groupSetOrdinal(set, child)
+		// Changing lifecycle advances the child's generation. An outdated
+		// rollout target must receive it in the budgeted spec write below,
+		// or every target would look unavailable on the next pass.
+		// A protected child may be waiting for a hook the new template
+		// removed. Keep its hooks live without advancing its workload.
+		if matches || (valid && index < limits.partition) || lifecycleGenerationProtected(child) {
+			if syncGroupSetLifecycles(set, updated) {
+				// A second template edit can arrive before the child observes
+				// this write. Its stale generation is not a free repair slot.
+				if updated.Annotations == nil {
+					updated.Annotations = make(map[string]string)
+				}
+				updated.Annotations[groupSetLifecycleGenerationAnnotation] = strconv.FormatInt(child.Generation+1, 10)
+				childChanged = true
+			}
+		}
+		if matches {
 			policyChanged, err := r.syncGroupSetPodGroupPolicy(ctx, set, updated, update.template)
 			if err != nil {
 				return changed, err
 			}
-			annotationChanged = annotationChanged || policyChanged
+			childChanged = childChanged || policyChanged
 		}
-		if annotationChanged {
-			// This write is outside the budget and reaches every child at once, so it must not
-			// make them count as unavailable; that would let the next pass update all of them.
+		if childChanged {
 			if err := r.client.Update(ctx, updated); err != nil {
 				return changed, err
 			}
@@ -404,7 +460,9 @@ func convergeTemplateOwnedAnnotations(
 // deleteOutOfRangeGroupSetChildren repairs the ordinal label of a child whose name still maps to an
 // ordinal below replicas+maxSurge, removes the other children with a broken ordinal label or an
 // ordinal at or above replicas+maxSurge, and returns the remaining children by ordinal plus the
-// ready count the delete budget below is measured against.
+// ready count the delete budget below is measured against. A child still pending a lifecycle-only
+// generation is serving and is kept until its rollout status settles, so lowering maxSurge cannot
+// treat it as a free deletion slot.
 func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
 	replicas int, limits groupSetRolloutLimits,
@@ -413,7 +471,7 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 	existing := make(map[int]*workloadsv1alpha2.RoleBasedGroup, len(children.Items))
 	ready := 0
 	for i := range children.Items {
-		if groupSetChildReady(&children.Items[i]) {
+		if groupSetChildBudgetReady(&children.Items[i]) {
 			ready++
 		}
 	}
@@ -434,7 +492,14 @@ func (r *RoleBasedGroupSetReconciler) deleteOutOfRangeGroupSetChildren(
 			}
 		}
 		if !valid || index >= replicas+limits.maxSurge {
-			isReady := groupSetChildReady(child)
+			isReady := groupSetChildBudgetReady(child)
+			// A hook-only change can advance the child's generation while it keeps
+			// serving. Until its controller observes that write the readiness check
+			// cannot tell it apart from an unavailable child; deleting it here would
+			// spend capacity below minimumReady before the budgeted loop runs.
+			if pendingLifecycleGeneration(child) {
+				continue
+			}
 			if child.DeletionTimestamp.IsZero() && (!isReady || ready > minimumReady) {
 				if err := r.deleteRollingGroupSetChild(ctx, child); err != nil {
 					return existing, ready, changed, err
@@ -586,7 +651,13 @@ func (r *RoleBasedGroupSetReconciler) rolloutGroupSetChildren(
 	})
 	changed := false
 	for _, child := range outdated {
-		isReady := groupSetChildReady(child)
+		isReady := groupSetChildBudgetReady(child)
+		// A lifecycle snapshot write the child has not observed yet is not a
+		// free repair slot. Once observed, a serving child advances against the
+		// rollout budget like any other ready child.
+		if pendingLifecycleGeneration(child) {
+			continue
+		}
 		if isReady && ready <= minimumReady {
 			continue
 		}
@@ -611,6 +682,7 @@ func (r *RoleBasedGroupSetReconciler) updateRollingGroupSetChild(
 ) error {
 	updated := child.DeepCopy()
 	updated.Spec = *update.template.Spec.DeepCopy()
+	syncGroupSetLifecycles(set, updated)
 	if _, err := r.syncGroupSetPodGroupPolicy(ctx, set, updated, update.template); err != nil {
 		return err
 	}

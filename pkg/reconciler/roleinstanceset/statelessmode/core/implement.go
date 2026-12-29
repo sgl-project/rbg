@@ -62,6 +62,7 @@ func (c *commonControl) Selector() labels.Selector {
 }
 
 func (c *commonControl) SetRevisionTemplate(revisionSpec map[string]interface{}, template map[string]interface{}) {
+	delete(template, "lifecycle")
 	revisionSpec["roleInstanceTemplate"] = template
 	template["$patch"] = "replace"
 }
@@ -71,6 +72,7 @@ func (c *commonControl) ApplyRevisionPatch(patched []byte) (*workloadsv1alpha2.R
 	if err := json.Unmarshal(patched, restoredSet); err != nil {
 		return nil, err
 	}
+	restoredSet.Spec.RoleInstanceTemplate.Lifecycle = c.Spec.RoleInstanceTemplate.Lifecycle.DeepCopy()
 	return restoredSet, nil
 }
 
@@ -214,6 +216,7 @@ func GenInstanceFromTemplate(template *workloadsv1alpha2.RoleInstanceTemplate, s
 		instance.OwnerReferences = append(instance.OwnerReferences, *controllerRef)
 	}
 	instance.Spec = *template.RoleInstanceSpec.DeepCopy()
+	instance.Spec.Lifecycle = instance.Spec.Lifecycle.Effective()
 	// spec.updatePolicy is a controller-owned snapshot rendered from the
 	// set-level update strategy; the set controller stamps it on the
 	// identity-preserving RecreatePod move and on propagated in-place spec

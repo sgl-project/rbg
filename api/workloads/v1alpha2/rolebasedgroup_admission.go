@@ -64,6 +64,9 @@ func validateRBGStaticSpec(rbg *RoleBasedGroup) []error {
 	if err := ValidateRoleTemplateReferences(rbg); err != nil {
 		errs = append(errs, fmt.Errorf("invalid template references: %w", err))
 	}
+	if err := validateRoleInstanceLifecycle(rbg); err != nil {
+		errs = append(errs, err)
+	}
 	return errs
 }
 
@@ -91,6 +94,32 @@ func submittedThroughV1alpha2(ctx context.Context) bool {
 		requested = *request.RequestResource
 	}
 	return requested.Version == GroupVersion.Version
+}
+
+func validateRoleInstanceLifecycle(rbg *RoleBasedGroup) error {
+	return validateRoleInstanceLifecycleList("spec.roles", rbg.Spec.Roles)
+}
+
+func validateRoleInstanceLifecycleList(path string, roles []RoleSpec) error {
+	var errs []error
+	for i := range roles {
+		role := &roles[i]
+		if !HasRoleInstanceLifecycleHooks(role.Lifecycle) {
+			continue
+		}
+		pattern := role.Annotations[constants.RoleInstancePatternKey]
+		if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType ||
+			(pattern != "" && pattern != string(constants.StatefulPattern)) {
+			errs = append(errs, newLifecycleViolation(role.Name, "backend",
+				"", "", fmt.Sprintf("%s[%d].lifecycle requires the native Stateful RoleInstanceSet backend",
+					path, i)))
+		}
+		if err := validateRoleInstanceLifecycleConfig(role.Name,
+			fmt.Sprintf("%s[%d].lifecycle", path, i), role.Lifecycle, nil); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return utilerrors.NewAggregate(errs)
 }
 
 // ValidateCreate validates a RoleBasedGroup on creation.
@@ -280,6 +309,10 @@ func violationKeys(err error) []string {
 	leaves := violationLeaves(err)
 	keys := make([]string, 0, len(leaves))
 	for _, leaf := range leaves {
+		if keyed, ok := leaf.(interface{ violationKey() string }); ok {
+			keys = append(keys, keyed.violationKey())
+			continue
+		}
 		if statusErr, ok := leaf.(*apierrors.StatusError); ok && statusErr.Status().Details != nil {
 			for _, cause := range statusErr.Status().Details.Causes {
 				keys = append(keys, fmt.Sprintf("%s: %s: %s",

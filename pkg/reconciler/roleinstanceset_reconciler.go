@@ -167,7 +167,37 @@ func (r *RoleInstanceSetReconciler) createRoleInstanceSet(ctx context.Context, s
 	return r.client.Create(ctx, set, client.FieldOwner(utils.FieldManager), client.FieldValidation(metav1.FieldValidationStrict))
 }
 
-// Only migrate on the ordinary path, after sparse membership has been cleared.
+func applyRoleLifecycle(lifecycle *workloadsv1alpha2.RoleInstanceLifecycle, labels map[string]string,
+	template *workloadsv1alpha2client.RoleInstanceTemplateApplyConfiguration,
+) {
+	if !workloadsv1alpha2.HasRoleInstanceLifecycleHooks(lifecycle) {
+		return
+	}
+	// Route the RoleInstanceSet validating webhook only to sets that use the
+	// new lifecycle feature: the label lands in the same write as the
+	// lifecycle configuration, so ordinary writes from an old controller
+	// never depend on webhook availability during a mixed version rollout.
+	labels[constants.RoleInstanceLifecycleConfiguredLabelKey] = constants.RoleInstanceLifecycleConfiguredLabelValue
+	config := workloadsv1alpha2client.RoleInstanceLifecycle()
+	if lifecycle.PreUpdate != nil {
+		config.WithPreUpdate(workloadsv1alpha2client.RoleInstanceLifecycleHook().WithSignalLabels(lifecycle.PreUpdate.SignalLabels))
+	}
+	if lifecycle.PreRecover != nil {
+		config.WithPreRecover(workloadsv1alpha2client.RoleInstanceLifecycleHook().WithSignalLabels(lifecycle.PreRecover.SignalLabels))
+	}
+	if lifecycle.PostReady != nil {
+		config.WithPostReady(workloadsv1alpha2client.RoleInstanceLifecycleHook().WithSignalLabels(lifecycle.PostReady.SignalLabels))
+	}
+	if lifecycle.PreDelete != nil {
+		config.WithPreDelete(workloadsv1alpha2client.RoleInstanceLifecycleHook().WithSignalLabels(lifecycle.PreDelete.SignalLabels))
+	}
+	template.WithLifecycle(config)
+}
+
+// upgradeRoleInstanceSetOwnership transfers only the controller's main-resource
+// Update ownership to Apply. It must run only on the ordinary path, after sparse
+// membership has been cleared. The helper's patch guards resourceVersion; also
+// guard UID so a same-name replacement cannot inherit the migration.
 func (r *RoleInstanceSetReconciler) upgradeRoleInstanceSetOwnership(
 	ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet,
 ) error {
@@ -296,6 +326,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	} else {
 		roleInstanceTemplateConfig.WithRestartPolicy(role.GetRestartPolicy())
 	}
+	applyRoleLifecycle(role.Lifecycle, roleInstanceSetLabel, roleInstanceTemplateConfig)
 	var constructErr error
 	switch {
 	case role.GetStandalonePattern() != nil:

@@ -1892,3 +1892,82 @@ func TestBudgetMissingMemberAtLimitPersistsExhaustionBeforeRepair(t *testing.T) 
 	require.Equal(t, survivor.UID, pods.Items[0].UID)
 	require.NotNil(t, pods.Items[0].DeletionTimestamp, "the exhausted group is torn down")
 }
+
+func TestBudgetMissingMemberAcrossLifecycleSnapshots(t *testing.T) {
+	ctx := context.Background()
+	c, instance, _, survivor := missingMemberBudgetFixture(t, ptr.To[int32](1))
+	instance.Generation = 3
+	instance.Annotations = map[string]string{constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey: "1:3"}
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	require.NoError(t, c.Client.Update(ctx, instance))
+	require.True(t, HasRestartTrigger(instance, []*v1.Pod{survivor}, nil))
+	instance.Status.ObservedGeneration = 3
+	require.NoError(t, c.Status().Update(ctx, instance))
+	toDelete, accepted, err := c.acceptBudgetRestart(ctx, instance, budgetTemplateRevision(t, instance))
+	require.NoError(t, err)
+	require.True(t, accepted)
+	require.Len(t, toDelete, 1)
+	require.Equal(t, survivor.UID, toDelete[0].UID)
+	require.EqualValues(t, 1, liveBudgetInstance(t, c, instance).Status.GroupRestartCount)
+	instance.Generation++
+	require.False(t, HasRestartTrigger(instance, []*v1.Pod{survivor}, nil), "a workload edit resets restart eligibility")
+}
+
+func TestPreRecoverBudgetWaitsForObservedTrigger(t *testing.T) {
+	ctx := context.Background()
+	c, ri, pods := budgetFixture(t, ptr.To[int32](0))
+	ri.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/recover": "yes"}}}
+	ri.Generation = 2
+	require.NoError(t, c.Client.Update(ctx, ri))
+	cached := ri.DeepCopy()
+	ri.Status.ObservedGeneration = 2
+	require.NoError(t, c.Status().Update(ctx, ri))
+	pods[0].Status.Phase = v1.PodRunning
+	pods[0].Status.ContainerStatuses = []v1.ContainerStatus{{Name: "worker", RestartCount: 1}}
+	require.NoError(t, c.Status().Update(ctx, pods[0]))
+	require.False(t, HasRestartTrigger(cached, pods, nil))
+	require.True(t, HasRestartTrigger(ri, pods, nil))
+	rev := budgetTemplateRevision(t, ri)
+	blocked, err := c.reconcileRestartBudget(ctx, cached, rev, pods)
+	require.NoError(t, err)
+	require.True(t, blocked)
+	require.False(t, liveBudgetInstance(t, c, ri).Status.RestartBudgetExhausted)
+	for _, pod := range pods {
+		var actual v1.Pod
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), &actual))
+		require.Nil(t, actual.DeletionTimestamp)
+	}
+
+	// A later authorized pass must still enforce the actual limit.
+	ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateRecovering)}
+	require.NoError(t, c.Client.Update(ctx, ri))
+	blocked, err = c.reconcileRestartBudget(ctx, ri, rev, pods)
+	require.NoError(t, err)
+	require.True(t, blocked)
+	require.True(t, liveBudgetInstance(t, c, ri).Status.RestartBudgetExhausted)
+}
+
+func TestRestartBudgetDefersToPendingPreDelete(t *testing.T) {
+	ctx := context.Background()
+	c, ri, pods := budgetFixture(t, ptr.To[int32](0))
+	revision := budgetTemplateRevision(t, ri)
+	_, err := c.reconcileRestartBudget(ctx, ri, revision)
+	require.NoError(t, err)
+	cached := liveBudgetInstance(t, c, ri)
+	require.True(t, cached.Status.RestartBudgetExhausted)
+	cached.Finalizers = append(cached.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+	require.NoError(t, c.Client.Update(ctx, cached))
+	require.NoError(t, c.Delete(ctx, cached.DeepCopy()))
+	// A live budget read can observe deletion before the RI informer does.
+	blocked, err := c.reconcileRestartBudget(ctx, cached, revision)
+	require.NoError(t, err)
+	require.True(t, blocked)
+	require.Contains(t, liveBudgetInstance(t, c, ri).Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+	for _, pod := range pods {
+		live := &v1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), live))
+		require.Contains(t, live.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)
+	}
+}
