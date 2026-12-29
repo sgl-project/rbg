@@ -1,0 +1,68 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: ClusterEngineRuntimeProfile
+metadata:
+  name: lifecycle-demo-runtime
+spec:
+  updateStrategy: NoUpdate
+  containers:
+    - name: patio-runtime
+      # Replace with your build of Patio (see README.md).
+      image: registry.example.com/patio:a12ef92
+      args:
+        - --host
+        - 0.0.0.0
+        - --port
+        - "9091"
+        - --events-config
+        - /etc/patio-events/events.yaml
+        - --instance-info
+        - '{"topo_type":"sglang","data":{"port":"30000"}}'
+      env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: RBG_GROUP_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.labels['rbg.workloads.x-k8s.io/group-name']
+        - name: ROUTER_ROLE_NAME
+          value: router
+        - name: ROUTER_PORT
+          value: "8000"
+        - name: LIFECYCLE_RI_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.labels['rbg.workloads.x-k8s.io/role-instance-name']
+        - name: LIFECYCLE_RI_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: LIFECYCLE_SIGNAL_SOURCE
+          value: file
+        - name: LIFECYCLE_SIGNAL_FILE
+          value: /etc/patio-labels/pod-labels
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+      volumeMounts:
+        - name: patio-events
+          mountPath: /etc/patio-events
+          readOnly: true
+        - name: patio-labels
+          mountPath: /etc/patio-labels
+          readOnly: true
+  volumes:
+    - name: patio-events
+      configMap:
+        name: lifecycle-demo-events
+    - name: patio-labels
+      downwardAPI:
+        items:
+          - fieldRef:
+              fieldPath: metadata.labels
+            path: pod-labels
