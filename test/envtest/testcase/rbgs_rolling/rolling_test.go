@@ -248,9 +248,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 					g.Expect(set.Status.UpdatedReplicas).To(Equal(int32(3 - ordinal)))
 					g.Expect(set.Spec.RolloutStrategy.MaxUnavailable.String()).To(Equal(maxUnavailable))
 					g.Expect(set.Spec.RolloutStrategy.MaxSurge.String()).To(Equal("0%"))
-					state, err := rollingStateOf(testNs, setName)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(state).To(Equal(rolloutInProgress))
+					g.Expect(rollingState(set)).To(Equal(rolloutInProgress))
 				}, 3*time.Second, interval).Should(Succeed())
 				waitChildReady(testNs, childName(setName, ordinal))
 			}
@@ -264,6 +262,20 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 		Entry("legacy explicit zero percentages without admission", "0%"),
 		Entry("a positive unavailable percentage rounds down to zero", "1%"),
 	)
+
+	It("returns the completed revision after reclaiming a surge group", func() {
+		setName := "rbgs-surge-cleanup"
+		set := buildRollingSet(setName, testNs, 2, 1, 0, 1, 0)
+		Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
+		initial := waitRollout(testNs, setName, rolloutComplete)
+		updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+			setTemplateImage(set, updatedImage)
+		})
+		target := waitUpdateRevision(testNs, setName, initial.Status.CurrentRevision)
+		final := waitRollout(testNs, setName, rolloutComplete)
+		Expect(final.Status.CurrentRevision).To(Equal(target))
+		Expect(final.Status.Replicas).To(Equal(*set.Spec.Replicas))
+	})
 
 	It("does not reopen a finished rollout when a group is deleted", func() {
 		setName := "rbgs-fault"
@@ -286,9 +298,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 			g.Expect(set.Status.ReadyReplicas).To(Equal(int32(1)))
 			g.Expect(set.Status.CurrentRevision).To(Equal(revision))
 			g.Expect(set.Status.UpdateRevision).To(Equal(revision))
-			state, err := rollingStateOf(testNs, setName)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(state).To(Equal(rolloutComplete))
+			g.Expect(rollingState(set)).To(Equal(rolloutComplete))
 		}, 3*time.Second, interval).Should(Succeed())
 
 		set := waitRollout(testNs, setName, rolloutComplete)
@@ -470,10 +480,9 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 				g.Expect(podConditionStatus(current.pod, corev1.PodReady)).NotTo(Equal(corev1.ConditionTrue))
 				g.Expect(meta.IsStatusConditionTrue(children[ordinal].Status.Conditions,
 					string(workloadsv1alpha2.RoleBasedGroupReady))).To(BeFalse())
-				g.Expect(mustFetchSet(testNs, setName).Status.CurrentRevision).To(Equal(oldRevision))
-				state, err := rollingStateOf(testNs, setName)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(state).To(Equal(rolloutInProgress))
+				set := mustFetchSet(testNs, setName)
+				g.Expect(set.Status.CurrentRevision).To(Equal(oldRevision))
+				g.Expect(rollingState(set)).To(Equal(rolloutInProgress))
 			}
 			Eventually(assertBlocked, timeout, interval).Should(Succeed())
 			Consistently(assertBlocked, 3*time.Second, interval).Should(Succeed())
@@ -650,9 +659,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 					string(workloadsv1alpha2.RoleBasedGroupSetRolling))
 				g.Expect(rolling).NotTo(BeNil())
 				g.Expect(rolling.ObservedGeneration).To(BeNumerically(">=", current.Generation))
-				state, err := rollingStateOf(testNs, setName)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(state).To(Equal(rolloutComplete))
+				g.Expect(rollingState(current)).To(Equal(rolloutComplete))
 				children := fetchChildren(testNs, setName)
 				g.Expect(children).To(HaveLen(2))
 				for ordinal, original := range before {
@@ -743,10 +750,9 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 				g.Expect(pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution).
 					To(ContainElement(HaveField("TopologyKey", topology)))
 				g.Expect(podConditionStatus(pod, corev1.PodReady)).NotTo(Equal(corev1.ConditionTrue))
-				g.Expect(mustFetchSet(testNs, setName).Status.CurrentRevision).To(Equal(oldRevision))
-				state, err := rollingStateOf(testNs, setName)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(state).To(Equal(rolloutInProgress))
+				set := mustFetchSet(testNs, setName)
+				g.Expect(set.Status.CurrentRevision).To(Equal(oldRevision))
+				g.Expect(rollingState(set)).To(Equal(rolloutInProgress))
 			}
 			Eventually(assertBlocked, timeout, interval).Should(Succeed())
 			Consistently(assertBlocked, 3*time.Second, interval).Should(Succeed())
