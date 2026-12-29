@@ -160,6 +160,41 @@ type instanceConditionInputs struct {
 	oldestPodCreation *metav1.Time
 }
 
+// OrderScheduled observes node bindings independently of Pod phase and the PodScheduled condition.
+func podSchedulingProgress(instance *workloadsv1alpha2.RoleInstance, active, inactive []*v1.Pod, deleted synccontrol.PodDeletions) *workloadsv1alpha2.PodSchedulingProgress {
+	type slot struct {
+		component string
+		ordinal   int32
+	}
+	sizes := make(map[string]int32, len(instance.Spec.Components))
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		sizes[component.Name] = inplace.GetComponentSize(component)
+	}
+	bound := make(map[slot]bool, len(active))
+	for _, pods := range [][]*v1.Pod{active, inactive} {
+		for _, pod := range pods {
+			if pod.DeletionTimestamp != nil || deleted.Has(pod.UID) || !metav1.IsControlledBy(pod, instance) {
+				continue
+			}
+			key := slot{instanceutils.GetPodComponentName(pod), instanceutils.GetPodComponentID(pod)}
+			if key.ordinal < 0 || key.ordinal >= sizes[key.component] {
+				continue
+			}
+			// A duplicate must neither fill a missing slot nor hide its unbound replacement.
+			scheduled, seen := bound[key]
+			bound[key] = pod.Spec.NodeName != "" && (!seen || scheduled)
+		}
+	}
+	progress := &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: instanceutils.ExpectedPods(instance.Spec.Components)}
+	for _, scheduled := range bound {
+		if scheduled {
+			progress.ScheduledPods++
+		}
+	}
+	return progress
+}
+
 func (r *realStatusUpdater) calculateStatus(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus,
 	operations []workloadsv1alpha2.RoleInstanceCondition, pods []*v1.Pod) instanceConditionInputs {
 	coreControl := instancecore.New(instance)
@@ -562,6 +597,7 @@ func getInstanceReadyCondition(instance *workloadsv1alpha2.RoleInstance, podsRea
 func (r *realStatusUpdater) inconsistentStatus(instance *workloadsv1alpha2.RoleInstance, newStatus *workloadsv1alpha2.RoleInstanceStatus) bool {
 	oldStatus := instance.Status
 	if newStatus.ObservedGeneration > oldStatus.ObservedGeneration ||
+		!ptr.Equal(newStatus.SchedulingProgress, oldStatus.SchedulingProgress) ||
 		newStatus.Phase != oldStatus.Phase ||
 		newStatus.LabelSelector != oldStatus.LabelSelector ||
 		newStatus.CurrentRevision != oldStatus.CurrentRevision ||
@@ -756,10 +792,8 @@ func (r *realStatusUpdater) updateStatus(ctx context.Context, instance *workload
 		// The informer snapshot may predate the first budget configuration.
 		// Discover budget ownership from the fetched object as well.
 		budgetManaged = budgetManaged || synccontrol.HasRestartBudgetLifecycle(clone)
-		if budgetManaged || restartEffects {
-			if handled, err := r.handleStaleRestartStatus(ctx, instance, clone, operations, restartEffects); handled {
-				return err
-			}
+		if handled, err := r.handleStaleStatus(ctx, instance, clone, operations, restartEffects); handled {
+			return err
 		}
 		liveBudget := clone.Status
 		// Snapshot the live custom conditions before overwriting clone.Status.
@@ -861,7 +895,7 @@ func readinessGatesChanged(cached, live *workloadsv1alpha2.RoleInstance) bool {
 }
 
 // Only a current observation can replace the full status.
-func (r *realStatusUpdater) handleStaleRestartStatus(ctx context.Context, instance, live *workloadsv1alpha2.RoleInstance,
+func (r *realStatusUpdater) handleStaleStatus(ctx context.Context, instance, live *workloadsv1alpha2.RoleInstance,
 	next *workloadsv1alpha2.RoleInstanceStatus, restartEffects bool) (bool, error) {
 	if live.UID != instance.UID || live.DeletionTimestamp != nil {
 		return true, nil

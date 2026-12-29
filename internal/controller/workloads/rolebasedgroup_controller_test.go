@@ -61,6 +61,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/pkg/discovery"
 	"sigs.k8s.io/rbgs/pkg/reconciler"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/scheduler/common"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -2513,7 +2514,7 @@ func TestCalculateScalingForAllCoordination_MultipleCoordinations(t *testing.T) 
 		policyRules  []workloadsv1alpha2.CoordinatedPolicyRule
 		roles        []workloadsv1alpha2.RoleSpec
 		roleStatuses []workloadsv1alpha2.RoleStatus
-		pods         []*corev1.Pod
+		batches      map[string]schedulingBatch
 		wantTargets  map[string]int32
 		wantErr      bool
 	}{
@@ -2682,19 +2683,9 @@ func TestCalculateScalingForAllCoordination_MultipleCoordinations(t *testing.T) 
 				{Name: "decode", Replicas: 5, ReadyReplicas: 5},
 				{Name: "router", Replicas: 0, ReadyReplicas: 0},
 			},
-			pods: []*corev1.Pod{
-				// prefill pods - all scheduled
-				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-0", Labels: map[string]string{constants.RoleNameLabelKey: "prefill"}}, Spec: corev1.PodSpec{NodeName: "node1"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-1", Labels: map[string]string{constants.RoleNameLabelKey: "prefill"}}, Spec: corev1.PodSpec{NodeName: "node1"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-2", Labels: map[string]string{constants.RoleNameLabelKey: "prefill"}}, Spec: corev1.PodSpec{NodeName: "node1"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-3", Labels: map[string]string{constants.RoleNameLabelKey: "prefill"}}, Spec: corev1.PodSpec{NodeName: "node1"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-4", Labels: map[string]string{constants.RoleNameLabelKey: "prefill"}}, Spec: corev1.PodSpec{NodeName: "node1"}},
-				// decode pods - all scheduled
-				{ObjectMeta: metav1.ObjectMeta{Name: "decode-0", Labels: map[string]string{constants.RoleNameLabelKey: "decode"}}, Spec: corev1.PodSpec{NodeName: "node2"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "decode-1", Labels: map[string]string{constants.RoleNameLabelKey: "decode"}}, Spec: corev1.PodSpec{NodeName: "node2"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "decode-2", Labels: map[string]string{constants.RoleNameLabelKey: "decode"}}, Spec: corev1.PodSpec{NodeName: "node2"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "decode-3", Labels: map[string]string{constants.RoleNameLabelKey: "decode"}}, Spec: corev1.PodSpec{NodeName: "node2"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "decode-4", Labels: map[string]string{constants.RoleNameLabelKey: "decode"}}, Spec: corev1.PodSpec{NodeName: "node2"}},
+			batches: map[string]schedulingBatch{
+				"prefill": {replicas: 5, progress: &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{ExpectedPods: 5, ScheduledPods: 5}},
+				"decode":  {replicas: 5, progress: &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{ExpectedPods: 5, ScheduledPods: 5}},
 			},
 			wantTargets: map[string]int32{
 				// All pods scheduled, can proceed to next batch
@@ -2710,64 +2701,10 @@ func TestCalculateScalingForAllCoordination_MultipleCoordinations(t *testing.T) 
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
-
-			// Setup scheme
-			scheme := runtime.NewScheme()
-			_ = clientgoscheme.AddToScheme(scheme)
-			_ = workloadsv1alpha2.AddToScheme(scheme)
-
-			// Build RBG
-			rbg := &workloadsv1alpha2.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-rbg",
-					Namespace: "default",
-				},
-				Spec: workloadsv1alpha2.RoleBasedGroupSpec{
-					Roles: tt.roles,
-				},
-				Status: workloadsv1alpha2.RoleBasedGroupStatus{
-					RoleStatuses: tt.roleStatuses,
-				},
-			}
-
-			// Build CoordinatedPolicy
-			policy := &workloadsv1alpha2.CoordinatedPolicy{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-rbg",
-					Namespace: "default",
-				},
-				Spec: workloadsv1alpha2.CoordinatedPolicySpec{
-					Policies: tt.policyRules,
-				},
-			}
-
-			// Setup fake client with pods
-			objects := []client.Object{rbg}
-			for _, pod := range tt.pods {
-				pod.Namespace = "default"
-				if pod.Labels == nil {
-					pod.Labels = make(map[string]string)
-				}
-				pod.Labels[constants.GroupNameLabelKey] = "test-rbg"
-				objects = append(objects, pod)
-			}
-
-			fakeClient := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(objects...).
-				Build()
-
-			reconciler := &RoleBasedGroupReconciler{
-				client:             fakeClient,
-				scheme:             scheme,
-				recorder:           record.NewFakeRecorder(100),
-				workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
-			}
-
-			// Call the method
-			ctx := context.Background()
-			gotTargets, err := reconciler.CalculateScalingForAllCoordination(ctx, rbg, policy, tt.roleStatuses)
+			rbg := &workloadsv1alpha2.RoleBasedGroup{Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: tt.roles}}
+			policy := &workloadsv1alpha2.CoordinatedPolicy{Spec: workloadsv1alpha2.CoordinatedPolicySpec{Policies: tt.policyRules}}
+			observed := &roleObservations{statuses: tt.roleStatuses, batches: tt.batches}
+			gotTargets, err := calculateScalingForAllCoordination(context.Background(), rbg, policy, observed)
 
 			// Check error
 			if (err != nil) != tt.wantErr {
@@ -3199,174 +3136,133 @@ func TestReconcileOnlyRequeuesPendingRolloutRequest(t *testing.T) {
 	assert.Equal(t, 2*time.Second, result.RequeueAfter, "an unacknowledged request needs a recheck")
 }
 
-// OrderScheduled must wait for every Pod in the current replica batch, including
-// when a role replica creates more than one Pod.
 func TestCalculateScalingForAllCoordination_OrderScheduled(t *testing.T) {
-	patterns := []struct {
-		name           string
-		pattern        workloadsv1alpha2.Pattern
-		podsPerReplica int
+	for _, tc := range []struct {
+		name   string
+		change func(*workloadsv1alpha2.RoleInstanceSet)
+		want   int32
 	}{
-		{
-			name:           "standalone",
-			pattern:        workloadsv1alpha2.Pattern{StandalonePattern: &workloadsv1alpha2.StandalonePattern{}},
-			podsPerReplica: 1,
-		},
-		{
-			name:           "leader worker",
-			pattern:        workloadsv1alpha2.Pattern{LeaderWorkerPattern: &workloadsv1alpha2.LeaderWorkerPattern{Size: ptr.To(int32(4))}},
-			podsPerReplica: 4,
-		},
-		{
-			name: "custom components",
-			pattern: workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
-				Components: []workloadsv1alpha2.InstanceComponent{
-					{Name: "leader", Size: ptr.To(int32(1))},
-					{Name: "worker", Size: ptr.To(int32(3))},
-				},
-			}},
-			podsPerReplica: 4,
-		},
-		{
-			name: "custom component with default size",
-			pattern: workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
-				Components: []workloadsv1alpha2.InstanceComponent{
-					{Name: "leader"},
-					{Name: "worker", Size: ptr.To(int32(3))},
-				},
-			}},
-			podsPerReplica: 4,
-		},
-		{
-			name: "negative component size",
-			pattern: workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
-				Components: []workloadsv1alpha2.InstanceComponent{{Name: "component0", Size: ptr.To(int32(2))}, {Name: "component1", Size: ptr.To(int32(-1))}},
-			}},
-			podsPerReplica: 2,
-		},
-		{
-			name: "component sizes cancel",
-			pattern: workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
-				Components: []workloadsv1alpha2.InstanceComponent{{Name: "component0", Size: ptr.To(int32(2))}, {Name: "component1", Size: ptr.To(int32(-2))}},
-			}},
-			podsPerReplica: 2,
-		},
-		{
-			name: "only negative component",
-			pattern: workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
-				Components: []workloadsv1alpha2.InstanceComponent{{Name: "component0", Size: ptr.To(int32(-1))}},
-			}},
-			podsPerReplica: 0,
-		},
-		{
-			name:    "empty custom components",
-			pattern: workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{}},
-		},
-		{
-			name: "zero sized custom component",
-			pattern: workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
-				Components: []workloadsv1alpha2.InstanceComponent{{Name: "worker", Size: ptr.To(int32(0))}},
-			}},
-		},
-	}
-
-	const currentReplicas int32 = 2
-	const desiredReplicas int32 = 4
-	for _, pattern := range patterns {
-		t.Run(pattern.name, func(t *testing.T) {
-			role := workloadsv1alpha2.RoleSpec{Pattern: pattern.pattern}
-			role.Name = "prefill"
-			role.Replicas = ptr.To(desiredReplicas)
-			rbg := &workloadsv1alpha2.RoleBasedGroup{
-				ObjectMeta: metav1.ObjectMeta{Name: "scheduled-batch", Namespace: "default"},
-				Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{role}},
+		{"all bound without readiness", nil, 4},
+		{"one unbound", func(set *workloadsv1alpha2.RoleInstanceSet) { set.Status.SchedulingProgress.ScheduledPods-- }, 2},
+		{"overcount", func(set *workloadsv1alpha2.RoleInstanceSet) { set.Status.SchedulingProgress.ScheduledPods++ }, 2},
+		{"no progress on upgrade", func(set *workloadsv1alpha2.RoleInstanceSet) { set.Status.SchedulingProgress = nil }, 2},
+		{"stale generation", func(set *workloadsv1alpha2.RoleInstanceSet) { set.Status.ObservedGeneration-- }, 2},
+		{"previous batch", func(set *workloadsv1alpha2.RoleInstanceSet) { set.Generation++; set.Status.ObservedGeneration++ }, 2},
+		{"new batch still creating", func(set *workloadsv1alpha2.RoleInstanceSet) { set.Spec.Replicas = ptr.To(int32(3)); set.Generation++ }, 3},
+		{"same name replacement", func(set *workloadsv1alpha2.RoleInstanceSet) { set.UID = "new" }, 2},
+		{"previous role template", func(set *workloadsv1alpha2.RoleInstanceSet) {
+			set.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, "role")] = "previous"
+		}, 2},
+		{"changed membership", func(set *workloadsv1alpha2.RoleInstanceSet) {
+			set.Annotations = map[string]string{constants.CommittedSkipOrdinalsAnnotationKey: "1"}
+		}, 2},
+		{"changed pattern", func(set *workloadsv1alpha2.RoleInstanceSet) {
+			set.Annotations = map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)}
+		}, 2},
+		{"zero pod batch", func(set *workloadsv1alpha2.RoleInstanceSet) {
+			set.Status.SchedulingProgress.ExpectedPods = 0
+			set.Status.SchedulingProgress.ScheduledPods = 0
+		}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rbg, objects := rolloutTestFixture(t)
+			role := &rbg.Spec.Roles[0]
+			role.Replicas = ptr.To(int32(4))
+			set := objects[0].(*workloadsv1alpha2.RoleInstanceSet)
+			set.Spec.Replicas = ptr.To(int32(2))
+			set.Status.Replicas = 3 // Includes temporary surge, independent of this batch.
+			set.Status.ReadyReplicas = 0
+			set.Status.SchedulingProgress = &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{
+				BatchID: roleinstanceset.SchedulingBatchID(set), ExpectedPods: 8, ScheduledPods: 8,
 			}
+			if tc.change != nil {
+				tc.change(set)
+			}
+			reader := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(set).Build()
+			r := &RoleBasedGroupReconciler{apiReader: reader}
+			batch, _, err := r.observeRoleWorkload(ctx, rbg, role, "target")
+			require.NoError(t, err)
+			observed := &roleObservations{
+				statuses: []workloadsv1alpha2.RoleStatus{{Name: role.Name, Replicas: set.Status.Replicas}},
+				batches:  map[string]schedulingBatch{role.Name: batch},
+			}
+			scaling := &workloadsv1alpha2.ScalingCoordinationStrategy{MaxSkew: ptr.To(intstr.FromString("50%"))}
 			policy := &workloadsv1alpha2.CoordinatedPolicy{
 				Spec: workloadsv1alpha2.CoordinatedPolicySpec{Policies: []workloadsv1alpha2.CoordinatedPolicyRule{{
-					Roles: []string{role.Name},
-					Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{Scaling: &workloadsv1alpha2.ScalingCoordinationStrategy{
-						MaxSkew:     ptr.To(intstr.FromString("50%")),
-						Progression: workloadsv1alpha2.OrderScheduledProgression,
-					}},
+					Roles: []string{role.Name}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{Scaling: scaling},
 				}}},
 			}
-			statuses := []workloadsv1alpha2.RoleStatus{{Name: role.Name, Replicas: currentReplicas}}
-			podCount := int(currentReplicas) * pattern.podsPerReplica
-			type schedulingCase struct {
-				name           string
-				scheduledPods  int
-				missingPod     bool
-				terminatingPod bool
+			for _, progression := range []workloadsv1alpha2.ScalingProgression{"", workloadsv1alpha2.OrderScheduledProgression} {
+				scaling.Progression = progression
+				targets, err := calculateScalingForAllCoordination(ctx, rbg, policy, observed)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, targets[role.Name])
 			}
-			cases := []schedulingCase{{name: "none scheduled"}}
-			if podCount > 0 {
-				cases = append(cases,
-					schedulingCase{name: "one unscheduled", scheduledPods: podCount - 1},
-					schedulingCase{name: "all scheduled", scheduledPods: podCount},
-					schedulingCase{name: "one not created yet", scheduledPods: podCount - 1, missingPod: true},
-					schedulingCase{name: "terminating Pod cannot fill gap", scheduledPods: podCount - 1, terminatingPod: true},
-				)
-				if pattern.podsPerReplica > 1 {
-					cases = append(cases, schedulingCase{name: "one replica worth scheduled", scheduledPods: pattern.podsPerReplica})
-				}
-			}
-			for _, tc := range cases {
-				t.Run(tc.name, func(t *testing.T) {
-					scheme := runtime.NewScheme()
-					require.NoError(t, clientgoscheme.AddToScheme(scheme))
-					objects := make([]client.Object, 0, podCount)
-					for i := 0; i < podCount; i++ {
-						if tc.missingPod && i == podCount-1 {
-							continue
-						}
-						pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-							Name: fmt.Sprintf("prefill-%d", i), Namespace: rbg.Namespace,
-							Labels: map[string]string{
-								constants.GroupNameLabelKey: rbg.Name,
-								constants.RoleNameLabelKey:  role.Name,
-							},
-						}}
-						if i < tc.scheduledPods {
-							pod.Spec.NodeName = "node-1"
-						}
-						objects = append(objects, pod)
-					}
-					if tc.terminatingPod {
-						oldPod := objects[0].(*corev1.Pod).DeepCopy()
-						oldPod.Name = "terminating-old-pod"
-						oldPod.Spec.NodeName = "node-1"
-						oldPod.DeletionTimestamp = ptr.To(metav1.Now())
-						oldPod.Finalizers = []string{"test.rbg/hold"}
-						objects = append(objects, oldPod)
-					}
-					r := &RoleBasedGroupReconciler{client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()}
-					targets, err := r.CalculateScalingForAllCoordination(context.Background(), rbg, policy, statuses)
-					require.NoError(t, err)
-					want := currentReplicas
-					if tc.scheduledPods == podCount {
-						want = desiredReplicas
-					}
-					assert.Equal(t, want, targets[role.Name])
-					if podCount != 0 {
-						return
-					}
+			scaling.Progression = workloadsv1alpha2.OrderReadyProgression
+			targets, err := calculateScalingForAllCoordination(ctx, rbg, policy, observed)
+			require.NoError(t, err)
+			assert.Equal(t, set.Status.Replicas, targets[role.Name])
 
-					// Skipping scheduling for zero Pods must retain batch and readiness gates.
-					const largerDesiredReplicas int32 = 10
-					const nextBatchReplicas int32 = 7 // Current 2 plus maxSkew of 50% of 10.
-					rbg.Spec.Roles[0].Replicas = ptr.To(largerDesiredReplicas)
-					targets, err = r.CalculateScalingForAllCoordination(context.Background(), rbg, policy, statuses)
-					require.NoError(t, err)
-					assert.Equal(t, nextBatchReplicas, targets[role.Name])
-
-					policy.Spec.Policies[0].Strategy.Scaling.Progression = workloadsv1alpha2.OrderReadyProgression
-					targets, err = r.CalculateScalingForAllCoordination(context.Background(), rbg, policy, statuses)
-					require.NoError(t, err)
-					assert.Equal(t, currentReplicas, targets[role.Name])
-				})
-			}
+			scaling.Progression = workloadsv1alpha2.OrderScheduledProgression
+			role.Replicas = ptr.To(int32(1))
+			targets, err = calculateScalingForAllCoordination(ctx, rbg, policy, observed)
+			require.NoError(t, err)
+			assert.Equal(t, int32(1), targets[role.Name])
 		})
 	}
+}
+
+func TestSchedulingBatchDuringAdoption(t *testing.T) {
+	rbg, objects := rolloutTestFixture(t)
+	role := &rbg.Spec.Roles[0]
+	role.Replicas = ptr.To(int32(4))
+	set := objects[0].(*workloadsv1alpha2.RoleInstanceSet)
+	set.Spec.Replicas = ptr.To(int32(4))
+	set.Labels[constants.GroupNameLabelKey] = rbg.Name
+	set.Labels[constants.RoleNameLabelKey] = role.Name
+	set.Status.SchedulingProgress = &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{
+		BatchID: roleinstanceset.SchedulingBatchID(set), ExpectedPods: 4, ScheduledPods: 4,
+	}
+	set.OwnerReferences = nil
+	reader := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(set).Build()
+	r := &RoleBasedGroupReconciler{apiReader: reader}
+	batch, complete, err := r.observeRoleWorkload(context.Background(), rbg, role, "target")
+	require.NoError(t, err)
+	require.False(t, complete)
+	require.Equal(t, schedulingBatch{replicas: 4}, batch, "keep the orphan's size until its ownership is confirmed")
+}
+
+func TestSchedulingProgressEnqueuesRBG(t *testing.T) {
+	rbg, objects := rolloutTestFixture(t)
+	role := &rbg.Spec.Roles[0]
+	set := objects[0].(*workloadsv1alpha2.RoleInstanceSet)
+	set.Labels[constants.RoleNameLabelKey] = role.Name
+	set.Status.SchedulingProgress = &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{
+		BatchID: roleinstanceset.SchedulingBatchID(set), ExpectedPods: 8, ScheduledPods: 8,
+	}
+	previous := set.DeepCopy()
+	previous.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] = "previous"
+	enqueue := func() bool {
+		return WorkloadPredicate().Update(event.UpdateEvent{ObjectOld: previous, ObjectNew: set})
+	}
+	require.True(t, enqueue(), "a revision label alone can validate existing progress")
+	previous = set.DeepCopy()
+	previous.Status.SchedulingProgress.ScheduledPods = 6
+	require.True(t, enqueue(), "a completed batch must release scaling")
+	set.Status.SchedulingProgress.ScheduledPods = 7
+	require.False(t, enqueue(), "a binding within an incomplete batch cannot release scaling")
+	require.EqualValues(t, 6, previous.Status.SchedulingProgress.ScheduledPods)
+	set.Status.ReadyReplicas++
+	require.True(t, enqueue(), "other status updates still matter")
+	set.Status.ReadyReplicas--
+	set.Status.SchedulingProgress.ExpectedPods++
+	require.True(t, enqueue(), "the expected Pod count has changed")
+	set.Status.SchedulingProgress.ExpectedPods--
+	set.Status.SchedulingProgress.BatchID = "another"
+	require.True(t, enqueue(), "the batch has changed")
+	set.Status.SchedulingProgress = nil
+	require.True(t, enqueue(), "progress became unknown")
 }
 
 // A stale policy reference must not prevent the remaining roles from scaling.
@@ -3390,29 +3286,16 @@ func TestCalculateScalingForAllCoordination_MissingRole(t *testing.T) {
 			}},
 		}}},
 	}
-	scheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(scheme))
-	objects := make([]client.Object, 0, currentReplicas)
-	for i := int32(0); i < currentReplicas; i++ {
-		objects = append(objects, &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: fmt.Sprintf("prefill-%d", i), Namespace: rbg.Namespace,
-				Labels: map[string]string{
-					constants.GroupNameLabelKey: rbg.Name,
-					constants.RoleNameLabelKey:  role.Name,
-				},
-			},
-			Spec: corev1.PodSpec{NodeName: "node-1"},
-		})
+	batches := map[string]schedulingBatch{
+		role.Name: {replicas: currentReplicas, progress: &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{ScheduledPods: 2, ExpectedPods: 2}},
 	}
-	r := &RoleBasedGroupReconciler{client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()}
 	for _, staleReplicas := range []int32{0, currentReplicas} {
 		t.Run(fmt.Sprintf("removed role has %d stale replicas", staleReplicas), func(t *testing.T) {
 			statuses := []workloadsv1alpha2.RoleStatus{{Name: role.Name, Replicas: currentReplicas}}
 			if staleReplicas > 0 {
 				statuses = append(statuses, workloadsv1alpha2.RoleStatus{Name: missingRole, Replicas: staleReplicas})
 			}
-			targets, err := r.CalculateScalingForAllCoordination(context.Background(), rbg, policy, statuses)
+			targets, err := calculateScalingForAllCoordination(context.Background(), rbg, policy, &roleObservations{statuses: statuses, batches: batches})
 			require.NoError(t, err)
 			assert.Equal(t, desiredReplicas, targets[role.Name])
 			assert.Zero(t, targets[missingRole])

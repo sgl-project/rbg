@@ -17,14 +17,28 @@ limitations under the License.
 package utils
 
 import (
+	"math"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
+
+func TestExpectedPods(t *testing.T) {
+	components := []workloadsv1alpha2.RoleInstanceComponent{
+		{Name: "default"},
+		{Name: "empty", Size: ptr.To[int32](0)},
+		{Name: "negative", Size: ptr.To[int32](-1)},
+		{Name: "workers", Size: ptr.To[int32](math.MaxInt32)},
+	}
+	if got := ExpectedPods(components); got != math.MaxInt32+1 {
+		t.Fatalf("expected %d Pod slots, got %d", int64(math.MaxInt32)+1, got)
+	}
+}
 
 func TestGetSelector(t *testing.T) {
 	instance := &workloadsv1alpha2.RoleInstance{

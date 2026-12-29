@@ -194,6 +194,11 @@ type RoleInstanceSetStatus struct {
 	// RoleInstanceSet's generation, which is updated on mutation by the API Server.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
+	// SchedulingProgress reports Pod bindings for the current replica batch at observedGeneration.
+	// Absence means the batch has not been observed or its membership is ambiguous.
+	// +optional
+	SchedulingProgress *RoleInstanceSetSchedulingProgress `json:"schedulingProgress,omitempty"`
+
 	// Replicas is the number of RoleInstances created by the RoleInstanceSet controller.
 	Replicas int32 `json:"replicas"`
 
@@ -241,6 +246,21 @@ type RoleInstanceSetStatus struct {
 
 	// LabelSelector is label selectors for query over RoleInstances that should match the replica count used by HPA.
 	LabelSelector string `json:"labelSelector,omitempty"`
+}
+
+// RoleInstanceSetSchedulingProgress aggregates the base replicas used for OrderScheduled scaling.
+type RoleInstanceSetSchedulingProgress struct {
+	// BatchID identifies the set generation and membership, including annotation-only changes.
+	// +kubebuilder:validation:MinLength=1
+	BatchID string `json:"batchID"`
+
+	// ExpectedPods includes Pods of replicas that have not been created yet.
+	// +kubebuilder:validation:Minimum=0
+	ExpectedPods int64 `json:"expectedPods"`
+
+	// ScheduledPods counts bound Pod slots in current, non-terminating RoleInstances.
+	// +kubebuilder:validation:Minimum=0
+	ScheduledPods int64 `json:"scheduledPods"`
 }
 
 // RolloutReplacementState identifies an early rollback's protected transition

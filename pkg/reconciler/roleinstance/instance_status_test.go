@@ -1647,6 +1647,145 @@ func TestExhaustedRestartBudgetStatusConverges(t *testing.T) {
 	require.Equal(t, writes, counter.writes, "unchanged exhausted conditions must not rewrite status every reconcile")
 }
 
+func TestPodSchedulingProgress(t *testing.T) {
+	instance := newReadinessTestInstance()
+	instance.Spec.Components[1].Size = ptr.To[int32](3)
+	bound := func(component, id string) *v1.Pod {
+		pod := newReadinessTestPod(instance, component)
+		pod.Name = fmt.Sprintf("%s-%s-%s", instance.Name, component, id)
+		pod.Labels = map[string]string{constants.ComponentNameLabelKey: component, constants.ComponentIDLabelKey: id}
+		pod.Spec.NodeName = "node"
+		pod.Status = v1.PodStatus{Phase: v1.PodPending}
+		return pod
+	}
+	router := bound("router", "0")
+	first := bound("sidecar", "0")
+	duplicate := first.DeepCopy()
+	duplicate.Name = "duplicate"
+	second := bound("sidecar", "1")
+	second.Spec.NodeName = ""
+	second.Status.Conditions = []v1.PodCondition{{Type: v1.PodScheduled, Status: v1.ConditionTrue}}
+	foreign := bound("sidecar", "2")
+	foreign.Name = "foreign"
+	foreign.OwnerReferences[0].UID = "previous-instance"
+	auxiliary := bound("sidecar", "2")
+	auxiliary.Name = "auxiliary"
+	auxiliary.OwnerReferences[0].Controller = ptr.To(false)
+	deleting := bound("sidecar", "2")
+	deleting.DeletionTimestamp = ptr.To(metav1.Now())
+	completed := bound("sidecar", "1")
+	completed.Name = "completed"
+	completed.Status.Phase = v1.PodSucceeded
+	active := []*v1.Pod{
+		router, first, duplicate, second, foreign, auxiliary,
+		bound("sidecar", "3"), bound("sidecar", "-1"), bound("sidecar", "invalid"), bound("removed", "0"),
+	}
+	got := podSchedulingProgress(instance, active, []*v1.Pod{deleting, completed}, nil)
+	require.Equal(t, &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 4, ScheduledPods: 2}, got)
+
+	instance.Status.SchedulingProgress = got
+	updater := &realStatusUpdater{}
+	next := instance.Status.DeepCopy()
+	require.False(t, updater.inconsistentStatus(instance, next))
+	second.Spec.NodeName = "node"
+	next.SchedulingProgress = podSchedulingProgress(instance, active, []*v1.Pod{deleting, completed}, nil)
+	require.EqualValues(t, 3, next.SchedulingProgress.ScheduledPods)
+	require.True(t, updater.inconsistentStatus(instance, next), "a node assignment alone must update status")
+	require.Equal(t, next.SchedulingProgress, podSchedulingProgress(instance, []*v1.Pod{router, first}, []*v1.Pod{completed}, nil))
+}
+
+func TestSchedulingProgressAfterScaleDeletes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		denyDelete int
+		want       int64
+	}{
+		{name: "group restart"},
+		{name: "budget exhausted"},
+		{name: "deletion forbidden", denyDelete: 1, want: 2},
+		{name: "second deletion forbidden", denyDelete: 2, want: 1},
+		{name: "already gone"},
+		{name: "surplus member", want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Status.ObservedGeneration = ri.Generation
+			ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				Type: workloadsv1alpha2.RecreateRoleInstanceOnPodRestart, ActivateAfter: workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+			}
+			if tc.name == "budget exhausted" {
+				ri.Spec.RestartPolicyConfig.MaxGroupRestarts = ptr.To[int32](0)
+			}
+			revisions := revisioncontrol.NewRevisionControl()
+			rev, err := revisions.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			rev.Namespace = ri.Namespace
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = rev.Name, rev.Name
+			bound := func(name string, ordinal int32) *v1.Pod {
+				pod := newReadinessTestPod(ri, name)
+				pod.Name = instanceutil.FormatComponentPodName(ri.Name, name, ordinal, ri.GetRoleTemplateType())
+				pod.UID = types.UID(pod.Name)
+				pod.Labels = instanceutil.InitComponentPodLabels(ri.Name, name, ordinal, ri.GetRoleTemplateType())
+				instanceutil.WriteRevisionHash(pod, rev.Name)
+				pod.Spec.NodeName = "node"
+				return pod
+			}
+			first := bound("router", 0)
+			objects := []client.Object{ri, rev, first, bound("sidecar", 0)}
+			if tc.name == "surplus member" {
+				objects = append(objects, bound("router", 1))
+			} else {
+				first.Status.ContainerStatuses = []v1.ContainerStatus{{Name: "main", RestartCount: 1}}
+			}
+			deletes := 0
+			c := interceptor.NewClient(newLifecycleTestClient(t, objects...), interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					if deletes == tc.denyDelete {
+						return apierrors.NewForbidden(v1.Resource("pods"), obj.GetName(), nil)
+					}
+					if tc.name == "already gone" {
+						return apierrors.NewNotFound(v1.Resource("pods"), obj.GetName())
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+			})
+			r := newLifecycleTestReconciler(t, c)
+			t.Cleanup(func() { r.syncControl.ClearRestarting(ri) })
+			r.scheme, r.revisionControl = c.Scheme(), revisions
+			r.controllerHistory, r.statusUpdater = historyutil.NewHistory(c), newStatusUpdater(c, c)
+			r.revisionEqualityCache = lru.New(32)
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ri)})
+			if tc.denyDelete > 0 {
+				require.ErrorContains(t, err, "forbidden")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Positive(t, deletes)
+			live := requireLifecycleInstance(t, c, ri)
+			require.Equal(t, &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 2, ScheduledPods: tc.want}, live.Status.SchedulingProgress)
+		})
+	}
+}
+
+func TestSchedulingObservationDoesNotReachReplacement(t *testing.T) {
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	previous := instance.DeepCopy()
+	previous.UID = "previous-instance"
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
+	updater := &realStatusUpdater{Client: c}
+	status := &workloadsv1alpha2.RoleInstanceStatus{
+		ObservedGeneration: previous.Generation,
+		SchedulingProgress: &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 2, ScheduledPods: 2},
+	}
+	require.NoError(t, updater.updateStatus(ctx, previous, status, instanceConditionInputs{}))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), instance))
+	require.Zero(t, instance.Status.ObservedGeneration, "a same-name replacement must observe its own Pods")
+	require.Nil(t, instance.Status.SchedulingProgress)
+}
+
 func TestStaleBudgetStatusDoesNotRollBackObservedGeneration(t *testing.T) {
 	ctx := context.Background()
 	instance := newReadinessTestInstance()

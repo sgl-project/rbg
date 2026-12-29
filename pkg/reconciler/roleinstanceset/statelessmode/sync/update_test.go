@@ -135,6 +135,7 @@ func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 	}
 	coreCtrl := &fakeStatelessCoreControl{}
 
+	instance.Status.SchedulingProgress = &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 1, ScheduledPods: 1}
 	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
 	if err != nil {
 		t.Fatalf("updateInstance() error = %v", err)
@@ -163,6 +164,9 @@ func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {
 		}
 	default:
 		t.Fatal("the spec move must emit a SuccessfulMoveInstanceSpec event")
+	}
+	if instance.Status.SchedulingProgress != nil {
+		t.Fatal("a spec move must invalidate the previous scheduling observation")
 	}
 }
 
@@ -902,6 +906,7 @@ func TestUpdateInstanceInPlaceStampsGracePolicy(t *testing.T) {
 	}
 	coreCtrl := &fakeStatelessCoreControl{}
 
+	instance.Status.SchedulingProgress = &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 1, ScheduledPods: 1}
 	_, err := rc.updateInstance(set, coreCtrl, updateRevision, []*apps.ControllerRevision{oldRevision}, instance)
 	if err != nil {
 		t.Fatalf("updateInstance() error = %v", err)
@@ -909,6 +914,9 @@ func TestUpdateInstanceInPlaceStampsGracePolicy(t *testing.T) {
 	policy := instance.Spec.GetUpdatePolicy()
 	if policy.InPlaceUpdatePolicy == nil || policy.InPlaceUpdatePolicy.GracePeriodSeconds != 30 {
 		t.Fatalf("expected grace period 30 to be stamped on the stateless in-place move, got %+v", instance.Spec.UpdatePolicy)
+	}
+	if instance.Status.SchedulingProgress != nil {
+		t.Fatal("a spec move must invalidate the previous scheduling observation")
 	}
 }
 

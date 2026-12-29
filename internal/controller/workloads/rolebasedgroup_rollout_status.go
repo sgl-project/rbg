@@ -28,6 +28,8 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceinstance "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
+	"sigs.k8s.io/rbgs/pkg/reconciler"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	risutils "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
 )
 
@@ -42,7 +44,7 @@ func (r *RoleBasedGroupReconciler) finalizeRolloutStatus(
 	}
 	for i := range rbg.Spec.Roles {
 		role := &rbg.Spec.Roles[i]
-		complete, err := r.roleWorkloadRolloutComplete(ctx, rbg, role, expectedHashes[role.Name])
+		_, complete, err := r.observeRoleWorkload(ctx, rbg, role, expectedHashes[role.Name])
 		if err != nil || !complete {
 			return err
 		}
@@ -60,39 +62,40 @@ func (r *RoleBasedGroupReconciler) finalizeRolloutStatus(
 	return r.applyGroupStatus(ctx, rbg, false)
 }
 
-// targetRoleInstanceSet uses uncached reads: cached capacity counts may describe the
-// previous revision even after the RBG has observed a new generation.
-//
-// v0.10.0 reconciles only RoleInstanceSet; preCheck rejects every other workload
-// kind before the status path runs. The kind guard below stays as a fail-safe for
-// a hypothetical caller that skips preCheck, rather than silently reporting an
-// unknown workload as complete.
-func (r *RoleBasedGroupReconciler) targetRoleInstanceSet(
+type schedulingBatch struct {
+	replicas int32
+	progress *workloadsv1alpha2.RoleInstanceSetSchedulingProgress
+}
+
+// observeRoleWorkload shares one live read between scaling and rollout checks.
+// Cached capacity can lag a scale request or include temporary surge replicas.
+func (r *RoleBasedGroupReconciler) observeRoleWorkload(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, expectedHash string,
-) (*workloadsv1alpha2.RoleInstanceSet, error) {
+) (schedulingBatch, bool, error) {
 	if role.GetWorkloadSpec().Kind != "RoleInstanceSet" {
-		return nil, fmt.Errorf("unsupported rollout workload kind %q", role.GetWorkloadSpec().Kind)
+		return schedulingBatch{}, false, fmt.Errorf("unsupported rollout workload kind %q", role.GetWorkloadSpec().Kind)
 	}
 	ris := &workloadsv1alpha2.RoleInstanceSet{}
 	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
 	if err := r.apiReader.Get(ctx, key, ris); err != nil {
-		return nil, client.IgnoreNotFound(err)
+		return schedulingBatch{}, false, client.IgnoreNotFound(err)
 	}
-	if !metav1.IsControlledBy(ris, rbg) || !ris.GetDeletionTimestamp().IsZero() ||
-		expectedHash == "" || ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] != expectedHash {
-		return nil, nil
+	if ris.DeletionTimestamp != nil || reconciler.CheckWorkloadClaimable(ris, rbg) != nil {
+		return schedulingBatch{}, false, nil
 	}
-	return ris, nil
-}
-
-func (r *RoleBasedGroupReconciler) roleWorkloadRolloutComplete(
-	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, expectedHash string,
-) (bool, error) {
-	ris, err := r.targetRoleInstanceSet(ctx, rbg, role, expectedHash)
-	if err != nil || ris == nil || role.Replicas == nil {
-		return false, err
+	// Preserve the requested batch during adoption or a template change. The
+	// ownership or revision event will let us check progress after application.
+	batch := schedulingBatch{replicas: ptr.Deref(ris.Spec.Replicas, 1)}
+	if !metav1.IsControlledBy(ris, rbg) || role.Replicas == nil || expectedHash == "" ||
+		ris.Labels[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] != expectedHash {
+		return batch, false, nil
 	}
-	return r.roleInstanceSetRolloutComplete(ctx, ris, *role.Replicas)
+	if progress := ris.Status.SchedulingProgress; progress != nil && ris.Status.ObservedGeneration == ris.Generation &&
+		progress.BatchID == roleinstanceset.SchedulingBatchID(ris) {
+		batch.progress = progress
+	}
+	complete, err := r.roleInstanceSetRolloutComplete(ctx, ris, *role.Replicas)
+	return batch, complete, err
 }
 
 func (r *RoleBasedGroupReconciler) roleInstanceSetRolloutComplete(

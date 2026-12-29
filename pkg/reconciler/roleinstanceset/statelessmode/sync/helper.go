@@ -117,7 +117,7 @@ func calculateDiffsWithExpectation(set *workloadsv1alpha2.RoleInstanceSet, insta
 			default:
 				newRevisionActiveCount++
 
-				if isSpecifiedDelete(set, instance) {
+				if IsSpecifiedDelete(set, instance) {
 					toDeleteNewRevisionCount++
 				} else if !IsInstanceAvailable(coreControl, instance, set.Spec.MinReadySeconds) {
 					unavailableNewRevisionCount++
@@ -133,7 +133,7 @@ func calculateDiffsWithExpectation(set *workloadsv1alpha2.RoleInstanceSet, insta
 			default:
 				oldRevisionActiveCount++
 
-				if isSpecifiedDelete(set, instance) {
+				if IsSpecifiedDelete(set, instance) {
 					toDeleteOldRevisionCount++
 				} else if !IsInstanceAvailable(coreControl, instance, set.Spec.MinReadySeconds) {
 					unavailableOldRevisionCount++
@@ -226,7 +226,8 @@ func getInstanceSetReplicas(set *workloadsv1alpha2.RoleInstanceSet) int {
 	return 1
 }
 
-func isSpecifiedDelete(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) bool {
+// IsSpecifiedDelete reports whether the set or instance requests deletion.
+func IsSpecifiedDelete(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) bool {
 	if specifieddelete.IsSpecifiedDelete(instance) {
 		return true
 	}

@@ -196,7 +196,7 @@ func (rc *realControl) managePreparingDelete(set *workloadsv1alpha2.RoleInstance
 		if diff <= 0 {
 			return modified, nil
 		}
-		if isSpecifiedDelete(set, instance) {
+		if IsSpecifiedDelete(set, instance) {
 			continue
 		}
 
@@ -322,7 +322,7 @@ func getPlannedDeletedInstances(gs *workloadsv1alpha2.RoleInstanceSet, instances
 	var inPreDelete []*workloadsv1alpha2.RoleInstance
 	names := sets.NewString()
 	for _, instance := range instances {
-		if isSpecifiedDelete(gs, instance) {
+		if IsSpecifiedDelete(gs, instance) {
 			names.Insert(instance.Name)
 			specifiedToDelete = append(specifiedToDelete, instance)
 		}

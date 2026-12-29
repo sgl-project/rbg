@@ -71,7 +71,11 @@ func WorkloadEqual(obj1, obj2 interface{}) (bool, error) {
 	switch o1 := obj1.(type) {
 	case *workloadsv1alpha2.RoleInstanceSet:
 		if o2, ok := obj2.(*workloadsv1alpha2.RoleInstanceSet); ok {
-			if o1.Generation == o2.Generation && reflect.DeepEqual(o1.Status, o2.Status) {
+			oldStatus, newStatus := o1.Status, o2.Status
+			if sameIncompleteBatch(oldStatus.SchedulingProgress, newStatus.SchedulingProgress) {
+				oldStatus.SchedulingProgress = newStatus.SchedulingProgress
+			}
+			if o1.Generation == o2.Generation && reflect.DeepEqual(oldStatus, newStatus) {
 				return true, nil
 			}
 			return false, fmt.Errorf("roleInstanceSet generation or status not equal")
@@ -79,4 +83,14 @@ func WorkloadEqual(obj1, obj2 interface{}) (bool, error) {
 	}
 
 	return false, fmt.Errorf("not support workload: %v", reflect.TypeOf(obj1))
+}
+
+func sameIncompleteBatch(before, after *workloadsv1alpha2.RoleInstanceSetSchedulingProgress) bool {
+	if before == nil || after == nil {
+		return false
+	}
+	if before.BatchID != after.BatchID || before.ExpectedPods != after.ExpectedPods {
+		return false
+	}
+	return before.ScheduledPods < before.ExpectedPods && after.ScheduledPods < after.ExpectedPods
 }

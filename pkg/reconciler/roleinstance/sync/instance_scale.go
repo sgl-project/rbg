@@ -863,6 +863,29 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 	return created > 0, err
 }
 
+type podDeletionsKey struct{}
+
+// PodDeletions records members removed after the scheduling snapshot was read.
+type PodDeletions = sets.Set[types.UID]
+
+func WithPodDeletions(ctx context.Context, deleted *PodDeletions) context.Context {
+	return context.WithValue(ctx, podDeletionsKey{}, deleted)
+}
+
+func (c *realControl) deletePod(ctx context.Context, pod *v1.Pod, opts ...client.DeleteOption) error {
+	err := c.Delete(ctx, pod, opts...)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if deleted, _ := ctx.Value(podDeletionsKey{}).(*PodDeletions); deleted != nil {
+		if *deleted == nil {
+			*deleted = sets.New[types.UID]()
+		}
+		deleted.Insert(pod.UID)
+	}
+	return err
+}
+
 // deletePods removes the given member Pods. Terminating and NotFound members count
 // as handled so the caller persists restart bookkeeping and skips the update path.
 func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, podsToDelete []*v1.Pod) (bool, error) {
@@ -888,7 +911,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 			uid := pod.UID
 			opts.Preconditions = &metav1.Preconditions{UID: &uid}
 		}
-		if err := c.Delete(ctx, pod, opts); err != nil {
+		if err := c.deletePod(ctx, pod, opts); err != nil {
 			if apierrors.IsNotFound(err) {
 				markWaveDeleteIssued(instance, pod)
 				modified = true

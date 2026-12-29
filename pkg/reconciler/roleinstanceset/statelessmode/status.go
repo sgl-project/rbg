@@ -24,8 +24,10 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	setprogressing "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
@@ -96,6 +98,7 @@ func (r *realStatusUpdater) updateStatus(set *workloadsv1alpha2.RoleInstanceSet,
 func (r *realStatusUpdater) inconsistentStatus(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus) bool {
 	oldStatus := set.Status
 	return newStatus.ObservedGeneration > oldStatus.ObservedGeneration ||
+		!ptr.Equal(newStatus.SchedulingProgress, oldStatus.SchedulingProgress) ||
 		newStatus.Replicas != oldStatus.Replicas ||
 		newStatus.ReadyReplicas != oldStatus.ReadyReplicas ||
 		newStatus.AvailableReplicas != oldStatus.AvailableReplicas ||
@@ -108,7 +111,32 @@ func (r *realStatusUpdater) inconsistentStatus(set *workloadsv1alpha2.RoleInstan
 		setprogressing.InconsistentConditions(oldStatus.Conditions, newStatus.Conditions)
 }
 
+func schedulingProgress(set *workloadsv1alpha2.RoleInstanceSet, status *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) *workloadsv1alpha2.RoleInstanceSetSchedulingProgress {
+	members, retained := 0, 0
+	progress := setprogressing.SchedulingProgress(set, instances,
+		func(_ int, ri *workloadsv1alpha2.RoleInstance) bool {
+			if ri.Labels[constants.RoleInstanceOwnerLabelKey] != string(set.UID) || sync.IsSpecifiedDelete(set, ri) {
+				return false
+			}
+			members++
+			if status.CurrentRevision != status.UpdateRevision && !utils.EqualToRevisionHash("", ri, status.UpdateRevision) {
+				retained++
+			}
+			return true
+		})
+	// A missing partition member may be created from the old revision. Its
+	// component sizes cannot be inferred from the set's current template.
+	if progress != nil && members < int(*set.Spec.Replicas) && status.CurrentRevision != status.UpdateRevision {
+		partition, err := utils2.CalculatePartitionReplicas(set.Spec.UpdateStrategy.Partition, set.Spec.Replicas)
+		if err != nil || retained < partition {
+			return nil
+		}
+	}
+	return progress
+}
+
 func (r *realStatusUpdater) calculateStatus(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
+	newStatus.SchedulingProgress = schedulingProgress(set, newStatus, instances)
 	coreControl := core.New(set)
 	for _, instance := range instances {
 		newStatus.Replicas++

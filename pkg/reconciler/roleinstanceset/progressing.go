@@ -242,9 +242,10 @@ func ReportSetDegradedObservationError(ctx context.Context, c client.Client, set
 		return cause
 	}
 	updated := set.DeepCopy()
-	if !SetDegradedObservationIncomplete(set, &updated.Status, "cannot confirm recovery state of owned RoleInstances") {
+	if !SetDegradedObservationIncomplete(set, &updated.Status, "cannot confirm recovery state of owned RoleInstances") && set.Status.SchedulingProgress == nil {
 		return cause
 	}
+	updated.Status.SchedulingProgress = nil
 	return patchSetDegraded(ctx, c, nil, set, updated, cause)
 }
 
@@ -256,9 +257,10 @@ func ReportSetRevisionError(ctx context.Context, c client.Client, recorder recor
 	}
 	updated := set.DeepCopy()
 	ApplySetDegradedCondition(set, &updated.Status, instances)
-	if !InconsistentConditions(set.Status.Conditions, updated.Status.Conditions) {
+	if !InconsistentConditions(set.Status.Conditions, updated.Status.Conditions) && set.Status.SchedulingProgress == nil {
 		return cause
 	}
+	updated.Status.SchedulingProgress = nil
 	return patchSetDegraded(ctx, c, recorder, set, updated, cause)
 }
 

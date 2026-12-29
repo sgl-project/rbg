@@ -143,7 +143,7 @@ func TestRoleWorkloadRolloutComplete(t *testing.T) {
 			}
 			c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(objects...).Build()
 			r := &RoleBasedGroupReconciler{client: c, apiReader: c}
-			complete, err := r.roleWorkloadRolloutComplete(context.Background(), rbg, role, expected)
+			_, complete, err := r.observeRoleWorkload(context.Background(), rbg, role, expected)
 			if test == "unsupported kind" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "unsupported rollout workload kind")
@@ -204,7 +204,7 @@ func TestRoleInstanceSetRolloutChecksLiveInstances(t *testing.T) {
 			}
 			c := fake.NewClientBuilder().WithScheme(rolloutTestScheme(t)).WithObjects(objects...).Build()
 			r := &RoleBasedGroupReconciler{client: c, apiReader: c}
-			complete, err := r.roleWorkloadRolloutComplete(context.Background(), rbg, &rbg.Spec.Roles[0], "target")
+			_, complete, err := r.observeRoleWorkload(context.Background(), rbg, &rbg.Spec.Roles[0], "target")
 			require.NoError(t, err)
 			assert.Equal(t, test == "complete" || test == "full revision name" || test == "stateful without owner label" || test == "zero replicas", complete)
 		})
@@ -227,7 +227,7 @@ func TestRolloutStatusAPIError(t *testing.T) {
 				List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return apiErr },
 			})
 			r := &RoleBasedGroupReconciler{client: c, apiReader: reader}
-			complete, err := r.roleWorkloadRolloutComplete(context.Background(), rbg, &rbg.Spec.Roles[0], "target")
+			_, complete, err := r.observeRoleWorkload(context.Background(), rbg, &rbg.Spec.Roles[0], "target")
 			assert.False(t, complete)
 			require.ErrorIs(t, err, apiErr)
 		})
@@ -405,7 +405,7 @@ func TestRoleHashUpgradeConvergesWithoutChangingWorkloadTemplates(t *testing.T) 
 			require.Equal(t, legacyHashes[role.Name], before.GetLabels()[hashKey])
 			r := &RoleBasedGroupReconciler{client: c, apiReader: c, scheme: scheme, recorder: record.NewFakeRecorder(20),
 				workloadReconciler: map[string]reconciler.WorkloadReconciler{role.GetWorkloadType(): rec}}
-			complete, err := r.roleWorkloadRolloutComplete(ctx, rbg, role, legacyHashes[role.Name])
+			_, complete, err := r.observeRoleWorkload(ctx, rbg, role, legacyHashes[role.Name])
 			require.NoError(t, err)
 			require.True(t, complete, "the fixture must already be serving before the upgrade")
 

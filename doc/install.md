@@ -25,6 +25,14 @@ For a canary, compare the Service UID and selector, Pod UIDs and revision labels
 the upgrade. Check that the set has the new field and that `status.observedGeneration` has caught
 up with `metadata.generation`.
 
+## OrderScheduled upgrade
+
+Upgrade the RoleInstance and RoleInstanceSet CRDs before the controller. The default Helm
+CRD Upgrader handles both. Older schemas drop `status.schedulingProgress`, which can leave
+[coordinated scaling](features/coordinated-policy.md#progression-types) waiting for the
+current batch. On the first reconciliation the controllers rebuild the counts from existing
+Pods and instances. This status update leaves templates and revision hashes unchanged.
+
 ## Upgrade note for existing RecreatePod users
 
 Upgrade CRDs before the controller. Installing both alone does not trigger a rollout. During a

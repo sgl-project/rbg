@@ -36,6 +36,7 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	inplace "sigs.k8s.io/rbgs/pkg/inplace/instance"
 )
 
 var (
@@ -115,6 +116,15 @@ func GetSelectorMatchLabels(instanceName string) map[string]string {
 
 func GetSelector(instance *workloadsv1alpha2.RoleInstance) labels.Selector {
 	return labels.SelectorFromSet(GetSelectorMatchLabels(instance.Name))
+}
+
+// ExpectedPods counts desired component slots, including Pods not yet created.
+func ExpectedPods(components []workloadsv1alpha2.RoleInstanceComponent) int64 {
+	var total int64
+	for i := range components {
+		total += int64(max(inplace.GetComponentSize(&components[i]), 0))
+	}
+	return total
 }
 
 // GetActiveAndInactivePods get activePods and inactivePods

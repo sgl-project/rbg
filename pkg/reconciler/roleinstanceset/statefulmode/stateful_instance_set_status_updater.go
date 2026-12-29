@@ -48,7 +48,7 @@ type StatusUpdaterInterface interface {
 	// Otherwise the stale status is discarded for the next reconciliation.
 	// Other errors fail without changing the reconcile snapshot.
 	UpdateInstanceSetStatus(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, status *workloadsv1alpha2.RoleInstanceSetStatus) error
-	// ReportRevisionError updates only Degraded from the observed instances.
+	// ReportRevisionError updates Degraded and clears unconfirmed scheduling progress.
 	ReportRevisionError(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance, cause error) error
 	// PersistRolloutReplacementState writes replacement intent before destructive
 	// work. A stale resource version must fail rather than retry against a new spec.

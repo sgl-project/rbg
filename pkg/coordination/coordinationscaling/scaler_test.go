@@ -994,6 +994,16 @@ func TestProgressionStrategy(t *testing.T) {
 		wantErr     bool
 	}{
 		{
+			name:    "default progression waits for missing batch status while allowing scale-down",
+			maxSkew: "50%",
+			roleStates: map[string]RoleScalingState{
+				"prefill": {RoleName: "prefill", DesiredReplicas: 4, CurrentReplicas: 2, SchedulingUnknown: true},
+				"decode":  {RoleName: "decode", DesiredReplicas: 4, CurrentReplicas: 2, ExpectedPods: 8, ScheduledPods: 8},
+				"router":  {RoleName: "router", DesiredReplicas: 1, CurrentReplicas: 2, SchedulingUnknown: true},
+			},
+			wantTargets: map[string]int32{"prefill": 2, "decode": 2, "router": 1},
+		},
+		{
 			name:        "OrderScheduled - wait for scheduling",
 			maxSkew:     "5%",
 			progression: workloadsv1alpha2.OrderScheduledProgression,

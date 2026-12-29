@@ -310,6 +310,7 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 		// observedGeneration must advance here: KEP-502 requires the preflight
 		// blocker to record that it describes the current generation.
 		updated.Status.ObservedGeneration = set.Generation
+		updated.Status.SchedulingProgress = nil
 		blocker := v1alpha2.RoleInstanceSetCondition{
 			Type: v1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
 			Reason: constants.ProgressingReasonInvalidSpec, Message: validationErr.Error(),
@@ -344,7 +345,7 @@ func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause err
 				(condition.Status == corev1.ConditionTrue && condition.Reason == constants.ProgressingReasonGroupRestartBudgetExceeded)
 		}
 	}
-	return progressing && degraded && set.Status.ObservedGeneration == set.Generation
+	return progressing && degraded && set.Status.ObservedGeneration == set.Generation && set.Status.SchedulingProgress == nil
 }
 
 // drainPreDeleteInstances starts deletion for every owned RoleInstance that

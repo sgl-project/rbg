@@ -33,7 +33,6 @@ import (
 // require a manual audit.
 func TestProductionPodListInventory(t *testing.T) {
 	expected := map[string]int{
-		"internal/controller/workloads/rolebasedgroup_controller.go:getPodSchedulingCounts":             1,
 		"internal/controller/workloads/rolebasedgroupwarmup_controller.go:getTargetRoleBasedGroupState": 1,
 		"internal/controller/workloads/rolebasedgroupwarmup_controller.go:listWarmupPods":               1,
 		"pkg/reconciler/roleinstance/lifecycle_reconcile.go:deleteLifecycleMembers":                     1,
