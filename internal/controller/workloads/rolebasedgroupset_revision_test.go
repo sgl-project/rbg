@@ -204,8 +204,8 @@ func TestSyncRollingGroupSet_ObservedLifecycleChildAdvancesPartitionRelease(t *t
 	current := &groupSetRevision{name: "v1", template: currentTemplate}
 	update := &groupSetRevision{name: "v2", template: updateTemplate}
 
-	readyChild := func(set *workloadsv1alpha2.RoleBasedGroupSet) *workloadsv1alpha2.RoleBasedGroup {
-		child := revisionTestReadyChild(set, 0, current)
+	readyChild := func(set *workloadsv1alpha2.RoleBasedGroupSet, index int) *workloadsv1alpha2.RoleBasedGroup {
+		child := revisionTestReadyChild(set, index, current)
 		child.Generation = 2
 		child.Status.ObservedGeneration = 2
 		child.Status.Conditions[0].ObservedGeneration = 2
@@ -229,7 +229,7 @@ func TestSyncRollingGroupSet_ObservedLifecycleChildAdvancesPartitionRelease(t *t
 				Type:           workloadsv1alpha2.InPlaceUpdateStrategyType,
 				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
 			}
-			child := readyChild(set)
+			child := readyChild(set, 0)
 			child.Status.ObservedGeneration = tc.observedGeneration
 			r, updates := revisionTestRollingReconciler(t, set, child)
 
@@ -242,6 +242,56 @@ func TestSyncRollingGroupSet_ObservedLifecycleChildAdvancesPartitionRelease(t *t
 			}
 		})
 	}
+	t.Run("recreate waits for ready surge and reclaims it after replacement", func(t *testing.T) {
+		set := revisionTestRollingSet(1, update)
+		set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+		set.Spec.RolloutStrategy.MaxUnavailable = ptr.To(intstr.FromInt(0))
+		set.Spec.RolloutStrategy.MaxSurge = ptr.To(intstr.FromInt(1))
+		child := readyChild(set, 0)
+		r, _ := revisionTestRollingReconciler(t, set, child)
+
+		_, children := revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 2)
+		changed, _ := revisionTestSync(t, r, set, current, update)
+		require.False(t, changed)
+		require.Equal(t, child.UID, revisionTestGetChild(t, r, set, 0).UID)
+
+		revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 1))
+		_, children = revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 1)
+		require.Equal(t, "test-1", children.Items[0].Name)
+		_, children = revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 2)
+		base := revisionTestGetChild(t, r, set, 0)
+		require.True(t, r.groupSetMatchesRevision(base, update))
+		revisionTestMarkReady(t, r, base)
+		_, children = revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 1)
+		require.Equal(t, base.Name, children.Items[0].Name)
+	})
+
+	t.Run("held rolling child cannot back deletion of the only stable child", func(t *testing.T) {
+		set := revisionTestRollingSet(2, update)
+		set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+		set.Spec.RolloutStrategy.Partition = ptr.To(intstr.FromInt(1))
+		r, _ := revisionTestRollingReconciler(t, set, readyChild(set, 0), revisionTestReadyChild(set, 1, current))
+		changed, children := revisionTestSync(t, r, set, current, update)
+		require.False(t, changed)
+		require.Len(t, children.Items, 2)
+		revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 0))
+		_, children = revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 1)
+		require.Equal(t, "test-0", children.Items[0].Name)
+	})
+
+	t.Run("reserve serving capacity between replacements", func(t *testing.T) {
+		set := revisionTestRollingSet(2, update)
+		set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+		r, _ := revisionTestRollingReconciler(t, set, readyChild(set, 0), readyChild(set, 1))
+		_, children := revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 1)
+		require.Equal(t, "test-0", children.Items[0].Name)
+	})
 }
 
 // A lifecycle-only write advances a serving child's generation. Until the child's controller
