@@ -3163,6 +3163,106 @@ func (tc gangRollbackCase) pod(ri *workloadsv1alpha2.RoleInstance, i int32, old,
 	return p
 }
 
+func cacheWithoutRevisions(c client.WithWatch) client.Client {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, cc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*apps.ControllerRevision); ok {
+				return fmt.Errorf("revision unavailable in cache")
+			}
+			return cc.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+func TestGangDrainCompletesLaterHistory(t *testing.T) {
+	for _, first := range []string{"missing", "foreign"} {
+		t.Run(first, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Spec.Components = ri.Spec.Components[:1]
+			component := &ri.Spec.Components[0]
+			component.Size = ptr.To[int32](3)
+			component.Template.Spec.Containers = []v1.Container{{Name: "main", Image: "test:b"}}
+			rc := revisioncontrol.NewRevisionControl()
+			old, err := rc.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			old.Namespace = ri.Namespace
+			component.Template.Spec.Containers[0].Image = "test:a"
+			target, err := rc.NewRevision(ri, 2, new(int32))
+			require.NoError(t, err)
+
+			// A's abandoned grace must not prevent a live lookup for B while C drains.
+			tc := gangRollbackCase{}
+			a, b, held := tc.pod(ri, 0, old, target), tc.pod(ri, 1, old, target), tc.pod(ri, 2, old, target)
+			abandoned := history.ControllerRevisionName(ri.Name, "abandoned")
+			instanceutil.WriteRevisionHash(a, abandoned)
+			a.Annotations = map[string]string{
+				constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":%q}`, abandoned),
+				constants.InPlaceUpdateGraceKey: fmt.Sprintf(`{"revision":%q,"containerImages":{"main":"test:abandoned"}}`, abandoned),
+			}
+			held.DeletionTimestamp = ptr.To(metav1.Now())
+			held.Finalizers = []string{"test.rbg.io/hold"}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).WithObjects(ri, a, b, held, old).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} })
+			if first == "foreign" {
+				foreign := old.DeepCopy()
+				foreign.Name = abandoned
+				foreign.OwnerReferences[0].UID = "another-instance"
+				builder.WithObjects(foreign)
+			}
+			var reads []string
+			live := builder.WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*apps.ControllerRevision); ok {
+						reads = append(reads, key.Name)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+			recorder := record.NewFakeRecorder(20)
+			cache := cacheWithoutRevisions(live)
+			control := synccontrol.New(cache, live, recorder, nil)
+			t.Cleanup(func() {
+				control.ClearRestarting(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ri.Namespace, Name: ri.Name}})
+			})
+			r := &reconciler{Client: cache, apiReader: live, revisionControl: rc, syncControl: control, recorder: recorder}
+			status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: target.Name}
+			run := func(active, inactive []*v1.Pod) {
+				// The informer only knows the target. B's revision exists only in the live API.
+				result := r.syncInstance(ctx, ri, status, target, target, []*apps.ControllerRevision{target}, active, inactive)
+				require.NoError(t, result.err)
+			}
+			run([]*v1.Pod{a, b}, []*v1.Pod{held})
+			require.Equal(t, []string{abandoned, old.Name}, reads)
+			for _, p := range []*v1.Pod{a, b} {
+				got := &v1.Pod{}
+				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(p), got))
+				require.Equal(t, p.UID, got.UID)
+				require.Nil(t, got.DeletionTimestamp)
+				require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+				require.Equal(t, p.Spec.Containers[0].Image, got.Spec.Containers[0].Image)
+			}
+			held.Finalizers = nil
+			require.NoError(t, live.Update(ctx, held))
+			for range 2 {
+				active, inactive, err := r.getOwnedPods(ctx, ri)
+				require.NoError(t, err)
+				run(active, inactive)
+			}
+			active, _, err := r.getOwnedPods(ctx, ri)
+			require.NoError(t, err)
+			require.Len(t, active, 3)
+			for _, p := range active {
+				require.True(t, instanceutil.EqualToRevisionHash("", p, target.Name))
+				require.Equal(t, "test:a", p.Spec.Containers[0].Image)
+			}
+		})
+	}
+}
+
 func TestGangRollbackObservations(t *testing.T) {
 	for _, tc := range []gangRollbackCase{
 		{name: "bad ordinal", label: constants.ComponentIDLabelKey},
@@ -3248,14 +3348,7 @@ func TestGangRollbackObservations(t *testing.T) {
 				},
 			}).Build()
 			recorder := record.NewFakeRecorder(30)
-			cache := interceptor.NewClient(c, interceptor.Funcs{
-				Get: func(ctx context.Context, cc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, ok := obj.(*apps.ControllerRevision); ok {
-						return fmt.Errorf("revision unavailable in cache")
-					}
-					return cc.Get(ctx, key, obj, opts...)
-				},
-			})
+			cache := cacheWithoutRevisions(c)
 			control := synccontrol.New(cache, c, recorder, nil)
 			t.Cleanup(func() {
 				control.ClearRestarting(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ri.Namespace, Name: ri.Name}})

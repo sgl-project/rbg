@@ -437,12 +437,14 @@ func (r *reconciler) completeGangHistory(ctx context.Context, instance *workload
 		live := &apps.ControllerRevision{}
 		if err := r.apiReader.Get(ctx, key, live); err != nil {
 			if apierrors.IsNotFound(err) {
-				break // A genuinely unknown member already requires a rebuild.
+				// Scale may skip a member with superseded grace. Later
+				// members still need their own revision checks.
+				continue
 			}
 			return nil, fmt.Errorf("confirm gang revision %s: %w", key, err)
 		}
 		if !metav1.IsControlledBy(live, instance) {
-			break
+			continue
 		}
 		revisions = append(revisions, live)
 	}
