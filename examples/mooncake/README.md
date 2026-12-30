@@ -31,7 +31,7 @@ A `ClusterEngineRuntimeProfile` defines reusable Pod configuration; it does not 
 
 - **Callback configuration**: The profile mounts the `mooncake-runtime-events` ConfigMap from the Store namespace read-only at `/etc/mooncake`. The callbacks are configured in `/etc/mooncake/events.yaml`. The profile is cluster-scoped, but the ConfigMap is namespaced.
 - **Instance identity**: The Downward API sets `POD_IP` from the Pod IP and `LIFECYCLE_RI_NAME` from the Pod's RoleInstance name label, so the sidecar can find its own RoleInstance. The Store Pod uses the `mooncake-runtime` ServiceAccount from the [RBAC manifest](01-rbac.yaml) to read the RoleInstance and clear signals after processing them.
-- **Master address**: The Store role scopes `engineRuntimes` to `component: store`. After injection, `targetContainers[].extraPatches` appends `MOONCAKE_MASTER_ADMIN_URL=http://s-mooncake-service-master:9003` to the `mooncake-runtime` container's environment using `/env/-`. The address belongs to this RBG, not the cluster-scoped profile. The patch does not change the main Store container's RPC or metadata addresses.
+- **Master addresses** — RBG injects `RBG_GROUP_NAME` into both Store containers. The main container uses `s-$(RBG_GROUP_NAME)-master` for RPC and metadata. The Store role uses `targetContainers[].extraPatches` to set `MOONCAKE_MASTER_ADMIN_URL` on the sidecar with the same host. To deploy under a different name, change only the RBG’s `metadata.name`. Keep it at most 54 characters so the Service name fits the 63-character limit.
 
 See the [Engine Runtime documentation](../../doc/features/engine-runtime.md) for more on injection.
 
@@ -75,7 +75,7 @@ kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=master -c moon
 kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=store -c mooncake-runtime --tail=50
 ```
 
-The Master Service exposes these addresses within the namespace:
+With the default RBG name `mooncake-service`, clients in the same namespace use these Master addresses.
 
 | Purpose | Address |
 | --- | --- |

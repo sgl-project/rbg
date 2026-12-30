@@ -31,7 +31,7 @@ kubectl explain rolebasedgroup.spec.roles.lifecycle --api-version=workloads.x-k8
 
 - **回调配置**：profile 将 Store 所在命名空间的 `mooncake-runtime-events` ConfigMap 只读挂载到 sidecar 的 `/etc/mooncake`，回调通过 `/etc/mooncake/events.yaml` 配置。profile 是集群级资源，ConfigMap 不是。
 - **实例标识**：Downward API 将 Pod IP 注入 `POD_IP`，并将 Pod 上的 RoleInstance 名称标签注入 `LIFECYCLE_RI_NAME`，使 sidecar 能定位本 Pod 所属的 RoleInstance。Store Pod 使用 [RBAC 清单](01-rbac.yaml)中的 `mooncake-runtime` ServiceAccount，由它读取 RoleInstance 并清除处理完的信号标签。
-- **Master 地址**：Store 的 `engineRuntimes` 把 `component` 指向 `store`，注入后再通过 `targetContainers[].extraPatches` 向 `mooncake-runtime` 的 `/env/-` 追加 `MOONCAKE_MASTER_ADMIN_URL=http://s-mooncake-service-master:9003`。地址由 RBG 提供，不必写进集群级 profile，也不会改写 Store 主容器的 RPC 和元数据地址。
+- **Master 地址** — RBG 会向 Store 的两个容器注入 `RBG_GROUP_NAME`。主容器使用 `s-$(RBG_GROUP_NAME)-master` 访问 RPC 和元数据服务。Store 角色通过 `targetContainers[].extraPatches` 为 sidecar 设置 `MOONCAKE_MASTER_ADMIN_URL`，使用同一个主机名。换名部署时只需修改 RBG 的 `metadata.name`。名称请控制在 54 个字符以内，以免 Service 名称超过 63 个字符后被截断。
 
 详见 [Engine Runtime 文档](../../doc/features/engine-runtime.md)。
 
@@ -75,7 +75,7 @@ kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=master -c moon
 kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=store -c mooncake-runtime --tail=50
 ```
 
-同一命名空间内的客户端使用以下 Master 服务地址：
+使用默认 RBG 名称 `mooncake-service` 时，同一命名空间内的客户端使用以下 Master 服务地址。
 
 | 用途 | 地址 |
 | --- | --- |

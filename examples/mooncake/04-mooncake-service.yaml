@@ -75,7 +75,7 @@ spec:
                     path: /env/-
                     value:
                       name: MOONCAKE_MASTER_ADMIN_URL
-                      value: "http://s-mooncake-service-master:9003"
+                      value: "http://s-$(RBG_GROUP_NAME)-master:9003"
       standalonePattern:
         template:
           spec:
@@ -89,8 +89,8 @@ spec:
                   - name: POD_IP
                     valueFrom:
                       fieldRef: {fieldPath: status.podIP}
-                  - {name: MOONCAKE_MASTER, value: "s-mooncake-service-master:50051"}
-                  - {name: MOONCAKE_TE_META_DATA_SERVER, value: "http://s-mooncake-service-master:8080/metadata"}
+                  - {name: MOONCAKE_MASTER, value: "s-$(RBG_GROUP_NAME)-master:50051"}
+                  - {name: MOONCAKE_TE_META_DATA_SERVER, value: "http://s-$(RBG_GROUP_NAME)-master:8080/metadata"}
                   - {name: MOONCAKE_GLOBAL_SEGMENT_SIZE, value: "2gb"}
                   - {name: MOONCAKE_LOCAL_BUFFER_SIZE, value: "0"}
                   - {name: MOONCAKE_PROTOCOL, value: tcp}
