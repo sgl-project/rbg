@@ -70,29 +70,30 @@ func TestMakeTestE2EForwardsFlagsIntact(t *testing.T) {
 		t.Fatalf("resolve repository root: %v", err)
 	}
 
-	filters := matrixFilters(t, repoRoot)
-	cases := make([]makeTestE2ECase, 0, len(filters)+1)
 	// The defaults are what release-test.yml and doc/dev/how_to_develop.md use,
 	// and they must select the suite the matrix coverage check compares against.
-	cases = append(cases, makeTestE2ECase{
+	cases := []makeTestE2ECase{{
 		name:     "defaults",
 		filter:   defaultFilter,
 		timeout:  "45m",
 		failFast: "true",
-	})
+	}}
 	// e2e-test.yml overrides every setting on the make command line.
-	for _, group := range slices.Sorted(maps.Keys(filters)) {
-		cases = append(cases, makeTestE2ECase{
-			name: "matrix/" + group,
-			makeVars: []string{
-				"E2E_LABEL_FILTER=" + filters[group],
-				"E2E_TIMEOUT=30m",
-				"E2E_FAIL_FAST=false",
-			},
-			filter:   filters[group],
-			timeout:  "30m",
-			failFast: "false",
-		})
+	for _, job := range matrixJobs {
+		filters := matrixFilters(t, repoRoot, job)
+		for _, group := range slices.Sorted(maps.Keys(filters)) {
+			cases = append(cases, makeTestE2ECase{
+				name: job + "/" + group,
+				makeVars: []string{
+					"E2E_LABEL_FILTER=" + filters[group],
+					"E2E_TIMEOUT=30m",
+					"E2E_FAIL_FAST=false",
+				},
+				filter:   filters[group],
+				timeout:  "30m",
+				failFast: "false",
+			})
+		}
 	}
 
 	for _, tc := range cases {

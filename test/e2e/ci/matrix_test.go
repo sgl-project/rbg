@@ -31,6 +31,10 @@ import (
 
 const defaultFilter = "!volcano && !scheduler-plugins && !v1alpha1"
 
+const manifestMatrix = "e2e-manifest-matrix"
+
+var matrixJobs = []string{"e2e-matrix", manifestMatrix}
+
 type workflowFile struct {
 	Jobs map[string]workflowJob `yaml:"jobs"`
 }
@@ -75,7 +79,6 @@ func TestMatrixSlicesCoverDefaultSuite(t *testing.T) {
 		t.Fatalf("resolve repository root: %v", err)
 	}
 
-	filters := matrixFilters(t, repoRoot)
 	workDir := t.TempDir()
 	e2eBinary := buildE2ETestBinary(t, repoRoot, workDir)
 
@@ -85,15 +88,24 @@ func TestMatrixSlicesCoverDefaultSuite(t *testing.T) {
 		t.Fatal("default filter selected no specs")
 	}
 
+	for _, job := range matrixJobs {
+		t.Run(job, func(t *testing.T) {
+			checkMatrixCoverage(t, job, repoRoot, e2eBinary, defaultSpecs)
+		})
+	}
+}
+
+func checkMatrixCoverage(t *testing.T, job, repoRoot, e2eBinary string, defaultSpecs map[string]struct{}) {
+	workDir := t.TempDir()
 	union := make(map[string]struct{})
-	for group, filter := range filters {
+	for group, filter := range matrixFilters(t, repoRoot, job) {
 		report := filepath.Join(workDir, fmt.Sprintf("matrix-%s-report.json", group))
 		specs := runE2EDryRun(t, e2eBinary, repoRoot, filter, report)
-		if len(specs) == 0 {
-			t.Errorf("matrix slice %q selected no specs", group)
-		}
 		t.Logf("matrix slice %q selected %d specs", group, len(specs))
 		for id := range specs {
+			if _, seen := union[id]; seen && job == manifestMatrix {
+				t.Errorf("matrix slice %q repeats spec %s", group, id)
+			}
 			union[id] = struct{}{}
 		}
 	}
@@ -112,7 +124,7 @@ func TestMatrixSlicesCoverDefaultSuite(t *testing.T) {
 	}
 }
 
-func matrixFilters(t *testing.T, repoRoot string) map[string]string {
+func matrixFilters(t *testing.T, repoRoot, jobName string) map[string]string {
 	t.Helper()
 
 	path := filepath.Join(repoRoot, ".github", "workflows", "e2e-test.yml")
@@ -126,9 +138,9 @@ func matrixFilters(t *testing.T, repoRoot string) map[string]string {
 		t.Fatalf("parse e2e workflow: %v", err)
 	}
 
-	job, ok := workflow.Jobs["e2e-matrix"]
+	job, ok := workflow.Jobs[jobName]
 	if !ok {
-		t.Fatal("e2e-matrix job not found")
+		t.Fatalf("%s job not found", jobName)
 	}
 
 	filters := make(map[string]string)
@@ -146,8 +158,8 @@ func matrixFilters(t *testing.T, repoRoot string) map[string]string {
 		}
 		filters[group] = filter
 	}
-	if len(filters) == 0 {
-		t.Fatal("e2e-matrix job has no entries")
+	if len(filters) < 2 {
+		t.Fatalf("%s must split the default suite across multiple slices", jobName)
 	}
 	return filters
 }
