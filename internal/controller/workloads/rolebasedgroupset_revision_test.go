@@ -204,8 +204,8 @@ func TestSyncRollingGroupSet_ObservedLifecycleChildAdvancesPartitionRelease(t *t
 	current := &groupSetRevision{name: "v1", template: currentTemplate}
 	update := &groupSetRevision{name: "v2", template: updateTemplate}
 
-	readyChild := func(set *workloadsv1alpha2.RoleBasedGroupSet) *workloadsv1alpha2.RoleBasedGroup {
-		child := revisionTestReadyChild(set, 0, current)
+	readyChild := func(set *workloadsv1alpha2.RoleBasedGroupSet, index int) *workloadsv1alpha2.RoleBasedGroup {
+		child := revisionTestReadyChild(set, index, current)
 		child.Generation = 2
 		child.Status.ObservedGeneration = 2
 		child.Status.Conditions[0].ObservedGeneration = 2
@@ -229,7 +229,7 @@ func TestSyncRollingGroupSet_ObservedLifecycleChildAdvancesPartitionRelease(t *t
 				Type:           workloadsv1alpha2.InPlaceUpdateStrategyType,
 				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
 			}
-			child := readyChild(set)
+			child := readyChild(set, 0)
 			child.Status.ObservedGeneration = tc.observedGeneration
 			r, updates := revisionTestRollingReconciler(t, set, child)
 
@@ -242,6 +242,114 @@ func TestSyncRollingGroupSet_ObservedLifecycleChildAdvancesPartitionRelease(t *t
 			}
 		})
 	}
+	t.Run("recreate waits for ready surge and reclaims it after replacement", func(t *testing.T) {
+		set := revisionTestRollingSet(1, update)
+		set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+		set.Spec.RolloutStrategy.MaxUnavailable = ptr.To(intstr.FromInt(0))
+		set.Spec.RolloutStrategy.MaxSurge = ptr.To(intstr.FromInt(1))
+		child := readyChild(set, 0)
+		r, _ := revisionTestRollingReconciler(t, set, child)
+
+		_, children := revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 2)
+		changed, _ := revisionTestSync(t, r, set, current, update)
+		require.False(t, changed)
+		require.Equal(t, child.UID, revisionTestGetChild(t, r, set, 0).UID)
+
+		revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 1))
+		_, children = revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 1)
+		require.Equal(t, "test-1", children.Items[0].Name)
+		_, children = revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 2)
+		base := revisionTestGetChild(t, r, set, 0)
+		require.True(t, r.groupSetMatchesRevision(base, update))
+		revisionTestMarkReady(t, r, base)
+		_, children = revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 1)
+		require.Equal(t, base.Name, children.Items[0].Name)
+	})
+
+	t.Run("held rolling child cannot back deletion of the only stable child", func(t *testing.T) {
+		set := revisionTestRollingSet(2, update)
+		set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+		set.Spec.RolloutStrategy.Partition = ptr.To(intstr.FromInt(1))
+		r, _ := revisionTestRollingReconciler(t, set, readyChild(set, 0), revisionTestReadyChild(set, 1, current))
+		changed, children := revisionTestSync(t, r, set, current, update)
+		require.False(t, changed)
+		require.Len(t, children.Items, 2)
+		revisionTestMarkReady(t, r, revisionTestGetChild(t, r, set, 0))
+		_, children = revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 1)
+		require.Equal(t, "test-0", children.Items[0].Name)
+	})
+
+	t.Run("reserve serving capacity between replacements", func(t *testing.T) {
+		set := revisionTestRollingSet(2, update)
+		set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+		r, _ := revisionTestRollingReconciler(t, set, readyChild(set, 0), readyChild(set, 1))
+		_, children := revisionTestSync(t, r, set, current, update)
+		require.Len(t, children.Items, 1)
+		require.Equal(t, "test-0", children.Items[0].Name)
+	})
+}
+
+func TestGroupSetRolloutObservation(t *testing.T) {
+	current := &groupSetRevision{name: "v1", template: revisionTestTemplate(nil)}
+	update := &groupSetRevision{name: "v2", template: revisionTestTemplate(nil)}
+	set := revisionTestRollingSet(1, update)
+	r := &RoleBasedGroupSetReconciler{}
+	for _, tc := range []struct {
+		name      string
+		marker    string
+		stale     bool
+		request   bool
+		hold      bool
+		liveHooks bool
+		serving   int
+	}{
+		{name: "ordinary rolling group"},
+		{name: "old lifecycle marker", marker: "1"},
+		{name: "unobserved write", marker: "2", stale: true, hold: true, liveHooks: true},
+		{name: "pending request keeps hooks live without capacity", marker: "2", request: true, liveHooks: true},
+		{name: "observed write", marker: "2", liveHooks: true, serving: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := revisionTestReadyChild(set, 0, current)
+			child.Generation = 2
+			child.Status.ObservedGeneration = 2
+			child.Status.Conditions = append(child.Status.Conditions, metav1.Condition{
+				Type: string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress), Status: metav1.ConditionTrue, ObservedGeneration: 2,
+			})
+			if tc.marker != "" {
+				child.Annotations[groupSetLifecycleGenerationAnnotation] = tc.marker
+			}
+			if tc.stale {
+				child.Status.ObservedGeneration--
+			}
+			if tc.request {
+				child.Annotations[constants.RolloutRequestAnnotationKey] = "next"
+			}
+			got := r.observeGroupSetChild(set, child, update, 0)
+			assert.Equal(t, tc.hold, got.hold)
+			assert.Equal(t, tc.liveHooks, got.liveHooks)
+			assert.Equal(t, groupSetCapacity{serving: tc.serving}, got.cost)
+		})
+	}
+}
+
+func TestGroupSetBudgetShortfall(t *testing.T) {
+	// Two stable and one serving-only group. A single ready surge contributes
+	// to both counts, even when a batch exhausts both budgets.
+	b := groupSetBudget{current: groupSetCapacity{available: 2, serving: 3}, floor: 2}
+	stable := groupSetChild{cost: groupSetCapacity{available: 1, serving: 1}}
+	rolling := groupSetChild{cost: groupSetCapacity{serving: 1}}
+	require.Equal(t, 2, b.shortfall(b.current))
+	require.False(t, b.tryReserve(stable))
+	require.True(t, b.tryReserve(rolling))
+	require.False(t, b.tryReserve(rolling))
+	require.False(t, b.tryReserve(groupSetChild{hold: true}))
+	require.True(t, b.tryReserve(groupSetChild{}), "a blocked candidate must not prevent repair")
 }
 
 // A lifecycle-only write advances a serving child's generation. Until the child's controller
@@ -324,11 +432,11 @@ func TestSyncRollingGroupSetScalingAdapterLabelNoRollout(t *testing.T) {
 				before := revisionTestGetChild(t, r, set, 0)
 				limits, err := resolveGroupSetRollout(set)
 				require.NoError(t, err)
-				outdated, accounting := r.classifyGroupSetChildrenForRollout(
-					map[int]*workloadsv1alpha2.RoleBasedGroup{0: child}, 1, limits, revision)
-				assert.Empty(t, outdated, "a controller marker is not rollout drift")
-				assert.Zero(t, accounting.servingOutdated)
-				assert.Equal(t, 1, accounting.readyBase)
+				children := &workloadsv1alpha2.RoleBasedGroupList{Items: []workloadsv1alpha2.RoleBasedGroup{*child}}
+				snapshot := r.observeGroupSet(set, children, limits, revision)
+				assert.Empty(t, snapshot.outdated, "a controller marker is not rollout drift")
+				assert.Zero(t, snapshot.targets)
+				assert.Equal(t, 1, snapshot.base.available)
 				assert.True(t, r.groupSetMatchesRevision(child, revision))
 				for pass := 0; pass < 2; pass++ {
 					changed, children := revisionTestSync(t, r, set, revision, revision)
@@ -1269,9 +1377,15 @@ func TestWarmUpGroupSetSurge_BoundedByRemainingWork(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 			r := &RoleBasedGroupSetReconciler{client: c, apiReader: c, scheme: scheme}
 			limits := groupSetRolloutLimits{maxSurge: tt.maxSurge, maxUnavailable: tt.maxUnavailable}
-			accounting := groupSetSurgeAccounting{servingOutdated: tt.servingOutdated, readyBase: tt.readyBase}
-			changed, err := r.warmUpGroupSetSurge(ctx, set, existing, 4, limits, update,
-				accounting, tt.maxSurge-len(tt.existingSurge))
+			snapshot := &groupSetSnapshot{
+				existing: existing,
+				budget:   groupSetBudget{floor: 4 - limits.maxUnavailable},
+				base:     groupSetCapacity{available: tt.readyBase, serving: tt.readyBase},
+				targets:  groupSetCapacity{available: tt.servingOutdated, serving: tt.servingOutdated},
+				surge:    make([]groupSetChild, len(tt.existingSurge)),
+			}
+			changed, err := r.warmUpGroupSetSurge(ctx, set, snapshot, 4, limits, update,
+				tt.maxSurge-len(tt.existingSurge))
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantCreated > 0, changed)
 			children := &workloadsv1alpha2.RoleBasedGroupList{}
@@ -1367,7 +1481,8 @@ func TestSyncRollingGroupSet_OversizedSurgeConverges(t *testing.T) {
 			children := &workloadsv1alpha2.RoleBasedGroupList{}
 			for step := 0; step < 12; step++ {
 				require.NoError(t, c.List(ctx, children, client.InNamespace(set.Namespace)))
-				_, err := r.syncRollingGroupSet(ctx, set, children, current, update, limits)
+				snapshot := r.observeGroupSet(set, children, limits, update)
+				_, err := r.syncRollingGroupSet(ctx, set, snapshot, current, update, limits)
 				require.NoError(t, err)
 				require.NoError(t, c.List(ctx, children, client.InNamespace(set.Namespace)))
 				ready, surge := 0, 0
@@ -1394,7 +1509,7 @@ func TestSyncRollingGroupSet_OversizedSurgeConverges(t *testing.T) {
 			}
 			assert.Equal(t, 4-partition, peakSurge)
 			assert.Len(t, children.Items, 4)
-			assert.True(t, r.groupSetPartitionReady(set, children, update, partition))
+			assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{partition: partition}, update).partitionReady)
 		})
 	}
 }
@@ -1586,7 +1701,8 @@ func revisionTestSync(t *testing.T, r *RoleBasedGroupSetReconciler, set *workloa
 	require.NoError(t, err)
 	children, err := r.listRollingGroupSetChildren(ctx, set)
 	require.NoError(t, err)
-	changed, err := r.syncRollingGroupSet(ctx, set, children, current, update, limits)
+	snapshot := r.observeGroupSet(set, children, limits, update)
+	changed, err := r.syncRollingGroupSet(ctx, set, snapshot, current, update, limits)
 	require.NoError(t, err)
 	children, err = r.listRollingGroupSetChildren(ctx, set)
 	require.NoError(t, err)
@@ -1950,7 +2066,7 @@ func TestSyncRollingGroupSet_MetadataOnlyUpdateHoldsBudgetUntilAcknowledged(t *t
 	}
 	changed, children := revisionTestSync(t, r, set, current, update)
 	assert.False(t, changed)
-	assert.True(t, r.groupSetPartitionReady(set, children, update, 0))
+	assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{}, update).partitionReady)
 	assert.Equal(t, []string{"test-2", "test-1", "test-0"}, *updates)
 }
 
@@ -2007,7 +2123,7 @@ func TestSyncRollingGroupSet_ReplicaUpdatesWaitForCompletion(t *testing.T) {
 			}
 			changed, children := revisionTestSync(t, r, set, current, update)
 			assert.False(t, changed)
-			assert.True(t, r.groupSetPartitionReady(set, children, update, 0))
+			assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{}, update).partitionReady)
 			assert.Equal(t, []string{"test-1", "test-0"}, *updates)
 		})
 	}
@@ -2052,7 +2168,7 @@ func TestSyncRollingGroupSet_RecreateReplicaUpdateUsesReadySurge(t *testing.T) {
 	require.True(t, changed, "finished scaling must reclaim surplus surge")
 	assert.Len(t, children.Items, 2)
 	assert.Equal(t, []string{"test-1", "test-0"}, *updates)
-	assert.True(t, r.groupSetPartitionReady(set, children, update, 0))
+	assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{}, update).partitionReady)
 }
 
 func TestSyncRollingGroupSet_InPlaceUpdateFullSpecAndMetadata(t *testing.T) {
@@ -2142,12 +2258,12 @@ func TestSyncRollingGroupSet_InPlaceUpdateFullSpecAndMetadata(t *testing.T) {
 	assert.Equal(t, int64(2), child.Generation, "metadata-only Updates must not bump generation")
 	changed, children := revisionTestSync(t, r, set, current, cleared)
 	assert.False(t, changed)
-	assert.False(t, r.groupSetPartitionReady(set, children, cleared, 0),
+	assert.False(t, r.observeGroupSet(set, children, groupSetRolloutLimits{}, cleared).partitionReady,
 		"the unchanged generation must not let the stale Ready status complete a metadata-only update")
 	revisionTestMarkReady(t, r, child)
 	changed, children = revisionTestSync(t, r, set, current, cleared)
 	assert.False(t, changed)
-	assert.True(t, r.groupSetPartitionReady(set, children, cleared, 0))
+	assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{}, cleared).partitionReady)
 	assert.Equal(t, []string{"test-0", "test-0"}, *updates)
 }
 
@@ -2180,7 +2296,8 @@ func TestSyncRollingGroupSet_InPlaceUpdateIgnoresStoredSurge(t *testing.T) {
 							assert.Less(t, index, 3, "only base ordinals may exist")
 							assert.Equal(t, types.UID("original-"+child.Name), child.UID)
 						}
-						require.NoError(t, r.updateRollingGroupSetStatus(context.Background(), set, children, current, update, limits))
+						snapshot := r.observeGroupSet(set, children, limits, update)
+						require.NoError(t, r.updateRollingGroupSetStatus(context.Background(), set, snapshot, current, update, limits))
 						assert.Equal(t, int32(3), set.Status.Replicas)
 						assert.Equal(t, ready, set.Status.ReadyReplicas)
 						assert.Equal(t, int32(3)-updated, set.Status.CurrentReplicas)
@@ -2213,7 +2330,7 @@ func TestSyncRollingGroupSet_InPlaceUpdateIgnoresStoredSurge(t *testing.T) {
 							assert.False(t, changed, "wait for the in-flight group, without creating surge")
 							assert.Equal(t, wantUpdates, *updates)
 							checkCounts(children, 2, int32(3-index), int32(2-index))
-							assert.False(t, r.groupSetPartitionReady(set, children, update, partition))
+							assert.False(t, r.observeGroupSet(set, children, groupSetRolloutLimits{partition: partition}, update).partitionReady)
 						}
 						revisionTestMarkReady(t, r, child)
 					}
@@ -2222,7 +2339,7 @@ func TestSyncRollingGroupSet_InPlaceUpdateIgnoresStoredSurge(t *testing.T) {
 					assert.False(t, changed, "no surge needs reclaiming after an in-place rollout")
 					assert.Equal(t, wantUpdates, *updates)
 					checkCounts(children, 3, int32(3-partition), int32(3-partition))
-					assert.True(t, r.groupSetPartitionReady(set, children, update, partition))
+					assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{partition: partition}, update).partitionReady)
 				})
 			}
 		}
@@ -2289,7 +2406,7 @@ func TestSyncRollingGroupSet_EmptyStrategyUpdatesInPlace(t *testing.T) {
 			}
 			changed, children := revisionTestSync(t, r, set, current, update)
 			assert.False(t, changed)
-			assert.True(t, r.groupSetPartitionReady(set, children, update, 0))
+			assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{}, update).partitionReady)
 			assert.Equal(t, []string{"test-2", "test-1", "test-0"}, *updates)
 		})
 	}
@@ -2370,7 +2487,7 @@ func TestSyncRollingGroupSet_RecreateToInPlaceUpdateReclaimsStoredSurgeWithinBud
 	changed, children = revisionTestSync(t, r, set, current, update)
 	assert.False(t, changed)
 	require.Len(t, children.Items, 3)
-	assert.True(t, r.groupSetPartitionReady(set, children, update, 0))
+	assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{}, update).partitionReady)
 	for i := range children.Items {
 		child := &children.Items[i]
 		assert.Equal(t, types.UID("original-"+child.Name), child.UID, "base groups must not be recreated after the switch")
@@ -2444,7 +2561,7 @@ func TestSyncRollingGroupSet_InPlaceUpdateRapidTemplateChangeAndRollback(t *test
 			changed, children = revisionTestSync(t, r, set, current, latest)
 			assert.False(t, changed)
 			require.Len(t, children.Items, 3)
-			assert.True(t, r.groupSetPartitionReady(set, children, latest, 0))
+			assert.True(t, r.observeGroupSet(set, children, groupSetRolloutLimits{}, latest).partitionReady)
 			assert.Equal(t, wantUpdates, *updates)
 			for i := range children.Items {
 				child := &children.Items[i]
@@ -2490,7 +2607,8 @@ func TestSyncRollingGroupSet_StrategiesRecoverMissingOrdinals(t *testing.T) {
 			assert.Equal(t, "3", storedSet.Annotations[groupSetReplicasAnnotation])
 			limits, err := resolveGroupSetRollout(set)
 			require.NoError(t, err)
-			require.NoError(t, r.updateRollingGroupSetStatus(context.Background(), set, children, current, update, limits))
+			snapshot := r.observeGroupSet(set, children, limits, update)
+			require.NoError(t, r.updateRollingGroupSetStatus(context.Background(), set, snapshot, current, update, limits))
 			assert.Equal(t, int32(3), set.Status.Replicas)
 			assert.Equal(t, int32(1), set.Status.ReadyReplicas)
 			assert.Equal(t, int32(2), set.Status.CurrentReplicas)
