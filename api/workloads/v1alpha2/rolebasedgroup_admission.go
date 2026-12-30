@@ -64,9 +64,6 @@ func validateRBGStaticSpec(rbg *RoleBasedGroup) []error {
 	if err := ValidateRoleTemplateReferences(rbg); err != nil {
 		errs = append(errs, fmt.Errorf("invalid template references: %w", err))
 	}
-	if err := validateRoleInstanceLifecycle(rbg); err != nil {
-		errs = append(errs, err)
-	}
 	return errs
 }
 
@@ -96,26 +93,36 @@ func submittedThroughV1alpha2(ctx context.Context) bool {
 	return requested.Version == GroupVersion.Version
 }
 
-func validateRoleInstanceLifecycle(rbg *RoleBasedGroup) error {
-	return validateRoleInstanceLifecycleList("spec.roles", rbg.Spec.Roles)
+func unsupportedLifecycleBackend(role *RoleSpec) bool {
+	return role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType ||
+		unsupportedLifecyclePattern(role.Annotations[constants.RoleInstancePatternKey])
 }
 
-func validateRoleInstanceLifecycleList(path string, roles []RoleSpec) error {
+func validateRoleInstanceLifecycleList(path string, oldRoles, roles []RoleSpec) error {
+	// Roles may move between indices. Only the same named role with active
+	// hooks can carry a lifecycle exemption across an update.
+	previous := make(map[string]*RoleSpec)
+	for i := range oldRoles {
+		if HasRoleInstanceLifecycleHooks(oldRoles[i].Lifecycle) {
+			previous[oldRoles[i].Name] = &oldRoles[i]
+		}
+	}
 	var errs []error
 	for i := range roles {
 		role := &roles[i]
 		if !HasRoleInstanceLifecycleHooks(role.Lifecycle) {
 			continue
 		}
-		pattern := role.Annotations[constants.RoleInstancePatternKey]
-		if role.GetWorkloadType() != constants.RoleInstanceSetWorkloadType ||
-			(pattern != "" && pattern != string(constants.StatefulPattern)) {
-			errs = append(errs, newLifecycleViolation(role.Name, "backend",
-				"", "", fmt.Sprintf("%s[%d].lifecycle requires the native Stateful RoleInstanceSet backend",
-					path, i)))
+		old := previous[role.Name]
+		var prior *RoleInstanceLifecycle
+		if old != nil {
+			prior = old.Lifecycle
 		}
-		if err := validateRoleInstanceLifecycleConfig(role.Name,
-			fmt.Sprintf("%s[%d].lifecycle", path, i), role.Lifecycle, nil); err != nil {
+		field := fmt.Sprintf("%s[%d].lifecycle", path, i)
+		if unsupportedLifecycleBackend(role) && (old == nil || !unsupportedLifecycleBackend(old)) {
+			errs = append(errs, fmt.Errorf("%s requires the native Stateful RoleInstanceSet backend", field))
+		}
+		if err := validateLifecycle(field, role.Lifecycle, nil, prior, nil); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -148,6 +155,9 @@ func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtim
 		allErrs = append(allErrs, err)
 	}
 	allErrs = append(allErrs, validateRBGStaticSpec(rbg)...)
+	if err := validateRoleInstanceLifecycleList("spec.roles", nil, rbg.Spec.Roles); err != nil {
+		allErrs = append(allErrs, err)
+	}
 	if err := validateNoNewEngineRuntimeViolations(rbg.Spec.Roles, nil); err != nil {
 		allErrs = append(allErrs, err)
 	}
@@ -207,6 +217,9 @@ func (v *RoleBasedGroupValidator) ValidateUpdate(ctx context.Context, oldObj, ne
 		// the ratchet as if it had always been violating.
 		managed := isRBGSetManaged(oldRBG) || isRBGSetManaged(rbg)
 		allErrs = append(allErrs, ratchetUpdateableSpec(oldRBG, rbg, isRBGSetManaged(oldRBG), managed)...)
+		if err := validateRoleInstanceLifecycleList("spec.roles", oldRBG.Spec.Roles, rbg.Spec.Roles); err != nil {
+			allErrs = append(allErrs, err)
+		}
 		if submittedThroughV1alpha2(ctx) {
 			if err := validateNoNewPatternlessRoles("spec.roles", rbg.Spec.Roles, oldRBG.Spec.Roles); err != nil {
 				allErrs = append(allErrs, err)
@@ -309,10 +322,6 @@ func violationKeys(err error) []string {
 	leaves := violationLeaves(err)
 	keys := make([]string, 0, len(leaves))
 	for _, leaf := range leaves {
-		if keyed, ok := leaf.(interface{ violationKey() string }); ok {
-			keys = append(keys, keyed.violationKey())
-			continue
-		}
 		if statusErr, ok := leaf.(*apierrors.StatusError); ok && statusErr.Status().Details != nil {
 			for _, cause := range statusErr.Status().Details.Causes {
 				keys = append(keys, fmt.Sprintf("%s: %s: %s",

@@ -77,183 +77,146 @@ func (lifecycle *RoleInstanceLifecycle) Effective() *RoleInstanceLifecycle {
 // the user declares elsewhere are deliberately not checked: both sides are
 // user configuration, and the check could not see TemplateRef-resolved labels
 // without cross-resource admission reads.
-//
-// Each violation is returned as its own leaf error so admission can compare
-// old and new individually (ratcheting) and partial repairs stay possible.
 func ValidateRoleInstanceLifecycle(
 	path string,
 	lifecycle *RoleInstanceLifecycle,
 	selector *metav1.LabelSelector,
 ) error {
-	return validateRoleInstanceLifecycleConfig(path, path, lifecycle, selector)
+	return validateLifecycle(path, lifecycle, selector, nil, nil)
 }
 
-// lifecycleViolation is one static lifecycle violation. Admission compares
-// violationKey across updates, so identity is based on the owning role name,
-// hook and signal key while the message keeps the display path with indices.
-type lifecycleViolation struct {
-	key string
-	msg string
+// A selector may reference a key in both ways. Each is a separate rule.
+type selectorUse struct {
+	label, expression bool
 }
 
-func (v lifecycleViolation) Error() string        { return v.msg }
-func (v lifecycleViolation) violationKey() string { return v.key }
-
-func newLifecycleViolation(identity, kind, hookName, signalKey, msg string) error {
-	keyParts := []string{identity, kind}
-	if hookName != "" {
-		keyParts = append(keyParts, hookName)
+func selectorUses(selector *metav1.LabelSelector, key string) selectorUse {
+	if selector == nil {
+		return selectorUse{}
 	}
-	if signalKey != "" {
-		keyParts = append(keyParts, signalKey)
-	}
-	return lifecycleViolation{key: strings.Join(keyParts, "\x00"), msg: msg}
+	_, label := selector.MatchLabels[key]
+	expression := slices.ContainsFunc(selector.MatchExpressions, func(e metav1.LabelSelectorRequirement) bool {
+		return e.Key == key
+	})
+	return selectorUse{label: label, expression: expression}
 }
 
-func validateRoleInstanceLifecycleConfig(
-	identity string,
-	path string,
-	lifecycle *RoleInstanceLifecycle,
-	selector *metav1.LabelSelector,
-) error {
+func (u selectorUse) any() bool { return u.label || u.expression }
+
+// Passing no previous lifecycle gives CREATE and the controller strict validation.
+// UPDATE matches signals by hook and key, independent of diagnostic text.
+func validateLifecycle(path string, lifecycle *RoleInstanceLifecycle, selector *metav1.LabelSelector,
+	old *RoleInstanceLifecycle, oldSelector *metav1.LabelSelector) error {
 	if !HasRoleInstanceLifecycleHooks(lifecycle) {
 		return nil
 	}
-
 	var errs []error
-	for _, hookName := range LifecycleHookNames() {
-		hook := RoleInstanceLifecycleHookFor(lifecycle, hookName)
+	for _, name := range LifecycleHookNames() {
+		hook := RoleInstanceLifecycleHookFor(lifecycle, name)
 		if hook == nil {
 			continue
 		}
-		if len(hook.SignalLabels) == 0 {
-			errs = append(errs, newLifecycleViolation(identity, "empty-signal-labels", hookName, "",
-				fmt.Sprintf("%s.%s.signalLabels must not be empty", path, hookName)))
-			continue
+		previous := RoleInstanceLifecycleHookFor(old, name)
+		var oldLabels map[string]string
+		if previous != nil {
+			oldLabels = previous.SignalLabels
+		}
+		field := path + "." + name + ".signalLabels"
+		if len(hook.SignalLabels) == 0 && (previous == nil || len(oldLabels) != 0) {
+			errs = append(errs, fmt.Errorf("%s must not be empty", field))
 		}
 		for key, value := range hook.SignalLabels {
-			if key == "" {
-				errs = append(errs, newLifecycleViolation(identity, "empty-signal-label-key", hookName, "",
-					fmt.Sprintf("%s.%s.signalLabels key must not be empty", path, hookName)))
-				continue
-			}
-			if strings.HasPrefix(key, constants.RBGPrefix) {
-				errs = append(errs, newLifecycleViolation(identity, "reserved-prefix", hookName, key,
-					fmt.Sprintf("%s.%s.signalLabels[%s] uses reserved prefix %q", path, hookName, key, constants.RBGPrefix)))
-				continue
-			}
-			if key == apps.ControllerRevisionHashLabelKey || key == apps.StatefulSetPodNameLabel {
-				errs = append(errs, newLifecycleViolation(identity, "controller-owned-label", hookName, key,
-					fmt.Sprintf("%s.%s.signalLabels[%s] collides with a controller-owned label", path, hookName, key)))
-				continue
-			}
-			if reasons := kubevalidation.IsQualifiedName(key); len(reasons) > 0 {
-				errs = append(errs, newLifecycleViolation(identity, "invalid-label-key", hookName, key,
-					fmt.Sprintf("%s.%s.signalLabels[%s] is not a valid Kubernetes label key: %s",
-						path, hookName, key, strings.Join(reasons, ", "))))
-				continue
-			}
-			if reasons := kubevalidation.IsValidLabelValue(value); len(reasons) > 0 {
-				errs = append(errs, newLifecycleViolation(identity, "invalid-label-value", hookName, key,
-					fmt.Sprintf("%s.%s.signalLabels[%s] has invalid value %q: %s",
-						path, hookName, key, value, strings.Join(reasons, ", "))))
-				continue
-			}
-			if selector != nil {
-				if _, found := selector.MatchLabels[key]; found {
-					errs = append(errs, newLifecycleViolation(identity, "selector-match-label", hookName, key,
-						fmt.Sprintf("%s.%s.signalLabels[%s] collides with the owning selector",
-							path, hookName, key)))
-				}
-				for _, expression := range selector.MatchExpressions {
-					if expression.Key == key {
-						errs = append(errs, newLifecycleViolation(identity, "selector-expression", hookName, key,
-							fmt.Sprintf("%s.%s.signalLabels[%s] collides with owning selector expression %q",
-								path, hookName, key, expression.Key)))
-						break
-					}
-				}
-			}
+			errs = append(errs, validateSignal(field, key, value, oldLabels, selector, oldSelector)...)
 		}
 	}
 
-	if selector != nil {
-		selectorKeys := make(map[string]struct{}, len(selector.MatchLabels)+len(selector.MatchExpressions))
-		for key := range selector.MatchLabels {
-			selectorKeys[key] = struct{}{}
+	for _, key := range []string{constants.RoleInstanceLifecycleHookStateKey, constants.RoleInstancePreDeleteGuardLabelKey} {
+		if selectorUses(selector, key).any() &&
+			(!HasRoleInstanceLifecycleHooks(old) || !selectorUses(oldSelector, key).any()) {
+			errs = append(errs, fmt.Errorf("selector key %s is reserved for RoleInstance lifecycle coordination", key))
 		}
-		for _, expression := range selector.MatchExpressions {
-			selectorKeys[expression.Key] = struct{}{}
-		}
-		for key := range selectorKeys {
-			if key == constants.RoleInstanceLifecycleHookStateKey || key == constants.RoleInstancePreDeleteGuardLabelKey {
-				errs = append(errs, newLifecycleViolation(identity, "selector-reserved-key", "", key,
-					fmt.Sprintf("selector key %s is reserved for RoleInstance lifecycle coordination", key)))
-			}
-		}
-	}
-
-	return sortedAggregate(errs)
-}
-
-// sortedAggregate returns the violations as one error whose leaves are the
-// individual violations, in a stable order.
-func sortedAggregate(errs []error) error {
-	if len(errs) == 0 {
-		return nil
 	}
 	slices.SortFunc(errs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
 	return utilerrors.NewAggregate(errs)
 }
 
-// ValidateRoleInstanceSetLifecycle validates a standalone or RBG-owned
-// RoleInstanceSet's new lifecycle snapshot and its mutual exclusion with the
-// legacy RoleInstanceSet protocol.
+func validateSignal(field, key, value string, oldLabels map[string]string, selector, oldSelector *metav1.LabelSelector) []error {
+	oldValue, existed := oldLabels[key]
+	var prior selectorUse
+	if existed {
+		prior = selectorUses(oldSelector, key)
+	}
+	current := selectorUses(selector, key)
+	if existed && oldValue == value && prior == current {
+		return nil
+	}
+	if err := validateSignalKey(field, key); err != nil {
+		if !existed {
+			return []error{err}
+		}
+		return nil
+	}
+	var errs []error
+	// Preserve the existing exemption for an already invalid value at this key.
+	// Selector membership is independent of the value, even when invalid.
+	if reasons := kubevalidation.IsValidLabelValue(value); len(reasons) > 0 &&
+		(!existed || len(kubevalidation.IsValidLabelValue(oldValue)) == 0) {
+		errs = append(errs, fmt.Errorf("%s[%s] has invalid value %q: %s",
+			field, key, value, strings.Join(reasons, ", ")))
+	}
+	if current.label && !prior.label {
+		errs = append(errs, fmt.Errorf("%s[%s] collides with the owning selector", field, key))
+	}
+	if current.expression && !prior.expression {
+		errs = append(errs, fmt.Errorf("%s[%s] collides with owning selector expression %q", field, key, key))
+	}
+	return errs
+}
+
+func validateSignalKey(field, key string) error {
+	switch {
+	case key == "":
+		return fmt.Errorf("%s key must not be empty", field)
+	case strings.HasPrefix(key, constants.RBGPrefix):
+		return fmt.Errorf("%s[%s] uses reserved prefix %q", field, key, constants.RBGPrefix)
+	case key == apps.ControllerRevisionHashLabelKey || key == apps.StatefulSetPodNameLabel:
+		return fmt.Errorf("%s[%s] collides with a controller-owned label", field, key)
+	}
+	if reasons := kubevalidation.IsQualifiedName(key); len(reasons) > 0 {
+		return fmt.Errorf("%s[%s] is not a valid Kubernetes label key: %s", field, key, strings.Join(reasons, ", "))
+	}
+	return nil
+}
+
+// ValidateRoleInstanceSetLifecycle strictly validates the current snapshot.
 func ValidateRoleInstanceSetLifecycle(set *RoleInstanceSet) error {
+	return validateSetLifecycle(nil, set)
+}
+
+func unsupportedLifecyclePattern(pattern string) bool {
+	return pattern != "" && pattern != string(constants.StatefulPattern)
+}
+
+func validateSetLifecycle(old, set *RoleInstanceSet) error {
 	lifecycle := set.Spec.RoleInstanceTemplate.Lifecycle
 	if !HasRoleInstanceLifecycleHooks(lifecycle) {
 		return nil
 	}
+	if old == nil || !HasRoleInstanceLifecycleHooks(old.Spec.RoleInstanceTemplate.Lifecycle) {
+		old = &RoleInstanceSet{}
+	}
 	var errs []error
-	if pattern := set.Annotations[constants.RoleInstancePatternKey]; pattern != "" && pattern != string(constants.StatefulPattern) {
+	if unsupportedLifecyclePattern(set.Annotations[constants.RoleInstancePatternKey]) &&
+		!unsupportedLifecyclePattern(old.Annotations[constants.RoleInstancePatternKey]) {
 		errs = append(errs, fmt.Errorf("spec.roleInstanceTemplate.lifecycle requires the native Stateful RoleInstanceSet pattern"))
 	}
-	if set.Spec.Lifecycle != nil {
+	if set.Spec.Lifecycle != nil && old.Spec.Lifecycle == nil {
 		errs = append(errs, fmt.Errorf(
 			"RoleInstanceSet.spec.roleInstanceTemplate.lifecycle and legacy spec.lifecycle cannot both be non-empty"))
 	}
-	if err := ValidateRoleInstanceLifecycle(
-		"spec.roleInstanceTemplate.lifecycle", lifecycle, set.Spec.Selector); err != nil {
+	if err := validateLifecycle("spec.roleInstanceTemplate.lifecycle", lifecycle, set.Spec.Selector,
+		old.Spec.RoleInstanceTemplate.Lifecycle, old.Spec.Selector); err != nil {
 		errs = append(errs, err)
 	}
 	return utilerrors.NewAggregate(errs)
-}
-
-// ratchetRoleInstanceSetLifecycle rejects only lifecycle violations the update
-// newly introduces. Update webhooks also see finalizer-only and label-only
-// patches, so a persisted invalid snapshot must stay fixable.
-func ratchetRoleInstanceSetLifecycle(oldSet, newSet *RoleInstanceSet) error {
-	newErr := ValidateRoleInstanceSetLifecycle(newSet)
-	if newErr == nil {
-		return nil
-	}
-	oldViolation := make(map[string]bool)
-	for _, key := range violationKeys(ValidateRoleInstanceSetLifecycle(oldSet)) {
-		oldViolation[key] = true
-	}
-	return ratchetError(newErr, oldViolation)
-}
-
-// ratchetRoleInstanceLifecycleList applies the same per-violation ratchet to
-// the role lifecycle list shared by RoleBasedGroup and RoleBasedGroupSet.
-func ratchetRoleInstanceLifecycleList(path string, oldRoles, newRoles []RoleSpec) error {
-	newErr := validateRoleInstanceLifecycleList(path, newRoles)
-	if newErr == nil {
-		return nil
-	}
-	oldViolation := make(map[string]bool)
-	for _, key := range violationKeys(validateRoleInstanceLifecycleList(path, oldRoles)) {
-		oldViolation[key] = true
-	}
-	return ratchetError(newErr, oldViolation)
 }
