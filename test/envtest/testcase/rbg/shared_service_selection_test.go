@@ -22,6 +22,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +33,7 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
@@ -150,6 +152,84 @@ var _ = Describe("SharedServiceSelection", func() {
 			})).To(Succeed())
 		}
 	}
+
+	DescribeTable("refreshes addressRefs when the referenced Service changes", func(strategy workloadsv1alpha2.UpdateStrategyType) {
+		for _, name := range []string{"target-a", "target-b"} {
+			Expect(testutil.K8sClient.Create(testutil.Ctx, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNs},
+				Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Ports: []corev1.ServicePort{{Port: 80}}},
+			})).To(Succeed())
+		}
+		role := workloadsv1alpha2.RoleSpec{
+			Name: "worker", Replicas: ptr.To(int32(1)),
+			RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+				Type:          workloadsv1alpha2.RollingUpdateStrategyType,
+				RollingUpdate: &workloadsv1alpha2.RollingUpdate{Type: strategy},
+			},
+			Pattern: workloadsv1alpha2.Pattern{CustomComponentsPattern: &workloadsv1alpha2.CustomComponentsPattern{
+				Components: []workloadsv1alpha2.InstanceComponent{
+					{Name: "main", ServiceName: "target-a", Template: nginxPodTemplate()},
+					{Name: "peer", Template: nginxPodTemplate(), Annotations: map[string]string{
+						componentdiscovery.ComponentDiscoveryAnnotationKey: `{"addressRefs":[{"env":"MAIN_HOST","component":"main"}]}`,
+					}},
+					{Name: "other", Template: nginxPodTemplate()},
+				},
+			}},
+		}
+		rbg := createRbg("address-refs", role)
+		waitForRollout := func(service, previousHash string) map[string]corev1.Pod {
+			var pods map[string]corev1.Pod
+			Eventually(func(g Gomega) {
+				pods = podsByComponent(rbg.Name, role.Name, 3)
+				main := pods["main"]
+				g.Expect(main.Spec.Subdomain).To(Equal(service))
+				hash := main.Labels[appsv1.ControllerRevisionHashLabelKey]
+				g.Expect(hash).NotTo(BeEmpty())
+				g.Expect(hash).NotTo(Equal(previousHash))
+				for _, pod := range pods {
+					g.Expect(pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(Equal(hash))
+					g.Expect(testutil.UpdatePodStatusOnConflict(testutil.Ctx, &pod, func(p *corev1.Pod) bool {
+						testutil.SetPodRunningAndReady(p)
+						return false
+					})).To(Succeed())
+				}
+				set := &workloadsv1alpha2.RoleInstanceSet{}
+				g.Expect(testutil.K8sClient.Get(testutil.Ctx, types.NamespacedName{
+					Name: rbg.GetWorkloadName(&role), Namespace: testNs,
+				}, set)).To(Succeed())
+				g.Expect(set.Status.ReadyReplicas).To(Equal(int32(1)))
+				g.Expect(set.Status.UpdatedReplicas).To(Equal(int32(1)))
+			}, sssTimeout, sssInterval).Should(Succeed())
+			main := pods["main"]
+			Expect(pods["peer"].Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{
+				Name: "MAIN_HOST", Value: fmt.Sprintf("%s.%s.%s.svc.cluster.local", main.Spec.Hostname, main.Spec.Subdomain, testNs),
+			}))
+			return pods
+		}
+		before := waitForRollout("target-a", "")
+		updateRbg(rbg.Name, func(group *workloadsv1alpha2.RoleBasedGroup) {
+			group.Spec.Roles[0].CustomComponentsPattern.Components[0].ServiceName = "target-b"
+		})
+		after := waitForRollout("target-b", before["main"].Labels[appsv1.ControllerRevisionHashLabelKey])
+		Expect(after["main"].UID).NotTo(Equal(before["main"].UID))
+		Expect(after["peer"].UID).NotTo(Equal(before["peer"].UID))
+		if strategy == workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType {
+			Expect(after["other"].UID).To(Equal(before["other"].UID))
+			By("preserving the consumer when only an unrelated Service changes")
+			updateRbg(rbg.Name, func(group *workloadsv1alpha2.RoleBasedGroup) {
+				group.Spec.Roles[0].CustomComponentsPattern.Components[2].ServiceName = "target-a"
+			})
+			control := waitForRollout("target-b", after["main"].Labels[appsv1.ControllerRevisionHashLabelKey])
+			Expect(control["other"].UID).NotTo(Equal(after["other"].UID))
+			Expect(control["peer"].UID).To(Equal(after["peer"].UID))
+			Expect(control["main"].UID).To(Equal(after["main"].UID))
+		} else {
+			Expect(after["other"].UID).NotTo(Equal(before["other"].UID))
+		}
+	},
+		Entry("in place", workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType),
+		Entry("recreate", workloadsv1alpha2.RecreatePodUpdateStrategyType),
+	)
 
 	It("repairs a delegated Service while dependencies block new changes", func() {
 		a := wrappersv2.BuildStandaloneRole("a").Obj()
