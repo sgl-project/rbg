@@ -27,17 +27,17 @@ kubectl explain rolebasedgroup.spec.roles.lifecycle --api-version=workloads.x-k8
 
 ## ClusterEngineRuntimeProfile 注入了什么
 
-`ClusterEngineRuntimeProfile` 是一份可复用的 Pod 配置，不会自行运行容器。[运行时清单](03-runtime-profile.yaml)定义了 `mooncake-runtime-v0-1-0`，其中包含 `mooncake-runtime` sidecar 和事件配置卷。[RBG 清单](04-mooncake-service.yaml)只有 `mooncake-store` 通过 `engineRuntimes` 引用它，因而每个 Store Pod 有 `mooncake` 和 `mooncake-runtime` 两个容器，Master 不注入。Store 主容器仍然运行 `mooncake_store_service`；sidecar 由 [mooncake-runtime 项目](https://github.com/rolebasedgroup/mooncake-runtime)提供，该项目实现了 `store_drain`（排空）和 `segment_verify_ready`（存储段验证）等回调。
+`ClusterEngineRuntimeProfile` 是一份可复用的 Pod 配置，不会自行运行容器。[运行时清单](03-runtime-profile.yaml)定义了 `mooncake-runtime-v0-1-0`，其中包含 `mooncake-runtime` sidecar 和事件配置卷。[RBG 清单](04-mooncake-service.yaml)只有 `store` 通过 `engineRuntimes` 引用它，因而每个 Store Pod 有 `mooncake` 和 `mooncake-runtime` 两个容器，Master 不注入。Store 主容器仍然运行 `mooncake_store_service`；sidecar 由 [mooncake-runtime 项目](https://github.com/rolebasedgroup/mooncake-runtime)提供，该项目实现了 `store_drain`（排空）和 `segment_verify_ready`（存储段验证）等回调。
 
 - **回调配置**：profile 将 Store 所在命名空间的 `mooncake-runtime-events` ConfigMap 只读挂载到 sidecar 的 `/etc/mooncake`，回调通过 `/etc/mooncake/events.yaml` 配置。profile 是集群级资源，ConfigMap 不是。
 - **实例标识**：Downward API 将 Pod IP 注入 `POD_IP`，并将 Pod 上的 RoleInstance 名称标签注入 `LIFECYCLE_RI_NAME`，使 sidecar 能定位本 Pod 所属的 RoleInstance。Store Pod 使用 [RBAC 清单](01-rbac.yaml)中的 `mooncake-runtime` ServiceAccount，由它读取 RoleInstance 并清除处理完的信号标签。
-- **Master 地址**：Store 的 `engineRuntimes` 把 `component` 指向 `mooncake-store`，注入后再通过 `targetContainers[].extraPatches` 向 `mooncake-runtime` 的 `/env/-` 追加 `MOONCAKE_MASTER_ADMIN_URL=http://s-mooncake-service-mooncake-master:9003`。地址由 RBG 提供，不必写进集群级 profile，也不会改写 Store 主容器的 RPC 和元数据地址。
+- **Master 地址**：Store 的 `engineRuntimes` 把 `component` 指向 `store`，注入后再通过 `targetContainers[].extraPatches` 向 `mooncake-runtime` 的 `/env/-` 追加 `MOONCAKE_MASTER_ADMIN_URL=http://s-mooncake-service-master:9003`。地址由 RBG 提供，不必写进集群级 profile，也不会改写 Store 主容器的 RPC 和元数据地址。
 
 详见 [Engine Runtime 文档](../../doc/features/engine-runtime.md)。
 
 ## Store 生命周期如何工作
 
-Master 和 Store 的启动顺序由 `dependencies: [mooncake-master]` 控制。`master_wait_ready` 是 sidecar 自己的启动回调，不是 RBG 的生命周期钩子。`lifecycle` 中的钩子作用于整个 Store RoleInstance，也不是容器的 `postStart` 或 `preStop`。
+Master 和 Store 的启动顺序由 `dependencies: [master]` 控制。`master_wait_ready` 是 sidecar 自己的启动回调，不是 RBG 的生命周期钩子。`lifecycle` 中的钩子作用于整个 Store RoleInstance，也不是容器的 `postStart` 或 `preStop`。
 
 | 钩子 | 何时触发 | RoleInstance 信号与回调 | 控制器是否等待 |
 | --- | --- | --- | --- |
@@ -65,23 +65,23 @@ kubectl -n mooncake-demo apply -f examples/mooncake/04-mooncake-service.yaml
 ```bash
 kubectl -n mooncake-demo get rolebasedgroup mooncake-service
 kubectl -n mooncake-demo get roleinstances,pods -l rbg.workloads.x-k8s.io/group-name=mooncake-service
-kubectl -n mooncake-demo get service s-mooncake-service-mooncake-master
+kubectl -n mooncake-demo get service s-mooncake-service-master
 ```
 
 预期 1 个 Master Pod 的 `READY` 列为 `1/1`，3 个 Store Pod 的 `READY` 列均为 `2/2`。就绪探针只检查端口是否可用；要确认 Store 已注册，请检查 Master 日志中的存储池容量和 Store sidecar 的存储段检查结果：
 
 ```bash
-kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=mooncake-master -c mooncake --tail=50
-kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=mooncake-store -c mooncake-runtime --tail=50
+kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=master -c mooncake --tail=50
+kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=store -c mooncake-runtime --tail=50
 ```
 
 同一命名空间内的客户端使用以下 Master 服务地址：
 
 | 用途 | 地址 |
 | --- | --- |
-| RPC | `s-mooncake-service-mooncake-master:50051` |
-| HTTP 元数据 | `http://s-mooncake-service-mooncake-master:8080/metadata` |
-| Admin（运行时 sidecar 使用） | `http://s-mooncake-service-mooncake-master:9003` |
+| RPC | `s-mooncake-service-master:50051` |
+| HTTP 元数据 | `http://s-mooncake-service-master:8080/metadata` |
+| Admin（运行时 sidecar 使用） | `http://s-mooncake-service-master:9003` |
 
 ### 观察生命周期信号
 
@@ -89,18 +89,18 @@ kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=mooncake-store
 
 ```bash
 kubectl -n mooncake-demo get roleinstances --watch \
-  -l rbg.workloads.x-k8s.io/group-name=mooncake-service,rbg.workloads.x-k8s.io/role-name=mooncake-store \
+  -l rbg.workloads.x-k8s.io/group-name=mooncake-service,rbg.workloads.x-k8s.io/role-name=store \
   -L mooncake.runtime/store,mooncake.runtime/segment
 ```
 
-在专用的示例环境中，使用 `kubectl -n mooncake-demo edit rolebasedgroup mooncake-service` 修改 `mooncake-store` 的 `standalonePattern.template.metadata.annotations`（例如添加 `example.rbg/rollout-check: "1"`），即可触发 Pod 重建式滚动更新。观察旧 Pod 被替换前的 `drain` 和新 Pod 就绪后的 `verify`；标签可能很快被清除，可结合前面的 sidecar 日志确认。按下一节将 Store 缩容到 `0` 时，可用同一条命令观察 `preDelete` 发出的 `drain`。
+在专用的示例环境中，使用 `kubectl -n mooncake-demo edit rolebasedgroup mooncake-service` 修改 `store` 的 `standalonePattern.template.metadata.annotations`（例如添加 `example.rbg/rollout-check: "1"`），即可触发 Pod 重建式滚动更新。观察旧 Pod 被替换前的 `drain` 和新 Pod 就绪后的 `verify`；标签可能很快被清除，可结合前面的 sidecar 日志确认。按下一节将 Store 缩容到 `0` 时，可用同一条命令观察 `preDelete` 发出的 `drain`。
 
 ## 清理
 
-先运行 `kubectl -n mooncake-demo edit rolebasedgroup mooncake-service`，将 `mooncake-store` 的 `replicas` 改为 `0`。这样 Store 执行 `preDelete` 排空时，Master、事件配置和 RBAC 仍然可用。
+先运行 `kubectl -n mooncake-demo edit rolebasedgroup mooncake-service`，将 `store` 的 `replicas` 改为 `0`。这样 Store 执行 `preDelete` 排空时，Master、事件配置和 RBAC 仍然可用。
 
 ```bash
-kubectl -n mooncake-demo get roleinstances,pods -l rbg.workloads.x-k8s.io/role-name=mooncake-store
+kubectl -n mooncake-demo get roleinstances,pods -l rbg.workloads.x-k8s.io/role-name=store
 ```
 
 确认 Store 的 RoleInstance 和 Pod 全部删除后，再清理其余资源：

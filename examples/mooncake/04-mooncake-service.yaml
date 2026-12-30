@@ -4,7 +4,7 @@ metadata:
   name: mooncake-service
 spec:
   roles:
-    - name: mooncake-master
+    - name: master
       replicas: 1
       servicePorts:
         - {name: rpc, port: 50051}
@@ -44,9 +44,9 @@ spec:
                   requests: {cpu: "1", memory: "1Gi"}
                   limits: {memory: "2Gi"}
 
-    - name: mooncake-store
+    - name: store
       replicas: 3
-      dependencies: [mooncake-master]
+      dependencies: [master]
       rolloutStrategy:
         type: RollingUpdate
         rollingUpdate:
@@ -66,7 +66,7 @@ spec:
       # Only Store pods receive the sidecar. Keep the Master endpoint local to this RBG.
       engineRuntimes:
         - profileName: mooncake-runtime-v0-1-0
-          component: mooncake-store
+          component: store
           targetContainers:
             - name: mooncake-runtime
               extraPatches:
@@ -75,7 +75,7 @@ spec:
                     path: /env/-
                     value:
                       name: MOONCAKE_MASTER_ADMIN_URL
-                      value: "http://s-mooncake-service-mooncake-master:9003"
+                      value: "http://s-mooncake-service-master:9003"
       standalonePattern:
         template:
           spec:
@@ -89,8 +89,8 @@ spec:
                   - name: POD_IP
                     valueFrom:
                       fieldRef: {fieldPath: status.podIP}
-                  - {name: MOONCAKE_MASTER, value: "s-mooncake-service-mooncake-master:50051"}
-                  - {name: MOONCAKE_TE_META_DATA_SERVER, value: "http://s-mooncake-service-mooncake-master:8080/metadata"}
+                  - {name: MOONCAKE_MASTER, value: "s-mooncake-service-master:50051"}
+                  - {name: MOONCAKE_TE_META_DATA_SERVER, value: "http://s-mooncake-service-master:8080/metadata"}
                   - {name: MOONCAKE_GLOBAL_SEGMENT_SIZE, value: "2gb"}
                   - {name: MOONCAKE_LOCAL_BUFFER_SIZE, value: "0"}
                   - {name: MOONCAKE_PROTOCOL, value: tcp}

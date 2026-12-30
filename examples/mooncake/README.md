@@ -27,17 +27,17 @@ kubectl explain rolebasedgroup.spec.roles.lifecycle --api-version=workloads.x-k8
 
 ## What ClusterEngineRuntimeProfile injects
 
-A `ClusterEngineRuntimeProfile` defines reusable Pod configuration; it does not run containers on its own. The [runtime manifest](03-runtime-profile.yaml) defines `mooncake-runtime-v0-1-0` with the `mooncake-runtime` sidecar and an event configuration volume. Only the `mooncake-store` role references it through `engineRuntimes` in the [RBG manifest](04-mooncake-service.yaml). Each Store Pod gets both `mooncake` and `mooncake-runtime`; Master does not get the sidecar. The main Store container still runs `mooncake_store_service`. The [mooncake-runtime project](https://github.com/rolebasedgroup/mooncake-runtime) provides the sidecar and implements callbacks such as `store_drain` and `segment_verify_ready`.
+A `ClusterEngineRuntimeProfile` defines reusable Pod configuration; it does not run containers on its own. The [runtime manifest](03-runtime-profile.yaml) defines `mooncake-runtime-v0-1-0` with the `mooncake-runtime` sidecar and an event configuration volume. Only the `store` role references it through `engineRuntimes` in the [RBG manifest](04-mooncake-service.yaml). Each Store Pod gets both `mooncake` and `mooncake-runtime`; Master does not get the sidecar. The main Store container still runs `mooncake_store_service`. The [mooncake-runtime project](https://github.com/rolebasedgroup/mooncake-runtime) provides the sidecar and implements callbacks such as `store_drain` and `segment_verify_ready`.
 
 - **Callback configuration**: The profile mounts the `mooncake-runtime-events` ConfigMap from the Store namespace read-only at `/etc/mooncake`. The callbacks are configured in `/etc/mooncake/events.yaml`. The profile is cluster-scoped, but the ConfigMap is namespaced.
 - **Instance identity**: The Downward API sets `POD_IP` from the Pod IP and `LIFECYCLE_RI_NAME` from the Pod's RoleInstance name label, so the sidecar can find its own RoleInstance. The Store Pod uses the `mooncake-runtime` ServiceAccount from the [RBAC manifest](01-rbac.yaml) to read the RoleInstance and clear signals after processing them.
-- **Master address**: The Store role scopes `engineRuntimes` to `component: mooncake-store`. After injection, `targetContainers[].extraPatches` appends `MOONCAKE_MASTER_ADMIN_URL=http://s-mooncake-service-mooncake-master:9003` to the `mooncake-runtime` container's environment using `/env/-`. The address belongs to this RBG, not the cluster-scoped profile. The patch does not change the main Store container's RPC or metadata addresses.
+- **Master address**: The Store role scopes `engineRuntimes` to `component: store`. After injection, `targetContainers[].extraPatches` appends `MOONCAKE_MASTER_ADMIN_URL=http://s-mooncake-service-master:9003` to the `mooncake-runtime` container's environment using `/env/-`. The address belongs to this RBG, not the cluster-scoped profile. The patch does not change the main Store container's RPC or metadata addresses.
 
 See the [Engine Runtime documentation](../../doc/features/engine-runtime.md) for more on injection.
 
 ## How the Store lifecycle works
 
-`dependencies: [mooncake-master]` controls the startup order of the two roles. `master_wait_ready` is a sidecar startup callback, not an RBG lifecycle hook. The hooks in `lifecycle` apply to the whole Store RoleInstance; they are not container-level `postStart` or `preStop` hooks.
+`dependencies: [master]` controls the startup order of the two roles. `master_wait_ready` is a sidecar startup callback, not an RBG lifecycle hook. The hooks in `lifecycle` apply to the whole Store RoleInstance; they are not container-level `postStart` or `preStop` hooks.
 
 | Hook | When it fires | RoleInstance signal and callback | Does the controller wait? |
 | --- | --- | --- | --- |
@@ -65,23 +65,23 @@ kubectl -n mooncake-demo apply -f examples/mooncake/04-mooncake-service.yaml
 ```bash
 kubectl -n mooncake-demo get rolebasedgroup mooncake-service
 kubectl -n mooncake-demo get roleinstances,pods -l rbg.workloads.x-k8s.io/group-name=mooncake-service
-kubectl -n mooncake-demo get service s-mooncake-service-mooncake-master
+kubectl -n mooncake-demo get service s-mooncake-service-master
 ```
 
 The `READY` column should show `1/1` for the Master Pod and `2/2` for each of the three Store Pods. The readiness probes only check whether the ports are reachable. To verify Store registration, check the storage pool capacity in the Master logs and the segment verification results in the Store sidecar logs:
 
 ```bash
-kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=mooncake-master -c mooncake --tail=50
-kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=mooncake-store -c mooncake-runtime --tail=50
+kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=master -c mooncake --tail=50
+kubectl -n mooncake-demo logs -l rbg.workloads.x-k8s.io/role-name=store -c mooncake-runtime --tail=50
 ```
 
 The Master Service exposes these addresses within the namespace:
 
 | Purpose | Address |
 | --- | --- |
-| RPC | `s-mooncake-service-mooncake-master:50051` |
-| HTTP metadata | `http://s-mooncake-service-mooncake-master:8080/metadata` |
-| Admin (used by the runtime sidecar) | `http://s-mooncake-service-mooncake-master:9003` |
+| RPC | `s-mooncake-service-master:50051` |
+| HTTP metadata | `http://s-mooncake-service-master:8080/metadata` |
+| Admin (used by the runtime sidecar) | `http://s-mooncake-service-master:9003` |
 
 ### Watch lifecycle signals
 
@@ -89,18 +89,18 @@ In a separate terminal, watch the labels on the Store RoleInstances:
 
 ```bash
 kubectl -n mooncake-demo get roleinstances --watch \
-  -l rbg.workloads.x-k8s.io/group-name=mooncake-service,rbg.workloads.x-k8s.io/role-name=mooncake-store \
+  -l rbg.workloads.x-k8s.io/group-name=mooncake-service,rbg.workloads.x-k8s.io/role-name=store \
   -L mooncake.runtime/store,mooncake.runtime/segment
 ```
 
-In a dedicated demo environment, run `kubectl -n mooncake-demo edit rolebasedgroup mooncake-service` and change `standalonePattern.template.metadata.annotations` for `mooncake-store` (for example, add `example.rbg/rollout-check: "1"`). This triggers a rolling update that replaces Pods. Look for `drain` before the old Pod is replaced and `verify` after the new Pod is ready. Labels can clear quickly, so check the sidecar logs as well. Use the same watch during cleanup to see `preDelete` signal `drain` as Store scales to `0`.
+In a dedicated demo environment, run `kubectl -n mooncake-demo edit rolebasedgroup mooncake-service` and change `standalonePattern.template.metadata.annotations` for `store` (for example, add `example.rbg/rollout-check: "1"`). This triggers a rolling update that replaces Pods. Look for `drain` before the old Pod is replaced and `verify` after the new Pod is ready. Labels can clear quickly, so check the sidecar logs as well. Use the same watch during cleanup to see `preDelete` signal `drain` as Store scales to `0`.
 
 ## Clean up
 
-Run `kubectl -n mooncake-demo edit rolebasedgroup mooncake-service` and set `replicas` to `0` for `mooncake-store`. This keeps Master, the event configuration, and RBAC available while Store drains through its `preDelete` hook.
+Run `kubectl -n mooncake-demo edit rolebasedgroup mooncake-service` and set `replicas` to `0` for `store`. This keeps Master, the event configuration, and RBAC available while Store drains through its `preDelete` hook.
 
 ```bash
-kubectl -n mooncake-demo get roleinstances,pods -l rbg.workloads.x-k8s.io/role-name=mooncake-store
+kubectl -n mooncake-demo get roleinstances,pods -l rbg.workloads.x-k8s.io/role-name=store
 ```
 
 Once all Store RoleInstances and Pods are gone, delete the remaining namespaced resources:
