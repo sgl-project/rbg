@@ -2718,6 +2718,55 @@ func TestReconcile_CollapsedDesiredSetHonorsMaxFailedNodes(t *testing.T) {
 	}
 }
 
+// A node whose retry succeeded has a failed and a succeeded Pod. When the job times out,
+// it counts as succeeded only, so desired - (succeeded + failed) still shows the node
+// whose Pod was terminated early.
+func TestReconcile_GlobalTimeoutCountsRetriedNodeOnce(t *testing.T) {
+	ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.UseDevMode(true)))
+	warmup := &workloadsv1alpha2.RoleBasedGroupWarmup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "timeout-retried", Namespace: "default", UID: "uid-timeout-retried",
+			CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
+		},
+		Spec: workloadsv1alpha2.RoleBasedGroupWarmupSpec{
+			TargetNodes: &workloadsv1alpha2.TargetNodes{
+				NodeNames: []string{"node-retried", "node-failed", "node-running"},
+				WarmupActions: workloadsv1alpha2.WarmupActions{
+					ImagePreload: &workloadsv1alpha2.ImagePreloadAction{Images: []string{"nginx:latest"}},
+				},
+			},
+			Policies: &workloadsv1alpha2.WarmupPolicies{GlobalTimeoutSeconds: ptr.To(int64(60))},
+		},
+		Status: workloadsv1alpha2.RoleBasedGroupWarmupStatus{Phase: workloadsv1alpha2.WarmupJobPhaseRunning},
+	}
+	pod := func(name, node string, phase corev1.PodPhase) *corev1.Pod {
+		return makeWarmupPod(name, "default", warmup.Name, string(warmup.UID), node, phase)
+	}
+	r := newWarmupReconciler(warmup,
+		pod("retried-1", "node-retried", corev1.PodFailed),
+		pod("retried-2", "node-retried", corev1.PodSucceeded),
+		pod("failed-1", "node-failed", corev1.PodFailed),
+		pod("running-1", "node-running", corev1.PodRunning),
+	)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warmup)}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+	updated := &workloadsv1alpha2.RoleBasedGroupWarmup{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(warmup), updated); err != nil {
+		t.Fatalf("get warmup: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(updated.Status.Conditions, ConditionFailed)
+	if cond == nil || cond.Reason != "GlobalTimeoutExceeded" {
+		t.Fatalf("expected Failed/GlobalTimeoutExceeded, got %#v", updated.Status.Conditions)
+	}
+	got := updated.Status
+	if got.Desired != 3 || got.Active != 0 || got.Succeeded != 1 || got.Failed != 1 {
+		t.Fatalf("expected desired=3 active=0 succeeded=1 failed=1, got desired=%d active=%d succeeded=%d failed=%d",
+			got.Desired, got.Active, got.Succeeded, got.Failed)
+	}
+}
+
 // A target deleted after full success completes, but with a truthful reason and a
 // preserved startTime.
 func TestReconcile_TargetDeletedAfterSuccessKeepsStartTimeAndReason(t *testing.T) {

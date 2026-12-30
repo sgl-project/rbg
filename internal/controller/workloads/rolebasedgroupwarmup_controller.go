@@ -949,7 +949,8 @@ func (r *RoleBasedGroupWarmupReconciler) markTargetNotReady(ctx context.Context,
 
 // failWarmupJob deletes all active Pods, sets the status to Failed with a condition, and records an event.
 // Status counters are at node level: Active is set to 0 (pods deleted),
-// Succeeded and Failed reflect unique node counts. The gap between Desired and (Succeeded + Failed)
+// Succeeded and Failed reflect unique node counts, and a node that succeeded on a retry
+// counts only as Succeeded. The gap between Desired and (Succeeded + Failed)
 // represents nodes whose pods were terminated early.
 func (r *RoleBasedGroupWarmupReconciler) failWarmupJob(ctx context.Context, warmup *workloadsv1alpha2.RoleBasedGroupWarmup,
 	activePods []*corev1.Pod, succeededPods []*corev1.Pod, failedPods []*corev1.Pod,
@@ -975,16 +976,9 @@ func (r *RoleBasedGroupWarmupReconciler) failWarmupJob(ctx context.Context, warm
 		}
 	}
 
-	failedNodeSet := make(map[string]bool)
-	for _, p := range failedPods {
-		if nodeName := warmupPodNodeName(p); nodeName != "" {
-			failedNodeSet[nodeName] = true
-		}
-	}
-
 	desired := int32(len(desiredNodes))
 	succeeded := int32(len(succeededNodeSet))
-	failed := int32(len(failedNodeSet))
+	failed := countUnsucceededNodes(succeededPods, failedPods)
 
 	now := metav1.Now()
 	warmup.Status.Phase = workloadsv1alpha2.WarmupJobPhaseFailed
