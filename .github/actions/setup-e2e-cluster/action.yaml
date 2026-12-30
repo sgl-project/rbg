@@ -199,10 +199,9 @@ runs:
         fi
 
         if [ "${{ inputs.scheduler }}" = "volcano" ]; then
-          values+=(--set "controller.features.gangScheduling.schedulerName=volcano")
+          values+=(--set "controller.features.gangScheduling.name=volcano")
         elif [ "${{ inputs.scheduler }}" = "scheduler-plugins" ]; then
-          values+=(--set "controller.features.gangScheduling.schedulerName=scheduler-plugins")
-          values+=(--set "controller.features.gangScheduling.schedulerProfileName=${{ inputs.scheduler_profile_name }}")
+          values+=(--set-string "controller.features.gangScheduling.name=${{ inputs.scheduler_profile_name }}")
         fi
 
         helm upgrade --install rbgs deploy/helm/rbgs \

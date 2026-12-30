@@ -18,7 +18,7 @@ limitations under the License.
 // the Volcano PodGroup (scheduling.volcano.sh).
 //
 // To enable Volcano gang scheduling, the controller must be started with
-// --scheduler-name=volcano (or set schedulerName: volcano in Helm values.yaml).
+// --scheduler-name=volcano (or set controller.features.gangScheduling.name to volcano in Helm).
 // This ensures the controller creates Volcano PodGroup CRs and injects the
 // required annotations into pod templates.
 package volcano

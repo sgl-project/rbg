@@ -6,7 +6,7 @@
 # (--scheduler-name defaults to scheduler-plugins), but the pods must be scheduled by the
 # profile that runs the coscheduling plugin. If scheduler-plugins is installed as a second
 # scheduler, pass its profile name to the controller with --scheduler-profile-name
-# (Helm: controller.features.gangScheduling.schedulerProfileName; the upstream chart uses
+# (Helm: controller.features.gangScheduling.name; the upstream chart uses
 # scheduler-plugins-scheduler). Leave it empty only when scheduler-plugins replaces the
 # cluster's default scheduler.
 #

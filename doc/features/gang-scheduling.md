@@ -55,7 +55,7 @@ spec:
 Pods must be scheduled by the scheduler that runs the coscheduling plugin. Its profile name
 is chosen when scheduler-plugins is deployed (the upstream chart uses
 `scheduler-plugins-scheduler`), so pass it to the controller with
-`--scheduler-profile-name` (Helm: `controller.features.gangScheduling.schedulerProfileName`)
+`--scheduler-profile-name` (Helm: `controller.features.gangScheduling.name`)
 and it is injected as `pod.spec.schedulerName`. Leave it empty only when scheduler-plugins
 replaces the cluster's default scheduler or the role template sets `schedulerName` itself.
 
@@ -79,7 +79,7 @@ spec:
 
 ## Volcano Gang Scheduling
 
-Volcano is a batch scheduling system with advanced gang scheduling features. To use Volcano, configure the controller with `--scheduler-name=volcano` or set `controller.features.gangScheduling.schedulerName: volcano` in Helm values.
+Volcano is a batch scheduling system with advanced gang scheduling features. To use Volcano, configure the controller with `--scheduler-name=volcano` or set `controller.features.gangScheduling.name: volcano` in Helm values.
 
 ### Enable via Annotations
 

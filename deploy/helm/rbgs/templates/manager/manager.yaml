@@ -68,8 +68,19 @@ spec:
             - --port-range={{ $portAllocator.portRange | default 5000 }}
             {{- end }}
             {{- $gangScheduling := $features.gangScheduling | default dict }}
-            - --scheduler-name={{ $gangScheduling.schedulerName | default "scheduler-plugins" }}
-            {{- with $gangScheduling.schedulerProfileName }}
+            {{- /* Preserve legacy flags unless name is explicitly set, including "". */}}
+            {{- $backend := $gangScheduling.schedulerName | default "scheduler-plugins" }}
+            {{- $profile := $gangScheduling.schedulerProfileName }}
+            {{- if ne $gangScheduling.name nil }}
+            {{- if not (kindIs "string" $gangScheduling.name) }}
+            {{- fail "controller.features.gangScheduling.name must be a string or null" }}
+            {{- end }}
+            {{- $volcano := eq $gangScheduling.name "volcano" }}
+            {{- $backend = ternary "volcano" "scheduler-plugins" $volcano }}
+            {{- $profile = ternary "" $gangScheduling.name $volcano }}
+            {{- end }}
+            - --scheduler-name={{ $backend }}
+            {{- with $profile }}
             - --scheduler-profile-name={{ . }}
             {{- end }}
             {{- if $pprof.enabled }}
