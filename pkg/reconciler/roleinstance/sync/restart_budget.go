@@ -358,6 +358,11 @@ func (c *realControl) reconcileRestartBudget(ctx context.Context, instance *work
 		observation.fresh = fresh.DeepCopy()
 	}
 	if fresh.DeletionTimestamp != nil {
+		// The cached RI may predate deletion. Let deletion reconciliation
+		// establish preDelete authorization before releasing retention.
+		if slices.Contains(fresh.Finalizers, constants.RoleInstancePreDeleteFinalizer) {
+			return true, nil
+		}
 		return true, c.CleanupRestartBudget(ctx, fresh)
 	}
 	if fresh.Status.RestartBudgetExhausted {
@@ -424,8 +429,17 @@ func (c *realControl) reconcileRestartBudgetAtLimit(ctx context.Context, instanc
 	// suspected faults still require the authoritative member list below. A
 	// snapshot lagging a new fault only delays exhaustion to that Pod's watch
 	// event; acceptBudgetRestart revalidates live state, so it cannot overspend.
-	if len(podSnapshots) > 0 && !shouldRecreateInstance(fresh, podSnapshots[0], fresh.Status.GetRestartContainerBaselines()) {
-		return false, nil
+	if len(podSnapshots) > 0 {
+		if !shouldRecreateInstance(fresh, podSnapshots[0], fresh.Status.GetRestartContainerBaselines()) {
+			return false, nil
+		}
+		// A newer observedGeneration or restart baseline can arm a trigger
+		// the RI controller has not evaluated yet. Let its watch catch up
+		// before exhausting the budget and terminating the group.
+		if workloadsv1alpha2.HasRoleInstanceLifecycleHooks(instance.Spec.Lifecycle) &&
+			!shouldRecreateInstance(instance, podSnapshots[0], instance.Status.GetRestartContainerBaselines()) {
+			return true, nil
+		}
 	}
 	pods, err := c.listBudgetPods(ctx, fresh)
 	if err != nil {
@@ -756,34 +770,45 @@ func (c *realControl) drainExhaustedBudgetPods(ctx context.Context, instance *wo
 	return len(remaining) == 0, nil
 }
 
-func (c *realControl) releaseBudgetPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) error {
+func (c *realControl) releaseBudgetPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, known ...*v1.Pod) error {
 	pods, err := c.listBudgetPods(ctx, instance)
 	if err != nil {
 		return err
 	}
+	// The owner index can include members missing from the label-based
+	// live LIST. mutateBudgetPodFinalizer rechecks UID and ownership.
+	listed := make(map[string]bool, len(pods))
+	var failures []error
 	for _, pod := range pods {
-		// The live LIST is authoritative for our own finalizer; skip the per-Pod
-		// GET for Pods that never carried it.
+		listed[pod.Name] = true
 		if !slices.Contains(pod.Finalizers, constants.GroupRestartBudgetCleanupFinalizer) {
 			continue
 		}
 		if err := c.mutateBudgetPodFinalizer(ctx, instance, pod, false); err != nil {
-			return err
+			failures = append(failures, err)
 		}
 	}
-	return nil
+	for _, pod := range known {
+		if pod == nil || listed[pod.Name] {
+			continue
+		}
+		if err := c.mutateBudgetPodFinalizer(ctx, instance, pod, false); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // CleanupRestartBudget is teardown, NEVER recovery: preserve counters and do not
 // create/delete Pods here. The RI finalizer keeps this retryable through failures.
-func (c *realControl) CleanupRestartBudget(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) error {
+func (c *realControl) CleanupRestartBudget(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, known ...*v1.Pod) error {
 	if !HasRestartBudgetLifecycle(instance) {
 		return nil
 	}
 	if c.apiReader == nil {
 		return fmt.Errorf("restart budget cleanup requires an uncached APIReader")
 	}
-	if err := c.releaseBudgetPods(ctx, instance); err != nil {
+	if err := c.releaseBudgetPods(ctx, instance, known...); err != nil {
 		return err
 	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {

@@ -244,6 +244,11 @@ func (ssc *ReconcileStatefulInstanceSet) ReconcileSet(ctx context.Context, set *
 
 	ssc.pruneInstanceHealth(startTime)
 
+	if set.DeletionTimestamp == nil {
+		if err := workloadsv1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
 	if satisfied, _ := rolloutStatusExpectations.IsSatisfied(set); !satisfied {
 		// Never time out into destructive work: the informer event or this
 		// bounded retry will resume once the successful write is visible.

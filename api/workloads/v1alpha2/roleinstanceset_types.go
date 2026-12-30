@@ -47,6 +47,11 @@ type RoleInstanceSetSpec struct {
 	// +kubebuilder:validation:Schemaless
 	RoleInstanceTemplate RoleInstanceTemplate `json:"roleInstanceTemplate"`
 
+	// SharedHeadlessService describes the headless Service managed for this set, outside
+	// the instance revision. If absent, the controller leaves Services alone.
+	// +optional
+	SharedHeadlessService *SharedHeadlessServiceSpec `json:"sharedHeadlessService,omitempty"`
+
 	// PodManagementPolicy controls how pods are created during the initial scale-up.
 	// Parallel (default) creates all instances simultaneously.
 	// OrderedReady creates instances one by one, waiting for each to become
@@ -82,6 +87,31 @@ type RoleInstanceSetSpec struct {
 
 	// Lifecycle defines the lifecycle hooks for RoleInstances pre-delete, in-place update.
 	Lifecycle *RoleInstanceSetLifecycle `json:"lifecycle,omitempty"`
+}
+
+// SharedHeadlessServiceSpec records the shared Service selected by the owning RoleBasedGroup.
+type SharedHeadlessServiceSpec struct {
+	// Name preserves the DNS binding across Service deletion and recreation.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="the shared Service name is immutable"
+	Name string `json:"name"`
+
+	// Selector is the final Pod selector resolved by RoleBasedGroup.
+	// +kubebuilder:validation:MinProperties=2
+	// +mapType=atomic
+	Selector map[string]string `json:"selector"`
+
+	// AnnotationKeys selects annotations to copy from the set's metadata.
+	// +optional
+	// +listType=atomic
+	AnnotationKeys []string `json:"annotationKeys,omitempty"`
+
+	// Annotations overrides copied values when the role and set differ.
+	// The controller always derives role size from the replica count.
+	// +optional
+	// +mapType=atomic
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 // RoleInstanceSetLifecycle contains the hooks for RoleInstance lifecycle.

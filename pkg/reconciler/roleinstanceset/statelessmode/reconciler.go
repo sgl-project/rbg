@@ -117,6 +117,11 @@ func (r *ReconcileInstanceSet) ReconcileSet(ctx context.Context, set *workloadsv
 		_ = utils.DurationStore.Pop(request.String())
 	}()
 
+	// Lifecycle hooks are Stateful-only.
+	if set.DeletionTimestamp == nil && workloadsv1alpha2.HasRoleInstanceLifecycleHooks(set.Spec.RoleInstanceTemplate.Lifecycle) {
+		return reconcile.Result{RequeueAfter: time.Second}, nil
+	}
+
 	setControl := core.New(set)
 	if setControl.IsInitializing() {
 		klog.V(4).Infof("InstanceSet %s skip reconcile for initializing", request)

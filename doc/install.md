@@ -8,6 +8,44 @@ Installing RBG to a Kubernetes Cluster
 - Kubernetes cluster has at least 1 node with 1+ CPUs and 1G of memory available for the RoleBasedGroup controller manager Deployment to run on.
 - The kubectl command-line tool has communication with your cluster.  Learn how to [install the Kubernetes tools](https://kubernetes.io/docs/tasks/tools/).
 
+## Shared headless Service upgrade
+
+Upgrade the RoleInstanceSet CRD before the controller. The default Helm CRD Upgrader runs first.
+If you manage CRDs manually, [install the new CRDs](#manual-crd-installation-alternative) before
+starting the new controller. Writes to an old schema can fail with an unknown `spec.sharedHeadlessService` field.
+
+**Before upgrading**, compare the full expected shared Service name for each role. Follow
+`GetServiceName` by forming `s-<group>-<role>`, truncating to 63 characters and trimming trailing
+hyphens. For example, `s-demo/worker` expects `s-s-demo-worker`. A stale value of `s-demo-worker`
+already starts with `s-` and may belong to `demo/worker` in the same namespace.
+
+1. Compare the expected name with the RoleInstanceSet's `spec.sharedHeadlessService.name` (if
+   present), defaulted component `serviceName` values and corresponding Pod subdomains, even
+   if the Service is missing. Skip explicit component overrides and the empty worker Service
+   name under `LeaderOnly` for this comparison.
+2. For mismatches, plan a maintenance window and update clients. Without a saved binding,
+   discovery can advertise the new suffix before Pods finish rolling. With a conflicting
+   immutable binding, the API server rejects the set update while discovery advertises the new
+   name. Recreate the affected workload with the expected binding. Retries alone cannot fix it.
+3. After rollout, check environment variables injected through `component-discovery.addressRefs`
+   against the target Pods' actual DNS names. With `InPlaceIfPossible`, a consumer can report
+   the new revision and still have a stale address, even if its own Service override is unchanged.
+   Recreate affected consumer Pods and verify the injected addresses again
+   ([#805](https://github.com/sgl-project/rbg/issues/805)).
+4. The controller leaves the old Service in place. Before any manual cleanup, check its owner
+   references, selector and clients. Keep it if another workload still uses it.
+
+For roles already using the expected name, RoleBasedGroup writes [`spec.sharedHeadlessService`](features/patterns.md#shared-headless-service)
+when it next reconciles each role. With an unchanged role, this increases the RoleInstanceSet
+generation once and preserves the Service name, instance template and revision. A dependency
+can delay this first write. Until then, the new controller leaves the existing Service untouched
+and cannot recreate it if deleted. Once the field is present, Service repair continues even
+when a dependency blocks a later role update.
+
+For a canary, compare the Service UID and selector, Pod UIDs and revision labels before and after
+the upgrade. Check that the set has the new field and that `status.observedGeneration` has caught
+up with `metadata.generation`.
+
 ## Upgrade note for existing RecreatePod users
 
 Upgrade CRDs before the controller. Installing both alone does not trigger a rollout. During a

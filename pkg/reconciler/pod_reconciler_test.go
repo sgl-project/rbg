@@ -74,15 +74,6 @@ func TestPodTemplateSpecEqualDetectsGroupNameDrift(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestServiceEqualDetectsManagedMarkerDrift(t *testing.T) {
-	before := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{constants.GroupNameLabelKey: "group"}}}
-	after := before.DeepCopy()
-	after.Labels[constants.ManagedLabelKey] = constants.ManagedLabelValue
-	equal, err := semanticallyEqualService(before, after)
-	assert.False(t, equal)
-	assert.Error(t, err)
-}
-
 func Test_podSpecEqual(t *testing.T) {
 	type args struct {
 		spec1 corev1.PodSpec

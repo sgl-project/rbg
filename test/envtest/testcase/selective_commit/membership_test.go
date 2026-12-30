@@ -59,7 +59,7 @@ type guardedClient struct {
 	migrationErr    error
 }
 
-// Match informer Get behavior for the ordinary workload/service builders.
+// Match informer Get behavior for the ordinary workload builder.
 func (c *guardedClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
 		return err
@@ -189,9 +189,18 @@ func assertOrdinaryApplyWrite(t *testing.T, writes []membershipWrite, resourceVe
 	require.Equal(t, resourceVersion, metadata["resourceVersion"])
 }
 
-func TestConditionalMembershipWithLegacyApplyOwnership(t *testing.T) {
+func newEnvtestClient(t *testing.T) client.Client {
+	t.Helper()
 	_, file, _, _ := runtime.Caller(0)
-	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join(filepath.Dir(file), "../../../../config/crd/bases")}, ErrorIfCRDPathMissing: true}
+	return startEnvtest(t, &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join(filepath.Dir(file), "../../../../config/crd/bases")},
+		ErrorIfCRDPathMissing: true,
+	})
+}
+
+func startEnvtest(t *testing.T, environment *envtest.Environment) client.Client {
+	t.Helper()
+	environment.UseExistingCluster = ptr.To(false)
 	cfg, err := environment.Start()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
@@ -200,6 +209,11 @@ func TestConditionalMembershipWithLegacyApplyOwnership(t *testing.T) {
 	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
+	return c
+}
+
+func TestConditionalMembershipWithLegacyApplyOwnership(t *testing.T) {
+	c := newEnvtestClient(t)
 	ctx := context.Background()
 	require.NoError(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "selective-commit"}}))
 	role := wrappers.BuildStandaloneRole("worker").WithReplicas(5).Obj()
@@ -208,7 +222,7 @@ func TestConditionalMembershipWithLegacyApplyOwnership(t *testing.T) {
 	require.NoError(t, c.Create(ctx, parent))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(parent), parent))
 	wrapped := &guardedClient{Client: c}
-	r := reconciler.NewRoleInstanceSetReconciler(scheme, wrapped)
+	r := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), wrapped)
 	r.SetAPIReader(c)
 	sync := func() error {
 		// Standalone typed clients clear GVK; normal controller informer objects
@@ -271,7 +285,7 @@ func TestConditionalMembershipWithLegacyApplyOwnership(t *testing.T) {
 	require.Equal(t, int32(5), *failed.Spec.Replicas)
 	require.Empty(t, failed.Annotations[constants.CommittedSkipOrdinalsAnnotationKey])
 	// A fresh reconciler instance models restart: only stored records are used.
-	r = reconciler.NewRoleInstanceSetReconciler(scheme, wrapped)
+	r = reconciler.NewRoleInstanceSetReconciler(c.Scheme(), wrapped)
 	r.SetAPIReader(c)
 	expectedVersion := get().ResourceVersion
 	wrapped.writes = nil
@@ -412,20 +426,11 @@ func TestConditionalMembershipWithLegacyApplyOwnership(t *testing.T) {
 }
 
 func TestOrdinaryRISRemovesMetadataAfterManagedFieldsHandoff(t *testing.T) {
-	_, file, _, _ := runtime.Caller(0)
-	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join(filepath.Dir(file), "../../../../config/crd/bases")}, ErrorIfCRDPathMissing: true}
-	cfg, err := environment.Start()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
-	scheme := apiruntime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	require.NoError(t, err)
+	c := newEnvtestClient(t)
 	ctx := context.Background()
 	require.NoError(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ownership-handoff"}}))
 	for _, scenario := range []string{"ordinary-create", "legacy-update-owner", "feature-exit",
-		"create-migration-failure", "migration-failure", "migration-conflict", "recreated-child"} {
+		"create-migration-failure", "migration-failure", "migration-conflict", "recreated-child", "deleted-before-apply"} {
 		t.Run(scenario, func(t *testing.T) {
 			role := wrappers.BuildStandaloneRole("worker").WithReplicas(2).Obj()
 			role.Labels = map[string]string{"example.org/role-label": "owned"}
@@ -441,7 +446,7 @@ func TestOrdinaryRISRemovesMetadataAfterManagedFieldsHandoff(t *testing.T) {
 			require.NoError(t, c.Create(ctx, parent))
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(parent), parent))
 			wrapped := &guardedClient{Client: c}
-			r := reconciler.NewRoleInstanceSetReconciler(scheme, wrapped)
+			r := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), wrapped)
 			r.SetAPIReader(c)
 			sync := func() error {
 				parent.SetGroupVersionKind(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))
@@ -465,6 +470,14 @@ func TestOrdinaryRISRemovesMetadataAfterManagedFieldsHandoff(t *testing.T) {
 				wrapped.migrationErr = nil
 			} else {
 				require.NoError(t, sync())
+			}
+			if scenario == "deleted-before-apply" {
+				child := get()
+				wrapped.beforePatch = func() { require.NoError(t, c.Delete(ctx, child)) }
+				err := sync()
+				require.True(t, apierrors.IsConflict(err), "%v", err)
+				require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(child), child)))
+				return
 			}
 			if scenario == "legacy-update-owner" || scenario == "migration-failure" ||
 				scenario == "migration-conflict" || scenario == "recreated-child" {
@@ -570,16 +583,7 @@ func TestOrdinaryRISRemovesMetadataAfterManagedFieldsHandoff(t *testing.T) {
 }
 
 func TestSelectiveDenseOrphanReapply(t *testing.T) {
-	_, file, _, _ := runtime.Caller(0)
-	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join(filepath.Dir(file), "../../../../config/crd/bases")}, ErrorIfCRDPathMissing: true}
-	cfg, err := environment.Start()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
-	scheme := apiruntime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	require.NoError(t, err)
+	c := newEnvtestClient(t)
 	ctx := context.Background()
 	const namespace = "orphan-reapply"
 	require.NoError(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
@@ -588,7 +592,7 @@ func TestSelectiveDenseOrphanReapply(t *testing.T) {
 	require.NoError(t, c.Create(ctx, parent))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(parent), parent))
 	wrapped := &guardedClient{Client: c}
-	r := reconciler.NewRoleInstanceSetReconciler(scheme, wrapped)
+	r := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), wrapped)
 	r.SetAPIReader(c)
 	sync := func() error {
 		parent.SetGroupVersionKind(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))
@@ -602,17 +606,14 @@ func TestSelectiveDenseOrphanReapply(t *testing.T) {
 	}
 	dense := get()
 	oldParentUID := parent.UID
-	// Envtest has no garbage collector. Simulate its orphaning of both owned
-	// objects before deleting and recreating the same-name parent.
-	orphanPatch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"ownerReferences":null}}`))
-	require.NoError(t, c.Patch(ctx, dense, orphanPatch))
+	// The adapter delegates Service creation to the RIS controller, which is
+	// not running in this suite.
 	services := &corev1.ServiceList{}
 	require.NoError(t, c.List(ctx, services, client.InNamespace(namespace)))
-	for i := range services.Items {
-		if owner := metav1.GetControllerOf(&services.Items[i]); owner != nil && owner.UID == oldParentUID {
-			require.NoError(t, c.Patch(ctx, &services.Items[i], orphanPatch))
-		}
-	}
+	require.Empty(t, services.Items)
+	// Envtest has no garbage collector. Orphan the set before replacing its parent.
+	orphanPatch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"ownerReferences":null}}`))
+	require.NoError(t, c.Patch(ctx, dense, orphanPatch))
 	require.NoError(t, c.Delete(ctx, parent))
 	role.Replicas = ptr.To[int32](3)
 	role.Annotations = map[string]string{constants.ExcludedOrdinalsAnnotationKey: "1,3"}
@@ -623,6 +624,12 @@ func TestSelectiveDenseOrphanReapply(t *testing.T) {
 	wrapped.writes = nil
 	require.NoError(t, sync())
 	adopted := get()
+	require.NotNil(t, adopted.Spec.SharedHeadlessService)
+	require.Equal(t, parent.GetServiceName(&role), adopted.Spec.SharedHeadlessService.Name)
+	require.Nil(t, adopted.Spec.SharedHeadlessService.AnnotationKeys)
+	require.Nil(t, adopted.Spec.SharedHeadlessService.Annotations)
+	require.NoError(t, c.List(ctx, services, client.InNamespace(namespace)))
+	require.Empty(t, services.Items)
 	require.Equal(t, dense.UID, adopted.UID)
 	require.Equal(t, parent.UID, metav1.GetControllerOf(adopted).UID)
 	assertConditionalMembershipWrite(t, wrapped.writes, dense.ResourceVersion, 3, "1,3")
@@ -640,16 +647,7 @@ func TestSelectiveDenseOrphanReapply(t *testing.T) {
 }
 
 func TestSelectiveMembershipPreservesSharedMetadata(t *testing.T) {
-	_, file, _, _ := runtime.Caller(0)
-	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join(filepath.Dir(file), "../../../../config/crd/bases")}, ErrorIfCRDPathMissing: true}
-	cfg, err := environment.Start()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
-	scheme := apiruntime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	require.NoError(t, err)
+	c := newEnvtestClient(t)
 	ctx := context.Background()
 	require.NoError(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shared-metadata"}}))
 	role := wrappers.BuildStandaloneRole("worker").WithReplicas(5).Obj()
@@ -658,7 +656,7 @@ func TestSelectiveMembershipPreservesSharedMetadata(t *testing.T) {
 	parent := wrappers.BuildBasicRoleBasedGroup("group", "shared-metadata").WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
 	require.NoError(t, c.Create(ctx, parent))
 	wrapped := &guardedClient{Client: c}
-	r := reconciler.NewRoleInstanceSetReconciler(scheme, wrapped)
+	r := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), wrapped)
 	r.SetAPIReader(c)
 	sync := func() error {
 		parent.SetGroupVersionKind(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))

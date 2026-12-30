@@ -168,6 +168,25 @@ func (w workers) markReady() {
 }
 
 var _ = Describe("RoleScoped ports", func() {
+	It("keeps a role annotation on the shared Service when its key is allocated on the set", func() {
+		ns := testutil.CreateNamespace("shared-service-port-key")
+		template := httpTemplate()
+		role := wrappers.BuildStandaloneRole("worker").WithTemplate(&template).
+			WithAnnotations(map[string]string{"worker.http": "team"}).Obj()
+		group := wrappers.BuildBasicRoleBasedGroup("group", ns.Name).WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
+		Expect(testutil.K8sClient.Create(testutil.Ctx, group)).To(Succeed())
+
+		service := waitForWorkers(ns.Name, "Stateful", 1, "").set.Spec.SharedHeadlessService
+		Expect(service).NotTo(BeNil())
+		Expect(service.AnnotationKeys).NotTo(ContainElement("worker.http"))
+		key := client.ObjectKey{Namespace: ns.Name, Name: service.Name}
+		Eventually(func(g Gomega) {
+			var live corev1.Service
+			g.Expect(testutil.K8sClient.Get(testutil.Ctx, key, &live)).To(Succeed())
+			g.Expect(live.Annotations).To(HaveKeyWithValue("worker.http", "team"))
+		}, timeout, interval).Should(Succeed())
+	})
+
 	It("keeps a legacy shared port when RBG stops applying the annotation", func() {
 		ns := testutil.CreateNamespace("legacy-handoff")
 		template := httpTemplate()

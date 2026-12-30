@@ -86,16 +86,13 @@ controller:
     containerPort: 6060
   # features holds controller feature flags passed to /manager.
   features:
-    # gangScheduling configures the gang scheduling scheduler.
+    # gangScheduling applies to RBGs that enable gang scheduling.
     gangScheduling:
-      # schedulerName selects the gang scheduling scheduler: scheduler-plugins | volcano.
-      schedulerName: scheduler-plugins
-      # schedulerProfileName is the kube-scheduler profile running the coscheduling
-      # plugin, injected as pod.spec.schedulerName for gang-scheduled pods. Only used
-      # with schedulerName=scheduler-plugins; the upstream chart uses
-      # scheduler-plugins-scheduler. Leave empty when scheduler-plugins is the
-      # cluster's default scheduler or the role template sets schedulerName itself.
-      schedulerProfileName: ""
+      # Pod spec.schedulerName for all roles. "volcano" selects Volcano.
+      # Other names select a scheduler-plugins profile (e.g. scheduler-plugins-scheduler).
+      # Set "" to use scheduler-plugins without overriding the role template.
+      # null honors legacy settings on upgrade and otherwise behaves like "".
+      name: null
     # portAllocator configures dynamic port allocation to pods.
     portAllocator:
       # Whether to enable the port allocator feature.

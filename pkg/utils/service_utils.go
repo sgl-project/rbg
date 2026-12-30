@@ -19,27 +19,58 @@ package utils
 import (
 	"context"
 
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
-// GetCompatibleHeadlessServiceName returns the headless service name for a v1alpha2 RoleBasedGroup role.
-func GetCompatibleHeadlessServiceName(
-	ctx context.Context, kclient client.Client, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
-) (string, error) {
-	svc := &corev1.Service{}
-	err := kclient.Get(ctx, types.NamespacedName{Name: rbg.GetWorkloadName(role), Namespace: rbg.Namespace}, svc)
-	if err == nil {
-		// if oldService exists, use old ServiceName
-		return rbg.GetWorkloadName(role), nil
-	} else {
-		// if oldService not exists, use new ServiceName
-		if apierrors.IsNotFound(err) {
-			return rbg.GetServiceName(role), nil
+// SharedServiceMetadataEqual compares only the set metadata used by the Service.
+// A missing key and an explicit empty value have different meanings.
+func SharedServiceMetadataEqual(a, b *workloadsv1alpha2.RoleInstanceSet) bool {
+	equal := func(left, right map[string]string, key string) bool {
+		v, present := left[key]
+		other, ok := right[key]
+		return present == ok && v == other
+	}
+	if !equal(a.Labels, b.Labels, constants.GroupNameLabelKey) || !equal(a.Labels, b.Labels, constants.RoleNameLabelKey) {
+		return false
+	}
+	if service := a.Spec.SharedHeadlessService; service != nil {
+		for _, key := range service.AnnotationKeys {
+			if !equal(a.Annotations, b.Annotations, key) {
+				return false
+			}
 		}
 	}
-	return "", err
+	return true
+}
+
+// DiscoveryRoleInstanceSet returns the read-only set used for DNS and membership.
+// Callers must not mutate it or retain references into the cache.
+func DiscoveryRoleInstanceSet(
+	ctx context.Context, sets client.Reader, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+) (*workloadsv1alpha2.RoleInstanceSet, error) {
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
+	if err := sets.Get(ctx, key, set, client.UnsafeDisableDeepCopy); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return set, nil
+}
+
+// ServiceOwnedBySet also accepts the non-controller reference written by older RBGs.
+func ServiceOwnedBySet(svc metav1.Object, set *workloadsv1alpha2.RoleInstanceSet) bool {
+	if set.UID == "" {
+		return false
+	}
+	if controller := metav1.GetControllerOfNoCopy(svc); controller != nil && controller.UID != set.UID {
+		return false
+	}
+	for _, ref := range svc.GetOwnerReferences() {
+		if ref.UID == set.UID && ref.Name == set.Name && ref.Kind == "RoleInstanceSet" && ref.APIVersion == workloadsv1alpha2.GroupVersion.String() {
+			return true
+		}
+	}
+	return false
 }

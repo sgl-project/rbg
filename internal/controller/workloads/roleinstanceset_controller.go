@@ -18,6 +18,7 @@ package workloads
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -25,7 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
@@ -34,11 +35,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/lifecycle"
+	instanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode"
@@ -46,12 +50,15 @@ import (
 	"sigs.k8s.io/rbgs/pkg/utils/fieldindex"
 )
 
+const sharedServiceMaxRetryDelay = 5 * time.Second
+
 type RoleInstanceSetReconciler struct {
-	statelessMode reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
-	statefulMode  reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
-	client        client.Client
-	apiReader     client.Reader
-	recorder      record.EventRecorder
+	statelessMode     reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
+	statefulMode      reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
+	client            client.Client
+	apiReader         client.Reader
+	recorder          record.EventRecorder
+	lifecycleWarnings lifecycle.WarningTracker
 }
 
 func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler, error) {
@@ -74,15 +81,25 @@ func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler,
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=roleinstances,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=roleinstances/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
 
 func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	set := &v1alpha2.RoleInstanceSet{}
 	if err := r.client.Get(ctx, request.NamespacedName, set); err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
+	}
+	if set.DeletionTimestamp != nil {
+		// KEP-527: a Foreground cascade is the only deletion that can wedge.
+		// The drain (gated on the foregroundDeletion finalizer) hands the
+		// finalizer-held RoleInstances to the Background path; Background and
+		// Orphan deletes keep their requested semantics.
+		if err := r.drainPreDeleteInstances(ctx, set); err != nil {
+			return reconcile.Result{}, err
+		}
 	}
 	// Validate the only persisted membership record before any cleanup or
 	// pattern dispatch can create/delete instances using a dense fallback.
@@ -90,6 +107,32 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		return reconcile.Result{}, err
 	}
 
+	serviceErr := roleinstanceset.NewServiceReconciler(r.client, r.apiReader).Reconcile(ctx, set)
+	result, err := r.reconcileInstances(ctx, set)
+	if serviceErr == nil {
+		return result, err
+	}
+	// An unowned Service can be invisible to the cache even when it is deleted.
+	if err == nil && result.IsZero() && stderrors.Is(serviceErr, roleinstanceset.ErrSharedServiceConflict) {
+		result.RequeueAfter = sharedServiceMaxRetryDelay
+	}
+	// Keep earlier instance retries without delaying Service repair for a long readiness wait.
+	if err == nil && !result.IsZero() {
+		result.RequeueAfter = min(result.RequeueAfter, sharedServiceMaxRetryDelay)
+		ctrl.LoggerFrom(ctx).Error(serviceErr, "Will retry shared Service", "requeueAfter", result.RequeueAfter)
+		return result, nil
+	}
+	return reconcile.Result{}, stderrors.Join(serviceErr, err)
+}
+
+func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) (reconcile.Result, error) {
+	// Sync lifecycle snapshots before any cleanup or pattern dispatch can
+	// delete instances: the snapshot is what lets the RoleInstance controller
+	// install the reserved preDelete finalizer before deletion starts.
+	instances, err := r.listAndSyncRoleInstances(ctx, set)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
 	var backend reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
 	switch pattern {
@@ -102,13 +145,9 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		r.recorder.Event(set, corev1.EventTypeWarning, "UnknownRoleInstancePattern", err.Error())
 		return reconcile.Result{}, err
 	}
-	instances, err := r.ownedInstances(ctx, set)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-	changed, err := r.reconcileRolePorts(ctx, set, instances)
+	changed, err := r.reconcileRolePorts(ctx, set, instances.owned)
 	if err != nil && (set.Spec.Replicas == nil || *set.Spec.Replicas != 0) {
-		return reconcile.Result{}, r.reportPortError(ctx, set, instances, err)
+		return reconcile.Result{}, r.reportPortError(ctx, set, instances.owned, err)
 	}
 	if changed {
 		return reconcile.Result{}, nil
@@ -119,6 +158,125 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		return reconcile.Result{RequeueAfter: time.Second}, nil
 	}
 	return backend(ctx, set)
+}
+
+// Stateless replicas outside the selector can hold the last copy of a shared port.
+// Lifecycle propagation and stale-pattern cleanup still require a selector match.
+type roleInstanceSetMembers struct {
+	owned    []*v1alpha2.RoleInstance
+	selector labels.Selector
+}
+
+// listAndSyncRoleInstances propagates lifecycle snapshots without changing
+// workload revisions. Recording the generation in the same patch prevents
+// a lifecycle-only change from bypassing preRecover.
+func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) (*roleInstanceSetMembers, error) {
+	desired := set.Spec.RoleInstanceTemplate.Lifecycle.Effective()
+	if set.DeletionTimestamp == nil {
+		// Admission may be disabled. Validate before writing routing metadata
+		// or propagating any snapshot to the RI controller.
+		if err := v1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
+			r.lifecycleWarnings.Observe(r.recorder, set, "InvalidLifecycle", err.Error())
+			return nil, err
+		}
+		r.lifecycleWarnings.Observe(r.recorder, set, "InvalidLifecycle", "")
+		if err := r.syncLifecycleRoutingLabel(ctx, set, desired != nil); err != nil {
+			return nil, err
+		}
+	}
+	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	instanceList := &v1alpha2.RoleInstanceList{}
+	if err := r.client.List(ctx, instanceList,
+		client.InNamespace(set.Namespace),
+		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(set.UID)},
+	); err != nil {
+		return nil, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
+	}
+	members := &roleInstanceSetMembers{
+		owned:    make([]*v1alpha2.RoleInstance, 0, len(instanceList.Items)),
+		selector: selector,
+	}
+	var failures []error
+	for i := range instanceList.Items {
+		instance := &instanceList.Items[i]
+		if !metav1.IsControlledBy(instance, set) {
+			continue
+		}
+		members.owned = append(members.owned, instance)
+		if set.DeletionTimestamp != nil || !selector.Matches(labels.Set(instance.Labels)) {
+			continue
+		}
+		if equality.Semantic.DeepEqual(instance.Spec.Lifecycle.Effective(), desired) {
+			continue
+		}
+		// A set-wide change also applies to instances already held by
+		// the reserved finalizer while the set is still active.
+		if err := r.patchLifecycleSnapshot(ctx, instance, desired); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	// Allow independent snapshots to progress, but never dispatch a rollout
+	// on a partially synchronized set.
+	if err := stderrors.Join(failures...); err != nil {
+		return nil, err
+	}
+	return members, nil
+}
+
+// syncLifecycleRoutingLabel keeps the controller-set label that scopes the
+// RoleInstanceSet validating webhook to lifecycle-configured sets. The write
+// is skipped when the label already matches, so sets that never use the
+// feature are untouched.
+func (r *RoleInstanceSetReconciler) syncLifecycleRoutingLabel(
+	ctx context.Context,
+	set *v1alpha2.RoleInstanceSet,
+	configured bool,
+) error {
+	want := ""
+	if configured {
+		want = constants.RoleInstanceLifecycleConfiguredLabelValue
+	}
+	if set.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey] == want {
+		return nil
+	}
+	base := set.DeepCopy()
+	if want == "" {
+		delete(set.Labels, constants.RoleInstanceLifecycleConfiguredLabelKey)
+	} else {
+		if set.Labels == nil {
+			set.Labels = make(map[string]string)
+		}
+		set.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey] = want
+	}
+	return r.client.Patch(ctx, set,
+		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// patchLifecycleSnapshot records the workload generation and the generation
+// of this spec change together. On conflict the outer reconcile reselects
+// members, including UID and owner, before attempting another write.
+func (r *RoleInstanceSetReconciler) patchLifecycleSnapshot(
+	ctx context.Context,
+	instance *v1alpha2.RoleInstance,
+	desired *v1alpha2.RoleInstanceLifecycle,
+) error {
+	updated := instance.DeepCopy()
+	updated.Spec.Lifecycle = desired.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = make(map[string]string)
+	}
+	updated.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey] =
+		fmt.Sprintf("%d:%d", instanceutil.WorkloadGeneration(instance), instance.Generation+1)
+	if err := r.client.Patch(ctx, updated,
+		client.MergeFromWithOptions(instance, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	// A port repair in this reconcile needs the new resource version.
+	*instance = *updated
+	return nil
 }
 
 const invalidCommittedOrdinalsReason = "InvalidCommittedOrdinals"
@@ -209,44 +367,88 @@ func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause err
 	return progressing && degraded && set.Status.ObservedGeneration == set.Generation
 }
 
-func (r *RoleInstanceSetReconciler) ownedInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) ([]*v1alpha2.RoleInstance, error) {
-	// Stateless instances need not match the set selector. A selector-only
-	// lookup could lose the last copy of a shared assignment.
-	instanceList := &v1alpha2.RoleInstanceList{}
-	if err := r.client.List(ctx, instanceList, client.InNamespace(set.Namespace),
-		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(set.UID)}); err != nil {
-		return nil, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
+// drainPreDeleteInstances starts deletion for every owned RoleInstance that
+// holds the reserved preDelete finalizer but is not deleting yet. It runs only
+// for a Foreground cascade of the set (the foregroundDeletion finalizer), the
+// one case that can wedge: GC then sends Foreground deletes down to the RIs,
+// which the RI guard rejects for armed instances. Background cascades are
+// accepted by the guard and drain on their own; an Orphan delete deliberately
+// keeps the children, so this must not delete anything for it. The delete
+// uses Background propagation and a UID precondition: the GC skips items that
+// are already deleting without Foreground, so the drains run undisturbed while
+// the Foreground cascade above the set completes only after them.
+func (r *RoleInstanceSetReconciler) drainPreDeleteInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) error {
+	if set.DeletionTimestamp == nil ||
+		!controllerutil.ContainsFinalizer(set, metav1.FinalizerDeleteDependents) {
+		return nil
 	}
-
-	owned := make([]*v1alpha2.RoleInstance, 0, len(instanceList.Items))
+	// Foreground GC follows owner references even when the set selector
+	// changed. Only this teardown path needs the namespace-wide cache list.
+	instanceList := &v1alpha2.RoleInstanceList{}
+	if err := r.client.List(ctx, instanceList, client.InNamespace(set.Namespace)); err != nil {
+		return err
+	}
+	var failures []error
+	background := metav1.DeletePropagationBackground
 	for i := range instanceList.Items {
 		instance := &instanceList.Items[i]
-		if metav1.IsControlledBy(instance, set) {
-			owned = append(owned, instance)
+		if !metav1.IsControlledBy(instance, set) ||
+			instance.DeletionTimestamp != nil ||
+			!controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+			continue
+		}
+		klog.InfoS("Deleting preDelete-held RoleInstance with background propagation",
+			"instanceSet", klog.KObj(set), "instance", klog.KObj(instance))
+		if err := r.client.Delete(ctx, instance,
+			&client.DeleteOptions{
+				PropagationPolicy: &background,
+				Preconditions:     &metav1.Preconditions{UID: &instance.UID},
+			}); err != nil && !apierrors.IsNotFound(err) {
+			failures = append(failures, err)
 		}
 	}
-	return owned, nil
+	return stderrors.Join(failures...)
 }
 
-// Wait for instances from the previous pattern to disappear before dispatch.
-func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet, instances []*v1alpha2.RoleInstance) (bool, error) {
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		return false, err
-	}
+// cleanupStaleInstances keeps pattern dispatch paused while old instances
+// wait for a preDelete guard or for deletion to complete.
+func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet, instances *roleInstanceSetMembers) (bool, error) {
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
-	var deleted bool
-	for _, instance := range instances {
-		if !selector.Matches(labels.Set(instance.Labels)) || instanceBelongsToPattern(instance, set, pattern) {
+	var pending bool
+	for _, instance := range instances.owned {
+		if instanceBelongsToPattern(instance, set, pattern) || !instances.selector.Matches(labels.Set(instance.Labels)) {
+			continue
+		}
+		pending = true
+		if instance.DeletionTimestamp != nil {
+			continue
+		}
+		if set.Spec.RoleInstanceTemplate.Lifecycle != nil &&
+			set.Spec.RoleInstanceTemplate.Lifecycle.PreDelete != nil &&
+			!controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+			// Deletion beginning before the reserved finalizer is installed
+			// would skip the preDelete hook entirely. Wait for the RoleInstance
+			// controller to install it before this instance is deleted.
 			continue
 		}
 		klog.InfoS("Deleting stale RoleInstance from different pattern", "instanceSet", klog.KObj(set), "instance", klog.KObj(instance), "currentPattern", pattern)
-		if err := r.client.Delete(ctx, instance); err != nil && !errors.IsNotFound(err) {
+		// Finalizer-held RIs are deleted with Background propagation and a UID
+		// precondition, so any Foreground cascade above completes only after
+		// the preDelete drain.
+		deleteOptions := []client.DeleteOption{}
+		if controllerutil.ContainsFinalizer(instance, constants.RoleInstancePreDeleteFinalizer) {
+			background := metav1.DeletePropagationBackground
+			deleteOptions = append(deleteOptions,
+				&client.DeleteOptions{
+					PropagationPolicy: &background,
+					Preconditions:     &metav1.Preconditions{UID: &instance.UID},
+				})
+		}
+		if err := r.client.Delete(ctx, instance, deleteOptions...); err != nil && !apierrors.IsNotFound(err) {
 			return false, err
 		}
-		deleted = true
 	}
-	return deleted, nil
+	return pending, nil
 }
 
 // statefulInstanceNameRegex extracts the parent name and ordinal from a stateful instance name.
@@ -283,6 +485,8 @@ func (r *RoleInstanceSetReconciler) SetupWithManager(mgr ctrl.Manager, options c
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(options).
 		For(&v1alpha2.RoleInstanceSet{}, builder.WithPredicates(roleInstanceSetOwnStatusPredicate())).
+		// Older Services reference the set without the controller bit.
+		Owns(&corev1.Service{}, builder.MatchEveryOwner).
 		Owns(&v1alpha2.RoleInstance{}).
 		Watches(&v1alpha2.RoleInstance{}, statelessmode.NewRoleInstanceEventHandler(mgr.GetClient())).
 		Complete(r)
@@ -309,13 +513,14 @@ func roleInstanceSetOwnStatusPredicate() predicate.Funcs {
 }
 
 // onlyStatusChanged reports whether an update left the spec, generation,
-// labels, annotations, finalizers, and deletion timestamp untouched: only the
+// labels, annotations, owners, finalizers, and deletion timestamp untouched: only the
 // controller-written status can have changed.
 func onlyStatusChanged(oldSet, newSet *v1alpha2.RoleInstanceSet) bool {
 	return oldSet.Generation == newSet.Generation &&
 		equality.Semantic.DeepEqual(oldSet.Spec, newSet.Spec) &&
 		equality.Semantic.DeepEqual(oldSet.Labels, newSet.Labels) &&
 		equality.Semantic.DeepEqual(oldSet.Annotations, newSet.Annotations) &&
+		equality.Semantic.DeepEqual(oldSet.OwnerReferences, newSet.OwnerReferences) &&
 		slices.Equal(oldSet.Finalizers, newSet.Finalizers) &&
 		equality.Semantic.DeepEqual(oldSet.DeletionTimestamp, newSet.DeletionTimestamp)
 }

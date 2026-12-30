@@ -25,8 +25,11 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -96,6 +99,196 @@ func TestStatefulRollingUpdateAndScaleDownWaitForPreDeleteHook(t *testing.T) {
 			h.assertDeleted(t, instance.Name)
 		})
 	}
+}
+
+func TestStatefulSetDoesNotExecuteTemplatePreUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		inPlace bool
+	}{
+		{"publish target", true},
+		{"replace instance", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRollbackTestHarness(t, "kep527-update", 1, 0, 0)
+			h.set.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+			h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+				PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+			}
+			control := &fakeInplaceControl{canUpdateInPlace: tc.inPlace}
+			h.control.inplaceControl = control
+			instance := h.instance(0, h.intermediate.Name, true)
+			h.reconcile(t, instance)
+			require.NotContains(t, instance.Labels, constants.RoleInstanceLifecycleHookStateKey)
+			require.NotContains(t, instance.Labels, "example.org/drain")
+			if tc.inPlace {
+				require.Equal(t, 1, control.updateCalls)
+				h.assertDeleted(t)
+			} else {
+				h.assertDeleted(t, instance.Name)
+			}
+		})
+	}
+}
+
+// KEP-527 preDelete is not a set-level barrier: the set controller deletes
+// the RoleInstance, and the drain runs inside the finalizer-held deletion.
+// The set controller must not write hook state or signal labels itself.
+func TestStatefulPreDeleteRunsDuringRoleInstanceDeletion(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-delete-then-hook", 1, 0, 0)
+	h.set.Spec.Replicas = ptr.To(int32(0))
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+			SignalLabels: map[string]string{"consumer.example/drain": "true"},
+		},
+	}
+	instance := h.instance(0, h.current.Name, true)
+	instance.ResourceVersion = "1"
+	// The RI controller installs the reserved finalizer before deletion
+	// begins; the gate in processCondemned relies on it being present.
+	instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+
+	h.reconcile(t, instance)
+	h.assertDeleted(t, instance.Name)
+	require.Empty(t, instance.Labels[constants.RoleInstanceLifecycleHookStateKey],
+		"the set controller must not arm preDelete itself")
+	require.NotContains(t, instance.Labels, "consumer.example/drain")
+}
+
+// While a finalizer-held deletion is still draining its preDelete hook, the
+// next condemned ordinal must wait in OrderedReady mode, and the waiting
+// instance must not have a set-level hook armed on it.
+func TestStatefulOrderedScaleDownSerializesPreDeleteDrains(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-ordered-drain", 2, 0, 0)
+	h.set.Spec.PodManagementPolicy = constants.OrderedReadyPodManagement
+	h.set.Spec.Replicas = ptr.To(int32(0))
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+			SignalLabels: map[string]string{"consumer.example/drain": "true"},
+		},
+	}
+	low := h.instance(0, h.current.Name, true)
+	high := h.instance(1, h.current.Name, true)
+	high.DeletionTimestamp = ptr.To(metav1.Now())
+	high.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+
+	h.reconcile(t, low, high)
+	h.assertDeleted(t)
+	require.Empty(t, low.Labels[constants.RoleInstanceLifecycleHookStateKey],
+		"a waiting ordinal must not carry a set-level preDelete hook")
+	require.NotContains(t, low.Labels, "consumer.example/drain")
+}
+
+// A condemned instance whose set configures preDelete waits until the reserved
+// finalizer is installed: deleting first would skip the hook entirely.
+func TestStatefulScaleDownWaitsForPreDeleteFinalizer(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-finalizer-gate", 1, 0, 0)
+	h.set.Spec.Replicas = ptr.To(int32(0))
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+			SignalLabels: map[string]string{"consumer.example/drain": "true"},
+		},
+	}
+	instance := h.instance(0, h.current.Name, true)
+	instance.ResourceVersion = "1"
+
+	h.reconcile(t, instance)
+	h.assertDeleted(t)
+	require.Empty(t, instance.Labels[constants.RoleInstanceLifecycleHookStateKey],
+		"the set controller must not arm preDelete before the finalizer exists")
+
+	// Once the reserved finalizer is present, deletion starts and the drain
+	// runs inside the finalizer-held deletion.
+	instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+	h.reconcile(t, instance)
+	h.assertDeleted(t, instance.Name)
+}
+
+// Enabling preDelete together with a Recreate image update must not delete
+// the target before the reserved finalizer exists.
+func TestStatefulRecreateUpdateWaitsForPreDeleteFinalizer(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-recreate-gate", 1, 0, 0)
+	h.set.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+	h.set.Spec.UpdateStrategy.Type = workloadsv1alpha2.RecreatePodUpdateStrategyType
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+			SignalLabels: map[string]string{"consumer.example/drain": "true"},
+		},
+	}
+	target := h.instance(0, h.intermediate.Name, true)
+	target.ResourceVersion = "1"
+
+	h.reconcile(t, target)
+	h.assertDeleted(t)
+
+	target.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+	h.reconcile(t, target)
+	h.assertDeleted(t, target.Name)
+}
+
+// Finalizer-held RIs are deleted with Background propagation and a UID
+// precondition, so a Foreground cascade above this instance completes only
+// after the preDelete drain.
+func TestStatefulDeleteUsesBackgroundAndUIDForFinalizerHeldInstances(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-background-delete", 1, 0, 0)
+	h.set.Spec.Replicas = ptr.To(int32(0))
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+			SignalLabels: map[string]string{"consumer.example/drain": "true"},
+		},
+	}
+	instance := h.instance(0, h.current.Name, true)
+	instance.ResourceVersion = "1"
+	instance.UID = types.UID("background-delete-uid")
+	instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+	instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(constants.RoleInstanceHookStateTerminating)
+	recordingManager := &recordingDeleteObjectManager{inner: h.objects}
+	h.control.instanceControl = NewStatefulInstanceControlFromManager(
+		recordingManager, record.NewFakeRecorder(10))
+
+	h.reconcile(t, instance)
+	h.assertDeleted(t, instance.Name)
+	require.NotEmpty(t, recordingManager.options, "the manager must observe the instance deletion")
+	last := recordingManager.options[len(recordingManager.options)-1]
+	require.NotNil(t, last.PropagationPolicy, "finalizer-held RI deletion must carry a propagation policy")
+	require.Equal(t, metav1.DeletePropagationBackground, *last.PropagationPolicy,
+		"finalizer-held RI deletion must use Background propagation")
+	require.NotNil(t, last.Preconditions, "finalizer-held RI deletion must carry a UID precondition")
+	require.Equal(t, instance.UID, *last.Preconditions.UID)
+}
+
+type recordingDeleteObjectManager struct {
+	inner   *fakeInstanceObjectManager
+	options []client.DeleteOptions
+}
+
+func (r *recordingDeleteObjectManager) CreateInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) error {
+	return r.inner.CreateInstance(ctx, instance)
+}
+func (r *recordingDeleteObjectManager) GetInstance(namespace, name string) (*workloadsv1alpha2.RoleInstance, error) {
+	return r.inner.GetInstance(namespace, name)
+}
+func (r *recordingDeleteObjectManager) UpdateInstance(instance *workloadsv1alpha2.RoleInstance) error {
+	return r.inner.UpdateInstance(instance)
+}
+func (r *recordingDeleteObjectManager) DeleteInstance(instance *workloadsv1alpha2.RoleInstance, opts ...client.DeleteOption) error {
+	options := client.DeleteOptions{}
+	options.ApplyOptions(opts)
+	r.options = append(r.options, options)
+	return r.inner.DeleteInstance(instance)
+}
+
+// Without lifecycle hooks, OrderedReady scale-down keeps main's one-pass
+// pacing: every condemned instance is deleted in a single reconcile.
+func TestStatefulOrderedScaleDownKeepsMainPacingWithoutHooks(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-main-pacing", 2, 0, 0)
+	h.set.Spec.PodManagementPolicy = constants.OrderedReadyPodManagement
+	h.set.Spec.Replicas = ptr.To(int32(0))
+	low := h.instance(0, h.current.Name, true)
+	high := h.instance(1, h.current.Name, true)
+
+	h.reconcile(t, low, high)
+	h.assertDeleted(t, low.Name, high.Name)
 }
 
 func TestStatefulPreDeleteWaitsForFinalizer(t *testing.T) {
@@ -405,4 +598,67 @@ func TestStaleSurgeDrainPreservesBaseRolloutBudget(t *testing.T) {
 	require.NoError(t, c.Update(context.Background(), staleSurge))
 	h.reconcile(t, base0, base1, readySurge, staleSurge)
 	h.assertDeleted(t, staleSurge.Name)
+}
+
+// A lifecycle-only template change is controller-propagated metadata, not a
+// rollout input: it must reuse the existing ControllerRevision (getPatch
+// deletes lifecycle) and ApplyRevision must restore the live snapshot, or
+// every hook-only change would roll all instances.
+func TestLifecycleOnlyTemplateChangeReusesRevision(t *testing.T) {
+	set := newRevisionTestSet("nginx:1.0")
+	without, err := newRevision(set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+
+	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+			SignalLabels: map[string]string{"consumer.example/recover": "true"},
+		},
+	}
+	with, err := newRevision(set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	require.Equal(t, without.Name, with.Name,
+		"a lifecycle-only template change must not cut a new revision")
+	require.Equal(t, without.Data.Raw, with.Data.Raw)
+
+	restored, err := ApplyRevision(set, without)
+	require.NoError(t, err)
+	require.Equal(t, set.Spec.RoleInstanceTemplate.Lifecycle, restored.Spec.RoleInstanceTemplate.Lifecycle,
+		"ApplyRevision must preserve the live lifecycle snapshot")
+}
+
+func TestNewInstanceProtectedBeforeFirstReconcile(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-guard", 1, 0, 0)
+	set := h.set
+	build := func() *workloadsv1alpha2.RoleInstance { return newVersionedInstance(set, set, "a", "b", 0, 0) }
+	require.Empty(t, build().Finalizers)
+	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{}
+	require.Nil(t, build().Spec.Lifecycle)
+	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}}}
+	set.Labels = map[string]string{constants.RoleInstanceLifecycleConfiguredLabelKey: "true"}
+	instance := build()
+	require.NotContains(t, instance.Labels, constants.RoleInstanceLifecycleConfiguredLabelKey)
+	require.Contains(t, instance.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+	require.Equal(t, "true", instance.Labels[constants.RoleInstancePreDeleteGuardLabelKey])
+	require.NotContains(t, instance.Labels, constants.RoleInstanceLifecycleHookStateKey)
+}
+
+func TestLifecycleSnapshotPrecedesRollout(t *testing.T) {
+	h := newRollbackTestHarness(t, "kep527-target", 1, 0, 0)
+	instance := h.instance(0, h.current.Name, true)
+	instances := []*workloadsv1alpha2.RoleInstance{instance}
+	// The outer reconcile read the old spec. The inner lister already
+	// sees the new image together with a newly enabled preUpdate.
+	h.set.Spec.RoleInstanceTemplate.Components[0].Template.Spec.Containers[0].Image = "nginx:2.0"
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+	}
+	require.NoError(t, h.control.UpdateStatefulInstanceSet(context.Background(), h.set, instances))
+	require.Positive(t, durationStore.Pop(getInstanceSetKey(h.set)))
+	require.Empty(t, h.objects.deleted)
+	instance.Spec.Lifecycle = h.set.Spec.RoleInstanceTemplate.Lifecycle.DeepCopy()
+	require.False(t, lifecycleSnapshotsPending(h.set, instances))
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = nil
+	require.True(t, lifecycleSnapshotsPending(h.set, instances))
+	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{}
+	require.False(t, lifecycleSnapshotsPending(h.set, instances))
 }

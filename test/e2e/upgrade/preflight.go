@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package upgrade checks that v0.7.0 and v0.8.0 upgrades preserve running
+// Package upgrade checks that upgrades from v0.7.0, v0.8.0 and v0.9.0 preserve running
 // RoleInstanceSet pods. The separate exclusive topology fixture requires a
 // replacement pod when the affinity selector moves from group hash to group UID.
 //
@@ -81,14 +81,12 @@ limitations under the License.
 // upgrade.
 //
 // What this suite does NOT prove:
-//   - Only the selected v0.7.0 or v0.8.0 -> current single hop. Nothing about
+//   - Only a single upgrade from the selected release to the target. Nothing about
 //     releases older than v0.7.0, and nothing about hopping twice in a row.
 //   - Nothing about storage version migration: both versions store v1alpha2. If a
 //     future release changes the storage version, this suite will not cover it.
-//   - Single node, and nothing about leader election. The chart ships
-//     controller.replicaCount 2 with --leader-elect on both versions, so the upgrade
-//     does replace a two-replica Deployment -- but nothing here observes which replica
-//     holds the lease. Nothing about multi-node scheduling either, or rollout behavior
+//   - The suite runs on a single node and does not check leader election.
+//     Nothing about multi-node scheduling either, or rollout behavior
 //     under real load.
 //   - Only the field combinations in fixtures.go. Gang scheduling, GPU/model
 //     workloads, PVC-backed roles and large leader-worker pattern sizes are
@@ -177,6 +175,9 @@ func fromTag() string {
 	switch fromGitTag() {
 	case "v0.8.0":
 		return "v0.8.0-16705159"
+	case "v0.9.0":
+		// The tag the v0.9.0 chart itself pins in its values.
+		return "v0.9.0-f19ec8a4"
 	default:
 		// v0.7.0 is the default hop. An unknown tag lands here too -- fromProfile()
 		// is what reports it; this only keeps failure messages rendering until then.

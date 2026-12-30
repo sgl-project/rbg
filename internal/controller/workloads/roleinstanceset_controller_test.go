@@ -18,13 +18,16 @@ package workloads
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -235,6 +238,114 @@ func TestRoleInstanceSetCleanupListFailureReportsDegraded(t *testing.T) {
 	}
 }
 
+func newInstanceSetClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
+	return fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&workloadsv1alpha2.RoleInstance{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string {
+			refs := obj.GetOwnerReferences()
+			uids := make([]string, 0, len(refs))
+			for _, ref := range refs {
+				uids = append(uids, string(ref.UID))
+			}
+			return uids
+		})
+}
+
+func TestRoleInstanceSetRetriesUnwatchedServiceConflict(t *testing.T) {
+	ctx := t.Context()
+	scheme := newTestScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	group := &workloadsv1alpha2.RoleBasedGroup{ObjectMeta: metav1.ObjectMeta{Name: "group", Namespace: "default", UID: "parent"}}
+	role := &workloadsv1alpha2.RoleSpec{Name: "worker"}
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name: group.GetWorkloadName(role), Namespace: group.Namespace, UID: "set-uid",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(group, workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))},
+		Labels:          group.GetCommonLabelsFromRole(role),
+	}}
+	set.Spec.Replicas = ptr.To(int32(0))
+	set.Spec.Selector = &metav1.LabelSelector{MatchLabels: group.GetCommonLabelsFromRole(role)}
+	set.Spec.SharedHeadlessService = &workloadsv1alpha2.SharedHeadlessServiceSpec{
+		Name: group.GetServiceName(role), Selector: group.GetCommonLabelsFromRole(role),
+	}
+	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: group.GetServiceName(role), Namespace: group.Namespace}}
+	cache := newInstanceSetClientBuilder(scheme).WithObjects(set).Build()
+	live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, foreign).Build()
+	r := &RoleInstanceSetReconciler{client: cache, apiReader: live,
+		statefulMode: func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
+			return reconcile.Result{}, nil
+		},
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, result.RequeueAfter)
+	require.NoError(t, live.Delete(ctx, foreign))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.True(t, result.IsZero())
+	got := &corev1.Service{}
+	require.NoError(t, cache.Get(ctx, client.ObjectKeyFromObject(foreign), got))
+	require.True(t, metav1.IsControlledBy(got, set))
+}
+
+func TestRoleInstanceSetSharedServiceErrorPreservesInstanceRetries(t *testing.T) {
+	mode := func(err error) reconcile.TypedFunc[*workloadsv1alpha2.RoleInstanceSet] {
+		return func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
+			return reconcile.Result{}, err
+		}
+	}
+	statefulErr, statelessErr := errors.New("stateful failure"), errors.New("stateless failure")
+	for _, tc := range []struct {
+		pattern constants.InstancePatternType
+		wantErr error
+	}{
+		{constants.StatefulPattern, statefulErr},
+		{constants.StatelessPattern, statelessErr},
+	} {
+		t.Run(string(tc.pattern), func(t *testing.T) {
+			set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+				Name: "group-worker", Namespace: "default", UID: "set-uid",
+				OwnerReferences: []metav1.OwnerReference{{Name: "group", UID: "parent", Controller: ptr.To(true)}},
+				Annotations: map[string]string{
+					constants.RoleInstancePatternKey: string(tc.pattern),
+				},
+			}}
+			set.Spec.SharedHeadlessService = &workloadsv1alpha2.SharedHeadlessServiceSpec{Name: "invalid"}
+			c := newInstanceSetClientBuilder(newTestScheme()).WithObjects(set).Build()
+			r := &RoleInstanceSetReconciler{
+				client: c, apiReader: c, statefulMode: mode(statefulErr), statelessMode: mode(statelessErr),
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+			_, err := r.Reconcile(t.Context(), req)
+			require.ErrorContains(t, err, "invalid shared Service")
+			require.ErrorIs(t, err, tc.wantErr)
+
+			var delayed reconcile.Result
+			retry := func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
+				return delayed, nil
+			}
+			r.statefulMode, r.statelessMode = retry, retry
+			_, err = r.Reconcile(t.Context(), req)
+			require.ErrorContains(t, err, "invalid shared Service")
+
+			delayed.RequeueAfter = time.Second
+			got, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, delayed, got)
+
+			delayed.RequeueAfter = 5 * time.Minute
+			got, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, 5*time.Second, got.RequeueAfter)
+
+			set.Spec.SharedHeadlessService = nil
+			require.NoError(t, c.Update(t.Context(), set))
+			got, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, delayed, got)
+		})
+	}
+}
+
 func TestRoleInstanceSetOwnStatusPredicate(t *testing.T) {
 	base := &workloadsv1alpha2.RoleInstanceSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "set", Generation: 3, Namespace: "default"},
@@ -252,6 +363,9 @@ func TestRoleInstanceSetOwnStatusPredicate(t *testing.T) {
 	if predicates.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: ownStatusWrite}) {
 		t.Fatal("an own status-only update must not enqueue")
 	}
+	adopted := base.DeepCopy()
+	adopted.OwnerReferences = []metav1.OwnerReference{{Name: "group", UID: "new-parent", Controller: ptr.To(true)}}
+	require.True(t, predicates.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: adopted}))
 
 	// Spec changes bump the generation and must enqueue.
 	specChange := base.DeepCopy()
@@ -581,21 +695,25 @@ func TestCleanupStaleInstances(t *testing.T) {
 				objs = append(objs, inst)
 			}
 
-			c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).
-				WithIndex(&workloadsv1alpha2.RoleInstance{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string {
-					return []string{string(metav1.GetControllerOf(obj).UID)}
-				}).Build()
+			lists := 0
+			c := newInstanceSetClientBuilder(scheme).WithRuntimeObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+					return c.List(ctx, list, opts...)
+				},
+			}).Build()
 			r := &RoleInstanceSetReconciler{
 				client:   c,
 				recorder: record.NewFakeRecorder(0),
 			}
 
-			instances, err := r.ownedInstances(t.Context(), set)
+			instances, err := r.listAndSyncRoleInstances(context.Background(), set)
 			require.NoError(t, err)
-			requeue, err := r.cleanupStaleInstances(t.Context(), set, instances)
+			requeue, err := r.cleanupStaleInstances(context.Background(), set, instances)
 			if err != nil {
 				t.Fatalf("cleanupStaleInstances() error = %v", err)
 			}
+			require.Equal(t, 1, lists)
 			if requeue != tt.wantRequeue {
 				t.Errorf("cleanupStaleInstances() requeue = %v, want %v", requeue, tt.wantRequeue)
 			}
@@ -621,6 +739,697 @@ func TestCleanupStaleInstances(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestRolePortMembersOutsideSelectorSkipLifecycleAndCleanup(t *testing.T) {
+	ctx := t.Context()
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "set", Namespace: "default", UID: "set-id"}}
+	set.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "current"}}
+	set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/recover": "yes"}},
+	}
+	owned := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+		Name: "set-old", Namespace: set.Namespace, Labels: map[string]string{"app": "previous"},
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+		},
+	}}
+	referenced := owned.DeepCopy()
+	referenced.Name = "other"
+	referenced.Labels = set.Spec.Selector.MatchLabels
+	referenced.OwnerReferences[0].Controller = ptr.To(false)
+	c := newInstanceSetClientBuilder(newTestScheme()).WithObjects(set, owned, referenced).Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	members, err := r.listAndSyncRoleInstances(ctx, set)
+	require.NoError(t, err)
+	require.Len(t, members.owned, 1)
+	require.Equal(t, owned.Name, members.owned[0].Name)
+	requeue, err := r.cleanupStaleInstances(ctx, set, members)
+	require.NoError(t, err)
+	require.False(t, requeue)
+	for _, instance := range []*workloadsv1alpha2.RoleInstance{owned, referenced} {
+		live := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
+		require.Nil(t, live.Spec.Lifecycle)
+	}
+}
+
+// A stale-pattern instance whose set configures preDelete waits until the
+// reserved finalizer is installed: deleting first would skip the hook.
+func TestCleanupStaleInstancesWaitsForPreDeleteFinalizer(t *testing.T) {
+	setUID := types.UID("gate-set-uid")
+	matchLabels := map[string]string{"app": "gate-app"}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "gate-set",
+			Namespace:   "default",
+			UID:         setUID,
+			Annotations: map[string]string{constants.RoleInstancePatternKey: string(constants.StatefulPattern)},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: matchLabels},
+			Replicas: ptr.To(int32(1)),
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Lifecycle: &workloadsv1alpha2.RoleInstanceLifecycle{
+						PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+							SignalLabels: map[string]string{"consumer.example/drain": "true"},
+						},
+					},
+				},
+			},
+		},
+	}
+	stale := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gate-set-random",
+			Namespace: "default",
+			Labels:    matchLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+			},
+		},
+	}
+	ready := stale.DeepCopy()
+	ready.Name = "gate-set-other"
+	ready.UID = types.UID("gate-set-other-uid")
+	ready.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+
+	scheme := newTestScheme()
+	c := newInstanceSetClientBuilder(scheme).WithRuntimeObjects(set, stale).Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	instances, err := r.listAndSyncRoleInstances(context.Background(), set)
+	require.NoError(t, err)
+	requeue, err := r.cleanupStaleInstances(context.Background(), set, instances)
+	if err != nil || !requeue {
+		t.Fatalf("must wait for the guard before dispatch, got requeue=%v, err=%v", requeue, err)
+	}
+	if err := c.Create(context.Background(), ready); err != nil {
+		t.Fatal(err)
+	}
+	instances, err = r.listAndSyncRoleInstances(context.Background(), set)
+	require.NoError(t, err)
+	requeue, err = r.cleanupStaleInstances(context.Background(), set, instances)
+	if err != nil {
+		t.Fatalf("cleanupStaleInstances() error = %v", err)
+	}
+	if !requeue {
+		t.Fatal("deleting the finalizer-bearing instance must report a requeue")
+	}
+
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(stale), live); err != nil {
+		t.Fatalf("the instance without the finalizer must survive: %v", err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ready), live); err != nil {
+		t.Fatalf("the finalizer-bearing instance must still be visible: %v", err)
+	}
+	if live.DeletionTimestamp == nil {
+		t.Fatal("the instance with the finalizer must start deleting")
+	}
+}
+
+// A lifecycle snapshot patch records the generation it creates in the same
+// write, so the phase machine can treat the bump as lifecycle-only instead of
+// a spec-driven workload update, in any phase.
+func TestSyncRoleInstanceLifecycleSnapshotsRecordsGenerationMarker(t *testing.T) {
+	setUID := types.UID("latch-set-uid")
+	matchLabels := map[string]string{"app": "latch-app"}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "latch-set",
+			Namespace: "default",
+			UID:       setUID,
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: matchLabels},
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Lifecycle: &workloadsv1alpha2.RoleInstanceLifecycle{
+						PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+							SignalLabels: map[string]string{"consumer.example/recover": "true"},
+						},
+					},
+				},
+			},
+		},
+	}
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "recovering-0",
+			Namespace:  "default",
+			UID:        types.UID("recovering-0-uid"),
+			Generation: 2,
+			Labels:     matchLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+			},
+		},
+		Status: workloadsv1alpha2.RoleInstanceStatus{
+			Phase:                       workloadsv1alpha2.RoleInstancePhaseRecovering,
+			ObservedGeneration:          1,
+			LastPhaseCompleteGeneration: 1,
+		},
+	}
+
+	scheme := newTestScheme()
+	c := newInstanceSetClientBuilder(scheme).
+		WithStatusSubresource(&workloadsv1alpha2.RoleInstance{}).
+		WithRuntimeObjects(set, instance).
+		Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	// Schemaless templates written before KEP-527 can contain unknown keys.
+	// They must not trigger a spec or metadata patch on existing instances.
+	legacy := set.DeepCopy()
+	legacy.Spec.RoleInstanceTemplate.Lifecycle = nil
+	require.NoError(t, json.Unmarshal([]byte(`{"lifecycle":{"legacyKey":true}}`), &legacy.Spec.RoleInstanceTemplate))
+	require.NotNil(t, legacy.Spec.RoleInstanceTemplate.Lifecycle)
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(instance), live))
+	before := live.ResourceVersion
+	_, err := r.listAndSyncRoleInstances(context.Background(), legacy)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(instance), live))
+	require.Equal(t, before, live.ResourceVersion)
+	require.Nil(t, live.Spec.Lifecycle)
+
+	members, err := r.listAndSyncRoleInstances(context.Background(), set)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(instance), live))
+	require.Len(t, members.owned, 1)
+	require.Equal(t, live.ResourceVersion, members.owned[0].ResourceVersion)
+	if got := live.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey]; got != "2:3" {
+		t.Fatalf("lifecycle snapshot generation marker = %q, want 2:3 (base generation 2 + one spec write)",
+			got)
+	}
+}
+
+// An active set propagates snapshot changes to deleting instances while
+// the reserved finalizer still holds them.
+func TestSyncRoleInstanceLifecycleSnapshotsUpdatesDeletingInstances(t *testing.T) {
+	setUID := types.UID("escape-set-uid")
+	matchLabels := map[string]string{"app": "escape-app"}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "escape-set",
+			Namespace: "default",
+			UID:       setUID,
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: matchLabels},
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Lifecycle: nil,
+				},
+			},
+		},
+	}
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "stuck-0",
+			Namespace:         "default",
+			UID:               types.UID("stuck-0-uid"),
+			Generation:        2,
+			Labels:            matchLabels,
+			DeletionTimestamp: ptr.To(metav1.Now()),
+			Finalizers:        []string{constants.RoleInstancePreDeleteFinalizer, "test.rbg.io/hold"},
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+			},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Lifecycle: &workloadsv1alpha2.RoleInstanceLifecycle{
+				PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+					SignalLabels: map[string]string{"consumer.example/drain": "true"},
+				},
+			},
+		},
+	}
+
+	scheme := newTestScheme()
+	c := newInstanceSetClientBuilder(scheme).
+		WithStatusSubresource(&workloadsv1alpha2.RoleInstance{}).
+		WithRuntimeObjects(set, instance).
+		Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	if _, err := r.listAndSyncRoleInstances(context.Background(), set); err != nil {
+		t.Fatalf("listAndSyncRoleInstances() error = %v", err)
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Spec.Lifecycle != nil {
+		t.Fatal("removing the preDelete hook must reach the deleting instance so its deletion can continue")
+	}
+}
+
+// The controller must fail safely when admission is bypassed: lifecycle
+// configuration on a Stateless set is rejected and never propagated to its
+// instances.
+func TestSyncRoleInstanceLifecycleSnapshotsRejectsStatelessPattern(t *testing.T) {
+	setUID := types.UID("stateless-set-uid")
+	matchLabels := map[string]string{"app": "stateless-app"}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "stateless-set",
+			Namespace:   "default",
+			UID:         setUID,
+			Annotations: map[string]string{constants.RoleInstancePatternKey: string(constants.StatelessPattern)},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: matchLabels},
+			Replicas: ptr.To(int32(1)),
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Lifecycle: &workloadsv1alpha2.RoleInstanceLifecycle{
+						PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+							SignalLabels: map[string]string{"consumer.example/recover": "true"},
+						},
+					},
+				},
+			},
+		},
+	}
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stateless-0",
+			Namespace: "default",
+			Labels:    matchLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+			},
+		},
+	}
+
+	scheme := newTestScheme()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&workloadsv1alpha2.RoleInstance{}).
+		WithRuntimeObjects(set, instance).
+		Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	_, err := r.listAndSyncRoleInstances(context.Background(), set)
+	if err == nil {
+		t.Fatal("listAndSyncRoleInstances() must reject lifecycle hooks on a Stateless set")
+	}
+
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Spec.Lifecycle != nil {
+		t.Fatalf("the Stateless instance must not receive lifecycle configuration, got %+v", live.Spec.Lifecycle)
+	}
+}
+
+// A Foreground-deleted set must hand its preDelete-protected RoleInstances
+// to the drain path: the controller deletes finalizer-held RIs with
+// Background propagation, so the Foreground cascade above the set cannot be
+// rejected by the RI guard and wedge the owner in foregroundDeletion.
+func TestForegroundDeletedSetDrainsPreDeleteInstances(t *testing.T) {
+	setUID := types.UID("drain-set-uid")
+	matchLabels := map[string]string{"app": "drain-app"}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "drain-set",
+			Namespace:         "default",
+			UID:               setUID,
+			DeletionTimestamp: ptr.To(metav1.Now()),
+			Finalizers:        []string{metav1.FinalizerDeleteDependents},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: matchLabels},
+			Replicas: ptr.To(int32(2)),
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Lifecycle: &workloadsv1alpha2.RoleInstanceLifecycle{
+						PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+							SignalLabels: map[string]string{"consumer.example/drain": "true"},
+						},
+					},
+				},
+			},
+		},
+	}
+	owned := func(name string) *workloadsv1alpha2.RoleInstance {
+		return &workloadsv1alpha2.RoleInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       name,
+				Namespace:  "default",
+				Labels:     matchLabels,
+				Finalizers: []string{constants.RoleInstancePreDeleteFinalizer},
+				OwnerReferences: []metav1.OwnerReference{
+					*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+				},
+			},
+		}
+	}
+	draining := owned("drain-0")
+	draining.UID = types.UID("drain-0-uid")
+	pending := owned("drain-1")
+	pending.UID = types.UID("drain-1-uid")
+	pending.Labels = map[string]string{"app": "previous-selector"}
+	alreadyDeleting := owned("drain-2")
+	alreadyDeleting.UID = types.UID("drain-2-uid")
+	alreadyDeleting.DeletionTimestamp = ptr.To(metav1.Now())
+	unprotected := owned("drain-3")
+	unprotected.UID = types.UID("drain-3-uid")
+	unprotected.Finalizers = nil
+	foreign := owned("drain-4")
+	foreign.UID = types.UID("drain-4-uid")
+	foreign.OwnerReferences = nil
+
+	scheme := newTestScheme()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRuntimeObjects(set, draining, pending, alreadyDeleting, unprotected, foreign).
+		Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	if err := r.drainPreDeleteInstances(context.Background(), set); err != nil {
+		t.Fatalf("drainPreDeleteInstances() error = %v", err)
+	}
+
+	for name, deleting := range map[string]bool{
+		draining.Name:        true,
+		pending.Name:         true,
+		alreadyDeleting.Name: true,
+		unprotected.Name:     false,
+		foreign.Name:         false,
+	} {
+		live := &workloadsv1alpha2.RoleInstance{}
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: name}, live); err != nil {
+			t.Fatalf("get instance %s: %v", name, err)
+		}
+		if (live.DeletionTimestamp != nil) != deleting {
+			t.Fatalf("instance %s deleting = %v, want %v", name, live.DeletionTimestamp != nil, deleting)
+		}
+	}
+}
+
+// A conflict must reselect the member before writing again. A concurrent
+// apply could otherwise cause an annotation-only write predicting a future
+// spec generation, and a same-name replacement may have another owner.
+func TestPatchLifecycleSnapshotReselectsAfterConflict(t *testing.T) {
+	matchLabels := map[string]string{"app": "conflict-app"}
+	desired := &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+			SignalLabels: map[string]string{"consumer.example/recover": "true"},
+		},
+	}
+	// The stored object already carries the desired lifecycle with a newer
+	// resourceVersion; the caller's copy is stale.
+	stored := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "instance-0",
+			Namespace:       "default",
+			Generation:      2,
+			ResourceVersion: "2",
+			Labels:          matchLabels,
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{Lifecycle: desired.DeepCopy()},
+	}
+	stale := stored.DeepCopy()
+	stale.ResourceVersion = "1"
+	stale.Spec.Lifecycle = nil
+
+	scheme := newTestScheme()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&workloadsv1alpha2.RoleInstance{}).
+		WithObjects(stored).
+		Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	if err := r.patchLifecycleSnapshot(context.Background(), stale, desired); !apierrors.IsConflict(err) {
+		t.Fatalf("expected conflict to reselect members, got %v", err)
+	}
+
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(stored), live); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := live.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey]; exists {
+		t.Fatal("no generation marker must be written when the concurrent write already applied the lifecycle")
+	}
+	if !equality.Semantic.DeepEqual(live.Spec.Lifecycle, desired) {
+		t.Fatalf("stored lifecycle = %+v, want the concurrently applied snapshot", live.Spec.Lifecycle)
+	}
+}
+
+// The RoleInstanceSet webhook routing label tracks the lifecycle
+// configuration: it is added for lifecycle-configured sets (standalone ones
+// included) and removed when the last hook is removed.
+func TestSyncRoleInstanceLifecycleSnapshotsSyncsRoutingLabel(t *testing.T) {
+	buildSet := func(lifecycle *workloadsv1alpha2.RoleInstanceLifecycle) *workloadsv1alpha2.RoleInstanceSet {
+		return &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "routing-set",
+				Namespace: "default",
+				UID:       types.UID("routing-set-uid"),
+				Labels:    map[string]string{},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "routing"}},
+				RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+					RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{Lifecycle: lifecycle},
+				},
+			},
+		}
+	}
+	hooks := &workloadsv1alpha2.RoleInstanceLifecycle{
+		PreRecover: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+			SignalLabels: map[string]string{"consumer.example/recover": "true"},
+		},
+	}
+	set := buildSet(hooks)
+	scheme := newTestScheme()
+	c := newInstanceSetClientBuilder(scheme).
+		WithStatusSubresource(&workloadsv1alpha2.RoleInstance{}).
+		WithRuntimeObjects(set).
+		Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	if _, err := r.listAndSyncRoleInstances(context.Background(), set); err != nil {
+		t.Fatalf("listAndSyncRoleInstances() error = %v", err)
+	}
+	live := &workloadsv1alpha2.RoleInstanceSet{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(set), live); err != nil {
+		t.Fatal(err)
+	}
+	if got := live.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey]; got != "true" {
+		t.Fatalf("routing label = %q, want true", got)
+	}
+
+	// Removing the last hook removes the label: the webhook stops routing
+	// this set even if the label was written by an older controller.
+	live.Spec.RoleInstanceTemplate.Lifecycle = nil
+	if err := c.Update(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.listAndSyncRoleInstances(context.Background(), live); err != nil {
+		t.Fatalf("listAndSyncRoleInstances() error = %v", err)
+	}
+	updated := &workloadsv1alpha2.RoleInstanceSet{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(set), updated); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := updated.Labels[constants.RoleInstanceLifecycleConfiguredLabelKey]; exists {
+		t.Fatal("the routing label must be removed when the last hook is removed")
+	}
+}
+
+// An Orphan (or Background) delete of the set must not start deleting the
+// finalizer-held RoleInstances: an Orphan delete is an explicit request to
+// keep the children, and a Background cascade is accepted by the RI guard and
+// drains on its own. Only the Foreground cascade can wedge.
+func TestOrphanDeletedSetKeepsPreDeleteInstances(t *testing.T) {
+	setUID := types.UID("orphan-set-uid")
+	matchLabels := map[string]string{"app": "orphan-app"}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "orphan-set",
+			Namespace:         "default",
+			UID:               setUID,
+			DeletionTimestamp: ptr.To(metav1.Now()),
+			// An Orphan delete adds the GC orphan finalizer, not
+			// foregroundDeletion: the children are meant to be kept.
+			Finalizers: []string{metav1.FinalizerOrphanDependents},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: matchLabels},
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Lifecycle: &workloadsv1alpha2.RoleInstanceLifecycle{
+						PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+							SignalLabels: map[string]string{"consumer.example/drain": "true"},
+						},
+					},
+				},
+			},
+		},
+	}
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "orphan-0",
+			Namespace:  "default",
+			UID:        types.UID("orphan-0-uid"),
+			Labels:     matchLabels,
+			Finalizers: []string{constants.RoleInstancePreDeleteFinalizer},
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+			},
+		},
+	}
+
+	scheme := newTestScheme()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRuntimeObjects(set, instance).
+		Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	if err := r.drainPreDeleteInstances(context.Background(), set); err != nil {
+		t.Fatalf("drainPreDeleteInstances() error = %v", err)
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatal(err)
+	}
+	if live.DeletionTimestamp != nil {
+		t.Fatal("an Orphan delete of the set must not start deleting finalizer-held RoleInstances")
+	}
+}
+
+// The set-side fail-safe must validate the lifecycle configuration itself,
+// not only the pattern: a standalone set created before the routing label
+// lands (or with webhooks disabled) otherwise arms preUpdate with a
+// reserved-prefix signal key that overwrites controller-owned labels.
+func TestSyncRoleInstanceLifecycleSnapshotsRejectsInvalidLifecycle(t *testing.T) {
+	setUID := types.UID("invalid-set-uid")
+	matchLabels := map[string]string{"app": "invalid-app"}
+	set := &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "invalid-set",
+			Namespace: "default",
+			UID:       setUID,
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: matchLabels},
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Lifecycle: &workloadsv1alpha2.RoleInstanceLifecycle{
+						PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+							SignalLabels: map[string]string{
+								constants.RoleInstanceLifecycleHookStateKey: "Terminating",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "invalid-0",
+			Namespace: "default",
+			Labels:    matchLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+			},
+		},
+	}
+
+	scheme := newTestScheme()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&workloadsv1alpha2.RoleInstance{}).
+		WithRuntimeObjects(set, instance).
+		Build()
+	r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+
+	_, err := r.listAndSyncRoleInstances(context.Background(), set)
+	if err == nil || !strings.Contains(err.Error(), "role-instance-hook-state") {
+		t.Fatalf("listAndSyncRoleInstances() error = %v, want a rejection naming the reserved key", err)
+	}
+	_, err = r.listAndSyncRoleInstances(context.Background(), set)
+	require.Error(t, err)
+	require.Len(t, r.recorder.(*record.FakeRecorder).Events, 1)
+
+	live := &workloadsv1alpha2.RoleInstance{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(instance), live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Spec.Lifecycle != nil {
+		t.Fatalf("an invalid lifecycle must not propagate to RoleInstances, got %+v", live.Spec.Lifecycle)
+	}
+}
+
+func TestLifecycleInstanceFailureIsolation(t *testing.T) {
+	for _, operation := range []string{"snapshot", "drain"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := context.Background()
+			selector := map[string]string{"app": "test"}
+			set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "set", Namespace: "default", UID: "set-id"}}
+			set.Spec.Selector = &metav1.LabelSelector{MatchLabels: selector}
+			set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+				PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+			}
+			if operation == "drain" {
+				set.DeletionTimestamp = ptr.To(metav1.Now())
+				set.Finalizers = []string{metav1.FinalizerDeleteDependents}
+			}
+			attempts := 0
+			failure := errors.New("denied first member")
+			builder := newInstanceSetClientBuilder(newTestScheme()).WithObjects(set)
+			for _, name := range []string{"set-0", "set-1"} {
+				builder.WithObjects(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+					Name: name, Namespace: set.Namespace, UID: types.UID(name),
+					Labels:     selector,
+					Finalizers: []string{constants.RoleInstancePreDeleteFinalizer},
+					OwnerReferences: []metav1.OwnerReference{
+						*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet")),
+					},
+				}})
+			}
+			c := builder.WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*workloadsv1alpha2.RoleInstance); ok {
+						attempts++
+						if attempts == 1 {
+							return failure
+						}
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					attempts++
+					if attempts == 1 {
+						return failure
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			r := &RoleInstanceSetReconciler{client: c, recorder: record.NewFakeRecorder(10)}
+			reconcileMembers := func() error {
+				if operation == "drain" {
+					return r.drainPreDeleteInstances(ctx, set)
+				}
+				_, err := r.listAndSyncRoleInstances(ctx, set)
+				return err
+			}
+			require.ErrorIs(t, reconcileMembers(), failure)
+			require.Equal(t, 2, attempts)
+			require.NoError(t, reconcileMembers())
+			require.Equal(t, 3, attempts, "retry only the failed member")
 		})
 	}
 }

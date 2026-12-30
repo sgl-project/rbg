@@ -248,9 +248,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 					g.Expect(set.Status.UpdatedReplicas).To(Equal(int32(3 - ordinal)))
 					g.Expect(set.Spec.RolloutStrategy.MaxUnavailable.String()).To(Equal(maxUnavailable))
 					g.Expect(set.Spec.RolloutStrategy.MaxSurge.String()).To(Equal("0%"))
-					state, err := rollingStateOf(testNs, setName)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(state).To(Equal(rolloutInProgress))
+					g.Expect(rollingState(set)).To(Equal(rolloutInProgress))
 				}, 3*time.Second, interval).Should(Succeed())
 				waitChildReady(testNs, childName(setName, ordinal))
 			}
@@ -264,6 +262,20 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 		Entry("legacy explicit zero percentages without admission", "0%"),
 		Entry("a positive unavailable percentage rounds down to zero", "1%"),
 	)
+
+	It("returns the completed revision after reclaiming a surge group", func() {
+		setName := "rbgs-surge-cleanup"
+		set := buildRollingSet(setName, testNs, 2, 1, 0, 1, 0)
+		Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
+		initial := waitRollout(testNs, setName, rolloutComplete)
+		updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+			setTemplateImage(set, updatedImage)
+		})
+		target := waitUpdateRevision(testNs, setName, initial.Status.CurrentRevision)
+		final := waitRollout(testNs, setName, rolloutComplete)
+		Expect(final.Status.CurrentRevision).To(Equal(target))
+		Expect(final.Status.Replicas).To(Equal(*set.Spec.Replicas))
+	})
 
 	It("does not reopen a finished rollout when a group is deleted", func() {
 		setName := "rbgs-fault"
@@ -286,9 +298,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 			g.Expect(set.Status.ReadyReplicas).To(Equal(int32(1)))
 			g.Expect(set.Status.CurrentRevision).To(Equal(revision))
 			g.Expect(set.Status.UpdateRevision).To(Equal(revision))
-			state, err := rollingStateOf(testNs, setName)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(state).To(Equal(rolloutComplete))
+			g.Expect(rollingState(set)).To(Equal(rolloutComplete))
 		}, 3*time.Second, interval).Should(Succeed())
 
 		set := waitRollout(testNs, setName, rolloutComplete)
@@ -470,10 +480,9 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 				g.Expect(podConditionStatus(current.pod, corev1.PodReady)).NotTo(Equal(corev1.ConditionTrue))
 				g.Expect(meta.IsStatusConditionTrue(children[ordinal].Status.Conditions,
 					string(workloadsv1alpha2.RoleBasedGroupReady))).To(BeFalse())
-				g.Expect(mustFetchSet(testNs, setName).Status.CurrentRevision).To(Equal(oldRevision))
-				state, err := rollingStateOf(testNs, setName)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(state).To(Equal(rolloutInProgress))
+				set := mustFetchSet(testNs, setName)
+				g.Expect(set.Status.CurrentRevision).To(Equal(oldRevision))
+				g.Expect(rollingState(set)).To(Equal(rolloutInProgress))
 			}
 			Eventually(assertBlocked, timeout, interval).Should(Succeed())
 			Consistently(assertBlocked, 3*time.Second, interval).Should(Succeed())
@@ -519,6 +528,68 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 		Entry("stateless env rolls Pods while retaining RI", false, constants.StatelessPattern),
 		Entry("stateful image-only updates RI and Pod in place", true, constants.StatefulPattern),
 		Entry("stateless image-only updates RI and Pod in place", true, constants.StatelessPattern),
+	)
+
+	DescribeTable("propagates lifecycle-only changes without rolling the group or its members",
+		func(strategy workloadsv1alpha2.GroupUpdateStrategyType) {
+			const name = "live-hooks"
+			set := buildRollingSet(name, testNs, 1, 1, 1, 0, 0)
+			set.Spec.RolloutStrategy.Type = strategy
+			role := &set.Spec.GroupTemplate.Spec.Roles[0]
+			role.Annotations = map[string]string{constants.RoleInstancePatternKey: string(constants.StatefulPattern)}
+			Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
+			revision := waitRollout(testNs, name, rolloutComplete).Status.CurrentRevision
+			original := fetchChildren(testNs, name)[0]
+			initial := downstreamOf(Default, original)
+			hashKey := fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)
+			Expect(initial.set.Labels[hashKey]).NotTo(BeEmpty())
+			Expect(initial.set.Status.CurrentRevision).NotTo(BeEmpty())
+			Expect(initial.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).NotTo(BeEmpty())
+
+			for _, signal := range []string{"drain", "drain-v2", ""} {
+				var desired *workloadsv1alpha2.RoleInstanceLifecycle
+				if signal != "" {
+					desired = &workloadsv1alpha2.RoleInstanceLifecycle{
+						PreUpdate: &workloadsv1alpha2.RoleInstanceLifecycleHook{
+							SignalLabels: map[string]string{"example.org/" + signal: "yes"},
+						},
+					}
+				}
+				updateSetTemplate(testNs, name, func(s *workloadsv1alpha2.RoleBasedGroupSet) {
+					s.Spec.GroupTemplate.Spec.Roles[0].Lifecycle = desired
+				})
+				Eventually(func(g Gomega) {
+					current, err := fetchSet(testNs, name)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(current.Status.ObservedGeneration).To(Equal(current.Generation))
+					g.Expect(current.Status.CurrentRevision).To(Equal(revision))
+					g.Expect(current.Status.UpdateRevision).To(Equal(revision))
+					g.Expect(current.Status.ReadyReplicas).To(Equal(int32(1)))
+					child := fetchChildren(testNs, name)[0]
+					g.Expect(child).NotTo(BeNil())
+					g.Expect(child.UID).To(Equal(original.UID))
+					g.Expect(child.Spec.Roles[0].Lifecycle).To(Equal(desired))
+					g.Expect(child.Annotations).NotTo(HaveKey(constants.RolloutRequestAnnotationKey))
+					live := downstreamOf(g, child)
+					g.Expect(live.set.UID).To(Equal(initial.set.UID))
+					g.Expect(live.set.Labels[hashKey]).To(Equal(initial.set.Labels[hashKey]))
+					g.Expect(live.set.Status.CurrentRevision).To(Equal(initial.set.Status.CurrentRevision))
+					g.Expect(live.set.Status.UpdateRevision).To(Equal(initial.set.Status.UpdateRevision))
+					g.Expect(live.pod.Labels[appsv1.ControllerRevisionHashLabelKey]).To(Equal(initial.pod.Labels[appsv1.ControllerRevisionHashLabelKey]))
+					g.Expect(live.set.Spec.RoleInstanceTemplate.Lifecycle).To(Equal(desired))
+					g.Expect(live.set.Spec.Lifecycle).To(BeNil())
+					g.Expect(live.instance.UID).To(Equal(initial.instance.UID))
+					g.Expect(live.instance.Spec.Lifecycle).To(Equal(desired))
+					g.Expect(live.instance.Status.ObservedGeneration).To(Equal(live.instance.Generation))
+					g.Expect(live.instance.Status.Phase).To(Equal(workloadsv1alpha2.RoleInstancePhaseRunning))
+					g.Expect(live.instance.Labels).NotTo(HaveKey(constants.RoleInstanceLifecycleHookStateKey))
+					g.Expect(live.pod.UID).To(Equal(initial.pod.UID))
+					g.Expect(live.pod.Spec).To(Equal(initial.pod.Spec))
+				}, timeout, interval).Should(Succeed())
+			}
+		},
+		Entry("Recreate", workloadsv1alpha2.RecreateStrategyType),
+		Entry("InPlaceUpdate", workloadsv1alpha2.InPlaceUpdateStrategyType),
 	)
 
 	Describe("role labels-only updates", func() {
@@ -588,9 +659,7 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 					string(workloadsv1alpha2.RoleBasedGroupSetRolling))
 				g.Expect(rolling).NotTo(BeNil())
 				g.Expect(rolling.ObservedGeneration).To(BeNumerically(">=", current.Generation))
-				state, err := rollingStateOf(testNs, setName)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(state).To(Equal(rolloutComplete))
+				g.Expect(rollingState(current)).To(Equal(rolloutComplete))
 				children := fetchChildren(testNs, setName)
 				g.Expect(children).To(HaveLen(2))
 				for ordinal, original := range before {
@@ -681,10 +750,9 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 				g.Expect(pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution).
 					To(ContainElement(HaveField("TopologyKey", topology)))
 				g.Expect(podConditionStatus(pod, corev1.PodReady)).NotTo(Equal(corev1.ConditionTrue))
-				g.Expect(mustFetchSet(testNs, setName).Status.CurrentRevision).To(Equal(oldRevision))
-				state, err := rollingStateOf(testNs, setName)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(state).To(Equal(rolloutInProgress))
+				set := mustFetchSet(testNs, setName)
+				g.Expect(set.Status.CurrentRevision).To(Equal(oldRevision))
+				g.Expect(rollingState(set)).To(Equal(rolloutInProgress))
 			}
 			Eventually(assertBlocked, timeout, interval).Should(Succeed())
 			Consistently(assertBlocked, 3*time.Second, interval).Should(Succeed())

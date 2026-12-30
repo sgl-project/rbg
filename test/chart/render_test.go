@@ -26,6 +26,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGangSchedulingName(t *testing.T) {
+	const plugins = "--scheduler-name=scheduler-plugins"
+	const volcano = "--scheduler-name=volcano"
+	for _, tc := range []struct {
+		name   string
+		values string
+		want   []string
+	}{
+		{"default", "{}", []string{plugins}},
+		{"volcano", `{"name":"volcano"}`, []string{volcano}},
+		{"custom profile", `{"name":"custom"}`, []string{plugins, "--scheduler-profile-name=custom"}},
+		{"literal profile", `{"name":"scheduler-plugins"}`, []string{plugins, "--scheduler-profile-name=scheduler-plugins"}},
+		{"legacy default", `{"schedulerName":"scheduler-plugins","schedulerProfileName":""}`, []string{plugins}},
+		{"legacy volcano", `{"schedulerName":"volcano"}`, []string{volcano}},
+		{"legacy profile", `{"schedulerProfileName":"custom"}`, []string{plugins, "--scheduler-profile-name=custom"}},
+		{"override inherited backend", `{"schedulerName":"volcano","name":"custom"}`, []string{plugins, "--scheduler-profile-name=custom"}},
+		{"clear inherited profile", `{"schedulerProfileName":"old","name":""}`, []string{plugins}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := renderChart(t, "--is-upgrade", "--set-json", "controller.features.gangScheduling="+tc.values)
+			deploy := deploymentFrom(t, manifest, managerDeploymentName)
+			var got []string
+			for _, arg := range deploy.Spec.Template.Spec.Containers[0].Args {
+				if strings.HasPrefix(arg, "--scheduler-") {
+					got = append(got, arg)
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // TestRenderChartIgnoresHelmWarnings puts a helm wrapper first on PATH that prints
 // the warning helm 3 writes to stderr for a group-readable kubeconfig, then runs the
 // real helm. renderChart must still return a manifest stream that parses.

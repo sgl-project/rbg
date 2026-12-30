@@ -155,6 +155,8 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 		Spec: *setToUse.Spec.RoleInstanceTemplate.RoleInstanceSpec.DeepCopy(),
 	}
 
+	instance.Spec.Lifecycle = instance.Spec.Lifecycle.Effective()
+
 	// The update policy is a snapshot of the set-level update strategy, not part
 	// of the revision template: changing the strategy must not cut a new
 	// ControllerRevision. It is stamped only when it changes Pod behavior, so
@@ -165,8 +167,11 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 	instance.Name = getInstanceName(currentSet, ordinal)
 	instance.Namespace = currentSet.Namespace
 
-	// Copy all labels from InstanceSet to Instance (consistent with statelessmode)
+	// The RIS admission routing label is not part of the RI identity.
 	for k, v := range currentSet.Labels {
+		if k == constants.RoleInstanceLifecycleConfiguredLabelKey {
+			continue
+		}
 		instance.Labels[k] = v
 	}
 	// Also copy Selector.MatchLabels for backward compatibility
@@ -191,6 +196,13 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 		instance.Labels[k] = v
 	}
 	inplaceutil.InjectIdentityLabelsIntoComponents(instance)
+
+	// Protect a newly created RI even if deletion wins the race with its
+	// first reconcile. Only the RI controller executes the hook.
+	if hooks := instance.Spec.Lifecycle; hooks != nil && hooks.PreDelete != nil {
+		instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+		instance.Labels[constants.RoleInstancePreDeleteGuardLabelKey] = "true"
+	}
 
 	// Set owner reference
 	instance.OwnerReferences = []metav1.OwnerReference{

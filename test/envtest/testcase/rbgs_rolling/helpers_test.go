@@ -243,11 +243,15 @@ func rollingStateOf(ns, setName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return rollingState(set), nil
+}
+
+func rollingState(set *workloadsv1alpha2.RoleBasedGroupSet) string {
 	condition := meta.FindStatusCondition(set.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupSetRolling))
 	if condition == nil {
-		return "", nil
+		return ""
 	}
-	return fmt.Sprintf("%s=%s", condition.Status, condition.Reason), nil
+	return fmt.Sprintf("%s=%s", condition.Status, condition.Reason)
 }
 
 // markChildPodsReady starts pending containers but deliberately does not complete image
@@ -411,11 +415,7 @@ func waitRollout(ns, setName, wantState string) *workloadsv1alpha2.RoleBasedGrou
 		if err != nil {
 			return err
 		}
-		state, err := rollingStateOf(ns, setName)
-		if err != nil {
-			return err
-		}
-		if state != wantState {
+		if state := rollingState(set); state != wantState {
 			return fmt.Errorf("Rolling condition is %q, want %q", state, wantState)
 		}
 		if set.Status.CurrentRevision == "" {
@@ -433,14 +433,16 @@ func waitRollout(ns, setName, wantState string) *workloadsv1alpha2.RoleBasedGrou
 // waitUpdateRevision waits for the set to record an update revision other than oldRevision
 // and returns it.
 func waitUpdateRevision(ns, setName, oldRevision string) string {
+	var revision string
 	EventuallyWithOffset(1, func() (string, error) {
 		set, err := fetchSet(ns, setName)
 		if err != nil {
 			return "", err
 		}
-		return set.Status.UpdateRevision, nil
+		revision = set.Status.UpdateRevision
+		return revision, nil
 	}, timeout, interval).Should(And(Not(BeEmpty()), Not(Equal(oldRevision))))
-	return mustFetchSet(ns, setName).Status.UpdateRevision
+	return revision
 }
 
 // waitChildRevision waits until an ordinal is served by a child carrying revision.
