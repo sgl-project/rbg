@@ -346,6 +346,40 @@ func ValidateReplacementPorts(set *workloadsv1alpha2.RoleInstanceSet) error {
 	return nil
 }
 
+// SyncRoleScopedPortsForUpdate protects live assignments while adopting the
+// set's values for newly declared ports, even if old metadata has the same key.
+func SyncRoleScopedPortsForUpdate(previous, updated *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet) error {
+	if !IsEnabled() {
+		return nil
+	}
+	requests, err := RequestedRolePorts(updated.Spec.Components)
+	if err != nil || len(requests) == 0 {
+		return err
+	}
+	active := map[string]string{}
+	if err := requests.observe(previous, active); err != nil {
+		return err
+	}
+	annotations := maps.Clone(updated.Annotations)
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	for _, keys := range requests {
+		for _, key := range keys {
+			value := set.Annotations[key]
+			if _, err := parsePortValue(value); err != nil {
+				return fmt.Errorf("missing or invalid RoleScoped port %s on RoleInstanceSet %s", key, set.Name)
+			}
+			if old := active[key]; old != "" && old != value {
+				return fmt.Errorf("conflicting RoleScoped port %s: set has %s, instance %s has %s", key, value, previous.Name, old)
+			}
+			annotations[key] = value
+		}
+	}
+	updated.Annotations = annotations
+	return nil
+}
+
 // FillRoleScopedPortsForInstance uses the instance's own revision and never reallocates PodScoped ports.
 func FillRoleScopedPortsForInstance(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet) bool {
 	if !IsEnabled() {

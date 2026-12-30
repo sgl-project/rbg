@@ -147,7 +147,7 @@ func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, set 
 	}
 	changed, err := r.reconcileRolePorts(ctx, set, instances.owned)
 	if err != nil && (set.Spec.Replicas == nil || *set.Spec.Replicas != 0) {
-		return reconcile.Result{}, r.reportPortError(ctx, set, instances.owned, err)
+		return reconcile.Result{}, r.reportPortError(ctx, set, instances, err)
 	}
 	if changed {
 		return reconcile.Result{}, nil

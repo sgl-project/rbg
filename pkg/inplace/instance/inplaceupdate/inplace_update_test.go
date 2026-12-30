@@ -28,6 +28,7 @@ import (
 
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/instancepolicy"
 )
 
 // fakeClientAdapter implements clientdapter.Adapter for testing
@@ -663,6 +664,70 @@ func TestUpdateResult(t *testing.T) {
 			success := tt.result.InPlaceUpdate && tt.result.UpdateErr == nil && tt.result.NewResourceVersion != ""
 			if success != tt.expected {
 				t.Errorf("UpdateResult success = %v, want %v", success, tt.expected)
+			}
+		})
+	}
+}
+
+func TestInPlaceRolePortDeclarationChange(t *testing.T) {
+	if err := portallocator.SetupPortAllocator(31000, 50, "random", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	old := &workloadsv1alpha2.RoleInstanceTemplate{}
+	old.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	old.Components[0].Template.Annotations = map[string]string{
+		portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP"},{"name":"local","env":"LOCAL"}]}`,
+	}
+	target := old.DeepCopy()
+	target.Components[0].Template.Annotations[portallocator.PortAllocatorAnnotationKey] = `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP"},{"name":"local","env":"LOCAL"},{"name":"rpc","scope":"RoleScoped","env":"RPC"}]}`
+	spec := &UpdateSpec{Revision: "new", OldTemplate: old, NewTemplate: target}
+	instance := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Name: "ri", Annotations: map[string]string{
+		"worker.http": "31001", "worker.rpc": "31043", "ri-worker-0.local": "31010", "user": "1234",
+	}}}
+	instance.Spec.Components = old.Components
+
+	for _, tc := range []struct {
+		name    string
+		live    *workloadsv1alpha2.RoleInstanceTemplate
+		rpc     string
+		wantErr string
+	}{
+		{"re-add RPC with stale numeric metadata", old, "31002", ""},
+		{"concurrent declaration already uses a different RPC", target, "31002", "worker.rpc"},
+		{"RIS assignment unavailable", old, "", "worker.rpc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := &workloadsv1alpha2.RoleInstanceSet{}
+			set.Annotations = map[string]string{"worker.http": "31001", "worker.rpc": tc.rpc}
+			opts := SetOptionsDefaults(&UpdateOptions{})
+			opts.RoleScopedPortSource = set
+			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
+			var written *workloadsv1alpha2.RoleInstance
+			control := &realControl{revisionAdapter: &fakeRevisionAdapter{}, clientAdapter: &fakeClientAdapter{
+				getRoleInstanceFunc: func(_, _ string) (*workloadsv1alpha2.RoleInstance, error) {
+					fresh := instance.DeepCopy()
+					fresh.Spec.Components = tc.live.DeepCopy().Components
+					return fresh, nil
+				},
+				updateRoleInstanceFunc: func(updated *workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
+					written = updated
+					return updated, nil
+				},
+			}}
+			_, err := control.updateRoleInstanceInPlace(instance, spec, opts)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || written != nil {
+					t.Fatalf("expected %s error before write, got err=%v, wrote=%t", tc.wantErr, err, written != nil)
+				}
+				return
+			}
+			if err != nil || written == nil {
+				t.Fatalf("expected spec move, got err=%v, wrote=%t", err, written != nil)
+			}
+			for key, want := range map[string]string{"worker.http": "31001", "worker.rpc": tc.rpc, "ri-worker-0.local": "31010", "user": "1234"} {
+				if got := written.Annotations[key]; got != want {
+					t.Errorf("annotation %s = %q, want %q", key, got, want)
+				}
 			}
 		})
 	}

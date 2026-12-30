@@ -164,6 +164,36 @@ func TestRoleScopedInjectionNeedsAssignment(t *testing.T) {
 	require.NoError(t, InjectPortsIntoPod(pod, instance, config, "worker"))
 }
 
+func TestSyncRoleScopedPortsForUpdate(t *testing.T) {
+	previous := portAllocator
+	t.Cleanup(func() { portAllocator = previous })
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	set.Annotations = map[string]string{"worker.rpc": "31002"}
+	old := &workloadsv1alpha2.RoleInstance{}
+	old.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	old.Spec.Components[0].Template.Annotations = map[string]string{
+		PortAllocatorAnnotationKey: `{"allocations":[{"name":"rpc","scope":"RoleScoped","env":"RPC"}]}`,
+	}
+	old.Annotations = map[string]string{"worker.rpc": "0", "user": "1234"}
+	updated := *old
+
+	portAllocator = &PortAllocator{}
+	require.NoError(t, SyncRoleScopedPortsForUpdate(old, &updated, set))
+	require.Equal(t, old.Annotations, updated.Annotations)
+
+	portAllocator = newTestAllocator(32000, 50)
+	require.NoError(t, SyncRoleScopedPortsForUpdate(old, &updated, set))
+	require.Equal(t, "0", old.Annotations["worker.rpc"])
+	require.Equal(t, map[string]string{"worker.rpc": "31002", "user": "1234"}, updated.Annotations)
+
+	podOnly := updated.DeepCopy()
+	podOnly.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] = `{"allocations":[{"name":"rpc","env":"RPC"}]}`
+	set.Annotations["worker.rpc"] = "31003"
+	require.NoError(t, SyncRoleScopedPortsForUpdate(&updated, podOnly, set))
+	require.Equal(t, updated.Annotations, podOnly.Annotations)
+	require.Empty(t, portAllocator.pa.(*testAllocator).usedPorts)
+}
+
 func TestFillRoleScopedPortsForInstance(t *testing.T) {
 	previous := portAllocator
 	t.Cleanup(func() { portAllocator = previous })

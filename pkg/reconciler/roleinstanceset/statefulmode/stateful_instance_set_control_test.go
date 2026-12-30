@@ -2604,10 +2604,10 @@ func TestRecreateUpdatedReadyWaitsForMembers(t *testing.T) {
 	moved.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
 	moved.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
 	moved.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "worker", Size: 1, ReadyReplicas: 1, UpdatedReplicas: 1}}
-	status := &workloadsv1alpha2.RoleInstanceSetStatus{}
+	status := &workloadsv1alpha2.RoleInstanceSetStatus{CurrentRevision: h.current.Name, UpdateRevision: target.Name}
 	check := func(want int32) {
 		t.Helper()
-		updateStatus(status, 0, h.current, target, []*workloadsv1alpha2.RoleInstance{moved})
+		CountReplicas(status, 0, []*workloadsv1alpha2.RoleInstance{moved})
 		require.EqualValues(t, 1, status.UpdatedReplicas)
 		require.Equal(t, want, status.UpdatedReadyReplicas)
 		topo, err := computeTopology(h.set, withSurge, h.current.Name, target.Name, false)
@@ -2621,4 +2621,28 @@ func TestRecreateUpdatedReadyWaitsForMembers(t *testing.T) {
 	check(0)
 	moved.Status.ComponentStatuses[0].UpdatedReplicas = 1
 	check(1)
+}
+
+func TestResumeReadyRevisionAfterBlockedPortPlan(t *testing.T) {
+	h := newRollbackTestHarness(t, "resume-after-port-block", 1, 0, 0)
+	h.set.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstrutil.FromInt32(1))
+	h.set.Status.UpdateRevision = ""
+	instance := h.instance(0, h.intermediate.Name, true)
+	reconcile := func() time.Duration {
+		status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, h.current, h.intermediate, 0,
+			[]*workloadsv1alpha2.RoleInstance{instance}, []*apps.ControllerRevision{h.current, h.intermediate})
+		require.NoError(t, err)
+		h.set.Status = *status.DeepCopy()
+		return durationStore.Pop(getInstanceSetKey(h.set))
+	}
+
+	wait := reconcile()
+	require.Equal(t, h.current.Name, h.set.Status.CurrentRevision)
+	require.Equal(t, h.intermediate.Name, h.set.Status.UpdateRevision)
+	require.EqualValues(t, 1, h.set.Status.UpdatedReadyReplicas)
+	require.Positive(t, wait)
+	require.Zero(t, reconcile())
+	require.Equal(t, h.intermediate.Name, h.set.Status.CurrentRevision)
+	require.Empty(t, h.objects.deleted)
+	require.Empty(t, h.objects.created)
 }

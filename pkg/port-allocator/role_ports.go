@@ -17,13 +17,13 @@ limitations under the License.
 package port_allocator
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
 
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
@@ -40,8 +40,43 @@ func ValidateRolePortKey(key string) error {
 }
 
 func RequestedRolePorts(components []v1alpha2.RoleInstanceComponent) (RolePortRequests, error) {
+	return collectRolePorts(components, map[string]string{})
+}
+
+// IncludeRevision adds a revision still used to create instances. Only ports
+// declared in that revision can be recovered from its annotations.
+func (requests RolePortRequests) IncludeRevision(components []v1alpha2.RoleInstanceComponent, annotations map[string]string) (map[string]string, error) {
+	additional := map[string]string{}
+	previous, err := collectRolePorts(components, additional)
+	if err != nil {
+		return nil, err
+	}
+	for component, keys := range requests {
+		for _, key := range keys {
+			if owner, found := additional[key]; found && owner != component {
+				return nil, fmt.Errorf("ambiguous RoleScoped port %s", key)
+			}
+			delete(additional, key)
+		}
+	}
+	fallback := map[string]string{}
+	for component, keys := range previous {
+		for _, key := range keys {
+			if _, found := additional[key]; found {
+				requests[component] = append(requests[component], key)
+			}
+			if value := annotations[key]; value != "" {
+				if _, err := parsePortValue(value); err == nil {
+					fallback[key] = value
+				}
+			}
+		}
+	}
+	return fallback, nil
+}
+
+func collectRolePorts(components []v1alpha2.RoleInstanceComponent, seen map[string]string) (RolePortRequests, error) {
 	requests := RolePortRequests{}
-	seen := map[string]string{}
 	for i := range components {
 		component := &components[i]
 		config, err := ParseComponentPortConfig(component)
@@ -96,6 +131,12 @@ func (requests RolePortRequests) matches(annotations, instance map[string]string
 // Plan returns only missing or damaged assignments. A surviving instance is
 // evidence for a lost set annotation, but unrelated annotations are not.
 func (requests RolePortRequests) Plan(annotations map[string]string, instances []*v1alpha2.RoleInstance) (map[string]string, error) {
+	return requests.PlanWithFallback(annotations, instances, nil)
+}
+
+// PlanWithFallback consults the revision only when neither the set nor a
+// surviving instance has a valid assignment.
+func (requests RolePortRequests) PlanWithFallback(annotations map[string]string, instances []*v1alpha2.RoleInstance, fallback map[string]string) (map[string]string, error) {
 	observed := map[string]string{}
 	for _, instance := range instances {
 		if requests.matches(annotations, instance.Annotations) {
@@ -107,7 +148,7 @@ func (requests RolePortRequests) Plan(annotations map[string]string, instances [
 	}
 	changes := map[string]string{}
 	for _, component := range slices.Sorted(maps.Keys(requests)) {
-		if err := planComponentPorts(requests[component], annotations, observed, changes); err != nil {
+		if err := planComponentPorts(requests[component], annotations, observed, fallback, changes); err != nil {
 			return nil, err
 		}
 	}
@@ -143,14 +184,14 @@ func (requests RolePortRequests) observe(instance *v1alpha2.RoleInstance, observ
 	return nil
 }
 
-func planComponentPorts(keys []string, annotations, observed, changes map[string]string) error {
+func planComponentPorts(keys []string, annotations, observed, fallback, changes map[string]string) error {
 	missing := make([]string, 0, len(keys))
-	reserved := sets.New[int32]()
+	reserved := make(map[int32]string, len(keys))
 	for _, key := range keys {
 		value := annotations[key]
 		n, err := parsePortValue(value)
 		if err != nil {
-			value = observed[key]
+			value = cmp.Or(observed[key], fallback[key])
 			n, err = parsePortValue(value)
 			if err != nil {
 				missing = append(missing, key)
@@ -160,7 +201,10 @@ func planComponentPorts(keys []string, annotations, observed, changes map[string
 		} else if old := observed[key]; old != "" && old != value {
 			return fmt.Errorf("conflicting RoleScoped port %s: set has %s, instances have %s", key, value, old)
 		}
-		reserved.Insert(int32(n))
+		if previous, ok := reserved[int32(n)]; ok && previous != key {
+			return fmt.Errorf("conflicting RoleScoped ports %s and %s both use %d", previous, key, n)
+		}
+		reserved[int32(n)] = key
 	}
 	if len(missing) == 0 {
 		return nil
@@ -168,7 +212,7 @@ func planComponentPorts(keys []string, annotations, observed, changes map[string
 	return assignMissing(missing, reserved, changes)
 }
 
-func assignMissing(missing []string, reserved sets.Set[int32], changes map[string]string) error {
+func assignMissing(missing []string, reserved map[int32]string, changes map[string]string) error {
 	if !IsEnabled() {
 		return ErrPortAllocatorDisabled
 	}
@@ -185,15 +229,15 @@ func assignMissing(missing []string, reserved sets.Set[int32], changes map[strin
 		return fmt.Errorf("allocate RoleScoped port %s: %w", missing[0], err)
 	}
 	for _, port := range ports {
-		if reserved.Has(port) || port < 1 || port > 65535 {
+		if _, used := reserved[port]; used || port < 1 || port > 65535 {
 			continue
 		}
+		reserved[port] = missing[0]
 		changes[missing[0]] = strconv.Itoa(int(port))
 		missing = missing[1:]
 		if len(missing) == 0 {
 			return nil
 		}
-		reserved.Insert(port)
 	}
 	return fmt.Errorf("no free port for RoleScoped port %s", missing[0])
 }

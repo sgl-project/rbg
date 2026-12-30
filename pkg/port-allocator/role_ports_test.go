@@ -77,6 +77,9 @@ func TestRequestedRolePorts(t *testing.T) {
 	requests, err := RequestedRolePorts([]v1alpha2.RoleInstanceComponent{worker, leader, {Name: "router"}})
 	require.NoError(t, err)
 	require.Equal(t, RolePortRequests{"worker": {"worker.http"}, "leader": {"leader.http"}}, requests)
+	changes, err := requests.Plan(map[string]string{"worker.http": "31000", "leader.http": "31000"}, nil)
+	require.NoError(t, err)
+	require.Empty(t, changes)
 
 	ambiguous := worker.DeepCopy()
 	ambiguous.Name = "worker.internal"
@@ -141,6 +144,124 @@ func TestRolePortPlanFreshAssignments(t *testing.T) {
 		require.NoError(t, err)
 		require.ElementsMatch(t, []string{"31000", "31001"}, []string{changes["worker.http"], changes["worker.rpc"]})
 	}
+}
+
+func TestRolePortPlanRejectsReusedAssignment(t *testing.T) {
+	useRolePortPool(t, 1)
+	annotations := map[string]string{"worker.http": "31000"}
+	rpc := RolePortRequests{"worker": {"worker.rpc"}}
+	changes, err := rpc.Plan(annotations, nil)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"worker.rpc": "31000"}, changes)
+	maps.Copy(annotations, changes)
+
+	both := RolePortRequests{"worker": {"worker.http", "worker.rpc"}}
+	for _, value := range []string{"31000", "031000"} {
+		annotations["worker.rpc"] = value
+		changes, err = both.Plan(annotations, nil)
+		require.ErrorContains(t, err, "worker.http")
+		require.ErrorContains(t, err, "worker.rpc")
+		require.ErrorContains(t, err, "31000")
+		require.Nil(t, changes)
+	}
+
+	delete(annotations, "worker.http")
+	changes, err = both.Plan(annotations, []*v1alpha2.RoleInstance{rolePortInstance("31000")})
+	require.ErrorContains(t, err, "worker.http")
+	require.Nil(t, changes)
+}
+
+func TestRolePortPlanPartitionedRevision(t *testing.T) {
+	useRolePortPool(t, 2)
+	current := rolePortInstance("31000")
+	previous := current.DeepCopy()
+	previous.Spec.Components[0].Annotations[PortAllocatorAnnotationKey] = `{"allocations":[
+		{"name":"http","env":"HTTP_PORT","scope":"RoleScoped"},
+		{"name":"rpc","env":"RPC_PORT","scope":"RoleScoped"}
+	]}`
+	previous.Annotations["worker.rpc"] = "31001"
+	instances := []*v1alpha2.RoleInstance{previous, current}
+	requests, err := RequestedRolePorts(current.Spec.Components)
+	require.NoError(t, err)
+	fallback, err := requests.IncludeRevision(previous.Spec.Components, map[string]string{
+		"worker.http": "32000", "worker.rpc": "32001", "worker.metrics": "32002",
+	})
+	require.NoError(t, err)
+	require.Equal(t, RolePortRequests{"worker": {"worker.http", "worker.rpc"}}, requests)
+	require.Equal(t, map[string]string{"worker.http": "32000", "worker.rpc": "32001"}, fallback)
+
+	annotations := maps.Clone(current.Annotations)
+	changes, err := requests.PlanWithFallback(annotations, instances, fallback)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"worker.rpc": "31001"}, changes)
+	maps.Copy(annotations, changes)
+	changes, err = requests.PlanWithFallback(annotations, instances, fallback)
+	require.NoError(t, err)
+	require.Empty(t, changes)
+
+	annotations["worker.rpc"] = fallback["worker.rpc"]
+	changes, err = requests.PlanWithFallback(annotations, instances, fallback)
+	require.ErrorContains(t, err, "worker.rpc")
+	require.Nil(t, changes)
+}
+
+func TestRolePortPlanLastReplicaLost(t *testing.T) {
+	useRolePortPool(t, 2)
+	previous := rolePortInstance("32000")
+	requests := RolePortRequests{"worker": {"worker.rpc"}}
+	fallback, err := requests.IncludeRevision(previous.Spec.Components, map[string]string{
+		"worker.http": "32000", "worker.rpc": "32001",
+	})
+	require.NoError(t, err)
+	require.Equal(t, previous.Annotations, fallback)
+	for _, annotations := range []map[string]string{nil, {"worker.http": "invalid"}} {
+		changes, err := requests.PlanWithFallback(annotations, nil, fallback)
+		require.NoError(t, err)
+		require.Equal(t, "32000", changes["worker.http"])
+		require.Contains(t, []string{"31000", "31001"}, changes["worker.rpc"])
+	}
+	changes, err := requests.PlanWithFallback(map[string]string{"worker.http": "31000", "worker.rpc": "31001"}, nil, fallback)
+	require.NoError(t, err)
+	require.Empty(t, changes)
+
+	changes, err = requests.PlanWithFallback(map[string]string{"worker.rpc": "32000"}, nil, fallback)
+	require.ErrorContains(t, err, "worker.http")
+	require.Nil(t, changes)
+
+	fallback, err = requests.IncludeRevision(previous.Spec.Components, map[string]string{"worker.http": "65536"})
+	require.NoError(t, err)
+	require.Empty(t, fallback)
+}
+
+func TestRolePortRequestsRejectAmbiguousRevisions(t *testing.T) {
+	useRolePortPool(t, 1)
+	requests := RolePortRequests{"worker": {"worker.internal.http"}}
+	worker := rolePortInstance("31000").Spec.Components[0]
+	internal := worker
+	internal.Name = "worker.internal"
+	fallback, err := requests.IncludeRevision([]v1alpha2.RoleInstanceComponent{worker, internal}, worker.Annotations)
+	require.ErrorContains(t, err, "worker.internal.http")
+	require.Nil(t, fallback)
+	require.Equal(t, RolePortRequests{"worker": {"worker.internal.http"}}, requests)
+}
+
+func TestRolePortPlanReservesPreviousRevision(t *testing.T) {
+	useRolePortPool(t, 2)
+	previous := rolePortInstance("31000")
+	requests, err := RequestedRolePorts(nil)
+	require.NoError(t, err)
+	_, err = requests.IncludeRevision(previous.Spec.Components, nil)
+	require.NoError(t, err)
+	changes, err := requests.Plan(nil, []*v1alpha2.RoleInstance{previous})
+	require.NoError(t, err)
+	require.Equal(t, previous.Annotations, changes)
+
+	requests = RolePortRequests{"worker": {"worker.rpc"}}
+	_, err = requests.IncludeRevision(previous.Spec.Components, nil)
+	require.NoError(t, err)
+	changes, err = requests.Plan(previous.Annotations, nil)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"worker.rpc": "31001"}, changes)
 }
 
 func TestRolePortPlanRejectsPartialAssignments(t *testing.T) {

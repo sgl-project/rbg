@@ -30,8 +30,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1513,4 +1515,129 @@ func TestPersistRolePorts(t *testing.T) {
 			require.Zero(t, calls)
 		})
 	}
+}
+
+func TestReportPortErrorRefreshesStatus(t *testing.T) {
+	for _, mode := range []string{"Stateful", "Stateless"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+				Name: "worker", Namespace: "default", UID: "set", Generation: 2,
+				Annotations: map[string]string{constants.RoleInstancePatternKey: mode},
+			}}
+			set.Spec.Replicas = ptr.To[int32](3)
+			set.Spec.MinReadySeconds = 600
+			set.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(1))
+			set.Status = workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: 1, CurrentRevision: "worker-old", UpdateRevision: "worker-old",
+				Replicas: 3, ReadyReplicas: 3, AvailableReplicas: 3, UpdatedReplicas: 3, UpdatedReadyReplicas: 3,
+				CollisionCount: ptr.To[int32](9), LabelSelector: "role=worker",
+				RolloutReplacementState: &workloadsv1alpha2.RolloutReplacementState{UpdateRevision: "worker-old", Replicas: 3, Partition: 1},
+			}
+			ri := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{
+				Name: "worker-0", Labels: map[string]string{appsv1.ControllerRevisionHashLabelKey: "worker-old", constants.RoleInstanceOwnerLabelKey: "set"},
+			}}
+			ri.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{
+				Type: workloadsv1alpha2.RoleInstanceReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.Now(),
+			}}
+			if mode == string(constants.StatefulPattern) {
+				ri.Labels["role"] = "worker"
+			}
+			terminating := ri.DeepCopy()
+			terminating.Name, terminating.DeletionTimestamp = "worker-1", ptr.To(metav1.Now())
+			outside := ri.DeepCopy()
+			outside.Name, outside.Labels = "worker-2", nil
+			instances := &roleInstanceSetMembers{
+				owned:    []*workloadsv1alpha2.RoleInstance{ri, terminating, outside},
+				selector: labels.SelectorFromSet(labels.Set{"role": "worker"}),
+			}
+			c := fake.NewClientBuilder().WithScheme(newTestScheme()).WithStatusSubresource(set).WithObjects(set).Build()
+			rec := record.NewFakeRecorder(10)
+			r := &RoleInstanceSetReconciler{client: c, recorder: rec}
+			cause := errors.New("requested 51 ports")
+			read := func() *workloadsv1alpha2.RoleInstanceSet {
+				live := &workloadsv1alpha2.RoleInstanceSet{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(set), live))
+				return live
+			}
+			before := read()
+			require.Equal(t, cause, r.reportPortError(ctx, before, instances, cause))
+			got := read()
+			require.Equal(t, set.Generation, got.Status.ObservedGeneration)
+			require.EqualValues(t, 1, got.Status.Replicas)
+			require.EqualValues(t, 1, got.Status.ReadyReplicas)
+			require.Zero(t, got.Status.AvailableReplicas)
+			require.Zero(t, got.Status.UpdatedReplicas)
+			require.Zero(t, got.Status.UpdatedReadyReplicas)
+			require.EqualValues(t, 2, got.Status.ExpectedUpdatedReplicas)
+			require.Empty(t, got.Status.UpdateRevision)
+			require.Equal(t, set.Status.CurrentRevision, got.Status.CurrentRevision)
+			require.Equal(t, set.Status.CollisionCount, got.Status.CollisionCount)
+			require.Equal(t, set.Status.LabelSelector, got.Status.LabelSelector)
+			require.Equal(t, set.Status.RolloutReplacementState, got.Status.RolloutReplacementState)
+			require.Len(t, rec.Events, 1)
+			require.Equal(t, cause, r.reportPortError(ctx, got, instances, cause))
+			require.Equal(t, got.ResourceVersion, read().ResourceVersion)
+			ri.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-11 * time.Minute))
+			require.Equal(t, cause, r.reportPortError(ctx, got, instances, cause))
+			got = read()
+			require.EqualValues(t, 1, got.Status.AvailableReplicas)
+			ri.Status.Conditions[0].Status = corev1.ConditionFalse
+			require.True(t, apierrors.IsConflict(r.reportPortError(ctx, before, instances, cause)))
+			require.Equal(t, got.ResourceVersion, read().ResourceVersion)
+			require.Equal(t, cause, r.reportPortError(ctx, got, instances, cause))
+			require.Zero(t, read().Status.ReadyReplicas)
+			require.Len(t, rec.Events, 1)
+		})
+	}
+}
+
+func TestCurrentRevisionPortRecovery(t *testing.T) {
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "group-worker", UID: "set", Generation: 2,
+	}}
+	set.Spec.Replicas = ptr.To[int32](3)
+	set.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromString("33%"))
+	set.Status.CurrentRevision, set.Status.UpdateRevision = "worker-v1", "worker-v1"
+	set.Status.ObservedGeneration = 1
+	previous := &workloadsv1alpha2.RoleInstanceSet{}
+	previous.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
+	previous.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		portallocator.PortAllocatorAnnotationKey: `{"allocations":[{"name":"rpc","env":"RPC_PORT","scope":"RoleScoped"}]}`,
+	}
+	raw, err := json.Marshal(previous)
+	require.NoError(t, err)
+	revision := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: set.Status.CurrentRevision, Namespace: set.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, workloadsv1alpha2.GroupVersion.WithKind("RoleInstanceSet"))},
+			Annotations:     map[string]string{"worker.rpc": "32001", "worker.other": "32002"},
+		},
+		Data: runtime.RawExtension{Raw: raw},
+	}
+	r := &RoleInstanceSetReconciler{client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(revision).Build()}
+	check := func(want bool) {
+		t.Helper()
+		requests := portallocator.RolePortRequests{}
+		fallback, err := r.includeCurrentRevisionPorts(context.Background(), set, requests)
+		require.NoError(t, err)
+		if want {
+			require.Equal(t, portallocator.RolePortRequests{"worker": {"worker.rpc"}}, requests)
+			require.Equal(t, map[string]string{"worker.rpc": "32001"}, fallback)
+		} else {
+			require.Empty(t, requests)
+			require.Empty(t, fallback)
+		}
+	}
+	check(true)
+	set.Status.ObservedGeneration = set.Generation
+	check(false)
+	set.Status.UpdateRevision = "worker-v2"
+	check(true)
+	set.Spec.UpdateStrategy.Partition = nil
+	check(false)
+	set.Spec.UpdateStrategy.Paused = true
+	check(true)
+	set.UID = "replaced"
+	check(false)
 }

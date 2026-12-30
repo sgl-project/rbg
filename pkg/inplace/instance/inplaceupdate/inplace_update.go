@@ -32,6 +32,7 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/clientdapter"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/pkg/utils/revisionadapter"
 )
 
@@ -52,6 +53,9 @@ type UpdateOptions struct {
 	RecreatePod        bool
 	GracePeriodSeconds int32
 	AdditionalFuncs    []func(instance *workloadsv1alpha2.RoleInstance)
+
+	// RoleScopedPortSource supplies the assignments for the new template.
+	RoleScopedPortSource *workloadsv1alpha2.RoleInstanceSet
 
 	// PostPatchSpecFuncs run after the new template replaces the RoleInstance
 	// spec and before the object is persisted. They are the supported place to
@@ -223,9 +227,17 @@ func (c *realControl) prepareRoleInstanceClone(instance *workloadsv1alpha2.RoleI
 	inPlaceUpdateStateJSON, _ := json.Marshal(inPlaceUpdateState)
 	clone.Annotations[constants.InPlaceUpdateStateKey] = string(inPlaceUpdateStateJSON)
 
+	// The default patch replaces the spec. Keep this retry's declarations
+	// to distinguish a live assignment from a leftover numeric annotation.
+	previous := *clone
 	clone, err = opts.PatchSpecToRoleInstance(clone, spec, &inPlaceUpdateState)
 	if err != nil {
 		return nil, err
+	}
+	if opts.RoleScopedPortSource != nil {
+		if err := portallocator.SyncRoleScopedPortsForUpdate(&previous, clone, opts.RoleScopedPortSource); err != nil {
+			return nil, err
+		}
 	}
 	for _, f := range opts.PostPatchSpecFuncs {
 		f(clone)

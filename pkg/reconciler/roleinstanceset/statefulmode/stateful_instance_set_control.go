@@ -528,7 +528,7 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 	status.CollisionCount = ptr.To[int32](collisionCount)
 	status.LabelSelector = selector.String()
 	status.ExpectedUpdatedReplicas = int32(topo.replicas - topo.partition)
-	updateStatus(&status, minReadySeconds, currentRevision, updateRevision, instances)
+	CountReplicas(&status, minReadySeconds, instances)
 
 	// ===============  Phase B — scale & identity  ==================
 	// Partition instances into in-range slots and condemned (out-of-range).
@@ -598,30 +598,33 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 				return &status, updateErr
 			}
 		}
-		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+		CountReplicas(&status, minReadySeconds, replicas, condemned)
 		return &status, err
 	}
 	processCondemnedFn := func(i int) (bool, error) {
 		return ssc.processCondemned(ctx, set, firstUnhealthyInstance, monotonic, condemned, i)
 	}
 	if shouldExit, err := runForAll(condemned, processCondemnedFn, monotonic); shouldExit || err != nil {
-		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+		CountReplicas(&status, minReadySeconds, replicas, condemned)
 		return &status, err
 	}
 
 	// ===============  Phase C — progress rolling update  ===========
 	if topo.inRollout {
 		if _, err := ssc.progressUpdate(ctx, set, &status, currentRevision, updateRevision, revisions, instances, replicas, minReadySeconds, topo); err != nil {
-			updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+			CountReplicas(&status, minReadySeconds, replicas, condemned)
 			return &status, err
 		}
 	}
 
 	// ===============  Phase D — final status & advance  ============
-	updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+	CountReplicas(&status, minReadySeconds, replicas, condemned)
 	if shouldAdvanceCurrentRevision(set, replicas, updateRevision.Name, topo) {
 		klog.V(2).InfoS("Advancing CurrentRevision", "instanceSet", klog.KObj(set), "from", status.CurrentRevision, "to", updateRevision.Name)
 		status.CurrentRevision = updateRevision.Name
+	} else if shouldRecheckRestoredRevision(set, &status, topo) {
+		klog.V(4).InfoS("Rechecking restored update revision", "instanceSet", klog.KObj(set), "revision", updateRevision.Name)
+		durationStore.Push(getInstanceSetKey(set), time.Second)
 	}
 	return &status, nil
 }
@@ -1089,6 +1092,13 @@ func (ssc *defaultStatefulInstanceSetControl) persistRolloutReplacementState(
 	return nil
 }
 
+// A target restored after a blocked port plan may already be ready.
+// Its first status write needs a second observation but emits no RI event.
+func shouldRecheckRestoredRevision(set *workloadsv1alpha2.RoleInstanceSet, status *workloadsv1alpha2.RoleInstanceSetStatus, topo topology) bool {
+	return topo.inRollout && topo.partition == 0 && set.Status.UpdateRevision == "" &&
+		status.UpdatedReadyReplicas >= status.ExpectedUpdatedReplicas
+}
+
 // shouldAdvanceCurrentRevision decides whether status.CurrentRevision can be
 // advanced to updateRev this reconcile. Multi-layer guard:
 //
@@ -1444,6 +1454,7 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// path, whose template replacement would otherwise silently drop the
 	// snapshot. Only RecreatePod requires stable port configuration.
 	opts.RecreatePod = set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType
+	opts.RoleScopedPortSource = set
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 
 	if currentRevision == nil {

@@ -268,6 +268,7 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 			// the set-level strategy, so a template value cannot silently
 			// change the rollout behavior. A default strategy still renders nil
 			// (upgrading does not rewrite existing objects).
+			opts.RoleScopedPortSource = set
 			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 			res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 			if res.InPlaceUpdate {
@@ -361,6 +362,7 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 
 	opts := coreControl.GetUpdateOptions()
 	opts.RecreatePod = true
+	opts.RoleScopedPortSource = set
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
 		return false, nil

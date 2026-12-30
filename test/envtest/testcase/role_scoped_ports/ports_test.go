@@ -344,8 +344,12 @@ var _ = Describe("RoleScoped ports", func() {
 				}, timeout, interval).Should(Succeed())
 			})
 
-			DescribeTable("keeps HTTP and adds RPC to the managed set", func(strategy workloadsv1alpha2.UpdateStrategyType) {
-				ns := testutil.CreateNamespace("managed-" + strings.ToLower(mode+"-"+string(strategy)))
+			DescribeTable("keeps HTTP and adds RPC to the managed set", func(strategy workloadsv1alpha2.UpdateStrategyType, staleRPC bool) {
+				namespace := "managed-" + strings.ToLower(mode+"-"+string(strategy))
+				if staleRPC {
+					namespace += "-stale"
+				}
+				ns := testutil.CreateNamespace(namespace)
 				template := httpTemplate()
 				role := wrappers.BuildStandaloneRole("worker").WithTemplate(&template).
 					WithAnnotations(map[string]string{constants.RoleInstancePatternKey: mode}).
@@ -355,6 +359,12 @@ var _ = Describe("RoleScoped ports", func() {
 				before := waitForWorkers(ns.Name, mode, 1, "")
 				before.markReady()
 				key := client.ObjectKeyFromObject(&before.set)
+				if staleRPC {
+					// Legacy in-place removal left the old number on an HTTP-only RI.
+					ri := before.instances[0].DeepCopy()
+					ri.Annotations["worker.rpc"] = "1234"
+					Expect(testutil.K8sClient.Patch(testutil.Ctx, ri, client.MergeFrom(&before.instances[0]))).To(Succeed())
+				}
 
 				Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
 					var live workloadsv1alpha2.RoleBasedGroup
@@ -386,10 +396,10 @@ var _ = Describe("RoleScoped ports", func() {
 
 				if strategy == workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType {
 					Expect(updated.UID).To(Equal(before.instances[0].UID))
-					return
+				} else {
+					Expect(updated.UID).NotTo(Equal(before.instances[0].UID))
 				}
-				Expect(updated.UID).NotTo(Equal(before.instances[0].UID))
-				// envtest has no garbage collector. Collect only the replaced instance's Pod.
+				// envtest has no garbage collector. Recreate the Pod from the updated RI.
 				oldPod := &before.pods[0]
 				Expect(metav1.IsControlledBy(oldPod, &before.instances[0])).To(BeTrue())
 				err := testutil.K8sClient.Delete(testutil.Ctx, oldPod, client.GracePeriodSeconds(0), client.Preconditions{UID: &oldPod.UID})
@@ -400,8 +410,9 @@ var _ = Describe("RoleScoped ports", func() {
 				Expect(metav1.IsControlledBy(&after.pods[0], &updated)).To(BeTrue())
 				expectInjectedPort(Default, &after.pods[0], "RPC_PORT", rpc)
 			},
-				Entry("with InPlaceIfPossible", workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType),
-				Entry("with RecreatePod", workloadsv1alpha2.RecreatePodUpdateStrategyType),
+				Entry("with InPlaceIfPossible", workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType, false),
+				Entry("with a stale RPC annotation after in-place removal", workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType, true),
+				Entry("with RecreatePod", workloadsv1alpha2.RecreatePodUpdateStrategyType, false),
 			)
 		})
 	}
