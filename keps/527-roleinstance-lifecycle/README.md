@@ -1429,6 +1429,11 @@ instances waiting for hooks to complete.
 
 ### Troubleshooting
 
+- An RI reports `InvalidLifecycle`. Check the field named in the warning and
+  repair the RI's `spec.lifecycle` snapshot. Until it passes validation, the
+  controller retries without changing the hook state, signals, or existing
+  preDelete finalizer. Restoring the original configuration lets a pending
+  drain resume. Removing preDelete explicitly skips the remaining drain.
 - A `preUpdate`, `preRecover`, or `preDelete` `signalLabel` remains: check whether
   the executor is online and authorized, and inspect application logs for the
   failure.

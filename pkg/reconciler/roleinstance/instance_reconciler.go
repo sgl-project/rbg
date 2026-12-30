@@ -110,7 +110,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, err
 	}
 
-	if err := r.validateHookState(instance); err != nil {
+	if err := r.validateLifecycle(instance); err != nil {
 		return reconcile.Result{}, err
 	}
 	if instance.DeletionTimestamp != nil {
@@ -629,7 +629,7 @@ func (r *reconciler) phaseFacts(instance *workloadsv1alpha2.RoleInstance, newSta
 	return roleInstancePhaseFacts{
 		updateActive:          updateActive,
 		podsPresent:           podsPresent,
-		restartPending:        podsPresent && r.lifecycleEnabled(instance) && synccontrol.HasRestartTrigger(instance, pods, inactivePods),
+		restartPending:        podsPresent && instance.Spec.Lifecycle.Effective() != nil && synccontrol.HasRestartTrigger(instance, pods, inactivePods),
 		readySatisfied:        readySatisfied,
 		previouslyEstablished: confirmedGeneration != 0,
 		newInstance:           instance.Status.ObservedGeneration == 0,

@@ -1048,6 +1048,9 @@ executor 需要限制观察范围、连接数、轮询频率和业务退避，�
 
 ### 故障排查
 
+- RI 报告 `InvalidLifecycle` 时，检查告警指出的字段并修复 RI 的 `spec.lifecycle` 快照。
+  校验通过前，controller 会重试并保留 hook 状态、信号和已有的 preDelete finalizer。
+  恢复原配置后可以继续等待流量摘除，显式移除 preDelete 会跳过剩余的摘流步骤。
 - `preUpdate`、`preRecover` 或 `preDelete` 仍有 `signalLabel`：检查 executor 是否在线、是否有权限，以及业务日志中的失败原因。
 - `postReady` 仍有 `signalLabel`：检查实例验收、动态配置或业务注册是否完成，不要手动清除 `signalLabel` 伪报成功。
 - Pod 信号 label 缺失或过期：controller 在下次 RI reconcile 同步；检查
