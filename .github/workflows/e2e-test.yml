@@ -197,31 +197,31 @@ jobs:
       matrix:
         include:
           - group: lifecycle
-            filter: "lifecycle && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "lifecycle && !volcano && !scheduler-plugins"
             timeout_minutes: 25
             job_timeout_minutes: 35
           - group: workload
-            filter: "(workload && !rollout) && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "(workload && !rollout) && !volcano && !scheduler-plugins"
             timeout_minutes: 30
             job_timeout_minutes: 40
           - group: update
-            filter: "(update && !rollout) && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "(update && !rollout) && !volcano && !scheduler-plugins"
             timeout_minutes: 35
             job_timeout_minutes: 45
           - group: rollout
-            filter: "rollout && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "rollout && !volcano && !scheduler-plugins"
             timeout_minutes: 40
             job_timeout_minutes: 50
           - group: feature
-            filter: "(feature && !rollout) && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "(feature && !rollout) && !volcano && !scheduler-plugins"
             timeout_minutes: 35
             job_timeout_minutes: 45
           - group: webhook-rbac
-            filter: "(webhook || rbac) && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "(webhook || rbac) && !volcano && !scheduler-plugins"
             timeout_minutes: 25
             job_timeout_minutes: 35
           - group: scheduler
-            filter: "scheduler && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "scheduler && !volcano && !scheduler-plugins"
             timeout_minutes: 35
             job_timeout_minutes: 45
     steps:
@@ -308,13 +308,13 @@ jobs:
         # These three slow groups each take about as long as the remaining specs combined.
         include:
           - group: lifecycle
-            filter: "lifecycle && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "lifecycle && !volcano && !scheduler-plugins"
           - group: rollout
-            filter: "rollout && !lifecycle && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "rollout && !lifecycle && !volcano && !scheduler-plugins"
           - group: update
-            filter: "update && !rollout && !lifecycle && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "update && !rollout && !lifecycle && !volcano && !scheduler-plugins"
           - group: remaining
-            filter: "!lifecycle && !rollout && !update && !volcano && !scheduler-plugins && !v1alpha1"
+            filter: "!lifecycle && !rollout && !update && !volcano && !scheduler-plugins"
     steps:
       - name: Checkout code
         uses: actions/checkout@v5.0.0
@@ -507,7 +507,7 @@ jobs:
 
       - name: Run Volcano gang scheduling e2e
         run: |
-          make test-e2e E2E_LABEL_FILTER='volcano && !v1alpha1' E2E_TIMEOUT=30m
+          make test-e2e E2E_LABEL_FILTER='volcano' E2E_TIMEOUT=30m
 
       - name: Collect diagnostics
         if: failure() || cancelled()
@@ -584,7 +584,7 @@ jobs:
 
       - name: Run scheduler-plugins gang scheduling e2e
         run: |
-          make test-e2e E2E_LABEL_FILTER='scheduler-plugins && !v1alpha1' E2E_TIMEOUT=30m
+          make test-e2e E2E_LABEL_FILTER='scheduler-plugins' E2E_TIMEOUT=30m
 
       - name: Collect diagnostics
         if: failure() || cancelled()

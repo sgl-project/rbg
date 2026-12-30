@@ -24,17 +24,17 @@
   - `make test-e2e-matrix-coverage`
 - Full and focused e2e checks on a dedicated cluster with RBGS
   - `make test-e2e`
-  - `make test-e2e E2E_LABEL_FILTER='update && !rollout && !lifecycle && !volcano && !scheduler-plugins && !v1alpha1'`
+  - `make test-e2e E2E_LABEL_FILTER='update && !rollout && !lifecycle && !volcano && !scheduler-plugins'`
 - CI validation
   - `Build E2E images` completes once.
   - Both matrices run without a label or comment.
   - Each slice uploads separate JUnit and JSON reports.
   - The `Manifest installation e2e` check requires all manifest slices to pass.
-  - The coverage guard compares each matrix independently with the default filter (`!volcano && !scheduler-plugins && !v1alpha1`) and rejects duplicate manifest specs.
+  - The coverage guard compares each matrix independently with the default filter (`!volcano && !scheduler-plugins`) and rejects duplicate manifest specs.
 
 ## Implemented scope
 
-- Kept `v1alpha1`/`compat` specs for older releases and moved cutoff checks into a separate job.
+- The separate cutoff job verifies that v1alpha1 is no longer served.
 - Added functional, rollout, workload, feature, webhook, RBAC, scheduler, slow, and serial labels to v1alpha2 suites.
 - Added a build-once `e2e-images` artifact job.
 - Added a reusable `.github/actions/setup-e2e-cluster` composite action for Kind, LWS, Volcano, scheduler-plugins, image loading, and RBGS installation.
