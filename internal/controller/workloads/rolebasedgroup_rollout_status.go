@@ -19,7 +19,9 @@ package workloads
 import (
 	"context"
 	"fmt"
+	"slices"
 
+	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -29,6 +31,7 @@ import (
 	inplaceinstance "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	risutils "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
+	"sigs.k8s.io/rbgs/pkg/utils"
 )
 
 // Metadata-only workload updates may emit no event to clear the pre-application rollout barrier.
@@ -89,15 +92,19 @@ func (r *RoleBasedGroupReconciler) roleWorkloadRolloutComplete(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, expectedHash string,
 ) (bool, error) {
 	ris, err := r.targetRoleInstanceSet(ctx, rbg, role, expectedHash)
-	if err != nil || ris == nil || role.Replicas == nil {
+	if err != nil {
 		return false, err
 	}
-	return r.roleInstanceSetRolloutComplete(ctx, ris, *role.Replicas)
+	return r.roleInstanceSetRolloutComplete(ctx, ris, role.Replicas)
 }
 
 func (r *RoleBasedGroupReconciler) roleInstanceSetRolloutComplete(
-	ctx context.Context, ris *workloadsv1alpha2.RoleInstanceSet, desired int32,
+	ctx context.Context, ris *workloadsv1alpha2.RoleInstanceSet, replicas *int32,
 ) (bool, error) {
+	if ris == nil || replicas == nil {
+		return false, nil
+	}
+	desired := *replicas
 	status := ris.Status
 	if ptr.Deref(ris.Spec.Replicas, -1) != desired || status.ObservedGeneration < ris.Generation ||
 		status.Replicas != desired || status.ReadyReplicas != desired ||
@@ -130,4 +137,93 @@ func (r *RoleBasedGroupReconciler) roleInstanceSetRolloutComplete(
 		}
 	}
 	return count == desired, nil
+}
+
+const rolesAtPartition = "RolesAtPartition"
+
+// Capacity can come from a previous generation. Only trust a matching live set
+// that has finished its current step, even if not all replicas are updated.
+func roleSettledAtTarget(ris *workloadsv1alpha2.RoleInstanceSet, role *workloadsv1alpha2.RoleSpec, status workloadsv1alpha2.RoleStatus, complete bool) bool {
+	if ris == nil || role.Replicas == nil || status.Replicas != *role.Replicas || status.ReadyReplicas != status.Replicas ||
+		status.UpdatedReplicas != ris.Status.UpdatedReplicas {
+		return false
+	}
+	if status.UpdatedReplicas == status.Replicas {
+		return complete
+	}
+	live := &ris.Status
+	partition, err := utils.CalculatePartitionReplicas(ris.Spec.UpdateStrategy.Partition, role.Replicas)
+	if err != nil || int(status.Replicas-status.UpdatedReplicas) > partition || ris.Spec.UpdateStrategy.Paused ||
+		live.ObservedGeneration != ris.Generation || ptr.Deref(ris.Spec.Replicas, -1) != status.Replicas ||
+		live.Replicas != status.Replicas || live.ReadyReplicas != status.Replicas || live.UpdateRevision == "" ||
+		live.UpdatedReadyReplicas != live.UpdatedReplicas || live.UpdatedReplicas < live.ExpectedUpdatedReplicas {
+		return false
+	}
+	for _, condition := range ris.Status.Conditions {
+		if condition.Type == workloadsv1alpha2.RoleInstanceSetProgressing {
+			return condition.ObservedGeneration == ris.Generation && condition.Status == corev1.ConditionFalse &&
+				condition.Reason == constants.ProgressingReasonConverged
+		}
+	}
+	return false
+}
+
+// A peer converged at the previous maxSkew step may already be free to advance.
+func (plan *roleReconcilePlan) heldAtPartition(rbg *workloadsv1alpha2.RoleBasedGroup, policy *workloadsv1alpha2.CoordinatedPolicy) bool {
+	var coordinated bool
+	for i, status := range plan.statuses {
+		role := &rbg.Spec.Roles[i]
+		if target, ok := plan.scalingTargets[role.Name]; ok && target != status.Replicas {
+			return false
+		}
+		remaining := int(status.Replicas - status.UpdatedReplicas)
+		if remaining == 0 {
+			continue
+		}
+		// A partition imposed by any overlapping policy survives a role edit.
+		for _, rule := range policy.Spec.Policies {
+			update := rule.Strategy.RollingUpdate
+			if update != nil && update.Partition != nil && slices.Contains(rule.Roles, role.Name) {
+				if n, err := utils.CalculatePartitionReplicas(update.Partition, role.Replicas); err != nil || n > 0 {
+					return false
+				}
+			}
+		}
+		ownHold := roleHoldsReplicas(role, remaining)
+		if strategy, ok := plan.rollingUpdates[role.Name]; ok {
+			partition, err := utils.CalculatePartitionReplicas(strategy.Partition, role.Replicas)
+			if err != nil || remaining > partition {
+				return false
+			}
+		} else if !ownHold {
+			return false
+		}
+		if !ownHold {
+			if !plan.waitsForPartition(rbg, policy, status) {
+				return false
+			}
+			coordinated = true
+		}
+	}
+	return coordinated
+}
+
+// Equal peers can trade places on the next maxSkew calculation.
+func (plan *roleReconcilePlan) waitsForPartition(rbg *workloadsv1alpha2.RoleBasedGroup, policy *workloadsv1alpha2.CoordinatedPolicy, peer workloadsv1alpha2.RoleStatus) bool {
+	for _, rule := range policy.Spec.Policies {
+		update := rule.Strategy.RollingUpdate
+		if update == nil || update.MaxSkew == nil || update.Partition != nil || !slices.Contains(rule.Roles, peer.Name) {
+			continue
+		}
+		for i, role := range plan.statuses {
+			if !slices.Contains(rule.Roles, role.Name) || role.UpdatedReplicas >= role.Replicas ||
+				!roleHoldsReplicas(&rbg.Spec.Roles[i], int(role.Replicas-role.UpdatedReplicas)) {
+				continue
+			}
+			if rollsSlower(role.UpdatedReplicas, role.Replicas, peer.UpdatedReplicas, peer.Replicas) {
+				return true
+			}
+		}
+	}
+	return false
 }

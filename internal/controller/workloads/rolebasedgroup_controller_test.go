@@ -3520,7 +3520,7 @@ func TestUpdateRBGStatusUpdatedReplicas(t *testing.T) {
 			}
 			r := &RoleBasedGroupReconciler{client: c}
 			for i := 0; i < 2; i++ {
-				if err := r.updateRBGStatus(ctx, rbg, observed, false, nil, nil); err != nil {
+				if err := r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: observed}, nil, nil); err != nil {
 					t.Fatal(err)
 				}
 				if !reflect.DeepEqual(rbg.Status.RoleStatuses, want) {
@@ -3596,7 +3596,7 @@ func TestUpdateRBGStatusPreservesMissingChildEvidence(t *testing.T) {
 		},
 	}).Build()
 	r := &RoleBasedGroupReconciler{client: c}
-	if err := r.updateRBGStatus(ctx, rbg, observed, false, nil, nil); err != nil {
+	if err := r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: observed}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(rbg.Status.RoleStatuses, want) {
@@ -3675,8 +3675,8 @@ func TestBudgetStatusPatch(t *testing.T) {
 			}
 			recorder := record.NewFakeRecorder(8)
 			r := newReconciler(fake.NewClientBuilder().WithScheme(scheme).WithObjects(children...).Build(), recorder)
-			require.NoError(t, r.updateRBGStatus(ctx, group, statuses, false, nil, nil))
-			require.True(t, apierrors.IsConflict(r.updateRBGStatus(ctx, stale, statuses, false, nil, nil)))
+			require.NoError(t, r.updateRBGStatus(ctx, group, &roleReconcilePlan{statuses: statuses}, nil, nil))
+			require.True(t, apierrors.IsConflict(r.updateRBGStatus(ctx, stale, &roleReconcilePlan{statuses: statuses}, nil, nil)))
 			if tc.want == metav1.ConditionTrue {
 				require.Len(t, recorder.Events, 1)
 				require.Contains(t, <-recorder.Events, "Warning GroupRestartBudgetExceeded")
@@ -3758,7 +3758,7 @@ func TestBudgetStatusPatch(t *testing.T) {
 		before := set.DeepCopy()
 		groupReconciler := newReconciler(direct, record.NewFakeRecorder(8))
 		roleStatuses := []workloadsv1alpha2.RoleStatus{{Name: role.Name, Replicas: 1, ReadyReplicas: 1}}
-		require.NoError(t, groupReconciler.updateRBGStatus(ctx, group, roleStatuses, true, nil, nil))
+		require.NoError(t, groupReconciler.updateRBGStatus(ctx, group, &roleReconcilePlan{statuses: roleStatuses, rolloutComplete: true}, nil, nil))
 		degradedType := string(workloadsv1alpha2.RoleBasedGroupDegraded)
 		require.True(t, apimeta.IsStatusConditionFalse(group.Status.Conditions, degradedType))
 
@@ -3780,7 +3780,7 @@ func TestBudgetStatusPatch(t *testing.T) {
 		before.Status.Conditions = set.Status.Conditions
 		require.Equal(t, before.Status, set.Status, "incomplete observation must not change counts or rollout status")
 
-		require.NoError(t, groupReconciler.updateRBGStatus(ctx, group, roleStatuses, true, nil, nil))
+		require.NoError(t, groupReconciler.updateRBGStatus(ctx, group, &roleReconcilePlan{statuses: roleStatuses, rolloutComplete: true}, nil, nil))
 		require.NoError(t, direct.Get(ctx, client.ObjectKeyFromObject(group), group))
 		groupDegraded := apimeta.FindStatusCondition(group.Status.Conditions, degradedType)
 		require.NotNil(t, groupDegraded)

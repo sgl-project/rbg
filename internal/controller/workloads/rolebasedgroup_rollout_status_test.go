@@ -234,6 +234,65 @@ func TestRolloutStatusAPIError(t *testing.T) {
 	}
 }
 
+func TestRoleSettledAtPartition(t *testing.T) {
+	rbg, objects := rolloutTestFixture(t)
+	role := &rbg.Spec.Roles[0]
+	ris := objects[0].(*workloadsv1alpha2.RoleInstanceSet)
+	ris.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt(1))
+	ris.Status.UpdatedReplicas, ris.Status.UpdatedReadyReplicas = 0, 0
+	ris.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetProgressing, ObservedGeneration: ris.Generation,
+		Status: corev1.ConditionFalse, Reason: constants.ProgressingReasonConverged,
+	}}
+	status := workloadsv1alpha2.RoleStatus{Name: role.Name, Replicas: 1, ReadyReplicas: 1}
+	require.True(t, roleSettledAtTarget(ris, role, status, false))
+	require.False(t, roleSettledAtTarget(nil, role, status, false), "missing or superseded workload")
+	ris.Status.ExpectedUpdatedReplicas = 1
+	require.False(t, roleSettledAtTarget(ris, role, status, false), "current step incomplete")
+	ris.Status.ExpectedUpdatedReplicas = 0
+	ris.Status.Conditions[0].ObservedGeneration--
+	require.False(t, roleSettledAtTarget(ris, role, status, false), "stale convergence")
+	ris.Status.Conditions[0].ObservedGeneration++
+	ris.Status.Conditions[0].Status = corev1.ConditionTrue
+	require.False(t, roleSettledAtTarget(ris, role, status, false), "still updating")
+}
+
+func TestCoordinatedPartitionRequiresStableStep(t *testing.T) {
+	one := ptr.To(intstr.FromInt(1))
+	rbg := &workloadsv1alpha2.RoleBasedGroup{}
+	rbg.Spec.Roles = []workloadsv1alpha2.RoleSpec{
+		{Name: "worker", Replicas: ptr.To(int32(1)), RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: one}}},
+		{Name: "peer", Replicas: ptr.To(int32(2))},
+	}
+	update := &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: ptr.To(intstr.FromString("50%"))}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{}
+	policy.Spec.Policies = []workloadsv1alpha2.CoordinatedPolicyRule{{
+		Roles: []string{"worker", "peer"}, Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{RollingUpdate: update},
+	}}
+	plan := &roleReconcilePlan{statuses: []workloadsv1alpha2.RoleStatus{
+		{Name: "worker", Replicas: 1, ReadyReplicas: 1},
+		{Name: "peer", Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 1},
+	}}
+	r := &RoleBasedGroupReconciler{}
+	var err error
+	plan.rollingUpdates, err = r.CalculateRollingUpdateForAllCoordination(context.Background(), rbg, policy, plan.statuses)
+	require.NoError(t, err)
+	require.True(t, plan.heldAtPartition(rbg, policy))
+	held := plan.rollingUpdates["peer"]
+	plan.rollingUpdates["peer"] = workloadsv1alpha2.RollingUpdate{Partition: ptr.To(intstr.FromInt(0))}
+	require.False(t, plan.heldAtPartition(rbg, policy), "peer can advance to the next step")
+	plan.rollingUpdates["peer"] = held
+	fixed := policy.Spec.Policies[0]
+	fixed.Strategy.RollingUpdate = &workloadsv1alpha2.RollingUpdateCoordinationStrategy{Partition: one}
+	policy.Spec.Policies = append(policy.Spec.Policies, fixed)
+	require.False(t, plan.heldAtPartition(rbg, policy), "a second policy still holds the partition")
+	policy.Spec.Policies = policy.Spec.Policies[:1]
+	plan.statuses[0].Replicas, plan.statuses[0].ReadyReplicas, plan.statuses[0].UpdatedReplicas = 2, 2, 1
+	rbg.Spec.Roles[0].Replicas = ptr.To(int32(2))
+	require.False(t, plan.heldAtPartition(rbg, policy), "either tied role can advance next")
+}
+
 func TestConstructRoleStatusesPublishesRolloutBarrier(t *testing.T) {
 	for _, test := range []string{"before workload update", "unobserved workload", "complete"} {
 		t.Run(test, func(t *testing.T) {
@@ -530,18 +589,18 @@ func TestUpdateRBGStatusUpdatedReplicasOnly(t *testing.T) {
 		}).Build()
 	r := &RoleBasedGroupReconciler{client: c, apiReader: c}
 	statuses := []workloadsv1alpha2.RoleStatus{{Name: "role", Replicas: 1, ReadyReplicas: 1}}
-	require.NoError(t, r.updateRBGStatus(ctx, rbg, statuses, false, nil, nil))
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: statuses}, nil, nil))
 	statuses[0].UpdatedReplicas = 1
-	require.NoError(t, r.updateRBGStatus(ctx, rbg, statuses, false, nil, nil))
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: statuses}, nil, nil))
 	assert.Equal(t, 2, patches)
 	got := &workloadsv1alpha2.RoleBasedGroup{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(rbg), got))
 	assert.Equal(t, int32(1), got.Status.RoleStatuses[0].UpdatedReplicas)
-	require.NoError(t, r.updateRBGStatus(ctx, rbg, statuses, false, nil, nil))
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: statuses}, nil, nil))
 	assert.Equal(t, 2, patches, "unchanged status should not be patched")
 	// Same condition status, new generation must still publish a fresh barrier.
 	rbg.Generation++
-	require.NoError(t, r.updateRBGStatus(ctx, rbg, statuses, false, nil, nil))
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: statuses}, nil, nil))
 	assert.Equal(t, 3, patches)
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(rbg), got))
 	condition := apimeta.FindStatusCondition(got.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress))
