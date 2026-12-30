@@ -207,7 +207,7 @@ v1alpha2/RoleInstanceSet upgrade population. This page adds three more general r
      [verification-cases.md](verification-cases.md) for the procedure and its safety rules.
 4. **`make test-e2e-upgrade`.** This standalone suite needs a cluster with no rbgs install; it
    installs the from-release itself and deletes the CRDs on teardown.
-   - `RBGS_FROM_GIT_TAG` picks the hop: `v0.7.0` (default) or `v0.8.0`. `profile.go` rejects
+   - `RBGS_FROM_GIT_TAG` picks the hop: `v0.7.0` (default), `v0.8.0` or `v0.9.0`. `profile.go` rejects
      another tag before the install runs, and a tag that does not exist fails while exporting its
      chart.
    - Every fixture is written as v1alpha2 and resolves to a RoleInstanceSet. The suite does not
@@ -227,10 +227,11 @@ v1alpha2/RoleInstanceSet upgrade population. This page adds three more general r
    - An intentional rewrite is recorded per hop in `profile.go`. Never loosen a detector to make a
      finding go away.
 5. **`/release-test`.** A maintainer comment runs `main`'s workflow on the PR head.
-   Both releases upgrade to source-built images. Two more v0.8.0 runs exercise the
+   All three releases upgrade to source-built images. Two more v0.8.0 runs exercise the
    chart's published defaults and the source build with Pod cache migration.
-   Both hops cover stored v1alpha2 update strategy values (`Recreate` and an explicit
-   empty string) that pass cutoff and normalize on the next write.
+   The v0.7.0 and v0.8.0 hops cover stored v1alpha2 update strategy values (`Recreate` and an explicit
+   empty string) that pass cutoff and normalize on the next write. v0.9.0 normalizes
+   those values when the fixtures are created.
 6. **Know what the suite does not prove** (see the package doc in `preflight.go`):
    - downgrade, or the old controller reading objects after the new CRDs land
    - releases older than v0.7.0, and multi-hop upgrades

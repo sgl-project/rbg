@@ -310,6 +310,7 @@ A cluster that has not, including anything from v0.6.0 or earlier, which has no
 
 | Prerequisite | Applies when leaving | Reference |
 |:--|:--|:--|
+| Check each role’s shared Service name against the expected `s-<group>-<role>` name. A legacy binding such as `demo-worker` instead of `s-demo-worker` can cause Pod replacement or block the set update. Check discovery addresses before removing any old Service. | Any release before v0.10.0 | [Shared headless Service upgrade](doc/install.md#shared-headless-service-upgrade) |
 | Inventory the legacy workloads. Deployments and StatefulSets from v0.6.0 carry `rolebasedgroup.workloads.x-k8s.io/name`, which the v0.9.0 inventory and `CleanupOrphanedWorkloads` do not select, so record each workload's labels and owner references. Deleting them now does not stick: the v0.6.0 controller owns them and re-creates a missing one while its role is still declared. | v0.6.0 | [migration guide](doc/migration-v1alpha1-to-v1alpha2.md#1-inventory-the-affected-roles) |
 | Verify the legacy workloads are gone, after the per-role handoff has moved those roles to a RoleInstanceSet and before v0.10.0. | v0.6.0, checked at v0.9.0 | [migration guide](doc/migration-v1alpha1-to-v1alpha2.md#deployment-statefulset-and-leaderworkerset-roles) |
 | Set `sharedServiceSelection: All` on every `RoleInstanceSet` `leaderWorkerPattern` role whose worker addresses you resolve. From v0.8.0 an unset field resolves to `LeaderOnly`, so the worker Pod IPs leave the shared Service; a role that sets `All` explicitly keeps them. | v0.7.0, on any path that reaches v0.8.0 or later | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
@@ -343,13 +344,17 @@ single replica where the current one emits a component address per component. It
 ConfigMap object either: the current controller adds the `group-name` label the older releases did
 not write, so the metadata may change during the upgrade. Phase 3 checks the member count of every
 stateful role of both set children, and phase 4 scales one of them -- `fxSet` -- and checks that
-its ConfigMap keeps following the template without the format changing. The v0.9.0 leg exercises none of the multi-hop
-rewrites: it is the production hop, and what the upgrade writes there is what every hop adds,
-`RoleInstanceSet.spec.sharedHeadlessService` -- one field per set, which advances that set's
-generation and moves no Pod -- plus the `has-scaling-adapter` label backfill. It is also subject
-to the warmup node-name hop: v0.9.0 pins warmup Pods with a `kubernetes.io/hostname` nodeSelector
-and validates no `nodeNames` entry, so a Warmup it created with a hostname-style entry fails with
-`InvalidWarmupSpec` once the upgraded controller reads it, and its Pod is deleted.
+its ConfigMap keeps following the template without the format changing.
+
+The v0.9.0 fixtures already use the expected shared Service names. On the first upgrade,
+the controller adds `RoleInstanceSet.spec.sharedHeadlessService` to each set, increasing its
+generation once without replacing Pods. It also backfills the `has-scaling-adapter` label
+on the group with an enabled scaling adapter.
+
+v0.9.0 selects Warmup nodes by the `kubernetes.io/hostname` label. The upgraded controller
+interprets `nodeNames` as Node names. The test uses `Node_1`, a valid label value that fails
+DNS-1123 subdomain validation. The controller reports `InvalidWarmupSpec` and deletes the
+Warmup Pod. A value like `worker-1` passes validation and targets the Node named `worker-1`.
 
 Run it against a disposable cluster with no existing RBG install: the suite installs and
 uninstalls the chart itself, and its teardown deletes the RBG CRDs, so anything else in the
