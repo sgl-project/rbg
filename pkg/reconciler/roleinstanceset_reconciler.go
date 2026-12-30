@@ -63,7 +63,7 @@ func NewRoleInstanceSetReconciler(scheme *runtime.Scheme, client client.Client) 
 	}
 }
 
-// SetAPIReader supplies uncached reads for conditional membership commitment and legacy Service ownership.
+// SetAPIReader supplies uncached reads for conditional membership commitment.
 func (r *RoleInstanceSetReconciler) SetAPIReader(reader client.Reader) {
 	if reader != nil {
 		r.apiReader = reader
@@ -258,10 +258,7 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	revisionKey string,
 	old *workloadsv1alpha2.RoleInstanceSet,
 ) (*workloadsv1alpha2client.RoleInstanceSetApplyConfiguration, error) {
-	svcName, err := utils.ResolveHeadlessServiceName(ctx, r.client, r.apiReader, rbg, role, old)
-	if err != nil {
-		return nil, err
-	}
+	svcName := rbg.GetServiceName(role)
 	selector, err := sharedServiceSelector(rbg.Name, role)
 	if err != nil {
 		return nil, err

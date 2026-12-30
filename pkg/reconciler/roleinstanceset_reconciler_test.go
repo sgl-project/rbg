@@ -332,7 +332,7 @@ func TestRoleInstanceSetReconciler_DelegatesSharedService(t *testing.T) {
 	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Namespace: rbg.Namespace, Name: service.Name}, &corev1.Service{})))
 }
 
-func TestRoleInstanceSetReconciler_PreservesLegacyServiceName(t *testing.T) {
+func TestRoleInstanceSetReconciler_IgnoresUnprefixedService(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
@@ -353,130 +353,14 @@ func TestRoleInstanceSetReconciler_PreservesLegacyServiceName(t *testing.T) {
 	r := NewRoleInstanceSetReconciler(scheme, c)
 	require.NoError(t, r.Reconciler(ctx, rbg, &role, nil, "rev-1"))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(set), set))
-	require.Equal(t, legacy, set.Spec.RoleInstanceTemplate.Components[0].ServiceName)
-	require.NoError(t, c.Delete(ctx, svc))
-	name, err := utils.GetCompatibleHeadlessServiceName(ctx, c, rbg, &role)
-	require.NoError(t, err)
-	require.Equal(t, legacy, name, "discovery must keep the selected name while the Service is missing")
+	require.NotNil(t, set.Spec.SharedHeadlessService)
+	require.Equal(t, "s-group-worker", set.Spec.SharedHeadlessService.Name)
+	require.Equal(t, "s-group-worker", set.Spec.RoleInstanceTemplate.Components[0].ServiceName)
 
-	// The adapter must use its live set even if the informer has not observed delegation yet.
-	r = NewRoleInstanceSetReconciler(scheme, fake.NewClientBuilder().WithScheme(scheme).Build())
-	rendered, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, &role, nil, "rev-1", set)
+	set.Spec.SharedHeadlessService.Name = legacy
+	config, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, &role, nil, "rev-1", set)
 	require.NoError(t, err)
-	require.Equal(t, legacy, *rendered.Spec.SharedHeadlessService.Name)
-	require.Equal(t, legacy, *rendered.Spec.RoleInstanceTemplate.Components[0].ServiceName)
-	for _, component := range rendered.Spec.RoleInstanceTemplate.Components {
-		for _, env := range component.Template.Spec.Containers[0].Env {
-			require.NotEqual(t, constants.EnvRBGLeaderAddress, *env.Name, "RI resolves the leader address when creating Pods")
-		}
-	}
-	drifted := set.DeepCopy()
-	delete(drifted.Labels, constants.RoleNameLabelKey)
-	repaired, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, &role, nil, "rev-1", drifted)
-	require.NoError(t, err)
-	require.Equal(t, rendered, repaired, "a missing set label must not block its repair")
-
-	// Upgrades can also start after the legacy Service was deleted.
-	set.Spec.SharedHeadlessService = nil
-	upgraded, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, &role, nil, "rev-1", set)
-	require.NoError(t, err)
-	require.Equal(t, rendered, upgraded)
-	set.OwnerReferences = nil
-	name, err = utils.ResolveHeadlessServiceName(ctx, c, c, rbg, &role, set)
-	require.NoError(t, err)
-	require.Equal(t, legacy, name, "adopting the same labeled set must not change DNS")
-
-	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", ServiceName: legacy}}
-	name, err = utils.ResolveHeadlessServiceName(ctx, c, c, rbg, &role, set)
-	require.NoError(t, err)
-	require.Equal(t, rbg.GetServiceName(&role), name, "LeaderOnly ignores a worker-only binding")
-	role.LeaderWorkerPattern.SharedServiceSelection = ptr.To(workloadsv1alpha2.SharedServiceSelectionAll)
-	name, err = utils.ResolveHeadlessServiceName(ctx, c, c, rbg, &role, set)
-	require.NoError(t, err)
-	require.Equal(t, legacy, name, "All can recover the shared name from a worker")
-}
-
-func TestRoleInstanceSetReconciler_UncachedLegacyService(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	for _, groupName := range []string{"group", strings.Repeat("s-", 30) + "s"} {
-		role := wrappersv2.BuildStandaloneRole("s").Obj()
-		group := wrappersv2.BuildBasicRoleBasedGroup(groupName, "default").Obj()
-		legacy, current := group.GetWorkloadName(&role), group.GetServiceName(&role)
-		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
-			Name: legacy, Namespace: group.Namespace, UID: "set-uid",
-			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(group, utils.GetRbgGVK())},
-		}}
-		original := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: legacy, Namespace: group.Namespace,
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, utils.GetRoleInstanceSetGVK())}},
-			Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone},
-		}
-		cache := fake.NewClientBuilder().WithScheme(scheme).Build()
-		live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(original).Build()
-		name, err := utils.ResolveHeadlessServiceName(t.Context(), cache, live, group, &role, set)
-		require.NoError(t, err)
-		require.Equal(t, legacy, name, "use the live Service when no subdomain is available")
-		if groupName != "group" {
-			require.Equal(t, legacy, current, "the two names coincide after truncation")
-		}
-		set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: role.Name, ServiceName: current}}
-		set.Spec.SharedHeadlessService = &workloadsv1alpha2.SharedHeadlessServiceSpec{Name: current}
-		name, err = utils.ResolveHeadlessServiceName(t.Context(), cache, live, group, &role, set)
-		require.NoError(t, err)
-		require.Equal(t, current, name, "the saved binding survives an unrelated legacy Service")
-	}
-}
-
-func TestRoleInstanceSetReconciler_IgnoresForeignLegacyName(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	role := wrappersv2.BuildStandaloneRole("worker").Obj()
-	rbg := wrappersv2.BuildBasicRoleBasedGroup("s-group", "default").Obj()
-	foreign := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "group-worker", UID: "other-set"}}
-	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
-		Name: "s-group-worker", Namespace: rbg.Namespace,
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(foreign, utils.GetRoleInstanceSetGVK())},
-	}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(svc).Build()
-	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
-		Name: rbg.GetWorkloadName(&role), UID: "own-set",
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rbg, utils.GetRbgGVK())},
-	}}
-	for _, old := range []*workloadsv1alpha2.RoleInstanceSet{nil, set} {
-		name, err := utils.ResolveHeadlessServiceName(t.Context(), c, c, rbg, &role, old)
-		require.NoError(t, err)
-		require.Equal(t, "s-s-group-worker", name)
-	}
-}
-
-func TestRoleInstanceSetReconciler_CustomUpgradeConflictingNames(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	role := restartPolicyUpgradeRole(true, false)
-	group := wrappersv2.BuildBasicRoleBasedGroup("group", "default").Obj()
-	current, legacy := group.GetServiceName(&role), group.GetWorkloadName(&role)
-	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
-		Name: legacy, Namespace: group.Namespace, UID: "set-uid",
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(group, utils.GetRbgGVK())},
-	}}
-	components := role.CustomComponentsPattern.Components
-	require.NotEmpty(t, components)
-	set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{
-		{Name: components[0].Name, ServiceName: current},
-	}
-	external := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: current, Namespace: group.Namespace}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(external).Build()
-	_, err := utils.ResolveHeadlessServiceName(t.Context(), c, c, group, &role, set)
-	require.ErrorContains(t, err, "in use", "do not adopt an external Service as the shared name")
-	set.Spec.RoleInstanceTemplate.Components[0].ServiceName = legacy
-	name, err := utils.ResolveHeadlessServiceName(t.Context(), c, c, group, &role, set)
-	require.NoError(t, err)
-	require.Equal(t, legacy, name)
-	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: legacy, Namespace: group.Namespace}}
-	require.NoError(t, c.Create(t.Context(), foreign))
-	_, err = utils.ResolveHeadlessServiceName(t.Context(), c, c, group, &role, set)
-	require.ErrorContains(t, err, "both Service names")
+	require.Equal(t, "s-group-worker", *config.Spec.SharedHeadlessService.Name)
 }
 
 func TestRoleInstanceSetReconciler_ComponentServiceOverride(t *testing.T) {
@@ -494,19 +378,6 @@ func TestRoleInstanceSetReconciler_ComponentServiceOverride(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(&role)}, set))
 	require.Equal(t, rbg.GetServiceName(&role), set.Spec.SharedHeadlessService.Name)
 	require.Equal(t, "external", set.Spec.RoleInstanceTemplate.Components[0].ServiceName)
-	overridden := set.DeepCopy()
-	overridden.Spec.RoleInstanceTemplate.Components[0].ServiceName = set.Name
-	name, err := utils.ResolveHeadlessServiceName(ctx, c, c, rbg, &role, overridden)
-	require.NoError(t, err, "a component can reference another Service")
-	require.Equal(t, set.Spec.SharedHeadlessService.Name, name)
-	unknown := set.DeepCopy()
-	unknown.Spec.SharedHeadlessService.Name = "external"
-	_, err = utils.ResolveHeadlessServiceName(ctx, c, c, rbg, &role, unknown)
-	require.ErrorContains(t, err, "unexpected Service name")
-	drifted := set.DeepCopy()
-	drifted.Labels[constants.RoleTypeLabelKey] = string(constants.PodTemplateTemplateType)
-	_, err = utils.ResolveHeadlessServiceName(ctx, c, c, rbg, &role, drifted)
-	require.NoError(t, err)
 
 	next := wrappersv2.BuildStandaloneRole(role.Name).Obj()
 	rbg.Spec.Roles[0] = next

@@ -14,7 +14,28 @@ Upgrade the RoleInstanceSet CRD before the controller. The default Helm CRD Upgr
 If you manage CRDs manually, [install the new CRDs](#manual-crd-installation-alternative) before
 starting the new controller. Writes to an old schema can fail with an unknown `spec.sharedHeadlessService` field.
 
-RoleBasedGroup writes [`spec.sharedHeadlessService`](features/patterns.md#shared-headless-service)
+**Before upgrading**, compare the full expected shared Service name for each role. Follow
+`GetServiceName` by forming `s-<group>-<role>`, truncating to 63 characters and trimming trailing
+hyphens. For example, `s-demo/worker` expects `s-s-demo-worker`. A stale value of `s-demo-worker`
+already starts with `s-` and may belong to `demo/worker` in the same namespace.
+
+1. Compare the expected name with the RoleInstanceSet's `spec.sharedHeadlessService.name` (if
+   present), defaulted component `serviceName` values and corresponding Pod subdomains, even
+   if the Service is missing. Skip explicit component overrides and the empty worker Service
+   name under `LeaderOnly` for this comparison.
+2. For mismatches, plan a maintenance window and update clients. Without a saved binding,
+   discovery can advertise the new suffix before Pods finish rolling. With a conflicting
+   immutable binding, the API server rejects the set update while discovery advertises the new
+   name. Recreate the affected workload with the expected binding. Retries alone cannot fix it.
+3. After rollout, check environment variables injected through `component-discovery.addressRefs`
+   against the target Pods' actual DNS names. With `InPlaceIfPossible`, a consumer can report
+   the new revision and still have a stale address, even if its own Service override is unchanged.
+   Recreate affected consumer Pods and verify the injected addresses again
+   ([#805](https://github.com/sgl-project/rbg/issues/805)).
+4. The controller leaves the old Service in place. Before any manual cleanup, check its owner
+   references, selector and clients. Keep it if another workload still uses it.
+
+For roles already using the expected name, RoleBasedGroup writes [`spec.sharedHeadlessService`](features/patterns.md#shared-headless-service)
 when it next reconciles each role. With an unchanged role, this increases the RoleInstanceSet
 generation once and preserves the Service name, instance template and revision. A dependency
 can delay this first write. Until then, the new controller leaves the existing Service untouched

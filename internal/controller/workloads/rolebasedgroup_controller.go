@@ -722,7 +722,7 @@ func (r *RoleBasedGroupReconciler) isRecoverableDiscoveryRollback(
 	}
 
 	statefulOnly := statefulOnlyDiscoveryRBG(rbg)
-	builder := discovery.NewConfigBuilder(r.client, statefulOnly, nil).WithServiceReader(reader)
+	builder := discovery.NewConfigBuilder(r.client, statefulOnly, nil)
 	freshData, err := builder.BuildCompact(ctx)
 	if err != nil {
 		return false
@@ -914,7 +914,7 @@ func (r *RoleBasedGroupReconciler) reconcileDiscoveryConfigMap(
 		return nil
 	}
 
-	builder := discovery.NewConfigBuilder(r.client, statefulOnlyDiscoveryRBG(rbg), nil).WithServiceReader(r.apiReader)
+	builder := discovery.NewConfigBuilder(r.client, statefulOnlyDiscoveryRBG(rbg), nil)
 
 	var configData []byte
 	var err error

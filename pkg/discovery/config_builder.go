@@ -41,16 +41,9 @@ import (
 )
 
 type ConfigBuilder struct {
-	client        client.Client
-	serviceReader client.Reader
-	rbg           *workloadsv1alpha2.RoleBasedGroup
-	role          *workloadsv1alpha2.RoleSpec
-}
-
-// WithServiceReader bypasses the group-label cache filter for legacy Service lookups.
-func (b *ConfigBuilder) WithServiceReader(reader client.Reader) *ConfigBuilder {
-	b.serviceReader = reader
-	return b
+	client client.Client
+	rbg    *workloadsv1alpha2.RoleBasedGroup
+	role   *workloadsv1alpha2.RoleSpec
 }
 
 func NewConfigBuilder(
@@ -131,10 +124,6 @@ func (b *ConfigBuilder) resolveRole(ctx context.Context, role *workloadsv1alpha2
 	if err != nil {
 		return roleDiscovery{}, err
 	}
-	service, err := utils.ResolveHeadlessServiceName(ctx, b.client, b.serviceReader, b.rbg, role, set)
-	if err != nil {
-		return roleDiscovery{}, fmt.Errorf("role %s: resolve compatible headless service: %w", role.Name, err)
-	}
 	members, excluded, err := b.memberSummary(role, set)
 	if err != nil {
 		return roleDiscovery{}, err
@@ -142,7 +131,7 @@ func (b *ConfigBuilder) resolveRole(ctx context.Context, role *workloadsv1alpha2
 	return roleDiscovery{
 		role:         role,
 		workloadName: b.rbg.GetWorkloadName(role),
-		serviceName:  service,
+		serviceName:  b.rbg.GetServiceName(role),
 		members:      members,
 		excluded:     excluded,
 	}, nil

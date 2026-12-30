@@ -48,19 +48,72 @@ import (
 	wrappers "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
-// Persist the pre-delegation shape on the first write, including the legacy
-// component subdomain when the role used an unprefixed Service.
+// Seed a historical component subdomain with or without a saved delegation.
 type legacySetClient struct {
 	client.Client
 	serviceName string
+	delegated   bool
 }
 
 func (c legacySetClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
 	if set, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok {
-		set.Spec.SharedHeadlessService = nil
+		if c.delegated {
+			set.Spec.SharedHeadlessService.Name = c.serviceName
+		} else {
+			set.Spec.SharedHeadlessService = nil
+		}
 		set.Spec.RoleInstanceTemplate.Components[0].ServiceName = c.serviceName
 	}
 	return c.Client.Create(ctx, obj, opts...)
+}
+
+func TestSharedServiceUpgradeWithImmutableLegacyBinding(t *testing.T) {
+	require.NoError(t, workloadsv1alpha2.AddToScheme(clientgoscheme.Scheme))
+	c := newEnvtestClient(t)
+	ctx := t.Context()
+	role := wrappers.BuildStandaloneRole("worker").Obj()
+	parent := wrappers.BuildBasicRoleBasedGroup("demo", "default").WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
+	require.NoError(t, c.Create(ctx, parent))
+	parent.SetGroupVersionKind(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))
+
+	// A controller running #769 could persist the historical name before the cutover.
+	key := client.ObjectKey{Namespace: parent.Namespace, Name: "demo-worker"}
+	legacy := legacySetClient{Client: c, serviceName: key.Name, delegated: true}
+	old := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), legacy)
+	require.NoError(t, old.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "stable"))
+	before := &workloadsv1alpha2.RoleInstanceSet{}
+	require.NoError(t, c.Get(ctx, key, before))
+	require.Equal(t, key.Name, before.Spec.SharedHeadlessService.Name)
+	require.Equal(t, key.Name, before.Spec.RoleInstanceTemplate.Components[0].ServiceName)
+	services := roleinstanceset.NewServiceReconciler(c, c)
+	require.NoError(t, services.Reconcile(ctx, before))
+	original := &corev1.Service{}
+	require.NoError(t, c.Get(ctx, key, original))
+	require.True(t, metav1.IsControlledBy(original, before))
+
+	current := client.ObjectKey{Namespace: key.Namespace, Name: "s-demo-worker"}
+	r := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), c)
+	builder := discovery.NewConfigBuilder(c, parent, nil)
+	for range 2 {
+		for _, build := range []func(context.Context) ([]byte, error){builder.Build, builder.BuildCompact} {
+			data, err := build(ctx)
+			require.NoError(t, err)
+			require.Contains(t, string(data), "."+current.Name)
+			require.NotContains(t, string(data), "."+key.Name)
+		}
+		err := r.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "stable")
+		require.True(t, apierrors.IsInvalid(err), "%v", err)
+		require.ErrorContains(t, err, "immutable")
+		set := &workloadsv1alpha2.RoleInstanceSet{}
+		require.NoError(t, c.Get(ctx, key, set))
+		require.Equal(t, before.Spec.SharedHeadlessService, set.Spec.SharedHeadlessService)
+		require.Equal(t, before.Spec.RoleInstanceTemplate, set.Spec.RoleInstanceTemplate)
+		require.NoError(t, services.Reconcile(ctx, set))
+		got := &corev1.Service{}
+		require.NoError(t, c.Get(ctx, key, got))
+		require.Equal(t, original.ResourceVersion, got.ResourceVersion)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, current, &corev1.Service{})))
+	}
 }
 
 func TestSharedServiceUpgrade(t *testing.T) {
@@ -73,7 +126,6 @@ func TestSharedServiceUpgrade(t *testing.T) {
 			bound, other := "s-"+name+"-worker", name+"-worker"
 			annotations := map[string]string{}
 			if name == "selective" {
-				bound, other = other, bound
 				annotations[constants.ExcludedOrdinalsAnnotationKey] = "1"
 			}
 			if name == "large" || name == "selective" {
@@ -138,9 +190,6 @@ func TestSharedServiceUpgrade(t *testing.T) {
 			}
 			var version string
 			for round := range 2 {
-				discovery, err := utils.GetCompatibleHeadlessServiceName(ctx, c, parent, &role)
-				require.NoError(t, err)
-				require.Equal(t, bound, discovery)
 				sync(c)
 				after := get()
 				require.Equal(t, before.UID, after.UID)
@@ -229,14 +278,15 @@ func TestSharedServiceUpgradeWithOtherOwnedName(t *testing.T) {
 			parent.SetGroupVersionKind(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup"))
 			key := client.ObjectKey{Namespace: parent.Namespace, Name: parent.GetWorkloadName(&role)}
 			bound, other := parent.GetServiceName(&role), key.Name
+			initial := bound
 			if name == "legacy" {
-				bound, other = other, bound
+				initial = other
 			}
 			dispatch := func(writer client.Client) {
 				r := reconciler.NewRoleInstanceSetReconciler(c.Scheme(), writer)
 				require.NoError(t, r.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "stable"))
 			}
-			dispatch(legacySetClient{Client: c, serviceName: bound})
+			dispatch(legacySetClient{Client: c, serviceName: initial})
 			before := &workloadsv1alpha2.RoleInstanceSet{}
 			require.NoError(t, c.Get(ctx, key, before))
 			require.Nil(t, before.Spec.SharedHeadlessService)
@@ -270,6 +320,10 @@ func TestSharedServiceUpgradeWithOtherOwnedName(t *testing.T) {
 			require.NoError(t, c.Get(ctx, key, set))
 			require.NotNil(t, set.Spec.SharedHeadlessService)
 			require.Equal(t, bound, set.Spec.SharedHeadlessService.Name)
+			if name == "legacy" {
+				require.Equal(t, other, before.Spec.RoleInstanceTemplate.Components[0].ServiceName)
+				before.Spec.RoleInstanceTemplate.Components[0].ServiceName = bound
+			}
 			require.Equal(t, before.Spec.RoleInstanceTemplate, set.Spec.RoleInstanceTemplate)
 			if original != nil {
 				require.NoError(t, c.Delete(ctx, original))
@@ -383,7 +437,7 @@ func TestCustomSharedServiceBinding(t *testing.T) {
 			switch name {
 			case "selective":
 				role.Annotations = map[string]string{constants.ExcludedOrdinalsAnnotationKey: "1"}
-			case "standalone", "only-override", "missing-only", "rebind":
+			case "standalone", "only-override", "missing-only":
 				role.CustomComponentsPattern.Components = components[:1]
 			case "peer-first":
 				components[0], components[1] = components[1], components[0]
@@ -414,6 +468,16 @@ func TestCustomSharedServiceBinding(t *testing.T) {
 				saved.Name = key.Name
 				set.Spec.SharedHeadlessService = saved
 				require.NoError(t, c.Update(ctx, set))
+				err := r.Reconciler(ctx, parent, &parent.Spec.Roles[0], nil, "new")
+				require.True(t, apierrors.IsInvalid(err), "%v", err)
+				require.ErrorContains(t, err, "immutable")
+				builder := discovery.NewConfigBuilder(c, parent, nil)
+				for _, build := range []func(context.Context) ([]byte, error){builder.Build, builder.BuildCompact} {
+					data, err := build(ctx)
+					require.NoError(t, err)
+					require.Contains(t, string(data), "."+sharedKey.Name)
+					require.Contains(t, string(data), "."+external.Name)
+				}
 				require.ErrorIs(t, services.Reconcile(ctx, set), roleinstanceset.ErrSharedServiceConflict)
 				got := &corev1.Service{}
 				require.NoError(t, c.Get(ctx, key, got))

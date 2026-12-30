@@ -123,8 +123,7 @@ func RunSharedServiceSelectionTestCases(f *framework.Framework) {
 			gomega.Expect(f.Client.Create(f.Ctx, rbg)).Should(gomega.Succeed())
 			f.ExpectRbgV2Equal(rbg)
 
-			svcName, err := pkgutils.GetCompatibleHeadlessServiceName(f.Ctx, f.Client, rbg, &rbg.Spec.Roles[0])
-			gomega.Expect(err).Should(gomega.Succeed())
+			svcName := rbg.GetServiceName(&rbg.Spec.Roles[0])
 
 			ginkgo.By("Verifying the shared service only selects the leader pod")
 			leaderOnlyService := expectServiceSelector(
@@ -444,11 +443,7 @@ func dumpSharedServiceSelectionDebugInfo(
 		return
 	}
 
-	svcName, err := pkgutils.GetCompatibleHeadlessServiceName(f.Ctx, f.Client, rbg, role)
-	if err != nil {
-		fmt.Printf("[SharedServiceSelection] Failed to resolve Service name: %v\n", err)
-		return
-	}
+	svcName := rbg.GetServiceName(role)
 
 	svc := &corev1.Service{}
 	if err := f.Client.Get(f.Ctx, client.ObjectKey{Namespace: rbg.Namespace, Name: svcName}, svc); err != nil {

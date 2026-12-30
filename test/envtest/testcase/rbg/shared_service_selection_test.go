@@ -287,6 +287,7 @@ var _ = Describe("SharedServiceSelection", func() {
 		rbg := createRbg("first-delegation", a, b)
 		labels := rbg.GetCommonLabelsFromRole(&b)
 		key := client.ObjectKey{Namespace: testNs, Name: rbg.GetWorkloadName(&b)}
+		svcKey := client.ObjectKey{Namespace: testNs, Name: rbg.GetServiceName(&b)}
 		legacy := &workloadsv1alpha2.RoleInstanceSet{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: testNs, Name: key.Name, Labels: labels,
@@ -304,6 +305,8 @@ var _ = Describe("SharedServiceSelection", func() {
 			set := &workloadsv1alpha2.RoleInstanceSet{}
 			g.Expect(testutil.K8sClient.Get(testutil.Ctx, key, set)).To(Succeed())
 			g.Expect(set.Spec.SharedHeadlessService).To(BeNil())
+			g.Expect(set.Spec.RoleInstanceTemplate.Components[0].ServiceName).To(Equal(key.Name))
+			g.Expect(apierrors.IsNotFound(testutil.K8sClient.Get(testutil.Ctx, svcKey, &corev1.Service{}))).To(BeTrue())
 			g.Expect(apierrors.IsNotFound(testutil.K8sClient.Get(testutil.Ctx, key, &corev1.Service{}))).To(BeTrue())
 		}, 2*time.Second, sssInterval).Should(Succeed())
 
@@ -313,10 +316,12 @@ var _ = Describe("SharedServiceSelection", func() {
 			g.Expect(testutil.K8sClient.Get(testutil.Ctx, key, set)).To(Succeed())
 			g.Expect(set.UID).To(Equal(legacy.UID))
 			g.Expect(set.Spec.SharedHeadlessService).NotTo(BeNil())
-			g.Expect(set.Spec.SharedHeadlessService.Name).To(Equal(key.Name))
+			g.Expect(set.Spec.SharedHeadlessService.Name).To(Equal(svcKey.Name))
+			g.Expect(set.Spec.RoleInstanceTemplate.Components[0].ServiceName).To(Equal(svcKey.Name))
 			svc := &corev1.Service{}
-			g.Expect(testutil.K8sClient.Get(testutil.Ctx, key, svc)).To(Succeed())
+			g.Expect(testutil.K8sClient.Get(testutil.Ctx, svcKey, svc)).To(Succeed())
 			g.Expect(metav1.IsControlledBy(svc, set)).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(testutil.K8sClient.Get(testutil.Ctx, key, &corev1.Service{}))).To(BeTrue())
 		}, sssTimeout, sssInterval).Should(Succeed())
 	})
 

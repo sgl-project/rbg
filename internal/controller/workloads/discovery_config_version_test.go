@@ -76,7 +76,7 @@ func TestReconcileDiscoveryConfigMap(t *testing.T) {
 	t.Run("skips stateless-only RBGs", testDiscoveryConfigSkipsStatelessOnly)
 }
 
-func TestDiscoveryUsesLiveLegacyServiceWhenRemovingOverride(t *testing.T) {
+func TestDiscoveryUsesPrefixedServiceWhenRemovingOverride(t *testing.T) {
 	for _, version := range []constants.DiscoveryConfigVersion{constants.DiscoveryConfigVersionV1Alpha1, constants.DiscoveryConfigVersionV1} {
 		t.Run(string(version), func(t *testing.T) {
 			ctx := t.Context()
@@ -97,7 +97,6 @@ func TestDiscoveryUsesLiveLegacyServiceWhenRemovingOverride(t *testing.T) {
 				Namespace: set.Namespace, Name: set.Name, OwnerReferences: []metav1.OwnerReference{*owner},
 			}}
 			r, live := discoveryTestReconciler(t, set, svc)
-			r.apiReader = live
 			setReads := 0
 			r.client = interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -105,17 +104,18 @@ func TestDiscoveryUsesLiveLegacyServiceWhenRemovingOverride(t *testing.T) {
 						setReads++
 					}
 					if _, ok := obj.(*corev1.Service); ok {
-						return apierrors.NewNotFound(corev1.Resource("services"), key.Name)
+						t.Fatalf("discovery should not look up Service %s", key)
 					}
 					return c.Get(ctx, key, obj, opts...)
 				},
 			})
+			r.apiReader = r.client
 			require.NoError(t, r.reconcileDiscoveryConfigMap(ctx, rbg))
 			require.Equal(t, 1, setReads, "DNS, membership and size checks must use the same set")
 			cm := &corev1.ConfigMap{}
 			require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(rbg), cm))
-			require.Contains(t, cm.Data[discoveryConfigKey], "."+set.Name)
-			require.NotContains(t, cm.Data[discoveryConfigKey], "."+rbg.GetServiceName(&role))
+			require.NotContains(t, cm.Data[discoveryConfigKey], "."+set.Name)
+			require.Contains(t, cm.Data[discoveryConfigKey], "."+rbg.GetServiceName(&role))
 		})
 	}
 }
