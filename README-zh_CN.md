@@ -306,6 +306,7 @@ v0.8.0 且已完成迁移的集群可以直接升级；尚未完成的集群，�
 
 | 前提条件 | 离开哪些版本时适用 | 参考 |
 |:--|:--|:--|
+| 核对每个角色的共享 Service 名称是否符合 `s-<group>-<role>` 命名规则。例如，仍绑定到 `demo-worker` 的角色升级后预期使用 `s-demo-worker`，可能触发 Pod 替换或阻止 RoleInstanceSet 更新。清理旧 Service 前请检查服务发现地址。 | v0.10.0 之前的版本 | [共享无头 Service 升级检查](doc/install.md#shared-headless-service-upgrade) |
 | 盘点遗留工作负载。来自 v0.6.0 的 Deployment 和 StatefulSet 带有 `rolebasedgroup.workloads.x-k8s.io/name`，而 v0.9.0 的清单和 `CleanupOrphanedWorkloads` 不会按该标签选择，因此请记录每个工作负载的标签和 owner reference。此时删除不会生效：v0.6.0 控制器拥有它们，只要角色仍在声明中就会重建被删除的对象。 | v0.6.0 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md#1-inventory-the-affected-roles) |
 | 确认遗留工作负载已经消失：在按角色交接把这些角色迁移为 RoleInstanceSet 之后、升级到 v0.10.0 之前。 | v0.6.0，在 v0.9.0 检查 | [迁移指南](doc/migration-v1alpha1-to-v1alpha2.md#deployment-statefulset-and-leaderworkerset-roles) |
 | 对每个依赖 worker 地址的 `RoleInstanceSet` `leaderWorkerPattern` 角色设置 `sharedServiceSelection: All`。从 v0.8.0 起未设置会解析为 `LeaderOnly`，worker Pod 的 IP 将从共享 Service 中移除；显式设置 `All` 的角色会保留这些地址。 | v0.7.0，适用于任何到达 v0.8.0 或更高版本的路径 | [KEP-260](keps/260-leaderonly-service/README.md#upgrade-considerations) |
@@ -328,11 +329,14 @@ RoleBasedGroupSet 子对象会保留其 v1alpha1 内容格式，这正是该 KEP
 为每个组件生成一个地址。这也不是针对 ConfigMap 对象本身：当前控制器会补上旧版本没有写入的
 `group-name` 标签，因此升级过程中其元数据可能变化。阶段 3 检查两个 set 子对象中每个有状态角色
 的成员数量，阶段 4 只对 `fxSet` 执行扩容，并检查其 ConfigMap 继续跟随模板且格式未发生变化。
-v0.9.0 这一跳不触发上述任何一项跨版本重写：它是生产升级路径，升级在此写入的只是每一跳都会补上的
-`RoleInstanceSet.spec.sharedHeadlessService`（每个 set 一个字段，只会让该 set 的 generation 前进，
-不会移动任何 Pod）以及 has-scaling-adapter 标签回填。它同样适用 warmup 节点名这一跳：v0.9.0 用
-`kubernetes.io/hostname` nodeSelector 固定 warmup Pod，且不校验任何 `nodeNames` 条目，因此它创建的
-Warmup 若带有主机名形式的条目，升级后的控制器读取时会以 `InvalidWarmupSpec` 失败，并删除该 Pod。
+
+v0.9.0 测试对象已使用预期的共享 Service 名称。首次升级时，控制器为每个 RoleInstanceSet 写入
+`spec.sharedHeadlessService`，使其 generation 增加一次，Pod 保持不变。控制器还会为启用了
+扩缩容适配器的角色组补上 `has-scaling-adapter` 标签。
+
+v0.9.0 通过 `kubernetes.io/hostname` 标签选择 Warmup 节点。升级后，控制器按 Node 名称解析
+`nodeNames`。测试中的 `Node_1` 是合法的标签值，但不符合 DNS-1123 子域名规则，因此控制器会报告
+`InvalidWarmupSpec` 并删除对应的 Warmup Pod。`worker-1` 则能通过校验，指向名为 `worker-1` 的 Node。
 
 请在一个可丢弃、且没有既有 RBG 安装的集群上运行：测试套件会自行安装和卸载 chart，并在清理阶段
 删除 RBG 的 CRD，因此集群中依赖这些 CRD 的其他内容不会被保留。

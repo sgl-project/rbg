@@ -155,8 +155,8 @@ func expectedSharedServiceSpec(rbg *workloadsv1alpha2.RoleBasedGroup, role *work
 	}
 }
 
-// Both supported upgrades add the Service spec to existing RoleInstanceSets.
-// Two sets also need the legacy strategy repair.
+// When the target supports sharedHeadlessService, record it for every source release.
+// Preserve any strategy repair already recorded for v0.7.0 or v0.8.0.
 func (rec recordedRewrites) recordSharedServiceSpecs(namespace string, before map[string]RBGSnapshot) error {
 	for name, snap := range before {
 		if snap.Kind != kindRBG {
@@ -360,12 +360,10 @@ func v080Profile() *releaseProfile {
 // so its clusters are the population the frozen-deprecated-role contract covers, and it is
 // the release doc/migration-v1alpha1-to-v1alpha2.md starts from.
 func v090Profile() *releaseProfile {
-	// Nothing in the spec is recorded, which is the point of this hop.
-	//
 	// v0.9.0 ships a defaulter for all three kinds that carry the update strategy type --
 	// RoleBasedGroup, RoleBasedGroupSet and RoleInstanceSet -- and each maps the v1alpha1
 	// spellings ("" and "Recreate") to the current enum values on write. The fixtures this hop
-	// creates through those webhooks are therefore stored normalized, so there is no spec
+	// creates through those webhooks are therefore stored normalized, so there is no strategy
 	// rewrite for this hop to record: normalizesStrategyTypeOnWrite tells the phase-1 and phase-3
 	// assertions to expect that. That is a fact about the fixtures, not about every object a
 	// v0.9.0 cluster can hold: an object carried over from an earlier release without ever being
@@ -379,18 +377,8 @@ func v090Profile() *releaseProfile {
 	// already renders the KEP-576 discovery ConfigMap the current way, so none of those are
 	// rewrites either.
 	//
-	// The has-scaling-adapter label is the one thing this hop still writes: v0.9.0 does not
-	// set it at all, and the controller backfills it on the first reconcile, so fxScaling --
-	// the one fixture with an enabled scaling adapter -- carries the label afterwards on every
-	// hop. Leaving it unrecorded made phase 3 report "up-sa: false -> true" as an unrecorded
-	// metadata change on the v0.9.0 leg, which is a gap in this profile rather than a defect in
-	// the hop. The backfill is not universal: reconcileScalingAdapterLabel skips the patch when
-	// defaulting would change the stored spec, which the legacy-strategy case in
-	// TestReconcileScalingAdapterLabel covers, so the claim is scoped to the fixture here.
-	//
-	// The KEP-260 selector narrowing, the KEP-576 discovery ConfigMap rewrite and the
-	// group-unique-hash -> group-uid rename all landed before v0.9.0, so a v0.9.0 cluster
-	// upgrading to the version under test must see no rendering change at all.
+	// The first reconcile backfills has-scaling-adapter on fxScaling. Phase 2
+	// separately records the shared Service spec for each RoleInstanceSet.
 	rewrites := recordedRewrites{
 		// discoveryConfigChildren is the observation list phase 3 iterates, not a
 		// tolerated rewrite: the legacy set fixture is created on this leg like every

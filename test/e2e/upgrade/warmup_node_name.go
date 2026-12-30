@@ -31,7 +31,7 @@ import (
 	"sigs.k8s.io/rbgs/test/utils"
 )
 
-// The warmup node-name hop. Releases up to v0.8.0 pinned warmup Pods with
+// The warmup node-name hop. v0.8.0 and v0.9.0 pinned warmup Pods with
 // nodeSelector {kubernetes.io/hostname: <entry>} and stored any nodeNames string;
 // the version under test pins them by Node name and validates the entries.
 // fxWarmupInvalidNodeName lists a hostname-label style entry that is not a Node
