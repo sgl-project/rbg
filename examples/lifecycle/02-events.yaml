@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lifecycle-demo-events
+  namespace: lifecycle-demo
+data:
+  events.yaml: |
+    event_callbacks:
+      hook:
+        - signal: "patio.workloads.x-k8s.io/router=offboard"
+          callback: router_offboard
+        - signal: "patio.workloads.x-k8s.io/router=onboard"
+          callback: router_onboard

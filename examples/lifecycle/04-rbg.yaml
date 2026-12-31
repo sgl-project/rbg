@@ -1,0 +1,93 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: lifecycle-demo
+  namespace: lifecycle-demo
+spec:
+  roles:
+    - name: router
+      replicas: 1
+      standalonePattern:
+        template:
+          spec:
+            containers:
+              - name: router
+                image: lmsysorg/sglang-router:v0.2.4
+                imagePullPolicy: IfNotPresent
+                command:
+                  - sglang-router
+                args:
+                  - launch
+                  - --host
+                  - 0.0.0.0
+                  - --port
+                  - "8000"
+                  - --policy
+                  - round_robin
+                ports:
+                  - containerPort: 8000
+                    name: http
+                readinessProbe:
+                  httpGet: {path: /workers, port: 8000}
+                  periodSeconds: 5
+    - name: engine
+      replicas: 1
+      dependencies: [router]
+      rolloutStrategy:
+        type: RollingUpdate
+        rollingUpdate:
+          type: RecreatePod
+          maxUnavailable: 1
+          maxSurge: 0
+      lifecycle:
+        postReady:
+          signalLabels:
+            patio.workloads.x-k8s.io/router: onboard
+        preUpdate:
+          signalLabels:
+            patio.workloads.x-k8s.io/router: offboard
+        preDelete:
+          signalLabels:
+            patio.workloads.x-k8s.io/router: offboard
+      engineRuntimes:
+        - profileName: lifecycle-demo-runtime
+      standalonePattern:
+        template:
+          spec:
+            serviceAccountName: lifecycle-demo
+            containers:
+              - name: engine
+                image: lmsysorg/sglang:v0.5.9
+                imagePullPolicy: IfNotPresent
+                command:
+                  - python3
+                  - -m
+                  - sglang.launch_server
+                args:
+                  - --model-path
+                  - Qwen/Qwen2.5-0.5B-Instruct
+                  - --host
+                  - 0.0.0.0
+                  - --port
+                  - "30000"
+                  - --served-model-name
+                  - qwen-0.5b
+                  - --mem-fraction-static
+                  - "0.85"
+                readinessProbe:
+                  httpGet:
+                    path: /health
+                    port: 30000
+                    scheme: HTTP
+                  initialDelaySeconds: 20
+                  periodSeconds: 10
+                  failureThreshold: 60
+                resources:
+                  requests:
+                    cpu: "4"
+                    memory: 8Gi
+                    nvidia.com/gpu: "1"
+                  limits:
+                    cpu: "4"
+                    memory: 8Gi
+                    nvidia.com/gpu: "1"
