@@ -219,8 +219,8 @@ func (c *HookControl) RemovePreDeleteFinalizer(
 	return true, nil
 }
 
-// SyncRuntimeLabels reconciles all configured signal keys from RI labels on
-// every pass. The durable record additionally tracks cleanup across config changes.
+// SyncRuntimeLabels mirrors configured signal labels from the RI to its Pods.
+// The durable record additionally tracks cleanup across config changes.
 func (c *HookControl) SyncRuntimeLabels(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
@@ -230,12 +230,12 @@ func (c *HookControl) SyncRuntimeLabels(
 	if instance == nil {
 		return nil
 	}
-	recorded := recordedSignalKeys(instance)
-	// Admission can be bypassed. An invalid spec must not claim Pod labels,
-	// but we can still retire previously recorded signals.
-	if workloadsv1alpha2.ValidateRoleInstanceLifecycle("spec.lifecycle", lifecycle, nil) != nil {
-		lifecycle = nil
+	// Direct callers must not claim Pod identity labels or retire recorded
+	// signals on the strength of an invalid snapshot.
+	if err := workloadsv1alpha2.ValidateRoleInstanceLifecycle("spec.lifecycle", lifecycle, nil); err != nil {
+		return err
 	}
+	recorded := recordedSignalKeys(instance)
 	if len(recorded) == 0 && !workloadsv1alpha2.HasRoleInstanceLifecycleHooks(lifecycle) {
 		return nil
 	}

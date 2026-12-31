@@ -19,6 +19,7 @@ package roleinstance
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -1090,39 +1091,78 @@ func TestPrepareLifecycleOperationClearsStaleStateWhenOwningHookRemoved(t *testi
 // The controller must fail safely when admission is bypassed: a reserved-prefix
 // signal key cannot execute the protocol or forge protocol state, and any
 // existing state is cleaned up instead.
-func TestLifecycleEnabledRejectsReservedSignalKeys(t *testing.T) {
-	ctx := context.Background()
-	instance := newReadinessTestInstance()
-	instance.Status.ObservedGeneration = 1
-	instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
-		PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{
-			SignalLabels: map[string]string{
-				constants.RBGPrefix + "fake-state": "Terminating",
-			},
-		},
-	}
-	instance.Labels = map[string]string{
-		constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStateTerminating),
-		"consumer.example/drain":                    "true",
-	}
-	instance.Annotations = map[string]string{
-		constants.RoleInstanceLifecycleHookSignalLabelKeys: "consumer.example/drain",
-	}
-	instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
-	c := newLifecycleTestClient(t, instance)
-	r := newLifecycleTestReconciler(t, c)
-	require.False(t, r.lifecycleEnabled(instance))
+func TestReconcileInvalidLifecyclePreservesProtection(t *testing.T) {
+	const drain = "consumer.example/drain"
+	for _, tc := range []struct {
+		name     string
+		deleting bool
+		signals  map[string]string
+		wantErr  string
+	}{
+		{"reserved key", false, map[string]string{constants.RBGPrefix + "fake-state": "Terminating"}, "reserved prefix"},
+		{"invalid value during deletion", true, map[string]string{drain: strings.Repeat("x", 64)}, "invalid value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			instance := newReadinessTestInstance()
+			instance.Spec.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+				PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: tc.signals},
+			}
+			instance.Labels = map[string]string{drain: "true"}
+			instance.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: drain}
+			instance.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer, "test.rbg.io/hold"}
+			if tc.deleting {
+				instance.DeletionTimestamp = ptr.To(metav1.Now())
+				instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(constants.RoleInstanceHookStatePreDelete)
+			} else {
+				instance.Labels[constants.RoleInstanceLifecycleHookStateKey] = string(constants.RoleInstanceHookStatePreUpdate)
+			}
+			pod := lifecycleTestPod(instance)
+			pod.Labels[drain] = "true"
+			c := newLifecycleTestClient(t, instance, pod)
+			r := newLifecycleTestReconciler(t, c)
+			r.scheme = c.Scheme()
+			r.revisionControl = revisioncontrol.NewRevisionControl()
+			r.controllerHistory = historyutil.NewHistory(c)
+			r.statusUpdater = newStatusUpdater(c, c)
+			r.revisionEqualityCache = lru.New(32)
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(instance)}
+			for range 2 {
+				_, err := r.Reconcile(ctx, req)
+				live := requireLifecycleInstance(t, c, instance)
+				require.Equal(t, instance.Finalizers, live.Finalizers)
+				require.Equal(t, instance.Labels, live.Labels)
+				require.Equal(t, instance.Annotations, live.Annotations)
+				require.ErrorContains(t, err, tc.wantErr)
+				member := &v1.Pod{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), member))
+				require.Equal(t, "true", member.Labels[drain])
+				require.Nil(t, member.DeletionTimestamp)
+			}
+			events := r.recorder.(*record.FakeRecorder).Events
+			require.Len(t, events, 1)
+			require.Contains(t, <-events, "Warning InvalidLifecycle ")
+			if !tc.deleting {
+				return
+			}
 
-	newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
-	_, err := r.prepareLifecycleOperation(ctx, instance, newStatus, roleInstancePhaseFacts{
-		podsPresent: false,
-	}, nil)
-	require.NoError(t, err)
-
-	live := requireLifecycleInstance(t, c, instance)
-	require.Empty(t, roleinstancelifecycle.HookState(live))
-	require.NotContains(t, live.Labels, "consumer.example/drain")
-	require.NotContains(t, live.Finalizers, constants.RoleInstancePreDeleteFinalizer)
+			// Repair resumes the pending drain. Only acknowledgement releases deletion.
+			live := requireLifecycleInstance(t, c, instance)
+			live.Spec.Lifecycle.PreDelete.SignalLabels[drain] = "true"
+			require.NoError(t, c.Update(ctx, live))
+			result, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, lifecycleHookRequeue, result.RequeueAfter)
+			live = requireLifecycleInstance(t, c, instance)
+			require.Equal(t, instance.Finalizers, live.Finalizers)
+			require.Equal(t, "true", live.Labels[drain])
+			delete(live.Labels, drain)
+			require.NoError(t, c.Update(ctx, live))
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, []string{"test.rbg.io/hold"}, requireLifecycleInstance(t, c, instance).Finalizers)
+		})
+	}
 }
 
 // A lifecycle-only generation bump is only masked when the pre-snapshot
@@ -1977,7 +2017,7 @@ func TestSyncConfiguredSignalsWithRetiredKey(t *testing.T) {
 
 	// A spec admitted without validation must not take over a member identity label.
 	ri.Spec.Lifecycle.PreUpdate.SignalLabels = map[string]string{constants.RoleInstanceNameLabelKey: "invalid"}
-	require.NoError(t, control.SyncRuntimeLabels(ctx, ri, ri.Spec.Lifecycle, []*v1.Pod{pod}))
+	require.ErrorContains(t, control.SyncRuntimeLabels(ctx, ri, ri.Spec.Lifecycle, []*v1.Pod{pod}), "reserved prefix")
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
 	require.Equal(t, ri.Name, pod.Labels[constants.RoleInstanceNameLabelKey])
 }

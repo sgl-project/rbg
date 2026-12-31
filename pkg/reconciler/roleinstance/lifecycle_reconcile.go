@@ -43,17 +43,19 @@ type lifecycleOperationResult struct {
 	operation bool
 }
 
-func (r *reconciler) lifecycleEnabled(instance *workloadsv1alpha2.RoleInstance) bool {
-	if instance == nil || !workloadsv1alpha2.HasRoleInstanceLifecycleHooks(instance.Spec.Lifecycle) {
-		return false
+// Validate before dispatching ordinary or deleting instances. Only a valid
+// snapshot can authorize cleanup of a removed hook and its signals.
+func (r *reconciler) validateLifecycle(instance *workloadsv1alpha2.RoleInstance) error {
+	if err := r.validateHookState(instance); err != nil {
+		return err
 	}
-	// The controller must fail safely when admission is bypassed: validate
-	// the effective snapshot before executing any part of the protocol.
 	if err := workloadsv1alpha2.ValidateRoleInstanceLifecycle(
 		"spec.lifecycle", instance.Spec.Lifecycle, nil); err != nil {
-		return false
+		r.lifecycleWarnings.Observe(r.recorder, instance, "InvalidLifecycle", err.Error())
+		return err
 	}
-	return true
+	r.lifecycleWarnings.Observe(r.recorder, instance, "InvalidLifecycle", "")
+	return nil
 }
 
 // An unknown state cannot establish authorization. Preserve it for diagnosis
@@ -85,7 +87,7 @@ func (r *reconciler) reconcileLifecycleDeletion(
 	ctx context.Context,
 	instance *workloadsv1alpha2.RoleInstance,
 ) (bool, error) {
-	if !r.lifecycleEnabled(instance) || instance.Spec.Lifecycle.PreDelete == nil {
+	if cfg := instance.Spec.Lifecycle.Effective(); cfg == nil || cfg.PreDelete == nil {
 		// Removing the hook while deletion is held must retire its signals
 		// even if another finalizer keeps this instance around.
 		var members []*v1.Pod
@@ -258,13 +260,13 @@ func (r *reconciler) prepareLifecycleOperation(
 	facts roleInstancePhaseFacts,
 	pods []*v1.Pod,
 ) (lifecycleOperationResult, error) {
-	if !r.lifecycleEnabled(instance) {
+	lifecycleConfig := instance.Spec.Lifecycle.Effective()
+	if lifecycleConfig == nil {
 		if _, err := r.cleanupStaleLifecycle(ctx, instance, pods); err != nil {
 			return lifecycleOperationResult{}, err
 		}
 		return lifecycleOperationResult{}, nil
 	}
-	lifecycleConfig := instance.Spec.Lifecycle
 	// Retire removed barriers, but keep an operation that has already
 	// started until the workload converges.
 	state := lifecycle.HookState(instance)
@@ -440,7 +442,7 @@ func (r *reconciler) finishLifecycleOperation(
 	facts roleInstancePhaseFacts,
 	operation bool,
 ) error {
-	if !r.lifecycleEnabled(instance) || !phaseCompletionSatisfied(facts, newStatus) {
+	if instance.Spec.Lifecycle.Effective() == nil || !phaseCompletionSatisfied(facts, newStatus) {
 		return nil
 	}
 	state := lifecycle.HookState(instance)
