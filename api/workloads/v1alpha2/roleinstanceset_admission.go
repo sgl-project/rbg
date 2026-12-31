@@ -57,7 +57,7 @@ func (v *RoleInstanceSetValidator) ValidateUpdate(_ context.Context, oldObj, new
 	if !ok {
 		return nil, fmt.Errorf("expected *RoleInstanceSet but got %T", newObj)
 	}
-	return nil, ratchetRoleInstanceSetLifecycle(oldSet, newSet)
+	return nil, validateSetLifecycle(oldSet, newSet)
 }
 
 // ValidateDelete just implements admission.CustomValidator. Deletion is not

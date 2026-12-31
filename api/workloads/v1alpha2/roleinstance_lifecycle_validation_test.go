@@ -163,7 +163,7 @@ func TestValidateRoleInstanceLifecycleRequiresStatefulBackend(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			roles := []RoleSpec{test.role}
-			err := validateRoleInstanceLifecycleList("spec.roles", roles)
+			err := validateRoleInstanceLifecycleList("spec.roles", nil, roles)
 			if test.wantErr == "" {
 				if err != nil {
 					t.Fatalf("validateRoleInstanceLifecycleList() error = %v, want nil", err)

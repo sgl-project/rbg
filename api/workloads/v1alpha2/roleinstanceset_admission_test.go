@@ -59,6 +59,77 @@ func TestRoleInstanceSetValidatorAcceptsLifecycleReconfiguration(t *testing.T) {
 	}
 }
 
+func TestLifecycleSignalRepair(t *testing.T) {
+	ctx := context.Background()
+	v := &RoleInstanceSetValidator{}
+	for name, selector := range map[string]*metav1.LabelSelector{
+		"matchLabels": {MatchLabels: map[string]string{"app": "rbg"}},
+		"matchExpressions": {MatchExpressions: []metav1.LabelSelectorRequirement{
+			{Key: "app", Operator: metav1.LabelSelectorOpExists},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old := &RoleInstanceSet{}
+			old.Spec.Selector = selector
+			old.Spec.RoleInstanceTemplate.Lifecycle = &RoleInstanceLifecycle{
+				PreUpdate: &RoleInstanceLifecycleHook{SignalLabels: map[string]string{"app": "bad value"}},
+			}
+			next := old.DeepCopy()
+			next.Spec.RoleInstanceTemplate.Lifecycle.PreUpdate.SignalLabels["app"] = "wait"
+			if _, err := v.ValidateUpdate(ctx, old, next); err != nil {
+				t.Errorf("value-only repair rejected: %v", err)
+			}
+			if err := ValidateRoleInstanceSetLifecycle(next); err == nil {
+				t.Fatal("strict validation accepted a remaining selector collision")
+			}
+
+			// The same value repair must not mask a newly introduced selector key.
+			old.Spec.Selector = nil
+			if _, err := v.ValidateUpdate(ctx, old, next); err == nil {
+				t.Fatal("new selector collision accepted during value repair")
+			}
+			next.Spec.RoleInstanceTemplate.Lifecycle.PreUpdate.SignalLabels["app"] = "also invalid"
+			if _, err := v.ValidateUpdate(ctx, old, next); err == nil {
+				t.Error("new selector collision masked by invalid value")
+			}
+			next.Spec.Selector = nil
+			if _, err := v.ValidateUpdate(ctx, old, next); err != nil {
+				t.Fatalf("existing invalid value rule was tightened: %v", err)
+			}
+		})
+	}
+}
+
+func TestLifecycleActivationAndRepair(t *testing.T) {
+	ctx := context.Background()
+	v := &RoleInstanceSetValidator{}
+	old := &RoleInstanceSet{}
+	old.Annotations = map[string]string{constants.RoleInstancePatternKey: "Stateless"}
+	old.Spec.Lifecycle = &RoleInstanceSetLifecycle{}
+	old.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{constants.RoleInstanceLifecycleHookStateKey: "x"}}
+
+	active := old.DeepCopy()
+	active.Spec.RoleInstanceTemplate.Lifecycle = &RoleInstanceLifecycle{
+		PreUpdate: &RoleInstanceLifecycleHook{SignalLabels: map[string]string{"app": "wait"}},
+	}
+	_, err := v.ValidateUpdate(ctx, old, active)
+	for _, want := range []string{"Stateful", "legacy spec.lifecycle", "reserved for RoleInstance"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("activating hooks: got %v, want %q", err, want)
+		}
+	}
+
+	partial := active.DeepCopy()
+	partial.Spec.Lifecycle = nil
+	if _, err := v.ValidateUpdate(ctx, active, partial); err != nil {
+		t.Fatalf("removing legacy lifecycle: %v", err)
+	}
+	_, err = v.ValidateUpdate(ctx, partial, active)
+	if err == nil || !strings.Contains(err.Error(), "legacy spec.lifecycle") || strings.Contains(err.Error(), "reserved for") {
+		t.Fatalf("expected only the reintroduced legacy lifecycle conflict, got %v", err)
+	}
+}
+
 // The KEP-527 Alpha supports only the native Stateful RoleInstanceSet
 // pattern: lifecycle on a Stateless-pattern standalone set is rejected.
 func TestRoleInstanceSetValidatorRejectsStatelessPattern(t *testing.T) {
