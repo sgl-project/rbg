@@ -43,6 +43,26 @@ type WorkloadReconciler interface {
 	CleanupOrphanedWorkloads(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error
 }
 
+// RolloutPlanGuard is implemented by the workload reconcilers that can refuse a strategy
+// planned from a child that changed before the write. The caller reads the children, plans
+// from them and then writes the plan; between the read and the write another writer can
+// change a child, and the plan would then describe counts the child no longer has.
+//
+// A reconciler that implements it accepts a plan together with the child it was derived
+// from (see RolloutPlanBasis), and must not write the plan when that child has changed.
+//
+// The guard is deliberately narrow. The basis is the observation of the child being written,
+// so a peer role that changed since the plan can still leave that plan stale for the role
+// that did not change. Holds and scaling targets on a role whose partition no plan produced
+// are outside it. The sparse path validates the basis again against the second live read,
+// which also supplies the selective patch's optimistic lock.
+type RolloutPlanGuard interface {
+	ReconcilerFromPlan(
+		ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+		rollingUpdateStrategy *workloadsv1alpha2.RollingUpdate, revisionKey string,
+		basis RolloutPlanBasis) error
+}
+
 // GangSchedulerSetter is an optional interface implemented by WorkloadReconcilers
 // that support injecting a GangScheduler for gang-scheduling label injection.
 type GangSchedulerSetter interface {

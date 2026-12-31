@@ -304,9 +304,24 @@ func currentRBGObservedBlocker(
 	}
 }
 
-// A failed capacity or rollout read stops role operations. Other readable
-// children can still confirm exhaustion without changing the last replica counts.
+// A failed capacity read stops role operations. Other readable children can still
+// confirm exhaustion without changing the last replica counts.
 func (r *RoleBasedGroupReconciler) reportRoleObservationError(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	entryBlockers *rbgEntryBlockers,
+	cause error,
+) error {
+	if statusErr := r.recordRoleObservationError(ctx, rbg, entryBlockers, cause); statusErr != nil {
+		return stderrors.Join(cause, statusErr)
+	}
+	return cause
+}
+
+// recordRoleObservationError writes the status of a failed observation and returns only the
+// error of that write. The deferral of an unreadable role uses it after the other roles were
+// reconciled; the cause is already part of the reconcile error there.
+func (r *RoleBasedGroupReconciler) recordRoleObservationError(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	entryBlockers *rbgEntryBlockers,
@@ -316,7 +331,7 @@ func (r *RoleBasedGroupReconciler) reportRoleObservationError(
 		entryBlockers = &rbgEntryBlockers{}
 	}
 	if !allRolesUseRoleInstanceSet(rbg) {
-		return cause
+		return nil
 	}
 	warnOnDegraded := !apimeta.IsStatusConditionTrue(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	observations, readErr := r.collectRISObservations(ctx, rbg)
@@ -343,9 +358,9 @@ func (r *RoleBasedGroupReconciler) reportRoleObservationError(
 	}
 	if degradedChanged || progressChanged || rbg.Status.ObservedGeneration != rbg.Generation {
 		rbg.Status.ObservedGeneration = rbg.Generation
-		return stderrors.Join(cause, r.applyGroupStatus(ctx, rbg, warnOnDegraded))
+		return r.applyGroupStatus(ctx, rbg, warnOnDegraded)
 	}
-	return cause
+	return nil
 }
 
 func (observation risObservation) degradationStatus() v1.ConditionStatus {
@@ -546,12 +561,14 @@ type rbgRuntimeFacts struct {
 	depsNotReady []string
 	// depsReadErr is set when a dependency readiness observation failed.
 	depsReadErr error
+	// childReadErr is set when the live read of a role's child failed in this pass.
+	childReadErr error
 }
 
 // observationError joins the runtime observation errors, or returns nil when
 // every fact was observed.
 func (facts rbgRuntimeFacts) observationError() error {
-	return stderrors.Join(facts.gangReadErr, facts.depsReadErr)
+	return stderrors.Join(facts.gangReadErr, facts.depsReadErr, facts.childReadErr)
 }
 
 // observeRuntimeFacts collects the gang and dependency facts the RBG itself
