@@ -1,0 +1,72 @@
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: qwen3-vl-8b
+spec:
+  roles:
+  - name: inference
+    replicas: 1
+    standalonePattern:
+      template:
+        spec:
+          containers:
+          - args:
+            - --model-path
+            - /models/Qwen/Qwen3-VL-8B-Instruct-FP8/main
+            - --served-model-name
+            - qwen3-vl-8b
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --tp-size
+            - "1"
+            - --dtype
+            - bfloat16
+            - --context-length
+            - "128000"
+            - --chunked-prefill-size
+            - "2048"
+            - --prefill-decode-interval
+            - "8"
+            - --trust-remote-code
+            - --enable-metrics
+            - --uvicorn-access-log-exclude-prefixes
+            - /metrics
+            command:
+            - python3
+            - -m
+            - sglang.launch_server
+            image: lmsysorg/sglang:v0.5.20
+            name: engine
+            ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: 8000
+              timeoutSeconds: 5
+            resources:
+              limits:
+                nvidia.com/gpu: 1
+              requests:
+                cpu: "8"
+                memory: 16Gi
+                nvidia.com/gpu: 1
+            volumeMounts:
+            - mountPath: /dev/shm
+              name: shm
+            - mountPath: /models
+              name: model
+              readOnly: true
+          volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 4Gi
+            name: shm
+          - name: model
+            persistentVolumeClaim:
+              claimName: model-pvc
+              readOnly: true
