@@ -1111,57 +1111,53 @@ func (r *RoleBasedGroupReconciler) reconcileRoles(
 		return fmt.Errorf("%w: %w", errInvalidRoleSpec, err)
 	}
 
-	// Invalid exclusion input freezes only that role. Keep processing other
-	// dependency layers; admission still rejects invalid objects as a whole.
-	// errInvalidRoleSpec marks these local spec validation failures so the
-	// role-reconcile error is reported as the configuration family instead of an
-	// unclassifiable API error.
-	var invalidRolesErr error
+	// A failed or skipped role can still have a Ready workload from an earlier
+	// pass. In topological order, requiring success of each direct dependency
+	// also blocks transitive dependents without interrupting other branches.
+	succeeded := sets.New[string]()
+	var errs []error
 	for _, roleList := range sortedRoles {
-		var errs error
-
 		for _, role := range roleList {
-			if err := workloadsv1alpha2.ValidateRoleExcludedOrdinals(rbg, role); err != nil {
-				invalidRolesErr = stderrors.Join(invalidRolesErr, fmt.Errorf("%w: %w", errInvalidRoleSpec, err))
+			if !succeeded.HasAll(role.Dependencies...) {
 				continue
 			}
 			logger := log.FromContext(ctx)
 			roleCtx := log.IntoContext(ctx, logger.WithValues("role", role.Name))
-
-			// Check dependencies first
-			ready, err := dependencyManager.CheckDependencyReady(roleCtx, rbg, role)
-			if err != nil {
-				r.recorder.Event(rbg, corev1.EventTypeWarning, FailedCheckRoleDependency, err.Error())
-				return err
-			}
-			if !ready {
-				err := fmt.Errorf("dependencies not met for role '%s'", role.Name)
-				r.recorder.Event(rbg, corev1.EventTypeWarning, DependencyNotMet, err.Error())
-				return err
-			}
-
-			if err := r.reconcileSingleRole(roleCtx, rbg, role, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies); err != nil {
-				errs = stderrors.Join(errs, err)
+			if err := r.reconcileSingleRole(roleCtx, rbg, role, dependencyManager,
+				expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies); err != nil {
+				errs = append(errs, err)
 				continue
 			}
-		}
-
-		if errs != nil {
-			return errs
+			succeeded.Insert(role.Name)
 		}
 	}
 
-	return invalidRolesErr
+	return stderrors.Join(errs...)
 }
 
 func (r *RoleBasedGroupReconciler) reconcileSingleRole(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	role *workloadsv1alpha2.RoleSpec,
+	dependencyManager dependency.DependencyManager,
 	expectedRolesRevisionHash map[string]string,
 	scalingTargets map[string]int32,
 	rollingUpdateStrategies map[string]workloadsv1alpha2.RollingUpdate,
 ) error {
+	if err := workloadsv1alpha2.ValidateRoleExcludedOrdinals(rbg, role); err != nil {
+		return fmt.Errorf("%w: %w", errInvalidRoleSpec, err)
+	}
+	ready, err := dependencyManager.CheckDependencyReady(ctx, rbg, role)
+	if err != nil {
+		r.recorder.Event(rbg, corev1.EventTypeWarning, FailedCheckRoleDependency, err.Error())
+		return err
+	}
+	if !ready {
+		err := fmt.Errorf("dependencies not met for role '%s'", role.Name)
+		r.recorder.Event(rbg, corev1.EventTypeWarning, DependencyNotMet, err.Error())
+		return err
+	}
+
 	logger := log.FromContext(ctx)
 
 	// Get or create workload reconciler

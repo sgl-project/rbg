@@ -72,6 +72,98 @@ import (
 	wrappersv2 "sigs.k8s.io/rbgs/test/wrappers/v1alpha2"
 )
 
+type roleDispatchRecorder struct {
+	reconciler.WorkloadReconciler
+	failures map[string]error
+	targets  map[string]int32
+}
+
+func (r *roleDispatchRecorder) Reconciler(_ context.Context, _ *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec, _ *workloadsv1alpha2.RollingUpdate, _ string,
+) error {
+	r.targets[role.Name] = *role.Replicas
+	return r.failures[role.Name]
+}
+
+func TestReconcileRolesIsolatesFailures(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	role := func(name string, deps ...string) workloadsv1alpha2.RoleSpec {
+		return wrappersv2.BuildStandaloneRole(name).WithReplicas(1).WithDependencies(deps).Obj()
+	}
+	// c is visited before d in the same layer. e must not use c's old Ready state.
+	group := wrappersv2.BuildBasicRoleBasedGroup("group", "default").WithRoles([]workloadsv1alpha2.RoleSpec{
+		role("a"), role("b"), role("c", "a"), role("d", "b"), role("e", "c"), role("f", "a", "b"),
+	}).Obj()
+	group.Spec.Roles[3].Replicas = ptr.To(int32(3))
+	workload := group.Spec.Roles[0].GetWorkloadSpec()
+	set := func(name string, ready int32) *workloadsv1alpha2.RoleInstanceSet {
+		t.Helper()
+		spec, err := group.GetRole(name)
+		require.NoError(t, err)
+		return &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: group.GetWorkloadName(spec), Namespace: group.Namespace,
+				Labels: map[string]string{constants.GroupNameLabelKey: group.Name},
+			},
+			Spec:   workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To(int32(1))},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{ReadyReplicas: ready},
+		}
+	}
+	writeErr := errors.New("workload update rejected")
+	for _, tc := range []struct {
+		name    string
+		failure error
+		ready   int32
+		missing bool
+	}{
+		{name: "failed write with stale Ready", failure: writeErr, ready: 1},
+		{name: "unready dependency"},
+		{name: "dependency read fails", missing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set("b", 1), set("c", 1))
+			if !tc.missing {
+				builder.WithObjects(set("a", tc.ready))
+			}
+			writes := &roleDispatchRecorder{failures: map[string]error{"a": tc.failure}}
+			r := &RoleBasedGroupReconciler{
+				client: builder.Build(), scheme: scheme, recorder: record.NewFakeRecorder(20),
+				workloadReconciler: map[string]reconciler.WorkloadReconciler{workload.String(): writes},
+			}
+			run := func() error {
+				writes.targets = make(map[string]int32)
+				return r.reconcileRoles(t.Context(), group, nil, map[string]int32{"d": 2}, nil)
+			}
+			for range 2 {
+				err := run()
+				switch {
+				case tc.failure != nil:
+					require.ErrorIs(t, err, writeErr)
+				case tc.missing:
+					require.True(t, apierrors.IsNotFound(err), "got %v", err)
+				default:
+					require.ErrorContains(t, err, "dependencies not met")
+				}
+				require.Equal(t, map[string]int32{"a": 1, "b": 1, "d": 2}, writes.targets)
+			}
+			if tc.failure != nil {
+				// An error in another layer must not hide the first failure.
+				conflict := apierrors.NewConflict(schema.GroupResource{Resource: "roleinstancesets"}, "d", nil)
+				writes.failures["d"] = conflict
+				err := run()
+				require.ErrorIs(t, err, writeErr)
+				require.ErrorIs(t, err, conflict)
+				require.Equal(t, []error{writeErr}, withoutConflicts(err))
+			}
+			writes.failures = nil
+			r.client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(set("a", 1), set("b", 1), set("c", 1)).Build()
+			require.NoError(t, run())
+			require.Equal(t, map[string]int32{"a": 1, "b": 1, "c": 1, "d": 2, "e": 1, "f": 1}, writes.targets)
+		})
+	}
+}
+
 func TestReconcileScalingAdapterLabel(t *testing.T) {
 	const key = "rbg.workloads.x-k8s.io/has-scaling-adapter"
 	for _, tt := range []struct {

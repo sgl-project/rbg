@@ -142,6 +142,8 @@ spec:
                   - containerPort: 8080
 ```
 
+If a role fails to reconcile, the controller skips its direct and indirect dependents for that pass, even if the previous workload still reports Ready. Independent roles can still progress under their coordination policies. For example, if `backend` depends only on `frontend`, a failure in a separate `metrics` role does not block `backend` once `frontend` is ready.
+
 ### Deployment Patterns
 
 | Pattern | Used For | Description |
