@@ -2,7 +2,7 @@
 
 English | [简体中文](README-zh_CN.md)
 
-One `RoleBasedGroup` runs an SGLang router and a single engine serving Qwen2.5-0.5B-Instruct. During an update, the Patio sidecar removes the old worker from the router and registers its replacement after the new Pod becomes ready. With only one worker, serving stops during the update.
+One `RoleBasedGroup` runs an SGLang router and a single engine serving Qwen2.5-0.5B-Instruct. During an update, the Patio sidecar asks the router to remove the old worker and requests registration of its replacement after the new Pod becomes ready. With only one worker, serving stops during the update.
 
 ## Prerequisites
 
@@ -31,6 +31,8 @@ The controller sets `patio.workloads.x-k8s.io/router` on the RoleInstance and mi
 | `postReady` | `onboard` → `router_onboard` | Runs asynchronously after engine readiness. Ready does not guarantee registration. |
 | `preUpdate` | `offboard` → `router_offboard` | Waits for signal removal before replacing the old Pod. |
 | `preDelete` | `offboard` → `router_offboard` | Waits for signal removal before deleting the Pod during scale-down. |
+
+The router processes registration and removal asynchronously. Patio can clear a signal before the worker list changes. Check `/workers` to confirm the result.
 
 ## Deploy and verify
 
@@ -80,7 +82,7 @@ kubectl -n lifecycle-demo exec lifecycle-demo-engine-0 -c patio-runtime -- cat /
 
 ## Scale down and clean up
 
-After rollout, scale the engine to zero first so the router and RBAC stay available for `preDelete`.
+Wait until `/workers` shows the replacement as healthy. Then scale the engine to zero while the router and RBAC are still available for `preDelete`.
 
 ```bash
 kubectl -n lifecycle-demo patch rolebasedgroup lifecycle-demo --type=json -p='[

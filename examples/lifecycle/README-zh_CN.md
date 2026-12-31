@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一个 `RoleBasedGroup` 部署一个 SGLang Router 和一个运行 Qwen2.5-0.5B-Instruct 的 Engine。更新时，Patio sidecar 先从 Router 移除旧 Worker，等新 Pod 就绪后再注册。示例只有一个 Worker，更新期间服务会中断。
+一个 `RoleBasedGroup` 部署一个 SGLang Router 和一个运行 Qwen2.5-0.5B-Instruct 的 Engine。更新时，Patio sidecar 先请求 Router 移除旧 Worker，等新 Pod 就绪后再请求注册新 Worker。示例只有一个 Worker，更新期间服务会中断。
 
 ## 准备工作
 
@@ -31,6 +31,8 @@ docker push "${REGISTRY:?}/patio:a12ef92"
 | `postReady` | `onboard` → `router_onboard` | Engine 就绪后异步注册，Ready 不代表已注册。 |
 | `preUpdate` | `offboard` → `router_offboard` | 等待信号清除后才替换旧 Pod。 |
 | `preDelete` | `offboard` → `router_offboard` | 缩容时等待信号清除后才删除 Pod。 |
+
+Router 异步处理注册和移除请求。Patio 清除信号时，Worker 列表可能尚未更新。请通过 `/workers` 确认结果。
 
 ## 部署与验证
 
@@ -80,7 +82,7 @@ kubectl -n lifecycle-demo exec lifecycle-demo-engine-0 -c patio-runtime -- cat /
 
 ## 缩容与清理
 
-更新完成后先将 Engine 缩容至零，保留 Router 和 RBAC 供 `preDelete` 使用。
+等 `/workers` 显示新 Worker 健康后，再将 Engine 缩容至零，保留 Router 和 RBAC 供 `preDelete` 使用。
 
 ```bash
 kubectl -n lifecycle-demo patch rolebasedgroup lifecycle-demo --type=json -p='[
