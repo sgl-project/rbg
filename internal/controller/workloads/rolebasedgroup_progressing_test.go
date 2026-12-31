@@ -1795,7 +1795,7 @@ func TestPartialObservationPreservesMissingChildEvidence(t *testing.T) {
 		{Name: "prefill"},
 		{Name: "decode"},
 	}
-	if err := r.updateRBGStatus(ctx, rbg, roleStatuses, false, expectedRevisions(), newRBGEntryBlockers(rbg)); err != nil {
+	if err := r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: roleStatuses}, expectedRevisions(), newRBGEntryBlockers(rbg)); err != nil {
 		t.Fatal(err)
 	}
 	var prefill *workloadsv1alpha2.RoleStatus
@@ -1845,7 +1845,7 @@ func TestUnclaimableOrphanPreservesMissingChildEvidence(t *testing.T) {
 		{Name: "prefill"},
 		{Name: "decode"},
 	}
-	if err := r.updateRBGStatus(ctx, rbg, roleStatuses, false, expectedRevisions(), newRBGEntryBlockers(rbg)); err != nil {
+	if err := r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: roleStatuses}, expectedRevisions(), newRBGEntryBlockers(rbg)); err != nil {
 		t.Fatal(err)
 	}
 	var prefill *workloadsv1alpha2.RoleStatus
@@ -3105,7 +3105,7 @@ func TestUpdateRBGStatusClearsKEP502ConditionsForLegacyBackend(t *testing.T) {
 		}).Build()
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: record.NewFakeRecorder(2)}
 
-	require.NoError(t, r.updateRBGStatus(ctx, rbg, nil, false, nil, nil))
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{}, nil, nil))
 	require.Equal(t, 1, statusWrites, "removing stale KEP-502 conditions must persist a status patch")
 	require.Nil(t, apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded)))
 	require.Nil(t, apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing)))
@@ -3176,7 +3176,7 @@ func TestUpdateRBGStatusEmitsWarningOnUnknownToTrue(t *testing.T) {
 	r := &RoleBasedGroupReconciler{client: c, scheme: scheme, recorder: recorder}
 
 	roleStatuses := []workloadsv1alpha2.RoleStatus{{Name: "prefill"}, {Name: "decode"}}
-	require.NoError(t, r.updateRBGStatus(ctx, rbg, roleStatuses, false, nil, nil))
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: roleStatuses}, nil, nil))
 
 	degraded := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupDegraded))
 	require.NotNil(t, degraded)
@@ -3187,6 +3187,6 @@ func TestUpdateRBGStatusEmitsWarningOnUnknownToTrue(t *testing.T) {
 
 	// Subsequent status update while already Degraded=True must not emit another warning.
 	roleStatuses[0].Replicas = 1
-	require.NoError(t, r.updateRBGStatus(ctx, rbg, roleStatuses, false, nil, nil))
+	require.NoError(t, r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: roleStatuses}, nil, nil))
 	require.Empty(t, recorder.Events)
 }

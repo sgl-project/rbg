@@ -410,6 +410,406 @@ var _ = Describe("RoleBasedGroupSet rolling update", func() {
 		Entry("Recreate stateless role replica changes", workloadsv1alpha2.RecreateStrategyType, constants.StatelessPattern),
 	)
 
+	Describe("recovery under a revised budget", func() {
+		const setName = "rbgs-recovery"
+
+		expectServing := func(g Gomega, child *workloadsv1alpha2.RoleBasedGroup, uid types.UID) {
+			g.Expect(child).NotTo(BeNil())
+			g.Expect(child.UID).To(Equal(uid))
+			g.Expect(child.DeletionTimestamp).To(BeNil())
+			g.Expect(meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))).To(BeTrue())
+		}
+
+		// Withhold surge readiness until we have checked every serving base group.
+		warmSurge := func(before map[int]*workloadsv1alpha2.RoleBasedGroup, target string) types.UID {
+			surge := waitChildRevision(testNs, setName, len(before), target)
+			Consistently(func(g Gomega) {
+				children := fetchChildren(testNs, setName)
+				g.Expect(children).To(HaveLen(len(before) + 1))
+				for index, old := range before {
+					expectServing(g, children[index], old.UID)
+				}
+			}, 2*time.Second, interval).Should(Succeed())
+			waitChildReady(testNs, surge.Name)
+			return surge.UID
+		}
+
+		type recovery struct {
+			legacy          bool
+			missingProfile  bool
+			readyExtra      bool
+			workerPartition *intstr.IntOrString
+			coordination    *workloadsv1alpha2.RollingUpdateCoordinationStrategy
+			pausedImage     string
+			partition       int
+		}
+		expectHeld := func(g Gomega, child *workloadsv1alpha2.RoleBasedGroup, uid types.UID, revision string, tc recovery) {
+			expectServing(g, child, uid)
+			if revision == "" {
+				g.Expect(child.Annotations).NotTo(HaveKey(constants.RolloutRequestAnnotationKey))
+			} else {
+				g.Expect(child.Labels[constants.GroupSetRevisionLabelKey]).To(Equal(revision))
+				g.Expect(child.Annotations).To(HaveKey(constants.RolloutRequestAnnotationKey))
+				g.Expect(child.Status.ObservedRolloutRequest).NotTo(Equal(child.Annotations[constants.RolloutRequestAnnotationKey]))
+			}
+			g.Expect(meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress))).To(BeTrue())
+			progress := meta.FindStatusCondition(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+			g.Expect(progress).NotTo(BeNil())
+			g.Expect(progress.ObservedGeneration).To(Equal(child.Generation))
+			switch {
+			case tc.missingProfile:
+				g.Expect(progress.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(progress.Message).To(ContainSubstring("missing-profile"))
+			case tc.workerPartition != nil:
+				g.Expect(progress.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(progress.Reason).To(Equal(constants.ProgressingReasonRoleInstanceSetUpdated))
+			default:
+				g.Expect(progress.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(progress.Reason).To(Equal(constants.ProgressingReasonPaused))
+			}
+		}
+
+		// Retries can change Progressing between observations without changing the held workload.
+		expectRetained := func(g Gomega, child, before *workloadsv1alpha2.RoleBasedGroup) {
+			expectServing(g, child, before.UID)
+			g.Expect(child.Generation).To(Equal(before.Generation))
+			g.Expect(child.Labels[constants.GroupSetRevisionLabelKey]).To(Equal(before.Labels[constants.GroupSetRevisionLabelKey]))
+			g.Expect(child.Annotations[constants.RolloutRequestAnnotationKey]).To(Equal(before.Annotations[constants.RolloutRequestAnnotationKey]))
+			g.Expect(child.Status.ObservedRolloutRequest).To(Equal(before.Status.ObservedRolloutRequest))
+			g.Expect(meta.IsStatusConditionTrue(child.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress))).To(BeTrue())
+		}
+
+		waitInPlaceUpdateStarted := func(child, before *workloadsv1alpha2.RoleBasedGroup) {
+			Expect(child.UID).To(Equal(before.UID))
+			request := child.Annotations[constants.RolloutRequestAnnotationKey]
+			Expect(request).NotTo(BeEmpty())
+			Expect(request).NotTo(Equal(before.Annotations[constants.RolloutRequestAnnotationKey]))
+			Eventually(func(g Gomega) {
+				pods := &corev1.PodList{}
+				g.Expect(testutil.K8sClient.List(testutil.Ctx, pods, client.InNamespace(testNs),
+					client.MatchingLabels{constants.GroupNameLabelKey: child.Name, constants.RoleNameLabelKey: "test-role"})).To(Succeed())
+				g.Expect(pods.Items).To(HaveLen(1))
+				pod := &pods.Items[0]
+				g.Expect(pod.DeletionTimestamp).To(BeNil())
+				g.Expect(pod.Spec.Containers[0].Image).To(Equal(updatedImage))
+				g.Expect(podConditionStatus(pod, constants.InPlaceUpdateReady)).To(Equal(corev1.ConditionFalse))
+			}, timeout, interval).Should(Succeed())
+		}
+
+		waitPartitionComplete := func() {
+			Eventually(func() (string, error) { return rollingStateOf(testNs, setName) }, timeout, interval).Should(Equal("False=PartitionComplete"))
+		}
+
+		startHeldRollout := func(replicas, partition int32, tc recovery) (map[int]*workloadsv1alpha2.RoleBasedGroup, string) {
+			set := buildRollingSet(setName, testNs, replicas, 1, replicas, 0, partition)
+			if tc.legacy {
+				set.Spec.RolloutStrategy = nil
+			} else {
+				set.Spec.RolloutStrategy.Type = workloadsv1alpha2.InPlaceUpdateStrategyType
+			}
+			if tc.coordination != nil {
+				roles := set.Spec.GroupTemplate.Spec.Roles
+				if tc.coordination.Partition != nil {
+					roles[0].Replicas = ptr.To(int32(2))
+				}
+				peer := roles[0].DeepCopy()
+				peer.Name = "peer"
+				peer.Replicas = ptr.To(int32(2))
+				set.Spec.GroupTemplate.Spec.Roles = append(roles, *peer)
+				for i := range int(replicas) {
+					policy := &workloadsv1alpha2.CoordinatedPolicy{ObjectMeta: metav1.ObjectMeta{Name: childName(setName, i), Namespace: testNs}}
+					policy.Spec.Policies = []workloadsv1alpha2.CoordinatedPolicyRule{{
+						Name: "together", Roles: []string{roles[0].Name, peer.Name},
+						Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{RollingUpdate: tc.coordination},
+					}}
+					Expect(testutil.K8sClient.Create(testutil.Ctx, policy)).To(Succeed())
+				}
+			}
+			Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
+			if partition == 0 && !tc.legacy {
+				waitRollout(testNs, setName, rolloutComplete)
+			} else {
+				// During scale-down, leave ordinal 0 unavailable.
+				for index := int(partition); index < int(replicas); index++ {
+					waitChildReady(testNs, childName(setName, index))
+				}
+			}
+			before := fetchChildren(testNs, setName)
+			Expect(before).To(HaveLen(int(replicas)))
+			updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+				setTemplateImage(set, updatedImage)
+				role := &set.Spec.GroupTemplate.Spec.Roles[0]
+				if tc.missingProfile {
+					role.EngineRuntimes = []workloadsv1alpha2.EngineRuntime{{ProfileName: "missing-profile"}}
+					return
+				}
+				role.RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+					Type:          workloadsv1alpha2.RollingUpdateStrategyType,
+					RollingUpdate: &workloadsv1alpha2.RollingUpdate{Paused: tc.workerPartition == nil, Partition: tc.workerPartition},
+				}
+			})
+			var pending string
+			if !tc.legacy {
+				pending = waitUpdateRevision(testNs, setName, before[int(partition)].Labels[constants.GroupSetRevisionLabelKey])
+			}
+			Eventually(func(g Gomega) {
+				children := fetchChildren(testNs, setName)
+				g.Expect(children).To(HaveLen(len(before)))
+				if tc.legacy && partition > 0 {
+					g.Expect(children[0].Spec.Roles[0].EngineRuntimes).NotTo(BeEmpty())
+					g.Expect(children[0].Annotations).NotTo(HaveKey(constants.RolloutRequestAnnotationKey))
+				}
+				for index := int(partition); index < len(before); index++ {
+					child := children[index]
+					if tc.coordination != nil {
+						g.Expect(child).NotTo(BeNil())
+						g.Expect(simulateChildKubelet(testNs, child.Name, true)).To(Succeed())
+						worker, found := child.GetRoleStatus("test-role")
+						g.Expect(found).To(BeTrue())
+						g.Expect(worker.UpdatedReplicas).To(BeZero())
+						g.Expect(worker.ReadyReplicas).To(Equal(*set.Spec.GroupTemplate.Spec.Roles[0].Replicas))
+						peer, found := child.GetRoleStatus("peer")
+						g.Expect(found).To(BeTrue())
+						g.Expect(peer.UpdatedReplicas).To(Equal(int32(1)))
+						g.Expect(peer.ReadyReplicas).To(Equal(int32(2)))
+					}
+					expectHeld(g, child, before[index].UID, pending, tc)
+				}
+				before = children
+			}, timeout, interval).Should(Succeed())
+			return before, pending
+		}
+
+		maxSkew := &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: ptr.To(intstr.FromString("50%"))}
+		DescribeTable("recovers two serving groups one at a time", func(strategy workloadsv1alpha2.GroupUpdateStrategyType, tc recovery) {
+			before, pending := startHeldRollout(2, 0, tc)
+			updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+				role := &set.Spec.GroupTemplate.Spec.Roles[0]
+				switch {
+				case tc.missingProfile:
+					role.EngineRuntimes = nil
+				case tc.workerPartition != nil:
+					role.RolloutStrategy.RollingUpdate.Partition = ptr.To(intstr.FromInt(0))
+				case tc.pausedImage != "":
+					setTemplateImage(set, tc.pausedImage)
+				default:
+					role.RolloutStrategy.RollingUpdate.Paused = false
+				}
+				if strategy == workloadsv1alpha2.RecreateStrategyType {
+					set.Spec.RolloutStrategy = wrappersv2.BuildRecreateRolloutStrategy(0, 1, int32(tc.partition))
+				} else {
+					set.Spec.RolloutStrategy = wrappersv2.BuildRecreateRolloutStrategy(1, 0, int32(tc.partition))
+					set.Spec.RolloutStrategy.Type = strategy
+				}
+			})
+			target := waitUpdateRevision(testNs, setName, pending)
+			var surgeUID types.UID
+			if strategy == workloadsv1alpha2.RecreateStrategyType {
+				surgeUID = warmSurge(before, target)
+			}
+			first := 1
+			if tc.missingProfile && tc.partition == 0 {
+				// The two blockers can be observed in either order.
+				Eventually(func() bool {
+					for i, child := range fetchChildren(testNs, setName) {
+						if (i == 0 || i == 1) && child.Labels[constants.GroupSetRevisionLabelKey] == target {
+							first = i
+							return true
+						}
+					}
+					return false
+				}, timeout, interval).Should(BeTrue())
+			}
+			for _, ordinal := range []int{first, 1 - first} {
+				if ordinal < tc.partition {
+					continue
+				}
+				child := waitChildRevision(testNs, setName, ordinal, target)
+				if strategy == workloadsv1alpha2.InPlaceUpdateStrategyType {
+					waitInPlaceUpdateStarted(child, before[ordinal])
+				} else {
+					Expect(child.UID).NotTo(Equal(before[ordinal].UID))
+					expectServing(Default, fetchChildren(testNs, setName)[2], surgeUID)
+					if tc.pausedImage != "" {
+						Expect(child.Spec.Roles[0].RolloutStrategy.RollingUpdate.Paused).To(BeTrue())
+						Expect(childImage(child)).To(Equal(tc.pausedImage))
+					}
+				}
+				if ordinal == first {
+					Consistently(func(g Gomega) {
+						children := fetchChildren(testNs, setName)
+						expectRetained(g, children[1-first], before[1-first])
+						if strategy == workloadsv1alpha2.InPlaceUpdateStrategyType {
+							g.Expect(children[first]).NotTo(BeNil())
+							g.Expect(children[first].Status.ObservedRolloutRequest).NotTo(Equal(child.Annotations[constants.RolloutRequestAnnotationKey]))
+						}
+					}, 2*time.Second, interval).Should(Succeed())
+				}
+				Eventually(func(g Gomega) {
+					g.Expect(simulateChildKubelet(testNs, child.Name, true)).To(Succeed())
+					if strategy == workloadsv1alpha2.InPlaceUpdateStrategyType {
+						current := fetchChildren(testNs, setName)[ordinal]
+						g.Expect(current).NotTo(BeNil())
+						g.Expect(current.Status.ObservedRolloutRequest).To(Equal(child.Annotations[constants.RolloutRequestAnnotationKey]))
+					}
+				}, timeout, interval).Should(Succeed())
+				waitChildReady(testNs, child.Name)
+			}
+			if tc.partition == 1 {
+				waitPartitionComplete()
+				children := fetchChildren(testNs, setName)
+				Expect(children).NotTo(HaveKey(2))
+				expectRetained(Default, children[0], before[0])
+				Expect(mustFetchSet(testNs, setName).Status.ReadyReplicas).To(Equal(int32(1)))
+				return
+			}
+			Expect(waitRollout(testNs, setName, rolloutComplete).Status.CurrentRevision).To(Equal(target))
+		},
+			Entry("resume with maxUnavailable one", workloadsv1alpha2.InPlaceUpdateStrategyType, recovery{}),
+			Entry("resume with Recreate and one surge", workloadsv1alpha2.RecreateStrategyType, recovery{}),
+			Entry("reclaim surge above a raised partition", workloadsv1alpha2.RecreateStrategyType, recovery{partition: 1}),
+			Entry("resume with a coordinated peer partition", workloadsv1alpha2.RecreateStrategyType, recovery{
+				coordination: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{Partition: ptr.To(intstr.FromInt(1))},
+			}),
+			Entry("resume in place with maxSkew only", workloadsv1alpha2.InPlaceUpdateStrategyType, recovery{coordination: maxSkew}),
+			Entry("resume a legacy maxSkew pause in place without prior requests", workloadsv1alpha2.InPlaceUpdateStrategyType, recovery{
+				legacy: true, coordination: maxSkew,
+			}),
+			Entry("release a worker partition under maxSkew with a pending request", workloadsv1alpha2.InPlaceUpdateStrategyType, recovery{
+				workerPartition: ptr.To(intstr.FromInt(1)), coordination: maxSkew,
+			}),
+			Entry("release a worker partition under maxSkew without prior requests", workloadsv1alpha2.InPlaceUpdateStrategyType, recovery{
+				legacy: true, workerPartition: ptr.To(intstr.FromInt(1)), coordination: maxSkew,
+			}),
+			Entry("recreate with one surge while role updates remain paused", workloadsv1alpha2.RecreateStrategyType, recovery{pausedImage: "nginx:rebuild-paused"}),
+			Entry("remove a missing profile with maxUnavailable one", workloadsv1alpha2.InPlaceUpdateStrategyType, recovery{missingProfile: true}),
+			Entry("remove a missing profile with Recreate and one surge", workloadsv1alpha2.RecreateStrategyType, recovery{missingProfile: true}),
+			Entry("remove a missing profile above a raised partition", workloadsv1alpha2.InPlaceUpdateStrategyType, recovery{missingProfile: true, partition: 1}),
+		)
+
+		shrinkAndResume := func(strategy workloadsv1alpha2.GroupUpdateStrategyType, partition int, tc recovery) (map[int]*workloadsv1alpha2.RoleBasedGroup, string) {
+			replicas := int32(3)
+			if tc.readyExtra {
+				replicas = 2
+			}
+			before, pending := startHeldRollout(replicas, 1, tc)
+			if tc.readyExtra {
+				// A newly scaled-out group starts on the target revision without a pending update.
+				updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+					set.Spec.Replicas = ptr.To(int32(3))
+				})
+				waitChildReady(testNs, childName(setName, 2))
+				before = fetchChildren(testNs, setName)
+			}
+			updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+				set.Spec.Replicas = ptr.To(int32(2))
+				set.Spec.RolloutStrategy = wrappersv2.BuildRecreateRolloutStrategy(1, 0, int32(partition))
+				set.Spec.RolloutStrategy.Type = strategy
+				role := &set.Spec.GroupTemplate.Spec.Roles[0]
+				if tc.missingProfile {
+					role.EngineRuntimes = nil
+				} else {
+					role.RolloutStrategy.RollingUpdate.Paused = false
+				}
+			})
+			return before, waitUpdateRevision(testNs, setName, pending)
+		}
+
+		DescribeTable("keeps a serving child during scale-down until the resumed child acknowledges its update", func(tc recovery) {
+			before, target := shrinkAndResume(workloadsv1alpha2.InPlaceUpdateStrategyType, 1, tc)
+			resumed := waitChildRevision(testNs, setName, 1, target)
+			waitInPlaceUpdateStarted(resumed, before[1])
+			held := func(g Gomega) {
+				children := fetchChildren(testNs, setName)
+				g.Expect(children).To(HaveLen(3))
+				g.Expect(meta.IsStatusConditionTrue(children[0].Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))).To(BeFalse())
+				g.Expect(meta.IsStatusConditionTrue(children[1].Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))).To(BeFalse())
+				g.Expect(children[1].Status.ObservedRolloutRequest).NotTo(Equal(resumed.Annotations[constants.RolloutRequestAnnotationKey]))
+				expectRetained(g, children[2], before[2])
+			}
+			Eventually(held, timeout, interval).Should(Succeed())
+			Consistently(held, 2*time.Second, interval).Should(Succeed())
+
+			Eventually(func() error { return simulateChildKubelet(testNs, resumed.Name, true) }, timeout, interval).Should(Succeed())
+			waitChildReady(testNs, resumed.Name)
+			waitPartitionComplete()
+			remaining := fetchChildren(testNs, setName)
+			Expect(remaining).To(HaveLen(2))
+			Expect(remaining).NotTo(HaveKey(2))
+			Expect(remaining[0].UID).To(Equal(before[0].UID))
+			Expect(remaining[0].Generation).To(Equal(before[0].Generation))
+			Expect(meta.IsStatusConditionTrue(remaining[0].Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))).To(BeFalse())
+			expectServing(Default, remaining[1], before[1].UID)
+		},
+			Entry("paused with a pending request", recovery{}),
+			Entry("blocked by a missing profile without prior requests", recovery{legacy: true, missingProfile: true}),
+		)
+
+		It("waits for room to recreate a paused base group during scale-down", func() {
+			before, target := shrinkAndResume(workloadsv1alpha2.RecreateStrategyType, 1, recovery{})
+			Consistently(func(g Gomega) {
+				children := fetchChildren(testNs, setName)
+				g.Expect(children).To(HaveLen(3))
+				g.Expect(meta.IsStatusConditionTrue(children[0].Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupReady))).To(BeFalse())
+				for _, index := range []int{1, 2} {
+					expectRetained(g, children[index], before[index])
+				}
+			}, 2*time.Second, interval).Should(Succeed())
+			waitChildReady(testNs, childName(setName, 0))
+			rebuilt := waitChildRevision(testNs, setName, 1, target)
+			Expect(rebuilt.UID).NotTo(Equal(before[1].UID))
+			waitChildReady(testNs, rebuilt.Name)
+			waitPartitionComplete()
+			Expect(fetchChildren(testNs, setName)).NotTo(HaveKey(2))
+		})
+
+		DescribeTable("repairs an unavailable base before replacing the paused group when scale-down lowers the partition", func(tc recovery) {
+			before, target := shrinkAndResume(workloadsv1alpha2.RecreateStrategyType, 0, tc)
+			repaired := waitChildRevision(testNs, setName, 0, target)
+			Expect(repaired.UID).NotTo(Equal(before[0].UID))
+			Consistently(func(g Gomega) {
+				children := fetchChildren(testNs, setName)
+				g.Expect(children).NotTo(HaveKey(2))
+				expectRetained(g, children[1], before[1])
+			}, 2*time.Second, interval).Should(Succeed())
+			waitChildReady(testNs, repaired.Name)
+			rebuilt := waitChildRevision(testNs, setName, 1, target)
+			Expect(rebuilt.UID).NotTo(Equal(before[1].UID))
+			Expect(waitRollout(testNs, setName, rolloutComplete).Status.CurrentRevision).To(Equal(target))
+		},
+			Entry("with a paused extra group", recovery{}),
+			Entry("with a ready extra group", recovery{readyExtra: true}),
+		)
+
+		It("uses one surge to replace serving groups blocked by a missing runtime profile", func() {
+			Expect(testutil.K8sClient.Create(testutil.Ctx, buildSet(setName, testNs, 2, 1, nil))).To(Succeed())
+			for index := range 2 {
+				waitChildReady(testNs, childName(setName, index))
+			}
+			before := fetchChildren(testNs, setName)
+			Expect(before).To(HaveLen(2))
+			updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+				set.Spec.GroupTemplate.Spec.Roles[0].EngineRuntimes = []workloadsv1alpha2.EngineRuntime{{ProfileName: "missing-profile"}}
+			})
+			Eventually(func(g Gomega) {
+				children := fetchChildren(testNs, setName)
+				for index, old := range before {
+					expectHeld(g, children[index], old.UID, "", recovery{missingProfile: true})
+				}
+			}, timeout, interval).Should(Succeed())
+			updateSetTemplate(testNs, setName, func(set *workloadsv1alpha2.RoleBasedGroupSet) {
+				set.Spec.RolloutStrategy = wrappersv2.BuildRecreateRolloutStrategy(0, 1, 0)
+				set.Spec.GroupTemplate.Spec.Roles[0].EngineRuntimes = nil
+			})
+			target := waitUpdateRevision(testNs, setName, "")
+			warmSurge(before, target)
+			Expect(waitRollout(testNs, setName, rolloutComplete).Status.CurrentRevision).To(Equal(target))
+			for index, old := range before {
+				Expect(waitChildRevision(testNs, setName, index, target).UID).NotTo(Equal(old.UID))
+			}
+		})
+	})
+
 	DescribeTable("paces real downstream updates before touching a lower RBG", func(imageOnly bool, pattern constants.InstancePatternType) {
 		setName := "rbgs-downstream"
 		set := buildRollingSet(setName, testNs, 2, 1, 1, 0, 0)

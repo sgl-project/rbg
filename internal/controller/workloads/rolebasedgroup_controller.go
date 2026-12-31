@@ -377,17 +377,10 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 		}
 	}
 
-	// Step 3: Construct role statuses and the independent rollout completion barrier.
-	roleStatuses, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlockers)
+	// Steps 3–4: Publish role status against the coordination targets used below.
+	plan, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlockers)
 	if err != nil {
 		return reconcileStatusError(ctx, err)
-	}
-
-	// Step 4: Calculate coordination strategies for scaling and rolling update
-	// Coordination configuration is now fetched from CoordinatedPolicy CR with the same name/namespace.
-	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
-	if err != nil {
-		return ctrl.Result{}, err
 	}
 
 	// Step 6: Reconcile PodGroup for gang scheduling.
@@ -408,7 +401,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlockers, gangErr)
 	}
 
-	if raised := raiseScalingTargetsToGangMinimum(scalingTargets, rbg, gangStrategy); len(raised) > 0 {
+	if raised := raiseScalingTargetsToGangMinimum(plan.scalingTargets, rbg, gangStrategy); len(raised) > 0 {
 		logger.V(1).Info("Raised coordinated scaling targets to the gang minimum", "roles", raised)
 	}
 
@@ -418,11 +411,11 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// (a status condition is future work); the resolver and the render
 	// passes emit their events at the failure site, so the error simply
 	// fails the reconcile.
-	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies)
+	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, plan.scalingTargets, plan.rollingUpdates)
 	// KEP-502: report operation failures as blockers without counting conflicts.
 	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
-		roleStatuses, expectedRolesRevisionHash, entryBlockers,
+		plan.statuses, expectedRolesRevisionHash, entryBlockers,
 	)
 
 	// Step 8: Cleanup orphaned resources.
@@ -1294,14 +1287,25 @@ func (r *RoleBasedGroupReconciler) getOrCreateWorkloadReconciler(
 	return rec, nil
 }
 
+type roleReconcilePlan struct {
+	statuses        []workloadsv1alpha2.RoleStatus
+	scalingTargets  map[string]int32
+	rollingUpdates  map[string]workloadsv1alpha2.RollingUpdate
+	rolloutComplete bool
+	atPartition     bool
+}
+
 func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	expectedRolesRevisionHash map[string]string,
 	entryBlockers *rbgEntryBlockers,
-) ([]workloadsv1alpha2.RoleStatus, error) {
-	roleStatuses := make([]workloadsv1alpha2.RoleStatus, 0, len(rbg.Spec.Roles))
-	rolloutComplete := true
+) (*roleReconcilePlan, error) {
+	plan := &roleReconcilePlan{
+		statuses:        make([]workloadsv1alpha2.RoleStatus, 0, len(rbg.Spec.Roles)),
+		rolloutComplete: true,
+	}
+	settled := rbg.Labels[constants.GroupSetNameLabelKey] != ""
 
 	for _, role := range rbg.Spec.Roles {
 		logger := log.FromContext(ctx)
@@ -1327,19 +1331,27 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 				return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
 			}
 		}
-		roleStatuses = append(roleStatuses, roleStatus)
+		plan.statuses = append(plan.statuses, roleStatus)
 
 		// Capacity status can deliberately retain old counts. Never use those counts
 		// to release rollout budget before Step 7 has applied the target workload.
-		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
+		ris, err := r.targetRoleInstanceSet(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
 		if err != nil {
 			return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
 		}
-		rolloutComplete = rolloutComplete && complete
+		complete, err := r.roleInstanceSetRolloutComplete(roleCtx, ris, role.Replicas)
+		if err != nil {
+			return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
+		}
+		plan.rolloutComplete = plan.rolloutComplete && complete
+		settled = settled && roleSettledAtTarget(ris, &role, roleStatus, complete)
 	}
 
+	policy, coordinationErr := r.handleCoordinationStrategies(ctx, rbg, plan)
+	plan.atPartition = settled && !plan.rolloutComplete && policy != nil && plan.heldAtPartition(rbg, policy)
+
 	// Publish capacity and rollout completion in the same SSA status patch.
-	if err := r.updateRBGStatus(ctx, rbg, roleStatuses, rolloutComplete, expectedRolesRevisionHash, entryBlockers); err != nil {
+	if err := r.updateRBGStatus(ctx, rbg, plan, expectedRolesRevisionHash, entryBlockers); err != nil {
 		if !isConflictOnly(err) {
 			r.recorder.Eventf(
 				rbg, corev1.EventTypeWarning, FailedUpdateStatus,
@@ -1349,7 +1361,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 		return nil, err
 	}
 
-	return roleStatuses, nil
+	return plan, coordinationErr
 }
 
 func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
@@ -1368,8 +1380,7 @@ func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *w
 }
 
 func (r *RoleBasedGroupReconciler) updateRBGStatus(
-	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, roleStatuses []workloadsv1alpha2.RoleStatus,
-	rolloutComplete bool,
+	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, plan *roleReconcilePlan,
 	expectedRolesRevisionHash map[string]string,
 	entryBlockers *rbgEntryBlockers,
 ) error {
@@ -1378,6 +1389,7 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 	// comparing old vs new status lets us skip redundant API calls.
 	oldStatus := *rbg.Status.DeepCopy()
 
+	roleStatuses := plan.statuses
 	// update ready condition
 	var rbgReady = true
 	statusMap := make(map[string]workloadsv1alpha2.RoleStatus, len(roleStatuses))
@@ -1431,7 +1443,10 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 		Reason:             "RolesUpdating",
 		Message:            "Waiting for all target role workloads to be updated and ready",
 	}
-	if rolloutComplete {
+	if plan.atPartition {
+		rolloutCondition.Reason = rolesAtPartition
+		rolloutCondition.Message = "Waiting for the coordinated rollout partition to be released"
+	} else if plan.rolloutComplete {
 		rolloutCondition.Status = metav1.ConditionFalse
 		rolloutCondition.Reason = "AllRolesUpdated"
 		rolloutCondition.Message = "All target role workloads are updated and ready"
@@ -1933,40 +1948,36 @@ func raiseScalingTargetsToGangMinimum(
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
-) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, error) {
+	plan *roleReconcilePlan,
+) (*workloadsv1alpha2.CoordinatedPolicy, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
 	err := r.client.Get(ctx, types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}, coordinatedPolicy)
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			// No CoordinatedPolicy found, return empty maps
-			return nil, nil, nil
-		}
-		return nil, nil, err
+		return nil, client.IgnoreNotFound(err)
 	}
 
 	// Calculate target replicas for coordination scaling
-	scalingTargets, err := r.CalculateScalingForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
+	plan.scalingTargets, err = r.CalculateScalingForAllCoordination(ctx, rbg, coordinatedPolicy, plan.statuses)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedCalculateScaling,
 			"Failed to calculate scaling targets for %s: %v", rbg.Name, err,
 		)
-		return nil, nil, err
+		return nil, err
 	}
 
 	// Calculate the rolling update strategy for all coordination specifications.
-	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
+	plan.rollingUpdates, err = r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, plan.statuses)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
 			"Failed to update status for %s: %v", rbg.Name, err,
 		)
-		return nil, nil, err
+		return nil, err
 	}
 
-	return scalingTargets, rollingUpdateStrategies, nil
+	return coordinatedPolicy, nil
 }
 
 // CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
@@ -2288,19 +2299,19 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 	if coordinationRoles.Len() <= 1 {
 		return "", ""
 	}
-	rollingRatio := make(map[string]float64, coordinationRoles.Len())
-	for role := range coordinationRoles {
-		roleUpdatedRatio := float64(updatedReplicas[role]) / float64(desiredReplicas[role])
-		rollingRatio[role] = roleUpdatedRatio
-	}
 	roles := coordinationRoles.UnsortedList()
 	sort.Slice(roles, func(i, j int) bool {
-		if utils.ABSFloat64(rollingRatio[roles[i]]-rollingRatio[roles[j]]) > 1e-6 {
-			return rollingRatio[roles[i]] < rollingRatio[roles[j]]
-		}
-		return desiredReplicas[roles[i]] > desiredReplicas[roles[j]]
+		return rollsSlower(updatedReplicas[roles[i]], desiredReplicas[roles[i]], updatedReplicas[roles[j]], desiredReplicas[roles[j]])
 	})
 	return roles[coordinationRoles.Len()-1], roles[0]
+}
+
+func rollsSlower(updatedA, desiredA, updatedB, desiredB int32) bool {
+	a, b := float64(updatedA)/float64(desiredA), float64(updatedB)/float64(desiredB)
+	if utils.ABSFloat64(a-b) > 1e-6 {
+		return a < b
+	}
+	return desiredA > desiredB
 }
 
 // mergeStrategyRollingUpdate merges the strategies of two coordination rules,
