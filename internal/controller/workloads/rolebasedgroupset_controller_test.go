@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // TestRoleBasedGroupSetReconciler_scaleUp tests the scaleUp function.
@@ -1492,6 +1493,120 @@ func TestRoleBasedGroupSetReconciler_Reconcile_OptimizedOrder(t *testing.T) {
 		index := rbg.Labels[constants.GroupSetIndexLabelKey]
 		assert.True(t, index == "0" || index == "1")
 	}
+}
+
+// Without a rolloutStrategy, a child whose identity labels are broken keeps its UID and gets the labels
+// back, because its name still says which ordinal it is. The next pass updates it from the template.
+func TestRoleBasedGroupSetReconciler_Reconcile_RepairsChildIdentityLabels(t *testing.T) {
+	for name, tc := range map[string]struct {
+		key   string
+		value *string
+	}{
+		"ordinal missing":           {constants.GroupSetIndexLabelKey, nil},
+		"ordinal not a number":      {constants.GroupSetIndexLabelKey, ptr.To("one")},
+		"ordinal of another child":  {constants.GroupSetIndexLabelKey, ptr.To("0")},
+		"ordinal past the replicas": {constants.GroupSetIndexLabelKey, ptr.To("5")},
+		"set name missing":          {constants.GroupSetNameLabelKey, nil},
+		"set name of another set":   {constants.GroupSetNameLabelKey, ptr.To("other")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, set := identityLabelTestReconciler(t, "test-0", "test-1")
+			broken := identityLabelTestGetChild(t, r, "test-1")
+			if tc.value == nil {
+				delete(broken.Labels, tc.key)
+			} else {
+				broken.Labels[tc.key] = *tc.value
+			}
+			require.NoError(t, r.client.Update(context.Background(), broken))
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+			for range 2 {
+				_, err := r.Reconcile(context.Background(), req)
+				require.NoError(t, err)
+			}
+
+			for index := range 2 {
+				childName := fmt.Sprintf("test-%d", index)
+				child := identityLabelTestGetChild(t, r, childName)
+				assert.Equal(t, types.UID(childName), child.UID, "the child must be kept, not replaced")
+				assert.Equal(t, "test", child.Labels[constants.GroupSetNameLabelKey])
+				assert.Equal(t, fmt.Sprint(index), child.Labels[constants.GroupSetIndexLabelKey])
+				assert.Equal(t, "new-role", child.Spec.Roles[0].Name)
+			}
+			require.NoError(t, r.client.Get(context.Background(), req.NamespacedName, set))
+			assert.Equal(t, int32(2), set.Status.Replicas)
+
+			result, err := r.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+			assert.True(t, result.IsZero(), "the set must settle once the labels are repaired")
+		})
+	}
+}
+
+// A child without an ordinal label is still deleted when its name is past the replicas or maps to no
+// ordinal.
+func TestRoleBasedGroupSetReconciler_Reconcile_DeletesUnplaceableChild(t *testing.T) {
+	for _, childName := range []string{"test-2", "test-01", "test-extra"} {
+		t.Run(childName, func(t *testing.T) {
+			r, set := identityLabelTestReconciler(t, "test-0", "test-1", childName)
+			broken := identityLabelTestGetChild(t, r, childName)
+			delete(broken.Labels, constants.GroupSetIndexLabelKey)
+			require.NoError(t, r.client.Update(context.Background(), broken))
+
+			for range 2 {
+				_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)})
+				require.NoError(t, err)
+			}
+
+			children := &workloadsv1alpha2.RoleBasedGroupList{}
+			require.NoError(t, r.client.List(context.Background(), children))
+			require.Len(t, children.Items, 2)
+			for i := range children.Items {
+				assert.NotEqual(t, childName, children.Items[i].Name)
+			}
+		})
+	}
+}
+
+// identityLabelTestReconciler returns a set named "test" with two replicas and no rolloutStrategy, and
+// a reconciler that holds it with the named children. The children still run the previous template.
+func identityLabelTestReconciler(
+	t *testing.T, childNames ...string,
+) (*RoleBasedGroupSetReconciler, *workloadsv1alpha2.RoleBasedGroupSet) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := &workloadsv1alpha2.RoleBasedGroupSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "set-uid"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSetSpec{
+			Replicas: ptr.To(int32(2)),
+			GroupTemplate: workloadsv1alpha2.RoleBasedGroupTemplateSpec{
+				Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{{Name: "new-role"}}},
+			},
+		},
+	}
+	objects := make([]client.Object, 0, len(childNames)+1)
+	objects = append(objects, set)
+	for index, childName := range childNames {
+		child := newRBGForSet(set, index)
+		child.Name = childName
+		child.UID = types.UID(childName)
+		child.Spec.Roles[0].Name = "old-role"
+		require.NoError(t, controllerutil.SetControllerReference(set, child, scheme))
+		objects = append(objects, child)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroupSet{}).Build()
+	return &RoleBasedGroupSetReconciler{client: c, apiReader: c, scheme: scheme}, set
+}
+
+func identityLabelTestGetChild(
+	t *testing.T, r *RoleBasedGroupSetReconciler, name string,
+) *workloadsv1alpha2.RoleBasedGroup {
+	t.Helper()
+	child := &workloadsv1alpha2.RoleBasedGroup{}
+	require.NoError(t, r.client.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: name}, child))
+	return child
 }
 
 // TestRoleBasedGroupSetReconciler_Reconcile_StatusUpdate tests the status update logic within the Reconcile loop.
