@@ -2313,43 +2313,6 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	return strategyRollingUpdate, planBases, nil
 }
 
-func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
-	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
-	coordinationRoles sets.Set[string],
-) map[string]int32 {
-	// single role no need coordination for skew, just return
-	if policyRule.Strategy.RollingUpdate == nil ||
-		policyRule.Strategy.RollingUpdate.MaxSkew == nil ||
-		len(policyRule.Roles) <= 1 {
-		return nil
-	}
-
-	var (
-		desiredReplicas = make(map[string]int32, len(policyRule.Roles))
-		updatedReplicas = make(map[string]int32, len(policyRule.Roles))
-		readyReplicas   = make(map[string]int32, len(policyRule.Roles))
-	)
-
-	// initialize the desired & updated replicas of each role
-	for _, role := range rbg.Spec.Roles {
-		if !coordinationRoles.Has(role.Name) {
-			continue
-		}
-		desiredReplicas[role.Name] = *role.Replicas
-	}
-	for _, status := range roleStatuses {
-		if !coordinationRoles.Has(status.Name) {
-			continue
-		}
-		readyReplicas[status.Name] = status.ReadyReplicas
-		updatedReplicas[status.Name] = status.UpdatedReplicas
-	}
-
-	maxSkewStr := policyRule.Strategy.RollingUpdate.MaxSkew.String()
-	return calculateNextRollingTarget(&maxSkewStr, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas)
-}
-
 func calculateNextRollingTarget(
 	maxSkewPercent *string,
 	coordinationRoles sets.Set[string],

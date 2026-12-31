@@ -62,22 +62,6 @@ func onlyObservationErrors(failures []error) bool {
 	return len(failures) > 0
 }
 
-// unobservedRoles returns a deferral for every role whose child could not be read. Without
-// the child there is nothing to compare a write against, so the role waits for the retry
-// while its peers, the later dependency tiers and the cleanup still run.
-func unobservedRoles(
-	rbg *workloadsv1alpha2.RoleBasedGroup, observations map[string]liveRoleInstanceSet,
-) map[string]error {
-	deferred := map[string]error{}
-	for i := range rbg.Spec.Roles {
-		name := rbg.Spec.Roles[i].Name
-		if err := observations[name].err; err != nil {
-			deferred[name] = &roleObservationError{role: name, err: err}
-		}
-	}
-	return deferred
-}
-
 // joinUnreported adds to err the read failures among deferred that err does not carry yet.
 // A reconcile can end before it reaches a deferred role, at an unmet dependency or a gang
 // failure, and a failed read must still be returned then: it is what schedules the retry.
