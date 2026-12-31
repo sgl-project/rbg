@@ -26,6 +26,7 @@ import (
 // with apply.
 type RoleInstanceStatusApplyConfiguration struct {
 	ObservedGeneration              *int64                                                          `json:"observedGeneration,omitempty"`
+	SchedulingProgress              *PodSchedulingProgressApplyConfiguration                        `json:"schedulingProgress,omitempty"`
 	Phase                           *workloadsv1alpha2.RoleInstancePhase                            `json:"phase,omitempty"`
 	Conditions                      []RoleInstanceConditionApplyConfiguration                       `json:"conditions,omitempty"`
 	ComponentStatuses               []RoleInstanceComponentStatusApplyConfiguration                 `json:"componentStatuses,omitempty"`
@@ -55,6 +56,14 @@ func RoleInstanceStatus() *RoleInstanceStatusApplyConfiguration {
 // If called multiple times, the ObservedGeneration field is set to the value of the last call.
 func (b *RoleInstanceStatusApplyConfiguration) WithObservedGeneration(value int64) *RoleInstanceStatusApplyConfiguration {
 	b.ObservedGeneration = &value
+	return b
+}
+
+// WithSchedulingProgress sets the SchedulingProgress field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SchedulingProgress field is set to the value of the last call.
+func (b *RoleInstanceStatusApplyConfiguration) WithSchedulingProgress(value *PodSchedulingProgressApplyConfiguration) *RoleInstanceStatusApplyConfiguration {
+	b.SchedulingProgress = value
 	return b
 }
 

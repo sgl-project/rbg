@@ -120,12 +120,12 @@ flowchart LR
    RBG object never becomes a stub. Delete events carry whichever form was stored.
 4. **Stubs never reach a production read path that expects a Pod.** Every cached Pod List in the
    operator is scoped by an RBG label selector or by the ownerReference-UID index:
-   `getOwnedPods` (owner index),
-   `rolebasedgroupwarmup_controller.go` (group-name; warmup name and UID), and
-   `rolebasedgroup_controller.go` (group-name and role-name). Each of them requires an admission
+   `getOwnedPods` (owner index) and `rolebasedgroupwarmup_controller.go` (group name or
+   warmup name and UID). Each of them requires an admission
    label or an ownerReference to an RBG object, and a stub has neither, or it would have been
-   admitted, so no stub matches. Node-name reads in `RecordNodeBindings`, Warmup and RBG
-   reconciliation consume Pods from these scoped Lists; none uses a `spec.nodeName` field selector.
+   admitted, so no stub matches. `RecordNodeBindings`, Warmup and RoleInstance scheduling
+   progress read node names from these scoped Lists. The RBG controller reads
+   `OrderScheduled` progress from RoleInstanceSet status.
    Both Pod event sources map a Pod through an ownerReference to an RBG kind
    (the RoleInstance Pod handler and Warmup's `Owns`),
    so a stub enqueues nothing. Only an unscoped List would see stubs, which is why the read-path

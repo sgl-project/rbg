@@ -393,7 +393,7 @@ func TestStatefulInterruptedDeleteAfterRecreatePodMove(t *testing.T) {
 			return patchErr
 		},
 	}))
-	_, err := h.control.prepareDelete(h.set, held)
+	_, _, err := h.control.prepareDelete(h.set, held)
 	require.ErrorIs(t, err, patchErr)
 	require.Empty(t, readLifecycle(t, c, held))
 	require.Equal(t, corev1.ConditionFalse, readiness.GetReadinessCondition(held).Status)

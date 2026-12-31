@@ -701,7 +701,7 @@ func (c *realControl) terminateBudgetPods(ctx context.Context, instance *workloa
 			continue
 		}
 		uid := fresh.UID
-		if err := c.Delete(ctx, fresh, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+		if err := c.deletePod(ctx, fresh, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
 	}
@@ -733,7 +733,7 @@ func (c *realControl) drainExhaustedBudgetPods(ctx context.Context, instance *wo
 			}
 			if fresh.DeletionTimestamp == nil {
 				uid := fresh.UID
-				if err := c.Delete(ctx, fresh, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+				if err := c.deletePod(ctx, fresh, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
 					return false, err
 				}
 			}

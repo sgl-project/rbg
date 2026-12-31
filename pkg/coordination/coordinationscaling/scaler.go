@@ -38,12 +38,13 @@ type CoordinationScaler struct {
 
 // RoleScalingState represents the current scaling state of a role.
 type RoleScalingState struct {
-	RoleName        string
-	DesiredReplicas int32
-	CurrentReplicas int32
-	ScheduledPods   int64 // Non-terminating Pods with nodeName set.
-	ExpectedPods    int64 // Pods expected from current replicas.
-	ReadyReplicas   int32 // Number of replicas that are ready
+	RoleName          string
+	DesiredReplicas   int32
+	CurrentReplicas   int32
+	SchedulingUnknown bool  // The current batch has no matching scheduling observation yet.
+	ScheduledPods     int64 // Bound Pod slots in the current batch.
+	ExpectedPods      int64 // Pods expected from current replicas.
+	ReadyReplicas     int32 // Number of replicas that are ready
 }
 
 // NewCoordinationScalerFromPolicy creates a new CoordinationScaler instance from v1alpha2 CoordinatedPolicyRule.
@@ -212,7 +213,7 @@ func (s *CoordinationScaler) GetCoordinationRoles() []string {
 
 // getProgressionType returns the progression type from policy rule.
 func (s *CoordinationScaler) getProgressionType() workloadsv1alpha2.ScalingProgression {
-	if s.policyRule != nil && s.policyRule.Strategy.Scaling != nil {
+	if s.policyRule != nil && s.policyRule.Strategy.Scaling != nil && s.policyRule.Strategy.Scaling.Progression != "" {
 		return s.policyRule.Strategy.Scaling.Progression
 	}
 	return workloadsv1alpha2.OrderScheduledProgression
@@ -258,7 +259,7 @@ func (s *CoordinationScaler) canProceedToNextBatch(
 		switch progression {
 		case workloadsv1alpha2.OrderScheduledProgression:
 			// Wait for the expected Pod count
-			if state.ScheduledPods < state.ExpectedPods {
+			if state.SchedulingUnknown || state.ScheduledPods != state.ExpectedPods {
 				return false
 			}
 		case workloadsv1alpha2.OrderReadyProgression:

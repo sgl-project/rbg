@@ -61,6 +61,7 @@ func TestValidateCommittedMembershipReplacesProgressing(t *testing.T) {
 			},
 			Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: &replicas},
 			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				SchedulingProgress: &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{BatchID: "old", ScheduledPods: 3, ExpectedPods: 3},
 				Conditions: []workloadsv1alpha2.RoleInstanceSetCondition{prior, {
 					Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionFalse,
 					Reason: constants.DegradedReasonAsExpected, ObservedGeneration: 5,
@@ -110,6 +111,9 @@ func TestValidateCommittedMembershipReplacesProgressing(t *testing.T) {
 			}
 			if patched == nil {
 				t.Fatal("status patch expected")
+			}
+			if patched.Status.SchedulingProgress != nil {
+				t.Fatal("invalid membership must clear scheduling progress")
 			}
 			var progressing, degraded []workloadsv1alpha2.RoleInstanceSetCondition
 			for _, condition := range patched.Status.Conditions {

@@ -31,7 +31,108 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/ordinals"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 )
+
+func TestStatefulSchedulingProgress(t *testing.T) {
+	h := newRollbackTestHarness(t, "scheduling", 2, 1, 1)
+	h.set.Annotations = map[string]string{constants.CommittedSkipOrdinalsAnnotationKey: "1"}
+	h.set.Spec.UpdateStrategy.Paused = true
+	h.set.Spec.RoleInstanceTemplate.Components[0].Size = ptr.To[int32](4)
+	var err error
+	h.intermediate, err = newRevision(h.set, 2, ptr.To[int32](0))
+	require.NoError(t, err)
+	instance := func(ordinal int, revision string, scheduled int64) *workloadsv1alpha2.RoleInstance {
+		ri := h.instance(ordinal, revision, false)
+		ri.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(h.set, controllerKind)}
+		ri.Generation, ri.Status.ObservedGeneration = 1, 1
+		ri.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker", Size: ptr.To[int32](4)}}
+		ri.Status.SchedulingProgress = &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 4, ScheduledPods: scheduled}
+		return ri
+	}
+	zero, two := instance(0, h.current.Name, 4), instance(2, h.intermediate.Name, 3)
+	skipped, surge := instance(1, h.current.Name, 4), instance(3, h.intermediate.Name, 4)
+	check := func(expected, scheduled int64, members ...*workloadsv1alpha2.RoleInstance) {
+		t.Helper()
+		status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, h.current, h.intermediate,
+			0, members, []*apps.ControllerRevision{h.current, h.intermediate})
+		require.NoError(t, err)
+		require.Equal(t, &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{
+			BatchID: roleinstanceset.SchedulingBatchID(h.set), ExpectedPods: expected, ScheduledPods: scheduled,
+		}, status.SchedulingProgress)
+	}
+	check(8, 7, zero, skipped, two, surge)
+	check(8, 4, zero, skipped, surge)
+	two.Status.SchedulingProgress.ScheduledPods++
+	check(8, 8, zero, two)
+	// A partition can retain a member whose size differs from the new template.
+	zero.Spec.Components[0].Size = nil
+	zero.Status.SchedulingProgress = &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 1, ScheduledPods: 1}
+	check(5, 5, zero, two)
+	two.Generation++
+	check(5, 1, zero, two)
+}
+
+func TestStatefulSchedulingProgressDuringReplacement(t *testing.T) {
+	bound := func(t *testing.T) (*rollbackTestHarness, *workloadsv1alpha2.RoleInstance) {
+		t.Helper()
+		h := newRollbackTestHarness(t, "scheduling-replacement", 1, 0, 0)
+		ri := h.instance(0, h.intermediate.Name, true)
+		ri.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(h.set, controllerKind)}
+		ri.Generation, ri.Status.ObservedGeneration = 1, 1
+		ri.Spec.Components = h.set.Spec.RoleInstanceTemplate.Components
+		ri.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "worker", UpdatedReplicas: 1}}
+		ri.Status.SchedulingProgress = &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 1, ScheduledPods: 1}
+		return h, ri
+	}
+	t.Run("base deleted", func(t *testing.T) {
+		h, ri := bound(t)
+		h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{
+			PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{SignalLabels: map[string]string{"example.org/drain": "yes"}},
+		}
+		ri.Spec.Lifecycle = h.set.Spec.RoleInstanceTemplate.Lifecycle.DeepCopy()
+		h.reconcile(t, ri)
+		h.assertDeleted(t)
+		require.NotNil(t, h.set.Status.SchedulingProgress)
+		require.Equal(t, int64(1), h.set.Status.SchedulingProgress.ScheduledPods)
+		ri.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+		h.reconcile(t, ri)
+		h.assertDeleted(t, ri.Name)
+		require.Nil(t, h.set.Status.SchedulingProgress)
+	})
+	t.Run("base updated in place", func(t *testing.T) {
+		h, ri := bound(t)
+		control := &fakeInplaceControl{canUpdateInPlace: true}
+		h.control.inplaceControl = control
+		h.reconcile(t, ri)
+		require.Equal(t, 1, control.updateCalls)
+		require.Nil(t, h.set.Status.SchedulingProgress)
+	})
+	for _, strategy := range []workloadsv1alpha2.UpdateStrategyType{
+		workloadsv1alpha2.RecreatePodUpdateStrategyType, workloadsv1alpha2.InPlaceIfPossibleUpdateStrategyType,
+	} {
+		t.Run("preparing delete "+string(strategy), func(t *testing.T) {
+			h, ri := bound(t)
+			h.set.Spec.UpdateStrategy.Type = strategy
+			c := holdPreDelete(t, h, false, ri)
+			h.reconcile(t, ri)
+			require.Equal(t, constants.RoleInstanceLifecycleStatePreparingDelete, readLifecycle(t, c, ri))
+			require.Nil(t, h.set.Status.SchedulingProgress)
+			h.reconcile(t, ri)
+			require.NotNil(t, h.set.Status.SchedulingProgress)
+			require.Zero(t, h.set.Status.SchedulingProgress.ScheduledPods)
+		})
+	}
+	t.Run("only surge deleted", func(t *testing.T) {
+		h, ri := bound(t)
+		h.set.Spec.UpdateStrategy.MaxSurge = ptr.To(intstr.FromInt32(1))
+		surge := h.instance(1, h.intermediate.Name, true)
+		h.reconcile(t, ri, surge)
+		h.assertDeleted(t, surge.Name)
+		require.NotNil(t, h.set.Status.SchedulingProgress)
+		require.Equal(t, int64(1), h.set.Status.SchedulingProgress.ScheduledPods)
+	})
+}
 
 func TestSparseMembershipRecoveryAndPartition(t *testing.T) {
 	h := newRollbackTestHarness(t, "sparse-recovery", 3, 2, 0)

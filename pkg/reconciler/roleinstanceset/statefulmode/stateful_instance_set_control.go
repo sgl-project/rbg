@@ -492,21 +492,26 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 	revisions []*apps.ControllerRevision) (*workloadsv1alpha2.RoleInstanceSetStatus, error) {
 
 	// =====================  Phase A — observe  =====================
+	unobserved := func(err error) (*workloadsv1alpha2.RoleInstanceSetStatus, error) {
+		status := set.Status.DeepCopy()
+		status.SchedulingProgress = nil
+		return status, err
+	}
 	selector, err := utils.ValidatedLabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
-		return set.Status.DeepCopy(), err
+		return unobserved(err)
 	}
 	currentSet, err := ApplyRevision(set, currentRevision)
 	if err != nil {
-		return set.Status.DeepCopy(), err
+		return unobserved(err)
 	}
 	updateSet, err := ApplyRevision(set, updateRevision)
 	if err != nil {
-		return set.Status.DeepCopy(), err
+		return unobserved(err)
 	}
 	topo, err := computeTopologyForReconcile(set, instances, currentRevision.Name, updateRevision.Name)
 	if err != nil {
-		return set.Status.DeepCopy(), err
+		return unobserved(err)
 	}
 
 	// Update the per-UID "first observed unhealthy" timestamps so the time
@@ -553,6 +558,11 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 			replicas[idx] = newVersionedInstance(currentSet, updateSet, currentRevision.Name, updateRevision.Name, topo.ordinal(ord), ord)
 		}
 	}
+	// Empty slots now carry their target revision's spec but no bindings.
+	status.SchedulingProgress = setprogressing.SchedulingProgress(set, replicas[:topo.replicas],
+		func(i int, ri *workloadsv1alpha2.RoleInstance) bool {
+			return ri.Name == getInstanceName(set, topo.ordinal(i))
+		})
 	sort.Sort(descendingOrdinal(condemned))
 	_, firstUnhealthyInstance := countUnhealthy(replicas, condemned)
 
@@ -832,9 +842,12 @@ func (ssc *defaultStatefulInstanceSetControl) progressUpdate(
 			if err := portallocator.ValidateReplacementPorts(set); err != nil {
 				return status, err
 			}
-			blocked, err := ssc.prepareDelete(set, target)
+			started, blocked, err := ssc.prepareDelete(set, target)
 			if err != nil {
 				return status, err
+			}
+			if started && !isSurgeSlot {
+				status.SchedulingProgress = nil
 			}
 			if blocked {
 				// Reserve a slot for a draining target not already counted as unavailable.
@@ -1003,24 +1016,27 @@ func (ssc *defaultStatefulInstanceSetControl) applyTargetUpdate(
 			return false, err
 		}
 	}
-	var inplacing bool
+	var changed bool
 	var err error
 	if instancepolicy.CanReuseForUpdate(set, target) {
-		inplacing, err = ssc.inPlaceUpdateInstance(set, target, updateRevision, revisions)
+		changed, err = ssc.inPlaceUpdateInstance(set, target, updateRevision, revisions)
 		if err != nil {
 			return false, err
 		}
 	}
-	transitioned := inplacing
-	if !inplacing {
+	transitioned := changed
+	if !changed {
 		if err := portallocator.ValidateReplacementPorts(set); err != nil {
 			return false, err
 		}
-		_, actualDeleting, err := ssc.deleteInstance(set, target)
+		changed, transitioned, err = ssc.deleteInstance(set, target)
 		if err != nil {
 			return false, err
 		}
-		transitioned = actualDeleting
+	}
+	// The observation predates this base member's spec move, drain or deletion.
+	if changed && !isSurgeSlot {
+		status.SchedulingProgress = nil
 	}
 	return transitioned && getInstanceRevision(target) == currentRevision.Name, nil
 }
@@ -1463,7 +1479,7 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	return result.InPlaceUpdate, nil
 }
 
-// deleteInstance deletes an instance and returns if it was actually deleted.
+// deleteInstance reports whether the instance changed and whether deletion started.
 // KEP-527 preDelete is deliberately not gated here: the RoleInstance
 // controller runs the hook while the reserved finalizer holds the deleting
 // object, so the drain follows the deletion intent instead of preceding it.
@@ -1484,8 +1500,8 @@ func (ssc *defaultStatefulInstanceSetControl) deleteInstance(
 		// must not delete instances before the finalizer exists.
 		return false, false, nil
 	}
-	if blocked, err := ssc.prepareDelete(set, instance); err != nil || blocked {
-		return false, false, err
+	if started, blocked, err := ssc.prepareDelete(set, instance); err != nil || blocked {
+		return started, false, err
 	}
 
 	// Finalizer-held RIs are deleted with Background propagation and a UID
@@ -1509,14 +1525,14 @@ func (ssc *defaultStatefulInstanceSetControl) deleteInstance(
 	return true, true, nil
 }
 
-func (ssc *defaultStatefulInstanceSetControl) prepareDelete(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) (bool, error) {
+func (ssc *defaultStatefulInstanceSetControl) prepareDelete(set *workloadsv1alpha2.RoleInstanceSet, instance *workloadsv1alpha2.RoleInstance) (started, blocked bool, err error) {
 	if set.Spec.Lifecycle == nil || set.Spec.Lifecycle.PreDelete == nil || isTerminating(instance) {
-		return false, nil
+		return false, false, nil
 	}
 	hook := set.Spec.Lifecycle.PreDelete
 	if instancelifecycle.GetRoleInstanceLifecycleState(instance) != constants.RoleInstanceLifecycleStatePreparingDelete {
-		_, _, err := ssc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStatePreparingDelete, hook.MarkNotReady)
-		return true, err
+		started, _, err = ssc.lifecycleControl.UpdateRoleInstanceLifecycle(instance, constants.RoleInstanceLifecycleStatePreparingDelete, hook.MarkNotReady)
+		return started, true, err
 	}
-	return instancelifecycle.IsRoleInstanceHooked(hook, instance), nil
+	return false, instancelifecycle.IsRoleInstanceHooked(hook, instance), nil
 }

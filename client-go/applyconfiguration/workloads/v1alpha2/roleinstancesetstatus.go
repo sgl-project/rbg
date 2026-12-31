@@ -20,20 +20,21 @@ package v1alpha2
 // RoleInstanceSetStatusApplyConfiguration represents a declarative configuration of the RoleInstanceSetStatus type for use
 // with apply.
 type RoleInstanceSetStatusApplyConfiguration struct {
-	ObservedGeneration      *int64                                       `json:"observedGeneration,omitempty"`
-	Replicas                *int32                                       `json:"replicas,omitempty"`
-	ReadyReplicas           *int32                                       `json:"readyReplicas,omitempty"`
-	AvailableReplicas       *int32                                       `json:"availableReplicas,omitempty"`
-	CurrentReplicas         *int32                                       `json:"currentReplicas,omitempty"`
-	UpdatedReplicas         *int32                                       `json:"updatedReplicas,omitempty"`
-	UpdatedReadyReplicas    *int32                                       `json:"updatedReadyReplicas,omitempty"`
-	ExpectedUpdatedReplicas *int32                                       `json:"expectedUpdatedReplicas,omitempty"`
-	UpdateRevision          *string                                      `json:"updateRevision,omitempty"`
-	CurrentRevision         *string                                      `json:"currentRevision,omitempty"`
-	RolloutReplacementState *RolloutReplacementStateApplyConfiguration   `json:"rolloutReplacementState,omitempty"`
-	CollisionCount          *int32                                       `json:"collisionCount,omitempty"`
-	Conditions              []RoleInstanceSetConditionApplyConfiguration `json:"conditions,omitempty"`
-	LabelSelector           *string                                      `json:"labelSelector,omitempty"`
+	ObservedGeneration      *int64                                               `json:"observedGeneration,omitempty"`
+	SchedulingProgress      *RoleInstanceSetSchedulingProgressApplyConfiguration `json:"schedulingProgress,omitempty"`
+	Replicas                *int32                                               `json:"replicas,omitempty"`
+	ReadyReplicas           *int32                                               `json:"readyReplicas,omitempty"`
+	AvailableReplicas       *int32                                               `json:"availableReplicas,omitempty"`
+	CurrentReplicas         *int32                                               `json:"currentReplicas,omitempty"`
+	UpdatedReplicas         *int32                                               `json:"updatedReplicas,omitempty"`
+	UpdatedReadyReplicas    *int32                                               `json:"updatedReadyReplicas,omitempty"`
+	ExpectedUpdatedReplicas *int32                                               `json:"expectedUpdatedReplicas,omitempty"`
+	UpdateRevision          *string                                              `json:"updateRevision,omitempty"`
+	CurrentRevision         *string                                              `json:"currentRevision,omitempty"`
+	RolloutReplacementState *RolloutReplacementStateApplyConfiguration           `json:"rolloutReplacementState,omitempty"`
+	CollisionCount          *int32                                               `json:"collisionCount,omitempty"`
+	Conditions              []RoleInstanceSetConditionApplyConfiguration         `json:"conditions,omitempty"`
+	LabelSelector           *string                                              `json:"labelSelector,omitempty"`
 }
 
 // RoleInstanceSetStatusApplyConfiguration constructs a declarative configuration of the RoleInstanceSetStatus type for use with
@@ -47,6 +48,14 @@ func RoleInstanceSetStatus() *RoleInstanceSetStatusApplyConfiguration {
 // If called multiple times, the ObservedGeneration field is set to the value of the last call.
 func (b *RoleInstanceSetStatusApplyConfiguration) WithObservedGeneration(value int64) *RoleInstanceSetStatusApplyConfiguration {
 	b.ObservedGeneration = &value
+	return b
+}
+
+// WithSchedulingProgress sets the SchedulingProgress field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SchedulingProgress field is set to the value of the last call.
+func (b *RoleInstanceSetStatusApplyConfiguration) WithSchedulingProgress(value *RoleInstanceSetSchedulingProgressApplyConfiguration) *RoleInstanceSetStatusApplyConfiguration {
+	b.SchedulingProgress = value
 	return b
 }
 

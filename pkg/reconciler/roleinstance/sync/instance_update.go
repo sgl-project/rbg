@@ -147,7 +147,7 @@ func (c *realControl) updatePodWithRevision(ctx context.Context, instance *workl
 // A replacement can reuse the observed Pod's name before DELETE reaches the API server.
 func (c *realControl) deletePodForUpdate(ctx context.Context, instance *workloadsv1alpha2.RoleInstance,
 	newStatus *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) error {
-	if err := c.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil && !apierrors.IsNotFound(err) {
+	if err := c.deletePod(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil && !apierrors.IsNotFound(err) {
 		c.retireReplacedPodBaselines(ctx, instance, newStatus, pod, err)
 		c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedUpdatePodReCreate", "failed to delete pod %s for update: %v", pod.Name, err)
 		return err

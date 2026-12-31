@@ -378,14 +378,14 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	}
 
 	// Step 3: Construct role statuses and the independent rollout completion barrier.
-	roleStatuses, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlockers)
+	observed, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlockers)
 	if err != nil {
 		return reconcileStatusError(ctx, err)
 	}
 
 	// Step 4: Calculate coordination strategies for scaling and rolling update
 	// Coordination configuration is now fetched from CoordinatedPolicy CR with the same name/namespace.
-	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
+	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, observed)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -422,7 +422,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// KEP-502: report operation failures as blockers without counting conflicts.
 	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
-		roleStatuses, expectedRolesRevisionHash, entryBlockers,
+		observed.statuses, expectedRolesRevisionHash, entryBlockers,
 	)
 
 	// Step 8: Cleanup orphaned resources.
@@ -1294,13 +1294,19 @@ func (r *RoleBasedGroupReconciler) getOrCreateWorkloadReconciler(
 	return rec, nil
 }
 
+type roleObservations struct {
+	statuses []workloadsv1alpha2.RoleStatus
+	batches  map[string]schedulingBatch
+}
+
 func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	expectedRolesRevisionHash map[string]string,
 	entryBlockers *rbgEntryBlockers,
-) ([]workloadsv1alpha2.RoleStatus, error) {
+) (*roleObservations, error) {
 	roleStatuses := make([]workloadsv1alpha2.RoleStatus, 0, len(rbg.Spec.Roles))
+	batches := make(map[string]schedulingBatch, len(rbg.Spec.Roles))
 	rolloutComplete := true
 
 	for _, role := range rbg.Spec.Roles {
@@ -1331,10 +1337,11 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 
 		// Capacity status can deliberately retain old counts. Never use those counts
 		// to release rollout budget before Step 7 has applied the target workload.
-		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
+		batch, complete, err := r.observeRoleWorkload(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
 		if err != nil {
 			return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
 		}
+		batches[role.Name] = batch
 		rolloutComplete = rolloutComplete && complete
 	}
 
@@ -1349,7 +1356,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 		return nil, err
 	}
 
-	return roleStatuses, nil
+	return &roleObservations{statuses: roleStatuses, batches: batches}, nil
 }
 
 func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
@@ -1933,7 +1940,7 @@ func raiseScalingTargetsToGangMinimum(
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
+	observed *roleObservations,
 ) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
@@ -1947,7 +1954,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	}
 
 	// Calculate target replicas for coordination scaling
-	scalingTargets, err := r.CalculateScalingForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
+	scalingTargets, err := calculateScalingForAllCoordination(ctx, rbg, coordinatedPolicy, observed)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedCalculateScaling,
@@ -1957,7 +1964,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	}
 
 	// Calculate the rolling update strategy for all coordination specifications.
-	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
+	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, observed.statuses)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
@@ -1969,12 +1976,12 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	return scalingTargets, rollingUpdateStrategies, nil
 }
 
-// CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
-func (r *RoleBasedGroupReconciler) CalculateScalingForAllCoordination(
+// calculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.
+func calculateScalingForAllCoordination(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policy *workloadsv1alpha2.CoordinatedPolicy,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
+	observed *roleObservations,
 ) (map[string]int32, error) {
 	logger := log.FromContext(ctx)
 	if rbg == nil || policy == nil {
@@ -2006,33 +2013,7 @@ func (r *RoleBasedGroupReconciler) CalculateScalingForAllCoordination(
 		// Build role states for this coordination
 		roleStates := make(map[string]coordinationscaling.RoleScalingState)
 		for _, roleName := range policyRule.Roles {
-			// Get desired replicas from spec
-			desired := utils.GetRoleReplicasV2(rbg, roleName)
-
-			// Get current and ready replicas from status
-			var current, ready int32
-			for _, status := range roleStatuses {
-				if status.Name == roleName {
-					current = status.Replicas
-					ready = status.ReadyReplicas
-					break
-				}
-			}
-
-			// Count scheduled Pods and the Pods expected from the current replicas.
-			scheduled, expected, err := r.getPodSchedulingCounts(ctx, rbg, roleName, current)
-			if err != nil {
-				return nil, fmt.Errorf("failed to query Pod scheduling counts for role %s: %w", roleName, err)
-			}
-
-			roleStates[roleName] = coordinationscaling.RoleScalingState{
-				RoleName:        roleName,
-				DesiredReplicas: desired,
-				CurrentReplicas: current,
-				ScheduledPods:   scheduled,
-				ExpectedPods:    expected,
-				ReadyReplicas:   ready,
-			}
+			roleStates[roleName] = observed.scalingState(rbg, roleName, policyRule.Strategy.Scaling.Progression)
 		}
 
 		// Calculate target replicas
@@ -2059,43 +2040,27 @@ func (r *RoleBasedGroupReconciler) CalculateScalingForAllCoordination(
 	return result, nil
 }
 
-// getPodSchedulingCounts returns scheduled Pods and the expected Pod count for the
-// current replicas. The expectation includes Pods that have not been created yet.
-func (r *RoleBasedGroupReconciler) getPodSchedulingCounts(
-	ctx context.Context,
-	rbg *workloadsv1alpha2.RoleBasedGroup,
-	roleName string,
-	currentReplicas int32,
-) (scheduledPods, expectedPods int64, err error) {
-	role, err := rbg.GetRole(roleName)
-	if err != nil {
-		// A separate policy may still reference a role removed from the RBG.
-		return 0, 0, nil
-	}
-	podsPerReplica := workloadsv1alpha2.ComputeSubGroupSize(role)
-	expectedPods = int64(currentReplicas) * int64(podsPerReplica)
-	if expectedPods == 0 {
-		return 0, 0, nil
+func (o *roleObservations) scalingState(rbg *workloadsv1alpha2.RoleBasedGroup, name string, progression workloadsv1alpha2.ScalingProgression) coordinationscaling.RoleScalingState {
+	state := coordinationscaling.RoleScalingState{RoleName: name, DesiredReplicas: utils.GetRoleReplicasV2(rbg, name)}
+	if progression == workloadsv1alpha2.OrderReadyProgression {
+		for _, status := range o.statuses {
+			if status.Name == name {
+				state.CurrentReplicas = status.Replicas
+				state.ReadyReplicas = status.ReadyReplicas
+				break
+			}
+		}
+		return state
 	}
 
-	podList := &corev1.PodList{}
-	labelSelector := client.MatchingLabels{
-		constants.GroupNameLabelKey: rbg.Name,
-		constants.RoleNameLabelKey:  roleName,
+	batch := o.batches[name]
+	state.CurrentReplicas = batch.replicas
+	state.SchedulingUnknown = batch.progress == nil
+	if batch.progress != nil {
+		state.ExpectedPods = batch.progress.ExpectedPods
+		state.ScheduledPods = batch.progress.ScheduledPods
 	}
-	if err := r.client.List(ctx, podList, client.InNamespace(rbg.Namespace), labelSelector); err != nil {
-		return 0, 0, err
-	}
-
-	for _, pod := range podList.Items {
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		if pod.Spec.NodeName != "" {
-			scheduledPods++
-		}
-	}
-	return scheduledPods, expectedPods, nil
+	return state
 }
 
 // CalculateRollingUpdateForAllCoordination calculates rolling update strategies for all coordination policies.
@@ -2462,6 +2427,13 @@ func WorkloadPredicate() predicate.Funcs {
 				if !ok || old.Labels[constants.RoleTypeLabelKey] != set.Labels[constants.RoleTypeLabelKey] ||
 					!utils.SharedServiceMetadataEqual(old, set) {
 					return true
+				}
+				// A label-only role revision can make existing scheduling progress usable.
+				if set.Status.SchedulingProgress != nil {
+					key := fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, set.Labels[constants.RoleNameLabelKey])
+					if old.Labels[key] != set.Labels[key] {
+						return true
+					}
 				}
 			}
 			if !oldOwned || !newOwned {

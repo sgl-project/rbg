@@ -437,6 +437,33 @@ spec:
                 - replicas
                 - updateRevision
                 type: object
+              schedulingProgress:
+                description: |-
+                  SchedulingProgress reports Pod bindings for the current replica batch at observedGeneration.
+                  Absence means the batch has not been observed or its membership is ambiguous.
+                properties:
+                  batchID:
+                    description: BatchID identifies the set generation and membership,
+                      including annotation-only changes.
+                    minLength: 1
+                    type: string
+                  expectedPods:
+                    description: ExpectedPods includes Pods of replicas that have
+                      not been created yet.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  scheduledPods:
+                    description: ScheduledPods counts bound Pod slots in current,
+                      non-terminating RoleInstances.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                required:
+                - batchID
+                - expectedPods
+                - scheduledPods
+                type: object
               updateRevision:
                 description: UpdateRevision, if not empty, indicates the latest revision
                   of the RoleInstanceSet.

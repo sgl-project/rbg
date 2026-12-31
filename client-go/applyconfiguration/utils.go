@@ -151,6 +151,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &workloadsv1alpha2.LeaderWorkerPatternApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("Pattern"):
 		return &workloadsv1alpha2.PatternApplyConfiguration{}
+	case v1alpha2.SchemeGroupVersion.WithKind("PodSchedulingProgress"):
+		return &workloadsv1alpha2.PodSchedulingProgressApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("RestartPolicyConfig"):
 		return &workloadsv1alpha2.RestartPolicyConfigApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("RoleBasedGroup"):
@@ -201,6 +203,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &workloadsv1alpha2.RoleInstanceSetLifecycleHookApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("RoleInstanceSetScaleStrategy"):
 		return &workloadsv1alpha2.RoleInstanceSetScaleStrategyApplyConfiguration{}
+	case v1alpha2.SchemeGroupVersion.WithKind("RoleInstanceSetSchedulingProgress"):
+		return &workloadsv1alpha2.RoleInstanceSetSchedulingProgressApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("RoleInstanceSetSpec"):
 		return &workloadsv1alpha2.RoleInstanceSetSpecApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("RoleInstanceSetStatus"):

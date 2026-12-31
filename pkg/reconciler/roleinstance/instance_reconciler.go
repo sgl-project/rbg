@@ -187,13 +187,16 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 
 	var res syncResult
+	var deleted synccontrol.PodDeletions
 	if lifecycleResult.blocked {
 		logger.V(4).Info("Waiting for lifecycle acknowledgement", "instance", klog.KObj(instance), "state", lifecycle.HookState(instance))
 		res = syncResult{requeue: lifecycleHookRequeue}
 	} else {
-		res = r.syncInstance(ctx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
+		syncCtx := synccontrol.WithPodDeletions(ctx, &deleted)
+		res = r.syncInstance(syncCtx, instance, &newStatus, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
 		phaseFacts = r.phaseFacts(instance, &newStatus, filteredPods, inactivePods...)
 	}
+	newStatus.SchedulingProgress = podSchedulingProgress(instance, filteredPods, inactivePods, deleted)
 	setOperationPhase(instance, &newStatus, phaseFacts)
 	if phaseCompletionSatisfied(phaseFacts, &newStatus) {
 		// Latch phase completion separately from serving readiness: external

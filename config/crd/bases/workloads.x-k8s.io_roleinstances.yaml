@@ -502,6 +502,26 @@ spec:
                   a full RoleInstance recreation.
                 format: int32
                 type: integer
+              schedulingProgress:
+                description: SchedulingProgress reports Pod bindings for observedGeneration.
+                  Absence means unknown.
+                properties:
+                  expectedPods:
+                    description: ExpectedPods includes slots whose Pods have not been
+                      created yet.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  scheduledPods:
+                    description: ScheduledPods counts slots with a non-terminating,
+                      controlled Pod assigned to a node.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                required:
+                - expectedPods
+                - scheduledPods
+                type: object
               updateRevision:
                 description: UpdateRevision is a hash value that changes when the
                   spec is changed.

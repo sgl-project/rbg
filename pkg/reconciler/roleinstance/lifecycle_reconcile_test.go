@@ -1382,6 +1382,7 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 						// member must survive until the pending update is authorized.
 						ri.Spec.UpdatePolicy = nil
 						ri.Status.CurrentRevision = "old"
+						pod.Spec.NodeName = "node"
 						instanceutil.WriteRevisionHash(pod, "old")
 						ri.Labels = map[string]string{constants.RoleInstanceLifecycleHookStateKey: string(constants.RoleInstanceHookStatePreUpdate), "example.org/update": "yes"}
 						ri.Annotations = map[string]string{constants.RoleInstanceLifecycleHookSignalLabelKeys: "example.org/update"}
@@ -1479,13 +1480,15 @@ func TestLifecycleFirstObservationAndInterruptedCompletion(t *testing.T) {
 					require.NoError(t, c.Get(ctx, key, &pod))
 					require.Nil(t, pod.DeletionTimestamp)
 					require.Equal(t, "old", live.Status.CurrentRevision)
+					require.Equal(t, &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 1, ScheduledPods: 1}, live.Status.SchedulingProgress)
 					require.Equal(t, "yes", live.Labels["example.org/update"])
 					live = step()
 				}
 				delete(live.Labels, "example.org/update")
 				require.NoError(t, c.Update(ctx, live))
-				step()
+				live = step()
 				require.True(t, apierrors.IsNotFound(c.Get(ctx, key, &v1.Pod{})))
+				require.Equal(t, &workloadsv1alpha2.PodSchedulingProgress{ExpectedPods: 1}, live.Status.SchedulingProgress)
 			case "lost Running write":
 				require.Equal(t, "yes", live.Labels["example.org/recover"])
 				require.Equal(t, workloadsv1alpha2.RoleInstancePhaseRecovering, live.Status.Phase)

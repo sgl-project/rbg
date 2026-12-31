@@ -188,6 +188,7 @@ func TestReconcileListFailureReportsDegraded(t *testing.T) {
 	ctx := context.Background()
 	h := newCachedRollbackReconciler(t)
 	set := h.advanceSetCache(t)
+	set.Status.SchedulingProgress = &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{BatchID: "old", ExpectedPods: 1, ScheduledPods: 1}
 	set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
 		Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: v1.ConditionFalse,
 		Reason: constants.DegradedReasonAsExpected, ObservedGeneration: set.Generation,
@@ -205,6 +206,7 @@ func TestReconcileListFailureReportsDegraded(t *testing.T) {
 	require.ErrorIs(t, err, listErr)
 	require.Zero(t, h.control.syncCalls)
 	got := h.advanceSetCache(t)
+	require.Nil(t, got.Status.SchedulingProgress)
 	require.Len(t, got.Status.Conditions, 1)
 	require.Equal(t, v1.ConditionUnknown, got.Status.Conditions[0].Status)
 	require.Equal(t, constants.DegradedReasonObservationIncomplete, got.Status.Conditions[0].Reason)
@@ -229,7 +231,7 @@ func (h *failingRevisionHistory) CreateControllerRevision(metav1.Object, *apps.C
 	return nil, h.err
 }
 
-func TestRevisionFailureRefreshesOnlyDegraded(t *testing.T) {
+func TestRevisionFailureRefreshesDegradedAndClearsSchedulingProgress(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		failList int
@@ -240,6 +242,10 @@ func TestRevisionFailureRefreshesOnlyDegraded(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newCachedRollbackReconciler(t)
+			set := h.advanceSetCache(t)
+			set.Status.SchedulingProgress = &workloadsv1alpha2.RoleInstanceSetSchedulingProgress{BatchID: "old", ExpectedPods: 1, ScheduledPods: 1}
+			require.NoError(t, h.api.Status().Update(context.Background(), set))
+			h.advanceSetCache(t)
 			history := &failingRevisionHistory{failList: tc.failList, err: errors.New("revision failed")}
 			h.control.core.controllerHistory = history
 			h.reconciler.control = h.control.core
@@ -250,6 +256,7 @@ func TestRevisionFailureRefreshesOnlyDegraded(t *testing.T) {
 			_, err := h.reconciler.Reconcile(context.Background(), h.request)
 			require.ErrorIs(t, err, history.err)
 			got := h.advanceSetCache(t)
+			require.Nil(t, got.Status.SchedulingProgress)
 			require.Len(t, got.Status.Conditions, 1)
 			cond := got.Status.Conditions[0]
 			require.Equal(t, workloadsv1alpha2.RoleInstanceSetDegraded, cond.Type)

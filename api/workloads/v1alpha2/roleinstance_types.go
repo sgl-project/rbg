@@ -261,11 +261,26 @@ type RoleInstanceComponent struct {
 	Template corev1.PodTemplateSpec `json:"template"`
 }
 
+// PodSchedulingProgress counts distinct Pod slots in the desired components.
+type PodSchedulingProgress struct {
+	// ExpectedPods includes slots whose Pods have not been created yet.
+	// +kubebuilder:validation:Minimum=0
+	ExpectedPods int64 `json:"expectedPods"`
+
+	// ScheduledPods counts slots with a non-terminating, controlled Pod assigned to a node.
+	// +kubebuilder:validation:Minimum=0
+	ScheduledPods int64 `json:"scheduledPods"`
+}
+
 // RoleInstanceStatus defines the observed state of RoleInstance
 type RoleInstanceStatus struct {
 	// ObservedGeneration is the most recent generation observed for this RoleInstance. It corresponds to the
 	// RoleInstance's generation, which is updated on mutation by the API Server.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// SchedulingProgress reports Pod bindings for observedGeneration. Absence means unknown.
+	// +optional
+	SchedulingProgress *PodSchedulingProgress `json:"schedulingProgress,omitempty"`
 
 	// Phase is the optional instance-level lifecycle phase. It records the stage the
 	// instance has entered, is not a readiness or success verdict, is not copied by

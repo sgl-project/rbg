@@ -153,7 +153,7 @@ func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSe
 	var state constants.RoleInstanceLifecycleStateType
 	switch lifecycle.GetRoleInstanceLifecycleState(instance) {
 	case "", constants.RoleInstanceLifecycleStateNormal:
-		if msg, ok := lifecycle.PendingHookHold(gs, instance); ok && !isSpecifiedDelete(gs, instance) && opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
+		if msg, ok := lifecycle.PendingHookHold(gs, instance); ok && !IsSpecifiedDelete(gs, instance) && opts.CheckRoleInstanceUpdateCompleted(instance) == nil {
 			return true, res.DelayDuration, rc.lifecycleControl.ReleaseHookHold(instance, msg)
 		}
 	case constants.RoleInstanceLifecycleStateUpdating:
@@ -272,6 +272,7 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 			res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 			if res.InPlaceUpdate {
 				if res.UpdateErr == nil {
+					instance.Status.SchedulingProgress = nil
 					rc.recorder.Eventf(set, v1.EventTypeNormal, "SuccessfulUpdateInstanceInPlace", "successfully update instance %s in-place(revision %v)", instance.Name, updateRevision.Name)
 					utils.ResourceVersionExpectations.Expect(&metav1.ObjectMeta{UID: instance.UID, ResourceVersion: res.NewResourceVersion})
 					return res.DelayDuration, nil
@@ -373,6 +374,7 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 	res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 	if res.InPlaceUpdate {
 		if res.UpdateErr == nil {
+			instance.Status.SchedulingProgress = nil
 			// The spec moved without replacing the object; when the revision
 			// changes Pod-affecting fields the stamped policy makes the
 			// RoleInstance controller rebuild the member Pods. Use a distinct

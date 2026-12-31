@@ -99570,6 +99570,26 @@ spec:
                   a full RoleInstance recreation.
                 format: int32
                 type: integer
+              schedulingProgress:
+                description: SchedulingProgress reports Pod bindings for observedGeneration.
+                  Absence means unknown.
+                properties:
+                  expectedPods:
+                    description: ExpectedPods includes slots whose Pods have not been
+                      created yet.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  scheduledPods:
+                    description: ScheduledPods counts slots with a non-terminating,
+                      controlled Pod assigned to a node.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                required:
+                - expectedPods
+                - scheduledPods
+                type: object
               updateRevision:
                 description: UpdateRevision is a hash value that changes when the
                   spec is changed.
@@ -100018,6 +100038,33 @@ spec:
                 - partition
                 - replicas
                 - updateRevision
+                type: object
+              schedulingProgress:
+                description: |-
+                  SchedulingProgress reports Pod bindings for the current replica batch at observedGeneration.
+                  Absence means the batch has not been observed or its membership is ambiguous.
+                properties:
+                  batchID:
+                    description: BatchID identifies the set generation and membership,
+                      including annotation-only changes.
+                    minLength: 1
+                    type: string
+                  expectedPods:
+                    description: ExpectedPods includes Pods of replicas that have
+                      not been created yet.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  scheduledPods:
+                    description: ScheduledPods counts bound Pod slots in current,
+                      non-terminating RoleInstances.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                required:
+                - batchID
+                - expectedPods
+                - scheduledPods
                 type: object
               updateRevision:
                 description: UpdateRevision, if not empty, indicates the latest revision
