@@ -103,6 +103,16 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 		}
 		return true, RestartBudgetRequeueAfter, nil
 	}
+	// Scale runs before individual updates and can itself delete an entire
+	// gang. Reject an unusable target before either path can replace Pods.
+	// Gang preflight also evaluates members already at the target revision.
+	if len(pods) > 0 && (isGangSchedulingEnabled(updateInstance) || slices.ContainsFunc(pods, func(p *v1.Pod) bool {
+		return !instanceutil.EqualToRevisionHash("", p, selectedControllerRevision(updateRevision))
+	})) {
+		if err := componentdiscovery.ValidateUpdate(updateInstance); err != nil {
+			return true, 0, err
+		}
+	}
 	// Record node bindings for in-place scheduling.
 	// Piggybacks on the already-fetched pods — no additional API calls.
 	RecordNodeBindings(c.bindings, updateInstance, pods)

@@ -117,10 +117,39 @@ func InjectComponentDiscovery(pod *corev1.Pod, instance *workloadsv1alpha2.RoleI
 		return nil
 	}
 
-	cfg, err := ParseComponentDiscoveryConfig(annotationValue)
+	env, err := resolveDiscovery(annotationValue, instance)
 	if err != nil {
 		return fmt.Errorf("pod %s: %w", pod.Name, err)
 	}
+	for _, variable := range env {
+		injectEnvVarIntoPod(pod, variable)
+	}
+	delete(pod.Annotations, ComponentDiscoveryAnnotationKey)
+	return nil
+}
+
+// ValidateUpdate checks the same inputs as Pod creation without mutating the
+// target templates. A scaled-down component has no replacement Pods to inject.
+func ValidateUpdate(instance *workloadsv1alpha2.RoleInstance) error {
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		raw, ok := component.Template.Annotations[ComponentDiscoveryAnnotationKey]
+		if !ok || (component.Size != nil && *component.Size == 0) {
+			continue
+		}
+		if _, err := resolveDiscovery(raw, instance); err != nil {
+			return fmt.Errorf("component %s: %w", component.Name, err)
+		}
+	}
+	return nil
+}
+
+func resolveDiscovery(raw string, instance *workloadsv1alpha2.RoleInstance) ([]corev1.EnvVar, error) {
+	cfg, err := ParseComponentDiscoveryConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	env := make([]corev1.EnvVar, 0, len(cfg.AddressRefs)+len(cfg.PortRefs))
 
 	// Build lookup maps from the RoleInstance spec.
 	compServiceName := make(map[string]string, len(instance.Spec.Components))
@@ -128,33 +157,27 @@ func InjectComponentDiscovery(pod *corev1.Pod, instance *workloadsv1alpha2.RoleI
 		compServiceName[comp.Name] = comp.ServiceName
 	}
 
-	// 1. Inject address env vars.
 	for _, ref := range cfg.AddressRefs {
 		svcName, exists := compServiceName[ref.Component]
 		if !exists {
-			return fmt.Errorf("pod %s: component-discovery addressRef references unknown component %q", pod.Name, ref.Component)
+			return nil, fmt.Errorf("component-discovery addressRef references unknown component %q", ref.Component)
 		}
 		// Pod naming convention for ComponentsTemplateType:
 		//   <instanceName>-<componentName>-<id>
 		// FQDN: <podName>.<serviceName>.<namespace>.svc.cluster.local
 		targetPodName := fmt.Sprintf("%s-%s-%d", instance.Name, ref.Component, ref.Index)
 		fqdn := fmt.Sprintf("%s.%s.%s.svc.cluster.local", targetPodName, svcName, instance.Namespace)
-		injectEnvVarIntoPod(pod, ref.Env, fqdn)
+		env = append(env, corev1.EnvVar{Name: ref.Env, Value: fqdn})
 	}
 
-	// 2. Inject port env vars.
 	for _, ref := range cfg.PortRefs {
 		portValue, err := resolvePortRef(ref, instance)
 		if err != nil {
-			return fmt.Errorf("pod %s: %w", pod.Name, err)
+			return nil, err
 		}
-		injectEnvVarIntoPod(pod, ref.Env, portValue)
+		env = append(env, corev1.EnvVar{Name: ref.Env, Value: portValue})
 	}
-
-	// 3. Remove the annotation — it is a controller directive, not a pod-level annotation.
-	delete(pod.Annotations, ComponentDiscoveryAnnotationKey)
-
-	return nil
+	return env, nil
 }
 
 // resolvePortRef resolves a ComponentPortRef to a port value string by looking up the
@@ -183,8 +206,7 @@ func resolvePortRef(ref ComponentPortRef, instance *workloadsv1alpha2.RoleInstan
 }
 
 // injectEnvVarIntoPod appends or replaces an env var in every container and init container.
-func injectEnvVarIntoPod(pod *corev1.Pod, name, value string) {
-	env := corev1.EnvVar{Name: name, Value: value}
+func injectEnvVarIntoPod(pod *corev1.Pod, env corev1.EnvVar) {
 	for i := range pod.Spec.Containers {
 		pod.Spec.Containers[i].Env = appendOrReplaceEnv(pod.Spec.Containers[i].Env, env)
 	}

@@ -65,6 +65,7 @@ func TestRecreateDeclinesMemberUpdatesOnlyAcrossRevisions(t *testing.T) {
 func TestComponentDiscoveryUpdate(t *testing.T) {
 	const key = componentdiscovery.ComponentDiscoveryAnnotationKey
 	const ref = `{"addressRefs":[{"env":"HOST","component":"main"}]}`
+	const port = `{"portRefs":[{"env":"PORT","component":"main","portName":"http"}]}`
 	for _, tc := range []struct {
 		name                       string
 		oldConfig, newConfig       string
@@ -78,6 +79,8 @@ func TestComponentDiscoveryUpdate(t *testing.T) {
 		{"remove reference", ref, "", false, false, false},
 		{"change index", ref, `{"addressRefs":[{"env":"HOST","component":"main","index":1}]}`, false, false, false},
 		{"equivalent config", ref, `{"addressRefs": [{"component":"main","index":0,"env":"HOST"}]}`, false, false, true},
+		{"change port", port, `{"portRefs":[{"env":"PORT","component":"main","portName":"rpc"}]}`, false, false, false},
+		{"equivalent port", port, `{"portRefs": [{"portName":"http","component":"main","env":"PORT","index":0}]}`, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ri := &workloadsv1alpha2.RoleInstance{
@@ -91,6 +94,7 @@ func TestComponentDiscoveryUpdate(t *testing.T) {
 					}}},
 				}},
 			}
+			ri.Annotations = map[string]string{"main.http": "8080", "main.rpc": "8090"}
 			peer := &ri.Spec.Components[1].Template
 			if tc.oldConfig != "" {
 				peer.Annotations = map[string]string{key: tc.oldConfig}
@@ -102,6 +106,8 @@ func TestComponentDiscoveryUpdate(t *testing.T) {
 			require.NoError(t, err)
 			pod := pods[0]
 			require.NoError(t, componentdiscovery.InjectComponentDiscovery(pod, ri))
+			oldHash := pod.Labels[apps.ControllerRevisionHashLabelKey]
+			require.NotEmpty(t, oldHash)
 			if tc.changeService {
 				ri.Spec.Components[0].ServiceName = "target-b"
 			}
@@ -124,6 +130,10 @@ func TestComponentDiscoveryUpdate(t *testing.T) {
 			live := &v1.Pod{}
 			require.NoError(t, client.Get(t.Context(), types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, live))
 			require.NotContains(t, live.Annotations, key)
+			if !tc.wantInPlace {
+				require.Equal(t, oldHash, live.Labels[apps.ControllerRevisionHashLabelKey])
+				require.Equal(t, "peer:v1", live.Spec.Containers[0].Image)
+			}
 		})
 	}
 }

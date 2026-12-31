@@ -110,6 +110,27 @@ func makePodWithAnnotation(name string, annotationValue string) *corev1.Pod {
 	return pod
 }
 
+func TestValidateUpdate(t *testing.T) {
+	instance := makeTestInstance("demo", "default", []workloadsv1alpha2.RoleInstanceComponent{
+		{Name: "main", ServiceName: "svc", Size: int32Ptr(1)},
+		{Name: "peer", Size: int32Ptr(1)},
+	}, nil)
+	peer := &instance.Spec.Components[1]
+	peer.Template.Annotations = map[string]string{
+		ComponentDiscoveryAnnotationKey: `{"addressRefs":[{"env":"HOST","component":"absent"}]}`,
+	}
+	require.ErrorContains(t, ValidateUpdate(instance), "unknown component")
+	peer.Template.Annotations[ComponentDiscoveryAnnotationKey] = `{"portRefs":[{"env":"PORT","component":"main","portName":"http"}]}`
+	require.ErrorContains(t, ValidateUpdate(instance), "cannot resolve port")
+	peer.Size = int32Ptr(0)
+	require.NoError(t, ValidateUpdate(instance))
+	peer.Size = int32Ptr(1)
+	instance.Annotations = map[string]string{"main.http": "8080"}
+	before := instance.DeepCopy()
+	require.NoError(t, ValidateUpdate(instance))
+	require.Equal(t, before, instance)
+}
+
 func TestInjectComponentDiscovery_AddressRef(t *testing.T) {
 	instance := makeTestInstance(
 		"llm-prefill-prefill-abc12",
