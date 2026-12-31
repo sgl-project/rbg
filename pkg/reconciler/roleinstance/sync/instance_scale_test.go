@@ -81,7 +81,7 @@ func TestGangRevisionDecision(t *testing.T) {
 			pods[1].Labels[apps.ControllerRevisionHashLabelKey] = tc.hash
 			c, _ := restartScaleClient(t, instance, pods, interceptor.Funcs{})
 			control := New(c, c, record.NewFakeRecorder(10), nil).(*realControl)
-			diff, err := control.calculateDiffsWithExpectation(ctx, instance, old, target, history, pods, nil)
+			diff, err := control.calculateDiffsWithExpectation(ctx, instance, restartSnapshot{pods: pods}, target, history, pods, nil)
 			require.NoError(t, err)
 			require.Len(t, diff.toDeletePod, tc.wantDeletes)
 			require.ElementsMatch(t, pods[len(pods)-tc.wantDeletes:], diff.toDeletePod)
@@ -111,7 +111,7 @@ func TestGangRevisionDecision(t *testing.T) {
 		control := New(c, c, record.NewFakeRecorder(10), nil).(*realControl)
 		check := func(active []*corev1.Pod, want *corev1.Pod) {
 			t.Helper()
-			diff, err := control.calculateDiffsWithExpectation(ctx, instance, old, target, history, active, nil)
+			diff, err := control.calculateDiffsWithExpectation(ctx, instance, restartSnapshot{pods: active}, target, history, active, nil)
 			require.NoError(t, err)
 			require.Equal(t, 1, diff.toDeleteNum)
 			require.Equal(t, []*corev1.Pod{want}, diff.toDeletePod)
@@ -2002,7 +2002,7 @@ func TestReleaseCompletedRestartWave(t *testing.T) {
 	failedReplacement := newPod.DeepCopy()
 	failedReplacement.Status.Phase = corev1.PodFailed
 	assert.True(t, ctrl.shouldRecreateInstanceGuarded(context.Background(), instance, []*corev1.Pod{failedReplacement}, nil, fresh))
-	assert.Greater(t, ctrl.checkRestartBackoff(instance, fresh, []*corev1.Pod{failedReplacement}, nil), time.Duration(0),
+	assert.Greater(t, ctrl.checkRestartBackoff(instance, fresh, []*corev1.Pod{failedReplacement}), time.Duration(0),
 		"backoff must bound the second recreation after wave completion")
 }
 
@@ -2758,7 +2758,7 @@ func TestCheckRestartBackoff(t *testing.T) {
 	t.Run("RestartPolicy=None: no backoff", func(t *testing.T) {
 		inst := instance.DeepCopy()
 		inst.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{Type: workloadsv1alpha2.RestartPolicyNone}
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result)
 	})
 
@@ -2768,13 +2768,13 @@ func TestCheckRestartBackoff(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "pod-0"},
 			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 		}
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{runningPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{runningPod})
 		assert.Equal(t, time.Duration(0), result)
 	})
 
 	t.Run("no LastRestartTime: no backoff (first restart)", func(t *testing.T) {
 		inst := instance.DeepCopy()
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result)
 	})
 
@@ -2785,7 +2785,7 @@ func TestCheckRestartBackoff(t *testing.T) {
 		inst.Status.RestartCount = 1
 		inst.Spec.RestartPolicyConfig.BaseDelaySeconds = ptr.To(int32(30))
 		inst.Spec.RestartPolicyConfig.MaxDelaySeconds = ptr.To(int32(600))
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod})
 		assert.Greater(t, result, time.Duration(0))
 		assert.LessOrEqual(t, result, 30*time.Second)
 	})
@@ -2797,7 +2797,7 @@ func TestCheckRestartBackoff(t *testing.T) {
 		inst.Status.RestartCount = 1
 		inst.Spec.RestartPolicyConfig.BaseDelaySeconds = ptr.To(int32(30))
 		inst.Spec.RestartPolicyConfig.MaxDelaySeconds = ptr.To(int32(600))
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result)
 	})
 }
@@ -3388,7 +3388,7 @@ func TestCheckRestartBackoff_Branches(t *testing.T) {
 			{Type: workloadsv1alpha2.RoleInstanceRestarting, Status: corev1.ConditionTrue},
 		}
 
-		result := c.checkRestartBackoff(inst, fresh, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, fresh, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result, "fresh Restarting=True should skip backoff")
 	})
 
@@ -3404,7 +3404,7 @@ func TestCheckRestartBackoff_Branches(t *testing.T) {
 			Status: corev1.ConditionTrue,
 		})
 
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result, "informer Restarting=True should skip backoff")
 	})
 
@@ -3425,7 +3425,7 @@ func TestCheckRestartBackoff_Branches(t *testing.T) {
 			{Type: workloadsv1alpha2.RoleInstanceReady, Status: corev1.ConditionTrue},
 		}
 
-		result := c.checkRestartBackoff(inst, fresh, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, fresh, []*corev1.Pod{failedPod})
 		assert.Greater(t, result, time.Duration(0), "fresh Restarting=False should override stale informer Restarting=True")
 	})
 
@@ -3437,7 +3437,7 @@ func TestCheckRestartBackoff_Branches(t *testing.T) {
 		inst.Spec.RestartPolicyConfig.BaseDelaySeconds = ptr.To(int32(0))
 		inst.Spec.RestartPolicyConfig.MaxDelaySeconds = ptr.To(int32(0))
 
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result, "backoff disabled when baseDelay=0 and maxDelay=0")
 	})
 
@@ -3452,7 +3452,7 @@ func TestCheckRestartBackoff_Branches(t *testing.T) {
 		fresh := inst.DeepCopy()
 		fresh.Status.RestartCount = 1
 
-		result := c.checkRestartBackoff(inst, fresh, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, fresh, []*corev1.Pod{failedPod})
 		assert.Greater(t, result, time.Duration(0))
 		assert.LessOrEqual(t, result, 30*time.Second,
 			"with fresh RestartCount=1, delay should be ~30s (not 480s from informer's count=5)")
@@ -3469,7 +3469,7 @@ func TestCheckRestartBackoff_Branches(t *testing.T) {
 		fresh := inst.DeepCopy()
 		fresh.Status.LastRestartTime = nil
 
-		result := c.checkRestartBackoff(inst, fresh, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, fresh, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result, "fresh LastRestartTime=nil means no backoff")
 	})
 
@@ -3486,7 +3486,7 @@ func TestCheckRestartBackoff_Branches(t *testing.T) {
 		// Not Ready so shouldRecreateInstance returns false
 		inst.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{}
 
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result,
 			"backoff should not freeze updates when Generation != ObservedGeneration")
 	})
@@ -3504,7 +3504,7 @@ func TestCheckRestartBackoff_Branches(t *testing.T) {
 		// Not Ready so shouldRecreateInstance returns false
 		inst.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{}
 
-		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod}, nil)
+		result := c.checkRestartBackoff(inst, nil, []*corev1.Pod{failedPod})
 		assert.Equal(t, time.Duration(0), result,
 			"backoff should not freeze rolling updates when CurrentRevision != UpdateRevision")
 	})
@@ -5374,7 +5374,7 @@ func TestGangLossScope(t *testing.T) {
 	ri.Status.LastReadyGeneration = ri.Generation
 	t.Cleanup(func() { plannedGangDeletes.Delete(instanceKey(ri)) })
 	// The first DELETE succeeded, the second failed.
-	rememberGangDeletes(ri, pods[:1])
+	recordGangDelete(ri, pods[0], gangDeleting)
 	require.False(t, shouldRecreateInstance(ri, pods[1:], nil))
 	require.True(t, shouldRecreateInstance(ri, nil, nil), "the unhandled sibling is missing")
 	replacement := pods[0].DeepCopy()
@@ -5390,17 +5390,32 @@ func TestGangLossScope(t *testing.T) {
 	other.Status.ObservedGeneration = other.Generation
 	other.Status.LastReadyGeneration = other.Generation
 	require.True(t, shouldRecreateInstance(other, pods[1:], nil))
-	observeGangReplacements(ri, []*corev1.Pod{replacement})
+	gangDeletesFor(ri).observe(ri, []*corev1.Pod{replacement})
 	require.True(t, shouldRecreateInstance(ri, pods[1:], nil), "a replacement can itself disappear")
 }
 
-// TestGangDeleteKeepsIncarnationBaselines covers the baseline pruning that
-// follows an accepted gang-member deletion. The allowance bound to the deleted
-// incarnation must survive: while the Pod watch lags, the same Pod can still be
-// observed as active, and without its baseline that stale observation reads as
-// a fresh crash and starts a spurious restart wave. A same-name replacement
-// has a different UID and cannot inherit the allowance, so its crashes still
-// count.
+func TestGangDeletePreservesNewerBaseline(t *testing.T) {
+	ri, pods := restartScaleFixture()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	t.Cleanup(func() { waveDeletesIssued.Delete(instanceKey(ri)) })
+	old := pods[0]
+	replacement := old.DeepCopy()
+	replacement.UID = "replacement"
+	replacement.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", RestartCount: 1, ImageID: "new"}}
+	ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		old.Name: {"main": {PodUID: replacement.UID, ImageID: "old"}, "legacy": {ImageID: "old"}},
+	})
+
+	// The replacement has already updated its image when the old DELETE is confirmed.
+	markWaveDeleteIssued(ri, old)
+	for _, baselines := range []map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		ri.Status.RestartContainerBaselines, ri.Status.InPlaceUpdateContainerBaselines,
+	} {
+		require.NotContains(t, baselines[old.Name], "legacy")
+		require.True(t, isContainerRestartExpected(replacement, baselines))
+	}
+}
+
 // TestGangAmbiguousDeletePrunesLegacyBaselines covers the baseline pruning on
 // the resolve path: when an ambiguous DELETE is later confirmed applied
 // against live state, the member's legacy UID-less allowance must be retired
@@ -5510,7 +5525,7 @@ func TestGangReplacementLossBeforeObservation(t *testing.T) {
 		require.NoError(t, err)
 		d := gangDeletesFor(instance)
 		require.NotNil(t, d)
-		require.Contains(t, d.replacements, pods[0].Name, "creation evidence recorded")
+		require.Equal(t, gangCreated, d.members[pods[0].Name].phase, "creation evidence recorded")
 
 		// The replacement is force-deleted before the informer ever showed it;
 		// the snapshot still lists only the sibling's replacement.
@@ -5534,47 +5549,60 @@ func TestGangReplacementLossBeforeObservation(t *testing.T) {
 		require.True(t, instance.Status.RestartBudgetExhausted, "the budget must charge the lost replacement")
 	})
 
-	t.Run("replacement hidden by watch lag keeps the wave moving", func(t *testing.T) {
-		ctx := context.Background()
-		instance, pods := mkFixture(t)
-		c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
-		_, _, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, []*corev1.Pod{pods[0], pods[1]}, nil)
-		require.NoError(t, err)
-		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, nil, nil)
-		require.NoError(t, err)
-		d := gangDeletesFor(instance)
-		require.Contains(t, d.replacements, pods[0].Name)
-
-		// Both replacements exist live; the informer only shows the sibling's.
-		live := &corev1.PodList{}
-		require.NoError(t, c.List(ctx, live))
-		var shown []*corev1.Pod
-		for i := range live.Items {
-			if live.Items[i].Name == pods[1].Name {
-				shown = append(shown, &live.Items[i])
+	for _, tc := range []struct {
+		name             string
+		stale, unlimited bool
+	}{
+		{name: "missing from cache"},
+		{name: "old UID still cached", stale: true},
+		{name: "unlimited with empty cache", unlimited: true},
+		{name: "unlimited with stale UID", stale: true, unlimited: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			instance, pods := mkFixture(t)
+			if tc.unlimited {
+				instance.Spec.RestartPolicyConfig.MaxGroupRestarts = nil
 			}
-		}
-		require.Len(t, shown, 1)
+			c, control := restartScaleClient(t, instance, pods, interceptor.Funcs{})
+			scale := func(snapshot []*corev1.Pod) time.Duration {
+				t.Helper()
+				_, delay, err := control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, snapshot, nil)
+				require.NoError(t, err)
+				return delay
+			}
+			scale(pods)
+			scale(nil)
+			var cached []*corev1.Pod
+			if tc.stale {
+				cached = pods
+			} else if !tc.unlimited {
+				sibling := &corev1.Pod{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pods[1]), sibling))
+				cached = []*corev1.Pod{sibling}
+			}
+			// Both replacements are live. Neither stale nor absent observations
+			// should start a restart or cause another round of DELETEs.
+			require.Positive(t, scale(cached))
+			require.Zero(t, instance.Status.RestartCount)
+			require.False(t, instance.Status.RestartBudgetExhausted)
+			live := &corev1.PodList{}
+			require.NoError(t, c.List(ctx, live))
+			require.Len(t, live.Items, 2)
 
-		// The live read finds the hidden replacement active: watch lag. The
-		// evidence is kept so the next reconcile live-reads the slot again
-		// until the informer shows the Pod; no budget charge, no error.
-		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, shown, nil)
-		require.NoError(t, err)
-		d = gangDeletesFor(instance)
-		require.NotNil(t, d)
-		require.Contains(t, d.replacements, pods[0].Name, "the surveillance survives watch lag")
-		require.False(t, instance.Status.RestartBudgetExhausted)
-
-		// If the replacement vanishes inside the watch-lag window, the next
-		// live read confirms absence and charges the budget: the old pods
-		// exemption no longer masks the loss.
-		require.NoError(t, c.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: instance.Namespace, Name: pods[0].Name}}))
-		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, shown, nil)
-		require.NoError(t, err)
-		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID), "a loss inside the invisibility window is real")
-		require.True(t, instance.Status.RestartBudgetExhausted)
-	})
+			// Lose a replacement before the watch advances. The same cached
+			// snapshot must now result in a real group fault.
+			require.NoError(t, c.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: instance.Namespace, Name: pods[0].Name}}))
+			scale(cached)
+			if tc.unlimited {
+				require.EqualValues(t, 1, instance.Status.RestartCount)
+				require.NoError(t, c.List(ctx, live))
+				require.Empty(t, live.Items)
+			} else {
+				require.True(t, instance.Status.RestartBudgetExhausted)
+			}
+		})
+	}
 }
 
 // TestGangRebuildEventEmittedOnce covers event discipline on snapshot replay:
@@ -5675,6 +5703,13 @@ func TestGangRebuildEventNamesTrigger(t *testing.T) {
 	}
 }
 
+// TestGangDeleteKeepsIncarnationBaselines covers the baseline pruning that
+// follows an accepted gang-member deletion. The allowance bound to the deleted
+// incarnation must survive: while the Pod watch lags, the same Pod can still be
+// observed as active, and without its baseline that stale observation reads as
+// a fresh crash and starts a spurious restart wave. A same-name replacement
+// has a different UID and cannot inherit the allowance, so its crashes still
+// count.
 func TestGangDeleteKeepsIncarnationBaselines(t *testing.T) {
 	ctx := context.Background()
 	revision := func(image string) *apps.ControllerRevision {
@@ -6008,8 +6043,8 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		require.NoError(t, err)
 		d := gangDeletesFor(instance)
 		require.NotNil(t, d)
-		require.Equal(t, pods[0].UID, d.pods[pods[0].Name], "the exemption is keyed to the deleted incarnation")
-		require.NotEqual(t, "external-replacement", string(d.pods[pods[0].Name]))
+		require.Equal(t, pods[0].UID, d.members[pods[0].Name].oldUID, "the exemption is keyed to the deleted incarnation")
+		require.NotEqual(t, "external-replacement", string(d.members[pods[0].Name].oldUID))
 		require.True(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
 		require.False(t, plannedGangLoss(instance, pods[0].Name, "external-replacement"))
 	})
@@ -6047,7 +6082,7 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		require.ErrorContains(t, err, "resolve gang delete of pod "+pods[0].Name)
 		d := gangDeletesFor(instance)
 		require.NotNil(t, d)
-		require.Contains(t, d.uncertain, pods[0].Name, "the outcome stays unsettled")
+		require.Equal(t, gangDeleteUncertain, d.members[pods[0].Name].phase, "the outcome stays unsettled")
 		require.False(t, plannedGangLoss(instance, pods[0].Name, pods[0].UID))
 		require.False(t, instance.Status.RestartBudgetExhausted, "no charge on a guess")
 	})
@@ -6070,7 +6105,7 @@ func TestGangDeleteOutcomeAccounting(t *testing.T) {
 		_, _, err = control.Scale(ctx, instance, nil, target, []*apps.ControllerRevision{target}, nil, nil)
 		require.NoError(t, err)
 		d := gangDeletesFor(instance)
-		require.Contains(t, d.replacements, pods[0].Name)
+		require.Equal(t, gangCreated, d.members[pods[0].Name].phase)
 
 		// The informer has not shown the replacement yet and the live read
 		// fails: the reconcile surfaces the error instead of dropping or
@@ -6143,7 +6178,9 @@ func TestParallelGangCreationTracksSuccessfulSlots(t *testing.T) {
 			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
 			ri.Spec.Components[0].Size = ptr.To[int32](7)
 			t.Cleanup(func() { plannedGangDeletes.Delete(instanceKey(ri)) })
-			rememberGangDeletes(ri, pods)
+			for _, pod := range pods {
+				recordGangDelete(ri, pod, gangDeleting)
+			}
 			// Synchronize the four workers of the third batch just before they
 			// return, so no worker finishes recording before its peers start.
 			arrived := make(chan struct{}, 4)
@@ -6188,9 +6225,9 @@ func TestParallelGangCreationTracksSuccessfulSlots(t *testing.T) {
 			require.NoError(t, c.List(ctx, live))
 			d := gangDeletesFor(ri)
 			require.NotNil(t, d)
-			require.Len(t, d.replacements, len(live.Items))
+			require.Len(t, d.members, len(live.Items))
 			for _, pod := range live.Items {
-				require.True(t, d.replacements[pod.Name])
+				require.Equal(t, gangCreated, d.members[pod.Name].phase)
 			}
 		})
 	}

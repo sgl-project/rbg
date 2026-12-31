@@ -56,6 +56,31 @@ import (
 	testutils "sigs.k8s.io/rbgs/test/utils"
 )
 
+type gangBaselineRequeueControl struct{ synccontrol.Interface }
+
+func (gangBaselineRequeueControl) Scale(_ context.Context, instance *workloadsv1alpha2.RoleInstance,
+	_, _ *apps.ControllerRevision, _ []*apps.ControllerRevision, _, _ []*v1.Pod) (bool, time.Duration, error) {
+	instance.Status.SetRestartContainerBaselines(nil)
+	return false, time.Second, nil
+}
+
+func TestGangRequeuePropagatesLastBaselineRemoval(t *testing.T) {
+	ri := newReadinessTestInstance()
+	ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+	rc := revisioncontrol.NewRevisionControl()
+	target, err := rc.NewRevision(ri, 1, new(int32))
+	require.NoError(t, err)
+	status := ri.Status.DeepCopy()
+	status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+		"worker-0": {"main": {ImageID: "legacy"}},
+	})
+	r := &reconciler{revisionControl: rc, syncControl: gangBaselineRequeueControl{}}
+	result := r.syncInstance(context.Background(), ri, status, target, target, []*apps.ControllerRevision{target}, nil, nil)
+	require.NoError(t, result.err)
+	require.Positive(t, result.requeue)
+	require.Empty(t, status.GetRestartContainerBaselines())
+}
+
 func TestInconsistentBaselines(t *testing.T) {
 	tests := []struct {
 		name     string

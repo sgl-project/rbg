@@ -95,24 +95,14 @@ func previousIncarnationPod(pod *v1.Pod, instance *workloadsv1alpha2.RoleInstanc
 	return reference.Name == instance.Name && reference.UID != instance.UID
 }
 
-func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, currentRevision, updateRevision *apps.ControllerRevision,
+func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance, _, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (bool, time.Duration, error) {
-	allPods := append(slices.Clone(pods), inactivePods...)
-	observeGangReplacements(updateInstance, allPods)
-	// Settle ambiguous gang-delete outcomes and unobserved replacement losses
-	// before the budget can charge them and before any new deletion is issued.
-	present := make(map[string]bool, len(allPods))
-	for _, p := range allPods {
-		present[p.Name] = true
-	}
-	if err := c.resolveGangDeletes(ctx, updateInstance); err != nil {
-		return true, 0, err
-	}
-	if err := c.resolveGangReplacementLoss(ctx, updateInstance, present); err != nil {
+	snapshot, err := c.resolveGangDeletes(ctx, updateInstance, append(slices.Clone(pods), inactivePods...))
+	if err != nil {
 		return true, 0, err
 	}
 	// Budget lifecycle precedes backoff, ordinary scale and in-place updates.
-	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), allPods); blocked || err != nil {
+	if blocked, err := c.reconcileRestartBudgetOnce(ctx, updateInstance, selectedControllerRevision(updateRevision), snapshot.pods); blocked || err != nil {
 		if err != nil {
 			return true, 0, err
 		}
@@ -122,7 +112,7 @@ func (c *realControl) Scale(ctx context.Context, updateInstance *workloadsv1alph
 	// Piggybacks on the already-fetched pods — no additional API calls.
 	RecordNodeBindings(c.bindings, updateInstance, pods)
 
-	diffRes, err := c.calculateDiffsWithExpectation(ctx, updateInstance, currentRevision, updateRevision, revisions, pods, inactivePods)
+	diffRes, err := c.calculateDiffsWithExpectation(ctx, updateInstance, snapshot, updateRevision, revisions, pods, inactivePods)
 	if err != nil {
 		return true, 0, err
 	}
@@ -432,7 +422,7 @@ func (c *realControl) restartTrackingObservation(ctx context.Context, instance *
 }
 
 func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateInstance *workloadsv1alpha2.RoleInstance,
-	_, updateRevision *apps.ControllerRevision,
+	snapshot restartSnapshot, updateRevision *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod, inactivePods []*v1.Pod) (*expectationDiff, error) {
 
 	// Read fresh restart tracking from API server once, before any restart-policy
@@ -441,15 +431,7 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 	// checkRestartBackoff and shouldRecreateInstance to avoid duplicate API calls.
 	freshInstance := c.restartTrackingObservation(ctx, updateInstance)
 
-	// Check RestartPolicy: if RecreateInstanceOnPodRestart and any pod Failed,
-	// recreate all pods of the instance.
-	// We include inactive pods (Failed/Succeeded) in the check because Failed pods are
-	// filtered out by IsPodActive but must be visible to trigger recreation.
-	allPods := make([]*v1.Pod, 0, len(pods)+len(inactivePods))
-	allPods = append(allPods, pods...)
-	allPods = append(allPods, inactivePods...)
-
-	restartDiff, err := c.calculateRestartDiff(ctx, updateInstance, allPods, pods, inactivePods, freshInstance, updateRevision)
+	restartDiff, err := c.calculateRestartDiff(ctx, updateInstance, snapshot.pods, freshInstance, updateRevision)
 	if err != nil {
 		return restartDiff, err
 	}
@@ -462,6 +444,12 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 		// ordinary deletions below (inactive Failed Pods, scale-in leftovers)
 		// still converge while the pre-restart generation drains.
 		holdCreations = restartDiff.holdCreationsFor
+	}
+
+	// Account for faults immediately, but wait for the informer before
+	// scaling or updating against a stale incarnation.
+	if snapshot.watchLag {
+		return &expectationDiff{requeueAfter: restartWaveDrainRequeueAfter}, nil
 	}
 
 	coreControl := instancecore.New(updateInstance)
@@ -647,7 +635,7 @@ func topologyScaleDiff(instance *workloadsv1alpha2.RoleInstance, prt *instanceco
 	return toScaleNum, toScaleRoleIDS, toDeleteNum, toDeletePods, nil
 }
 
-func (c *realControl) calculateRestartDiff(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, allPods, activePods, inactivePods []*v1.Pod, fresh *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision) (*expectationDiff, error) {
+func (c *realControl) calculateRestartDiff(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, allPods []*v1.Pod, fresh *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision) (*expectationDiff, error) {
 	budgeted := HasRestartBudgetLifecycle(instance)
 	if fresh != nil && !budgeted && HasRestartBudgetLifecycle(fresh) {
 		budgeted = true
@@ -667,7 +655,7 @@ func (c *realControl) calculateRestartDiff(ctx context.Context, instance *worklo
 	}
 	// Release the guard against actual Pod state, never the pending synthetic list.
 	waveOpen := c.releaseCompletedRestartWave(instance, fresh, allPods)
-	if delay := c.checkRestartBackoff(instance, fresh, activePods, inactivePods); delay > 0 {
+	if delay := c.checkRestartBackoff(instance, fresh, allPods); delay > 0 {
 		return &expectationDiff{requeueAfter: delay}, nil
 	}
 	if c.shouldRecreateInstanceGuarded(ctx, instance, allPods, instance.Status.GetRestartContainerBaselines(), fresh) {
@@ -912,7 +900,7 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 		return nil
 	})
 	// DoItSlowly joins every worker even on partial failure. Only the
-	// reconcile goroutine may mutate the shared per-instance slot maps.
+	// reconcile goroutine may mutate the shared per-instance slot map.
 	if createdSlots != nil {
 		close(createdSlots)
 		for slot := range createdSlots {
@@ -951,7 +939,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 				c.emitGangRebuildEvent(instance, gangRebuildTrigger)
 			}
 			if gangRebuild {
-				rememberGangDelete(instance, pod)
+				recordGangDelete(instance, pod, gangDeleting)
 			}
 			handled++
 			continue
@@ -974,7 +962,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 				// earlier request of ours explains the disappearance. A
 				// first-time NotFound is an external loss.
 				if gangRebuild && gangDeleteKnown(instance, pod) {
-					rememberGangDelete(instance, pod)
+					recordGangDelete(instance, pod, gangDeleting)
 				}
 				handled++
 				continue
@@ -982,7 +970,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 			if gangRebuild && ambiguousDeleteError(err) {
 				// The request may have reached the API server and been applied;
 				// settle it against live state before any budget charge.
-				rememberUncertainGangDelete(instance, pod)
+				recordGangDelete(instance, pod, gangDeleteUncertain)
 			}
 			c.recorder.Eventf(instance, v1.EventTypeWarning, "FailedDelete", "failed to delete pod %s: %v", pod.Name, err)
 			return handled, err
@@ -994,7 +982,7 @@ func (c *realControl) deletePods(ctx context.Context, instance *workloadsv1alpha
 				// transition worth an event.
 				c.emitGangRebuildEvent(instance, gangRebuildTrigger)
 			}
-			rememberGangDelete(instance, pod)
+			recordGangDelete(instance, pod, gangDeleting)
 		}
 		handled++
 		c.recorder.Event(instance, v1.EventTypeNormal, "SuccessfulDelete", fmt.Sprintf("succeed to delete pod %s", pod.Name))
@@ -1061,13 +1049,8 @@ func isNotFoundLike(err error) bool {
 // markWaveDeleteIssued records that the Pod's deletion was accepted, so the
 // wave deletion retry does not re-issue it while the pod informer lags.
 func markWaveDeleteIssued(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) {
-	// Retire the allowances that a same-name replacement could inherit: the
-	// legacy UID-less ones, and ones bound to an older incarnation. Allowances
-	// bound to this exact incarnation are kept: a lagging snapshot can still
-	// show the deleted Pod as active, and without its baseline that snapshot
-	// would look like a fresh crash and start a new restart wave.
 	if IsGangSchedulingEnabled(instance) {
-		prunePodRestartBaselines(&instance.Status, pod)
+		prunePodRestartBaselines(&instance.Status, pod.Name)
 	}
 	v, _ := waveDeletesIssued.LoadOrStore(instanceKey(instance), sets.New[string]())
 	if issued, ok := v.(sets.Set[string]); ok {
@@ -1075,27 +1058,24 @@ func markWaveDeleteIssued(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod)
 	}
 }
 
-// prunePodRestartBaselines retires the recorded restart allowances of a Pod
-// whose deletion was just accepted, except those bound to that exact
-// incarnation: a same-name replacement has a different UID and cannot inherit
-// them, while the still-observed old Pod keeps its explanation until the
-// informer catches up. The dual-written baseline fields are pruned in place.
-func prunePodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, pod *v1.Pod) {
+// Only legacy UID-less allowances can transfer across incarnations. A late
+// DELETE confirmation may already see the replacement's own baseline.
+func prunePodRestartBaselines(status *workloadsv1alpha2.RoleInstanceStatus, name string) {
 	prune := func(baselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) {
-		containers, ok := baselines[pod.Name]
+		containers, ok := baselines[name]
 		if !ok {
 			return
 		}
 		kept := make(map[string]workloadsv1alpha2.ContainerUpdateBaseline, len(containers))
 		for container, baseline := range containers {
-			if pod.UID != "" && baseline.PodUID != "" && baseline.PodUID == pod.UID {
+			if baseline.PodUID != "" {
 				kept[container] = baseline
 			}
 		}
 		if len(kept) == 0 {
-			delete(baselines, pod.Name)
+			delete(baselines, name)
 		} else {
-			baselines[pod.Name] = kept
+			baselines[name] = kept
 		}
 	}
 	prune(status.RestartContainerBaselines)
@@ -1242,15 +1222,11 @@ func syncRestartingConditionFromFresh(instance *workloadsv1alpha2.RoleInstance, 
 }
 
 func (c *realControl) checkRestartBackoff(instance *workloadsv1alpha2.RoleInstance,
-	fresh *workloadsv1alpha2.RoleInstance, pods []*v1.Pod, inactivePods []*v1.Pod) time.Duration {
+	fresh *workloadsv1alpha2.RoleInstance, allPods []*v1.Pod) time.Duration {
 	// Only applies when restart policy is RecreateRoleInstanceOnPodRestart
 	if instance.Spec.GetRestartPolicy() != workloadsv1alpha2.RecreateRoleInstanceOnPodRestart {
 		return 0
 	}
-
-	allPods := make([]*v1.Pod, 0, len(pods)+len(inactivePods))
-	allPods = append(allPods, pods...)
-	allPods = append(allPods, inactivePods...)
 
 	// Fast path: if shouldRecreateInstance returns true, backoff is applicable.
 	// Slow path: if it returns false but there are failed pods and a recent
@@ -2019,24 +1995,21 @@ func updateRestartTracking(instance *workloadsv1alpha2.RoleInstance) {
 type gangDeletes struct {
 	owner      types.UID
 	generation int64
-	// pods holds members whose deletion was accepted by the API server (or
-	// whose ambiguous request a live read later confirmed). Their loss must
-	// not spend the restart budget.
-	pods map[string]types.UID
-	// uncertain holds members for which a DELETE was issued but the outcome
-	// is unknown (for example a timeout after the request may have been
-	// applied). They grant no exemption until resolveGangDeletes settles
-	// them against live state.
-	uncertain map[string]types.UID
-	// replacements records the slots this controller created a replacement
-	// for after the rebuild deletes. The entry itself grants nothing; it keeps
-	// the slot under live-read surveillance: while the informer has not yet
-	// shown any Pod in the slot, each reconcile live-reads it, and an absent
-	// or terminating Pod drops the old pods exemption so the loss charges the
-	// budget. The entry is retired by observing any Pod in the slot, live
-	// confirmation of absence, or instance teardown.
-	replacements map[string]bool
+	members    map[string]gangMember
 }
+
+type gangMember struct {
+	oldUID types.UID
+	phase  gangPhase
+}
+
+type gangPhase uint8
+
+const (
+	gangDeleteUncertain gangPhase = iota + 1 // DELETE outcome requires a live read
+	gangDeleting                             // only this phase explains an empty slot
+	gangCreated                              // replacement known, waiting for the informer
+)
 
 // Reconciles for a given namespace/name are serialized by the work queue.
 var plannedGangDeletes sync.Map
@@ -2059,199 +2032,136 @@ func newGangDeletes(instance *workloadsv1alpha2.RoleInstance) *gangDeletes {
 	d := gangDeletesFor(instance)
 	if d == nil {
 		d = &gangDeletes{owner: instance.UID, generation: instance.Generation,
-			pods: make(map[string]types.UID), uncertain: make(map[string]types.UID),
-			replacements: make(map[string]bool)}
+			members: make(map[string]gangMember)}
+		plannedGangDeletes.Store(instanceKey(instance), d)
 	}
 	return d
 }
 
-func rememberGangDeletes(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
-	for _, p := range pods {
-		rememberGangDelete(instance, p)
-	}
-}
-
-// rememberGangDelete records an accepted deletion of one member as a planned
-// loss. Desired members only: scale-in Pods are not part of the rebuilt group.
-func rememberGangDelete(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) {
-	d := newGangDeletes(instance)
-	if d == nil {
+func recordGangDelete(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod, phase gangPhase) {
+	if pod.UID == "" || !IsDesiredMember(instance, pod) {
 		return
 	}
-	if pod.UID != "" && IsDesiredMember(instance, pod) {
-		d.pods[pod.Name] = pod.UID
-		delete(d.uncertain, pod.Name)
-	}
-	if len(d.pods) > 0 || len(d.uncertain) > 0 {
-		plannedGangDeletes.Store(instanceKey(instance), d)
+	if d := newGangDeletes(instance); d != nil {
+		d.members[pod.Name] = gangMember{oldUID: pod.UID, phase: phase}
 	}
 }
 
-// rememberUncertainGangDelete records a DELETE whose outcome is unknown. It
-// grants no exemption until resolveGangDeletes confirms it against live state.
-func rememberUncertainGangDelete(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) {
-	d := newGangDeletes(instance)
-	if d == nil {
-		return
-	}
-	if pod.UID != "" && IsDesiredMember(instance, pod) {
-		d.uncertain[pod.Name] = pod.UID
-	}
-	if len(d.pods) > 0 || len(d.uncertain) > 0 {
-		plannedGangDeletes.Store(instanceKey(instance), d)
-	}
-}
-
-// rememberGangReplacement records that this controller created a replacement
-// for the slot after a gang rebuild. The entry does not retire the old pods
-// exemption by itself; it puts the slot under live-read surveillance (see
-// resolveGangReplacementLoss) while the informer has not yet shown any Pod
-// there, so a replacement that disappears before ever being observed is
-// confirmed absent live and charged as a real loss.
 func rememberGangReplacement(instance *workloadsv1alpha2.RoleInstance, slot string) {
-	d := newGangDeletes(instance)
-	if d == nil || slot == "" {
-		return
+	if d := newGangDeletes(instance); d != nil {
+		member := d.members[slot]
+		member.phase = gangCreated
+		d.members[slot] = member
 	}
-	d.replacements[slot] = true
-	plannedGangDeletes.Store(instanceKey(instance), d)
 }
 
-// resolveGangReplacementLoss drops the planned-loss exemption of slots whose
-// replacement this controller created but whose Pod the snapshot has never
-// shown. The informer may simply lag, so absence is confirmed live: a Pod that
-// exists and is not terminating keeps the wave moving (watch lag); a missing
-// or terminating Pod with no other observed member in the slot is a real loss,
-// so both the exemption and the evidence are dropped and the restart budget
-// can charge it. A read error surfaces as a reconcile error instead of a guess.
-func (c *realControl) resolveGangReplacementLoss(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, present map[string]bool) error {
-	d := gangDeletesFor(instance)
-	if d == nil || len(d.replacements) == 0 || c.apiReader == nil {
-		return nil
-	}
-	for slot := range d.replacements {
-		if present[slot] {
-			// The informer already shows a Pod in the slot; observeGangReplacements
-			// (which ran just before) normally retired the evidence already. The
-			// check is defense in depth so the slot can never keep surveillance
-			// while a Pod is visible in the snapshot.
-			delete(d.replacements, slot)
-			continue
-		}
-		pod := &v1.Pod{}
-		err := c.apiReader.Get(ctx, client.ObjectKey{Namespace: instance.Namespace, Name: slot}, pod)
-		switch {
-		case apierrors.IsNotFound(err):
-			// The replacement never became visible before disappearing, or was
-			// force-deleted: a real loss the budget must charge.
-			delete(d.replacements, slot)
-			delete(d.pods, slot)
-		case err != nil:
-			return fmt.Errorf("resolve gang replacement of pod %s: %w", slot, err)
-		case pod.DeletionTimestamp != nil:
-			delete(d.replacements, slot)
-			delete(d.pods, slot)
-		default:
-			// The replacement exists live; the informer is lagging. Keep the
-			// evidence so the next reconcile live-reads the slot again until
-			// the informer shows the Pod: if the replacement disappears inside
-			// this window, the loss must still be confirmed and charged.
-			continue
-		}
-	}
-	if len(d.pods) == 0 && len(d.uncertain) == 0 && len(d.replacements) == 0 {
-		plannedGangDeletes.Delete(instanceKey(instance))
-	}
-	return nil
-}
-
-// gangDeleteKnown reports whether this controller already issued a gang-delete
-// request for the Pod that explains its disappearance: an accepted request, or
-// one still awaiting resolution. A first-time NotFound carries no such record
-// and must not exempt the loss.
 func gangDeleteKnown(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod) bool {
 	d := gangDeletesFor(instance)
-	return d != nil && pod.UID != "" && (d.pods[pod.Name] == pod.UID || d.uncertain[pod.Name] == pod.UID)
-}
-
-func observeGangReplacements(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) {
-	d := gangDeletesFor(instance)
-	if d == nil {
-		return
-	}
-	for _, p := range pods {
-		if old, found := d.pods[p.Name]; found && old != p.UID {
-			delete(d.pods, p.Name)
-		}
-		if old, found := d.uncertain[p.Name]; found && old != p.UID {
-			// A replacement with a new UID settles the question: the member
-			// was replaced as planned.
-			delete(d.uncertain, p.Name)
-		}
-		// Any Pod observed in the slot (old or new UID) retires the
-		// replacement-creation evidence: from here the ordinary observation
-		// path owns the slot's accounting.
-		delete(d.replacements, p.Name)
-	}
-	if len(d.pods) == 0 && len(d.uncertain) == 0 && len(d.replacements) == 0 {
-		plannedGangDeletes.Delete(instanceKey(instance))
-	}
-}
-
-// resolveGangDeletes settles DELETE requests whose outcome is unknown, before
-// the restart budget can charge their loss. A live read of the Pod decides:
-// still active means the request never applied and will be retried; missing,
-// terminating or replaced confirms the planned loss. A read error leaves the
-// request unsettled and surfaces as a reconcile error instead of a guess.
-// A confirmed deletion runs the same baseline pruning as markWaveDeleteIssued,
-// keyed to the original UID, so a legacy UID-less allowance cannot survive the
-// loss and excuse a same-name replacement's first crash.
-func (c *realControl) resolveGangDeletes(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) error {
-	d := gangDeletesFor(instance)
-	if d == nil || len(d.uncertain) == 0 || c.apiReader == nil {
-		return nil
-	}
-	for name, uid := range d.uncertain {
-		pod := &v1.Pod{}
-		err := c.apiReader.Get(ctx, client.ObjectKey{Namespace: instance.Namespace, Name: name}, pod)
-		switch {
-		case apierrors.IsNotFound(err):
-			delete(d.uncertain, name)
-			confirmGangDelete(instance, d, name, uid)
-		case err != nil:
-			return fmt.Errorf("resolve gang delete of pod %s: %w", name, err)
-		case pod.UID == uid && pod.DeletionTimestamp == nil:
-			// The request never applied; the retry on this pass re-issues it.
-			delete(d.uncertain, name)
-		default:
-			// Terminating or already replaced: the issued request took effect.
-			delete(d.uncertain, name)
-			confirmGangDelete(instance, d, name, uid)
-			if pod.UID != uid {
-				d.replacements[name] = true
-			}
-		}
-	}
-	if len(d.pods) == 0 && len(d.uncertain) == 0 && len(d.replacements) == 0 {
-		plannedGangDeletes.Delete(instanceKey(instance))
-	}
-	return nil
-}
-
-// confirmGangDelete records a settled ambiguous DELETE as a planned loss and
-// applies the baseline pruning an accepted deletion would have done, keyed to
-// the deleted incarnation's UID.
-func confirmGangDelete(instance *workloadsv1alpha2.RoleInstance, d *gangDeletes, name string, uid types.UID) {
-	d.pods[name] = uid
-	if IsGangSchedulingEnabled(instance) {
-		deleted := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: uid}}
-		prunePodRestartBaselines(&instance.Status, deleted)
-	}
+	return d != nil && pod.UID != "" && d.members[pod.Name].oldUID == pod.UID
 }
 
 func plannedGangLoss(instance *workloadsv1alpha2.RoleInstance, name string, uid types.UID) bool {
 	d := gangDeletesFor(instance)
-	return d != nil && d.pods[name] != "" && (uid == "" || d.pods[name] == uid)
+	if d == nil {
+		return false
+	}
+	member := d.members[name]
+	if uid == "" {
+		return member.phase == gangDeleting
+	}
+	return member.phase != gangDeleteUncertain && member.oldUID == uid
+}
+
+// restartSnapshot includes inactive Pods, since failed and terminating members
+// matter for restart accounting even when they are excluded from scaling.
+type restartSnapshot struct {
+	pods     []*v1.Pod
+	watchLag bool
+}
+
+// A name alone cannot prove the replacement has reached the informer.
+// Retire only slots where the old UID has actually changed.
+func (d *gangDeletes) observe(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) sets.Set[string] {
+	cachedOld := sets.New[string]()
+	for _, p := range pods {
+		m, tracked := d.members[p.Name]
+		if !tracked {
+			continue
+		}
+		if m.oldUID != "" && m.oldUID == p.UID {
+			cachedOld.Insert(p.Name)
+			continue
+		}
+		if m.phase == gangDeleteUncertain {
+			prunePodRestartBaselines(&instance.Status, p.Name)
+		}
+		delete(d.members, p.Name)
+	}
+	return cachedOld
+}
+
+// resolveGangDeletes owns its input slice. Both restart paths must see the
+// same live replacements, including when the cache still shows the old UID.
+func (c *realControl) resolveGangDeletes(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod) (restartSnapshot, error) {
+	result := restartSnapshot{pods: pods}
+	d := gangDeletesFor(instance)
+	if d == nil {
+		return result, nil
+	}
+	defer func() {
+		if len(d.members) == 0 {
+			plannedGangDeletes.Delete(instanceKey(instance))
+		}
+	}()
+	cachedOld := d.observe(instance, pods)
+	if c.apiReader == nil {
+		return result, nil
+	}
+
+	var replacements []*v1.Pod
+	for name, m := range d.members {
+		if m.phase == gangDeleting {
+			continue
+		}
+		pod := &v1.Pod{}
+		err := c.apiReader.Get(ctx, client.ObjectKey{Namespace: instance.Namespace, Name: name}, pod)
+		if err != nil && !apierrors.IsNotFound(err) {
+			action := "replacement"
+			if m.phase == gangDeleteUncertain {
+				action = "delete"
+			}
+			return result, fmt.Errorf("resolve gang %s of pod %s: %w", action, name, err)
+		}
+		if m.phase == gangDeleteUncertain {
+			if err == nil && pod.UID == m.oldUID && pod.DeletionTimestamp == nil {
+				delete(d.members, name) // DELETE did not apply
+				continue
+			}
+			prunePodRestartBaselines(&instance.Status, name)
+			if err != nil || pod.UID == m.oldUID {
+				m.phase = gangDeleting
+				d.members[name] = m
+				continue
+			}
+			m.phase = gangCreated
+			d.members[name] = m
+		}
+		if err != nil || !metav1.IsControlledBy(pod, instance) {
+			// Keep filtering a stale old UID across backoff and read retries.
+			if !cachedOld.Has(name) {
+				delete(d.members, name)
+			}
+			continue
+		}
+		replacements = append(replacements, pod)
+	}
+	result.pods = slices.DeleteFunc(pods, func(p *v1.Pod) bool {
+		return d.members[p.Name].phase == gangCreated
+	})
+	result.watchLag = len(result.pods) != len(pods) || len(replacements) > 0
+	NormalizeGangSlots(instance, replacements)
+	result.pods = append(result.pods, replacements...)
+	return result, nil
 }
 
 // ClearRestarting removes the instance from the in-memory restarting caches.

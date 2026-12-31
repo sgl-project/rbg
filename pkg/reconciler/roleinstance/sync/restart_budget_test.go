@@ -1693,7 +1693,7 @@ func TestBudgetDeniedRestartDoesNotEmitRecreation(t *testing.T) {
 			}
 			recorder := c.recorder.(*record.FakeRecorder)
 			if denial == "backoff" {
-				diff, err := c.calculateDiffsWithExpectation(ctx, instance, nil, nil, nil, pods[1:], pods[:1])
+				diff, err := c.calculateDiffsWithExpectation(ctx, instance, restartSnapshot{pods: pods}, nil, nil, pods[1:], pods[:1])
 				require.NoError(t, err)
 				require.Positive(t, diff.requeueAfter)
 			} else {

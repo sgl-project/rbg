@@ -297,11 +297,10 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	// leaving the old value on this copy is what lets inconsistentStatus detect
 	// and persist the completion transition.
 	removeStaleRestartingCondition(instance, updateInstance)
-	// A gang-drain retarget records in-place update baselines on the revision
-	// copy (updatePod writes them into its status argument). Propagate them
-	// before the early returns below so the retargeted containers keep their
-	// crash-detection baselines even though the drain skips Update.
-	if baselines := updateInstance.Status.GetRestartContainerBaselines(); len(baselines) > 0 {
+	// Gang Scale can add a baseline during retargeting or prune the last
+	// legacy entry while confirming a DELETE. Carry both changes across
+	// early returns, including a requeue while the Pod watch catches up.
+	if baselines := updateInstance.Status.GetRestartContainerBaselines(); len(baselines) > 0 || synccontrol.IsGangSchedulingEnabled(updateInstance) {
 		newStatus.SetRestartContainerBaselines(baselines)
 	}
 	if podsScaleErr != nil {
@@ -359,9 +358,6 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 			// baselines so stale pre-restart counts cannot mask crashes on
 			// same-name replacement Pods.
 			newStatus.SetRestartContainerBaselines(nil)
-		} else if synccontrol.IsGangSchedulingEnabled(updateInstance) {
-			// Keep the successful prefix even if a later DELETE failed.
-			newStatus.SetRestartContainerBaselines(updateInstance.Status.GetRestartContainerBaselines())
 		}
 		return syncResult{err: podsScaleErr, requeue: scaleRequeue}
 	}
