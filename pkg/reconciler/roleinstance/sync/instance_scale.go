@@ -241,12 +241,9 @@ func (c *realControl) retargetSupersededGrace(ctx context.Context, instance *wor
 	if !componentInRevision(updateRevision, instanceutil.GetPodComponentName(pod)) {
 		return 0, c.dropSupersededGrace(ctx, pod)
 	}
-	var claimed *apps.ControllerRevision
-	for _, r := range revisions {
-		if instanceutil.EqualToRevisionHash("", pod, r.Name) {
-			claimed = r
-			break
-		}
+	claimed := podRevision(pod, revisions)
+	if !componentInRevision(claimed, instanceutil.GetPodComponentName(pod)) {
+		return 0, c.dropSupersededGrace(ctx, pod)
 	}
 	// The pending grace never applied, so the claimed revision's images are
 	// not what the Pod serves. Diff from the serving images so changes the
@@ -474,7 +471,10 @@ func (c *realControl) calculateDiffsWithExpectation(ctx context.Context, updateI
 				continue
 			}
 			oldRevision := podRevision(pods[i], revisions)
-			if oldRevision == nil || !c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
+			// New components can be skipped by the revision-wide check. An
+			// existing Pod must still have a matching source component.
+			if !componentInRevision(oldRevision, instanceutil.GetPodComponentName(pods[i])) ||
+				!c.inplaceControl.CanUpdateInPlace(ctx, oldRevision, updateRevision, coreControl.GetUpdateOptions()) {
 				// deletePods stops at the first error. Keep the trigger observable
 				// for the next reconcile if a sibling deletion fails.
 				ordered := slices.Concat(pods[:i], pods[i+1:], pods[i:i+1])
@@ -1608,30 +1608,34 @@ func hasPreRestartPods(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod)
 	return false
 }
 
-// recreateTriggerReason names what is about to trigger a recreation, for the
-// ReCreateInstance event. It is only called once the decision has already been made, so
-// it repeats the trigger scan purely to produce a human-readable reason and the Pod it
-// points at; it never decides anything.
+// podRestartReason is shared by the restart decision and its event.
+func podRestartReason(instance *workloadsv1alpha2.RoleInstance, p *v1.Pod,
+	baselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) string {
+	// A confirmed DELETE can still look active in the informer after its
+	// legacy baseline was pruned. Only ignore the exact deleted incarnation.
+	if hasTriggerPolicyIgnore(p) || (p.UID != "" && plannedGangLoss(instance, p.Name, p.UID)) {
+		return ""
+	}
+	if p.DeletionTimestamp != nil {
+		if !IsDesiredMember(instance, p) {
+			return ""
+		}
+		return "MemberTerminating"
+	}
+	if p.Status.Phase == v1.PodFailed {
+		return "PodFailed"
+	}
+	if !isPodInPlaceUpdating(p) && containerRestarted(p) && !isContainerRestartExpected(p, baselines) {
+		return "ContainerRestarted"
+	}
+	return ""
+}
+
 func recreateTriggerReason(instance *workloadsv1alpha2.RoleInstance, pods []*v1.Pod,
 	baselines map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline) (reason, podName string) {
 	for _, p := range pods {
-		if hasTriggerPolicyIgnore(p) {
-			continue
-		}
-		if p.DeletionTimestamp != nil {
-			if !IsDesiredMember(instance, p) || plannedGangLoss(instance, p.Name, p.UID) {
-				continue
-			}
-			return "MemberTerminating", p.Name
-		}
-		if p.Status.Phase == v1.PodFailed {
-			return "PodFailed", p.Name
-		}
-		if isPodInPlaceUpdating(p) {
-			continue
-		}
-		if containerRestarted(p) && !isContainerRestartExpected(p, baselines) {
-			return "ContainerRestarted", p.Name
+		if reason := podRestartReason(instance, p, baselines); reason != "" {
+			return reason, p.Name
 		}
 	}
 	if podName, missing := missingDesiredMember(instance, pods); missing {
@@ -1682,26 +1686,7 @@ func shouldRecreateInstance(instance *workloadsv1alpha2.RoleInstance, pods []*v1
 	}
 
 	for _, p := range pods {
-		if hasTriggerPolicyIgnore(p) {
-			continue
-		}
-		// Failed/deletion cannot be explained by an in-place update. Scale-in
-		// ordinals are not desired members. A member that is already gone is
-		// handled by missingDesiredMember below.
-		if p.DeletionTimestamp != nil {
-			if !IsDesiredMember(instance, p) || plannedGangLoss(instance, p.Name, p.UID) {
-				continue
-			}
-			return true
-		}
-		if p.Status.Phase == v1.PodFailed {
-			return true
-		}
-		if isPodInPlaceUpdating(p) {
-			continue
-		}
-		// Check for restarts beyond the recorded in-place-update or first-Ready baseline.
-		if containerRestarted(p) && !isContainerRestartExpected(p, baselines) {
+		if podRestartReason(instance, p, baselines) != "" {
 			return true
 		}
 	}

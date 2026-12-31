@@ -3207,7 +3207,7 @@ func TestGangDrainCompletesLaterHistory(t *testing.T) {
 			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
 			ri.Spec.Components = ri.Spec.Components[:1]
 			component := &ri.Spec.Components[0]
-			component.Size = ptr.To[int32](3)
+			component.Size = ptr.To[int32](4)
 			component.Template.Spec.Containers = []v1.Container{{Name: "main", Image: "test:b"}}
 			rc := revisioncontrol.NewRevisionControl()
 			old, err := rc.NewRevision(ri, 1, new(int32))
@@ -3226,11 +3226,14 @@ func TestGangDrainCompletesLaterHistory(t *testing.T) {
 				constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":%q}`, abandoned),
 				constants.InPlaceUpdateGraceKey: fmt.Sprintf(`{"revision":%q,"containerImages":{"main":"test:abandoned"}}`, abandoned),
 			}
+			duplicate := tc.pod(ri, 3, old, target)
+			instanceutil.WriteRevisionHash(duplicate, abandoned)
+			duplicate.Annotations = a.DeepCopy().Annotations
 			held.DeletionTimestamp = ptr.To(metav1.Now())
 			held.Finalizers = []string{"test.rbg.io/hold"}
 			scheme := readinessTestScheme(t)
 			require.NoError(t, apps.AddToScheme(scheme))
-			builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).WithObjects(ri, a, b, held, old).
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri).WithObjects(ri, a, duplicate, b, held, old).
 				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} })
 			if first == "foreign" {
 				foreign := old.DeepCopy()
@@ -3260,9 +3263,9 @@ func TestGangDrainCompletesLaterHistory(t *testing.T) {
 				result := r.syncInstance(ctx, ri, status, target, target, []*apps.ControllerRevision{target}, active, inactive)
 				require.NoError(t, result.err)
 			}
-			run([]*v1.Pod{a, b}, []*v1.Pod{held})
+			run([]*v1.Pod{a, duplicate, b}, []*v1.Pod{held})
 			require.Equal(t, []string{abandoned, old.Name}, reads)
-			for _, p := range []*v1.Pod{a, b} {
+			for _, p := range []*v1.Pod{a, duplicate, b} {
 				got := &v1.Pod{}
 				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(p), got))
 				require.Equal(t, p.UID, got.UID)
@@ -3279,7 +3282,7 @@ func TestGangDrainCompletesLaterHistory(t *testing.T) {
 			}
 			active, _, err := r.getOwnedPods(ctx, ri)
 			require.NoError(t, err)
-			require.Len(t, active, 3)
+			require.Len(t, active, 4)
 			for _, p := range active {
 				require.True(t, instanceutil.EqualToRevisionHash("", p, target.Name))
 				require.Equal(t, "test:a", p.Spec.Containers[0].Image)

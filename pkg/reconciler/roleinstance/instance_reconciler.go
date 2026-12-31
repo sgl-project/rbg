@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
@@ -419,16 +420,20 @@ func removeStaleRestartingCondition(dst, src *workloadsv1alpha2.RoleInstance) {
 
 func (r *reconciler) completeGangHistory(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision,
 	revisions []*apps.ControllerRevision, pods []*v1.Pod) ([]*apps.ControllerRevision, error) {
+	// A missing or foreign revision is also a completed lookup for this
+	// reconcile. Retry it on the next pass, never once per sibling.
+	checked := sets.New[string]()
 	for _, pod := range pods {
 		if !synccontrol.IsDesiredMember(instance, pod) || instanceutil.EqualToRevisionHash("", pod, target.Name) {
 			continue
 		}
 		hash := instanceutil.GetShortHash(pod.Labels[apps.ControllerRevisionHashLabelKey])
-		if hash == "" || slices.ContainsFunc(revisions, func(rev *apps.ControllerRevision) bool {
+		if hash == "" || checked.Has(hash) || slices.ContainsFunc(revisions, func(rev *apps.ControllerRevision) bool {
 			return instanceutil.EqualToRevisionHash("", pod, rev.Name)
 		}) {
 			continue
 		}
+		checked.Insert(hash)
 		key := client.ObjectKey{Namespace: instance.Namespace, Name: history.ControllerRevisionName(instance.Name, hash)}
 		live := &apps.ControllerRevision{}
 		if err := r.apiReader.Get(ctx, key, live); err != nil {

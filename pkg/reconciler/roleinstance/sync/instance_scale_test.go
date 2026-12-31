@@ -55,7 +55,9 @@ func TestGangRevisionDecision(t *testing.T) {
 		return &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-" + image}, Data: runtime.RawExtension{Raw: []byte(raw)}}
 	}
 	old, target := revision("old"), revision("new")
-	history := []*apps.ControllerRevision{old, target}
+	other := revision("other")
+	other.Data.Raw = []byte(`{"spec":{"components":[{"name":"side"}]}}`)
+	history := []*apps.ControllerRevision{old, target, other}
 	fixture := func(t *testing.T) (*workloadsv1alpha2.RoleInstance, []*corev1.Pod) {
 		instance, pods := restartScaleFixture()
 		instance.Spec.RestartPolicyConfig = nil
@@ -72,6 +74,7 @@ func TestGangRevisionDecision(t *testing.T) {
 		wantDeletes int
 	}{
 		{"unknown desired member", 2, "missing", 2},
+		{"known history without this member component", 2, "other", 2},
 		{"unknown excess member", 1, "missing", 1},
 		{"image only", 2, "old", 0},
 	} {
@@ -5700,6 +5703,68 @@ func TestGangRebuildEventNamesTrigger(t *testing.T) {
 			require.Fail(t, "no rebuild event emitted")
 			done = true
 		}
+	}
+}
+
+func TestGangLegacyBaselineWatchLag(t *testing.T) {
+	for _, outcome := range []string{"accepted", "timeout after apply"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := context.Background()
+			ri, pods := restartScaleFixture()
+			ri.Annotations = map[string]string{constants.RoleInstanceGangSchedulingAnnotationKey: "true"}
+			ri.Status.LastReadyGeneration = ri.Generation
+			old, sibling := pods[0], pods[1]
+			old.Labels[apps.ControllerRevisionHashLabelKey] = "1"
+			sibling.Labels[apps.ControllerRevisionHashLabelKey] = "missing"
+			old.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", RestartCount: 1, ImageID: "img"}}
+			ri.Status.SetRestartContainerBaselines(map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				old.Name: {"main": {RestartCount: 1, ImageID: "img"}},
+			})
+			target := &apps.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
+			first := true
+			_, control := restartScaleClient(t, ri, pods, interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if first && obj.GetName() == sibling.Name {
+						return fmt.Errorf("sibling delete rejected")
+					}
+					if err := c.Delete(ctx, obj, opts...); err != nil {
+						return err
+					}
+					if first && outcome == "timeout after apply" {
+						return apierrors.NewTimeoutError("response lost", 1)
+					}
+					return nil
+				},
+			})
+			t.Cleanup(func() {
+				control.ClearRestarting(&workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ri.Namespace, Name: ri.Name}})
+			})
+			scale := func() error {
+				_, _, err := control.Scale(ctx, ri, nil, target, []*apps.ControllerRevision{target}, pods, nil)
+				return err
+			}
+			err := scale()
+			if outcome == "accepted" {
+				require.ErrorContains(t, err, "sibling delete rejected")
+			} else {
+				require.True(t, apierrors.IsTimeout(err))
+			}
+			first = false
+			// The informer still shows the deleted UID as active after its
+			// legacy allowance has been removed.
+			require.NoError(t, scale())
+			require.Empty(t, ri.Status.GetRestartContainerBaselines())
+			require.Zero(t, ri.Status.RestartCount)
+			require.False(t, isInstanceRestarting(ri))
+			replacement := sibling.DeepCopy()
+			replacement.UID = "new-sibling"
+			replacement.Status.Phase = corev1.PodFailed
+			snapshot := []*corev1.Pod{old, replacement}
+			require.True(t, shouldRecreateInstance(ri, snapshot, nil))
+			reason, name := recreateTriggerReason(ri, snapshot, nil)
+			require.Equal(t, "PodFailed", reason)
+			require.Equal(t, replacement.Name, name)
+		})
 	}
 }
 
