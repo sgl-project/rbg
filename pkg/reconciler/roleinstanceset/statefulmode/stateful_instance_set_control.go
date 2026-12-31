@@ -187,6 +187,7 @@ func pushUnhealthyRetry(set *workloadsv1alpha2.RoleInstanceSet, inst *workloadsv
 
 // StatefulInstanceSetControlInterface implements the control logic for updating InstanceSets managing Instances
 type StatefulInstanceSetControlInterface interface {
+	ReconcileBlocked(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error
 	// UpdateStatefulInstanceSet implements the control logic for Instance creation, update, and deletion
 	UpdateStatefulInstanceSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) error
 	// ListRevisions returns a array of the ControllerRevisions that represent the revisions of set.
@@ -571,7 +572,7 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 		if replicas[i] == nil || !isCreated(replicas[i]) {
 			continue
 		}
-		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision.Name); err != nil {
+		if _, duration, err := ssc.refreshInstanceState(set, replicas[i]); err != nil {
 			return &status, err
 		} else if duration > 0 {
 			durationStore.Push(getInstanceSetKey(set), duration)
@@ -601,10 +602,7 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 		CountReplicas(&status, minReadySeconds, replicas, condemned)
 		return &status, err
 	}
-	processCondemnedFn := func(i int) (bool, error) {
-		return ssc.processCondemned(ctx, set, firstUnhealthyInstance, monotonic, condemned, i)
-	}
-	if shouldExit, err := runForAll(condemned, processCondemnedFn, monotonic); shouldExit || err != nil {
+	if shouldExit, err := ssc.deleteCondemned(ctx, set, firstUnhealthyInstance, condemned); shouldExit || err != nil {
 		CountReplicas(&status, minReadySeconds, replicas, condemned)
 		return &status, err
 	}
@@ -794,7 +792,7 @@ func (ssc *defaultStatefulInstanceSetControl) progressUpdate(
 			"instanceSet", klog.KObj(set), "dirty", dirty, "updateRevision", updateRevision.Name)
 		return status, nil
 	}
-	if modified, err := ssc.refreshAllInstanceStates(set, instances, updateRevision.Name); err != nil {
+	if modified, err := ssc.refreshAllInstanceStates(set, instances); err != nil {
 		return status, err
 	} else if modified {
 		return status, nil
@@ -1174,14 +1172,13 @@ func shouldAdvanceCurrentRevision(
 func (ssc *defaultStatefulInstanceSetControl) refreshAllInstanceStates(
 	set *workloadsv1alpha2.RoleInstanceSet,
 	instances []*workloadsv1alpha2.RoleInstance,
-	updateRevisionName string,
 ) (bool, error) {
 	var modified bool
 	for _, instance := range instances {
 		if instance == nil {
 			continue
 		}
-		refreshed, duration, err := ssc.refreshInstanceState(set, instance, updateRevisionName)
+		refreshed, duration, err := ssc.refreshInstanceState(set, instance)
 		if err != nil {
 			return false, err
 		}
@@ -1309,6 +1306,49 @@ func (ssc *defaultStatefulInstanceSetControl) processReplica(
 	return false, false, nil
 }
 
+// ReconcileBlocked can finish the active revision, but must never fill an
+// ordinal hole or remove a surge instance that a rollout still depends on.
+func (ssc *defaultStatefulInstanceSetControl) ReconcileBlocked(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error {
+	if modified, err := ssc.refreshAllInstanceStates(set, active); err != nil || modified || surplus == 0 {
+		return err
+	}
+	ordinals, err := set.CommittedOrdinals()
+	if err != nil {
+		return err
+	}
+	retain := sets.New(ordinals...)
+	condemned := make([]*workloadsv1alpha2.RoleInstance, 0, surplus)
+	for _, instance := range active {
+		if !identityMatches(set, instance) || getInstanceRevision(instance) != set.Status.CurrentRevision || instanceinplace.DefaultCheckInPlaceUpdateCompleted(instance) != nil {
+			return nil
+		}
+		ordinal := getOrdinal(instance)
+		if !retain.Has(ordinal) {
+			condemned = append(condemned, instance)
+			continue
+		}
+		if !isInstanceAvailable(instance, set.Spec.MinReadySeconds) ||
+			instancelifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStatePreparingDelete {
+			return nil
+		}
+		retain.Delete(ordinal)
+	}
+	if len(retain) != 0 || len(condemned) != surplus {
+		return nil
+	}
+	sort.Sort(descendingOrdinal(condemned))
+	_, firstUnhealthy := countUnhealthy(nil, condemned)
+	_, err = ssc.deleteCondemned(ctx, set, firstUnhealthy, condemned)
+	return err
+}
+
+func (ssc *defaultStatefulInstanceSetControl) deleteCondemned(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, firstUnhealthy *workloadsv1alpha2.RoleInstance, condemned []*workloadsv1alpha2.RoleInstance) (bool, error) {
+	monotonic := !allowsBurst(set)
+	return runForAll(condemned, func(i int) (bool, error) {
+		return ssc.processCondemned(ctx, set, firstUnhealthy, monotonic, condemned, i)
+	}, monotonic)
+}
+
 // processCondemned processes a condemned instance for deletion
 func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 	_ context.Context,
@@ -1394,7 +1434,6 @@ func (o descendingOrdinal) Less(i, j int) bool {
 func (ssc *defaultStatefulInstanceSetControl) refreshInstanceState(
 	set *workloadsv1alpha2.RoleInstanceSet,
 	instance *workloadsv1alpha2.RoleInstance,
-	_ string,
 ) (bool, time.Duration, error) {
 	opts := &instanceinplace.UpdateOptions{}
 	opts = instanceinplace.SetOptionsDefaults(opts)

@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instanceutil "sigs.k8s.io/rbgs/pkg/inplace/instance"
+	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
@@ -46,6 +47,34 @@ const (
 	// When batching start, initialBatchSize is the size of the initial batch.
 	initialBatchSize = 1
 )
+
+// ReconcileBlocked only drains surplus members of a stable revision. A
+// specified deletion or a mixed rollout may require replacement capacity.
+func (rc *realControl) ReconcileBlocked(set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error {
+	coreControl := core.New(set)
+	if modified, err := rc.refreshInstances(set, coreControl, active); err != nil || modified || surplus == 0 {
+		return err
+	}
+	specified, draining, _ := getPlannedDeletedInstances(set, active)
+	if !coreControl.IsReadyToScale() || len(specified) != 0 || len(draining) > surplus {
+		return nil
+	}
+	for _, instance := range active {
+		if !utils.EqualToRevisionHash("", instance, set.Status.CurrentRevision) || inplaceupdate.DefaultCheckInPlaceUpdateCompleted(instance) != nil {
+			return nil
+		}
+	}
+	if len(draining) == 0 {
+		draining = rc.chooseInstancesToDelete(set, surplus, 0, nil, active)
+	}
+	for _, retained := range DiffInstanceGroups(active, draining) {
+		if !IsInstanceAvailable(coreControl, retained, set.Spec.MinReadySeconds) {
+			return nil
+		}
+	}
+	_, err := rc.deleteInstances(set, draining)
+	return err
+}
 
 func (rc *realControl) Scale(
 	currentSet *workloadsv1alpha2.RoleInstanceSet,

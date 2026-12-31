@@ -29,6 +29,8 @@ import (
 
 // Interface for managing instance scaling and updating.
 type Interface interface {
+	ReconcileBlocked(set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error
+
 	Scale(
 		currentSet *workloadsv1alpha2.RoleInstanceSet,
 		updateSet *workloadsv1alpha2.RoleInstanceSet,

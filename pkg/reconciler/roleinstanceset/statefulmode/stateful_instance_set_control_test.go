@@ -657,6 +657,45 @@ func (f *fakeInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance, _ *insta
 	return instanceinplace.RefreshResult{}
 }
 
+func TestBlockedScaleInPreservesStatefulMembership(t *testing.T) {
+	h := newRollbackTestHarness(t, "blocked", 2, 0, 1)
+	h.set.Status.UpdateRevision = ""
+	h.set.Annotations = map[string]string{constants.CommittedSkipOrdinalsAnnotationKey: "1"}
+	member := func(ordinal int) *workloadsv1alpha2.RoleInstance {
+		ri := h.instance(ordinal, h.current.Name, true)
+		updateIdentity(h.set, ri)
+		return ri
+	}
+	first, second, extra := member(0), member(2), member(3)
+	check := func(instances ...*workloadsv1alpha2.RoleInstance) {
+		t.Helper()
+		require.NoError(t, h.control.ReconcileBlocked(t.Context(), h.set, instances, 1))
+		require.Empty(t, h.objects.created)
+	}
+	// A spare count alone does not prove the committed ordinals are present.
+	check(first, member(1), extra)
+	h.assertDeleted(t)
+	extra.Labels[apps.ControllerRevisionHashLabelKey] = h.intermediate.Name
+	check(first, second, extra)
+	h.assertDeleted(t)
+	extra = member(3)
+	second.Generation++
+	check(first, second, extra)
+	h.assertDeleted(t)
+	second.Status.ObservedGeneration = second.Generation
+	second.Status.Conditions[0].Status = v1.ConditionFalse
+	check(first, second, extra)
+	h.assertDeleted(t)
+
+	second.Status.Conditions[0].Status = v1.ConditionTrue
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{}}
+	check(first, second, extra)
+	h.assertDeleted(t)
+	extra.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+	check(first, second, extra)
+	h.assertDeleted(t, extra.Name)
+}
+
 func TestApplyTargetUpdateShapeChangeFallsBackToReplacement(t *testing.T) {
 	oldSet := buildSet("shape-fallback", 1, nil, nil)
 	oldSet.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{

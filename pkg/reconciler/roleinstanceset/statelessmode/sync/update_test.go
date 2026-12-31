@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	apps "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -39,6 +41,7 @@ import (
 	inplaceupdate "sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/lifecycle"
 	core "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/core"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
 )
 
 // fakeStatelessInplaceControl is a recording fake for the stateless inplace interface.
@@ -81,6 +84,49 @@ func requireCustomReadyCondition(t *testing.T, instance *workloadsv1alpha2.RoleI
 	}
 	t.Fatal("RoleInstanceCustomReady condition must be present")
 	return workloadsv1alpha2.RoleInstanceCondition{}
+}
+
+func TestBlockedScaleInPreservesStatelessCapacity(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "blocked", Namespace: "default"}}
+	set.Spec.Replicas = ptr.To[int32](1)
+	set.Status.CurrentRevision = "blocked-current"
+	t.Cleanup(func() { utils.ScaleExpectations.DeleteExpectations(utils.GetControllerKey(set)) })
+	member := func(name string) *workloadsv1alpha2.RoleInstance {
+		ri := &workloadsv1alpha2.RoleInstance{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: set.Namespace, UID: types.UID(name)}}
+		utils.WriteRevisionHash(ri, set.Status.CurrentRevision)
+		ri.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{Type: workloadsv1alpha2.RoleInstanceReady, Status: "True"}}
+		return ri
+	}
+	a, b := member("a"), member("b")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).Build()
+	control := New(c, record.NewFakeRecorder(10))
+	check := func(want int) {
+		t.Helper()
+		require.NoError(t, control.ReconcileBlocked(set, []*workloadsv1alpha2.RoleInstance{a, b}, 1))
+		var remaining workloadsv1alpha2.RoleInstanceList
+		require.NoError(t, c.List(t.Context(), &remaining))
+		require.Len(t, remaining.Items, want)
+	}
+	set.Spec.ScaleStrategy.RoleInstanceToDelete = []string{a.Name}
+	check(2)
+	set.Spec.ScaleStrategy.RoleInstanceToDelete = nil
+	b.Labels[constants.RoleInstanceDeleteLabelKey] = "true"
+	check(2)
+	delete(b.Labels, constants.RoleInstanceDeleteLabelKey)
+	utils.WriteRevisionHash(b, "blocked-surge")
+	check(2)
+	utils.WriteRevisionHash(b, set.Status.CurrentRevision)
+	a.Generation++
+	check(2)
+	a.Status.ObservedGeneration = a.Generation
+	a.Status.Conditions[0].Status = "False"
+	b.Status.Conditions[0].Status = "False"
+	check(2)
+	a.Status.Conditions[0].Status = "True"
+	check(1)
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(a), &workloadsv1alpha2.RoleInstance{}))
 }
 
 func TestUpdateInstanceRecreatePodMovesSpecWhenShapeAllows(t *testing.T) {

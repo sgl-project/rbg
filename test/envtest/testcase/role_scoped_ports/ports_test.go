@@ -155,15 +155,18 @@ func (w workers) revisions() map[types.UID]string {
 }
 
 func (w workers) markReady() {
-	Expect(testutil.UpdatePodStatusOnConflict(testutil.Ctx, &w.pods[0], func(pod *corev1.Pod) bool {
-		testutil.SetPodRunningAndReady(pod)
-		return false
-	})).To(Succeed())
+	GinkgoHelper()
+	for i := range w.pods {
+		Expect(testutil.UpdatePodStatusOnConflict(testutil.Ctx, &w.pods[i], func(pod *corev1.Pod) bool {
+			testutil.SetPodRunningAndReady(pod)
+			return false
+		})).To(Succeed())
+	}
 	key := client.ObjectKeyFromObject(&w.set)
 	Eventually(func(g Gomega) {
 		var set workloadsv1alpha2.RoleInstanceSet
 		g.Expect(testutil.K8sClient.Get(testutil.Ctx, key, &set)).To(Succeed())
-		g.Expect(set.Status.ReadyReplicas).To(Equal(int32(1)))
+		g.Expect(set.Status.ReadyReplicas).To(Equal(int32(len(w.instances))))
 	}, timeout, interval).Should(Succeed())
 }
 

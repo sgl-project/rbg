@@ -52,9 +52,14 @@ import (
 
 const sharedServiceMaxRetryDelay = 5 * time.Second
 
+type instanceSetBackend interface {
+	ReconcileSet(context.Context, *v1alpha2.RoleInstanceSet) (reconcile.Result, error)
+	ReconcileBlocked(ctx context.Context, set *v1alpha2.RoleInstanceSet, active []*v1alpha2.RoleInstance, surplus int) error
+}
+
 type RoleInstanceSetReconciler struct {
-	statelessMode     reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
-	statefulMode      reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
+	statelessMode     instanceSetBackend
+	statefulMode      instanceSetBackend
 	client            client.Client
 	apiReader         client.Reader
 	recorder          record.EventRecorder
@@ -67,8 +72,8 @@ func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler,
 		return nil, fmt.Errorf("create stateful-mode RoleInstanceSet reconciler: %w", err)
 	}
 	return &RoleInstanceSetReconciler{
-		statelessMode: statelessmode.NewReconciler(mgr).ReconcileSet,
-		statefulMode:  statefulMode.ReconcileSet,
+		statelessMode: statelessmode.NewReconciler(mgr),
+		statefulMode:  statefulMode,
 		client:        mgr.GetClient(),
 		apiReader:     mgr.GetAPIReader(),
 		recorder:      mgr.GetEventRecorderFor("roleinstanceset-controller"),
@@ -134,7 +139,7 @@ func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, set 
 		return reconcile.Result{}, err
 	}
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
-	var backend reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
+	var backend instanceSetBackend
 	switch pattern {
 	case constants.StatelessPattern:
 		backend = r.statelessMode
@@ -147,7 +152,7 @@ func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, set 
 	}
 	changed, err := r.reconcileRolePorts(ctx, set, instances.owned)
 	if err != nil && (set.Spec.Replicas == nil || *set.Spec.Replicas != 0) {
-		return reconcile.Result{}, r.reportPortError(ctx, set, instances, err)
+		return reconcile.Result{}, r.reconcileBlockedPorts(ctx, set, instances, backend, err)
 	}
 	if changed {
 		return reconcile.Result{}, nil
@@ -157,7 +162,7 @@ func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, set 
 	} else if requeue {
 		return reconcile.Result{RequeueAfter: time.Second}, nil
 	}
-	return backend(ctx, set)
+	return backend.ReconcileSet(ctx, set)
 }
 
 // Stateless replicas outside the selector can hold the last copy of a shared port.

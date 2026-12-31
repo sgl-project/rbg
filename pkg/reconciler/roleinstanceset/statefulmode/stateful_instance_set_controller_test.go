@@ -51,6 +51,10 @@ type fixedRevisionControl struct {
 	listCalls, syncCalls  int
 }
 
+func (c *fixedRevisionControl) ReconcileBlocked(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance, surplus int) error {
+	return c.core.ReconcileBlocked(ctx, set, instances, surplus)
+}
+
 func (c *fixedRevisionControl) ListRevisions(_ *workloadsv1alpha2.RoleInstanceSet) ([]*apps.ControllerRevision, error) {
 	c.listCalls++
 	return []*apps.ControllerRevision{c.current, c.intermediate}, nil

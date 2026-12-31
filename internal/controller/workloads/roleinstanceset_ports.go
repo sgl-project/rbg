@@ -195,7 +195,7 @@ func (r *RoleInstanceSetReconciler) repairInstancePorts(ctx context.Context, set
 	return changed, nil
 }
 
-func (members *roleInstanceSetMembers) activeForStatus(set *v1alpha2.RoleInstanceSet, pattern constants.InstancePatternType) []*v1alpha2.RoleInstance {
+func (members *roleInstanceSetMembers) activeInstances(set *v1alpha2.RoleInstanceSet, pattern constants.InstancePatternType) []*v1alpha2.RoleInstance {
 	instances := make([]*v1alpha2.RoleInstance, 0, len(members.owned))
 	for _, ri := range members.owned {
 		if ri.DeletionTimestamp != nil || !instanceBelongsToPattern(ri, set, pattern) {
@@ -210,12 +210,23 @@ func (members *roleInstanceSetMembers) activeForStatus(set *v1alpha2.RoleInstanc
 	return instances
 }
 
-func (r *RoleInstanceSetReconciler) reportPortError(ctx context.Context, set *v1alpha2.RoleInstanceSet, members *roleInstanceSetMembers, cause error) error {
+func (r *RoleInstanceSetReconciler) reconcileBlockedPorts(ctx context.Context, set *v1alpha2.RoleInstanceSet, members *roleInstanceSetMembers, backend instanceSetBackend, cause error) error {
 	if apierrors.IsConflict(cause) || apierrors.IsNotFound(cause) {
 		return cause
 	}
+	active := members.activeInstances(set, constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey]))
+	// Never count a pending deletion, pattern switch or rollout replacement as spare capacity.
+	surplus := 0
+	if len(active) == len(members.owned) && set.Status.CurrentRevision != "" && set.Status.RolloutReplacementState == nil &&
+		set.Spec.Replicas != nil && *set.Spec.Replicas > 0 {
+		surplus = max(0, len(active)-int(*set.Spec.Replicas))
+	}
+	progressErr := backend.ReconcileBlocked(ctx, set, active, surplus)
+	return errors.Join(r.reportPortError(ctx, set, active, cause), progressErr)
+}
+
+func (r *RoleInstanceSetReconciler) reportPortError(ctx context.Context, set *v1alpha2.RoleInstanceSet, instances []*v1alpha2.RoleInstance, cause error) error {
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
-	instances := members.activeForStatus(set, pattern)
 	updated := set.DeepCopy()
 	updated.Status.ObservedGeneration = set.Generation
 	// Port planning runs before revision selection. The previous target cannot

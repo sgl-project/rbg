@@ -49,22 +49,9 @@ func (rc *realControl) Update(
 	coreControl := core.New(set)
 
 	// 1. refresh states for all instances
-	var modified bool
-	for _, instance := range instances {
-		patchedState, duration, err := rc.refreshInstanceState(set, coreControl, instance)
-		if err != nil {
-			return err
-		} else if duration > 0 {
-			utils.DurationStore.Push(key, duration)
-		}
-		if patchedState {
-			modified = true
-		}
+	if modified, err := rc.refreshInstances(set, coreControl, instances); err != nil || modified {
+		return err
 	}
-	if modified {
-		return nil
-	}
-
 	if set.Spec.UpdateStrategy.Paused {
 		return nil
 	}
@@ -137,6 +124,23 @@ func (rc *realControl) Update(
 	}
 
 	return nil
+}
+
+func (rc *realControl) refreshInstances(set *workloadsv1alpha2.RoleInstanceSet, coreControl core.Control, instances []*workloadsv1alpha2.RoleInstance) (bool, error) {
+	key := utils.GetControllerKey(set)
+	var modified bool
+	for _, instance := range instances {
+		patchedState, duration, err := rc.refreshInstanceState(set, coreControl, instance)
+		if err != nil {
+			return false, err
+		} else if duration > 0 {
+			utils.DurationStore.Push(key, duration)
+		}
+		if patchedState {
+			modified = true
+		}
+	}
+	return modified, nil
 }
 
 func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSet, coreControl core.Control, instance *workloadsv1alpha2.RoleInstance) (bool, time.Duration, error) {

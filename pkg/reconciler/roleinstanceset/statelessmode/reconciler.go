@@ -218,6 +218,21 @@ func (r *ReconcileInstanceSet) ReconcileSet(ctx context.Context, set *workloadsv
 	return reconcile.Result{RequeueAfter: utils.DurationStore.Pop(request.String())}, syncErr
 }
 
+// ReconcileBlocked uses only members verified by the shared preflight.
+func (r *ReconcileInstanceSet) ReconcileBlocked(_ context.Context, set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error {
+	key := utils.GetControllerKey(set)
+	if satisfied, _, _ := utils.ScaleExpectations.SatisfiedExpectations(key); !satisfied {
+		return nil
+	}
+	for _, instance := range active {
+		if satisfied, _ := utils.ResourceVersionExpectations.IsSatisfied(instance); !satisfied {
+			return nil
+		}
+	}
+	defer utils.DurationStore.Pop(key)
+	return r.syncControl.ReconcileBlocked(set, active, surplus)
+}
+
 func (r *ReconcileInstanceSet) syncInstanceSet(
 	set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus,
 	currentRevision, updateRevision *apps.ControllerRevision, revisions []*apps.ControllerRevision,

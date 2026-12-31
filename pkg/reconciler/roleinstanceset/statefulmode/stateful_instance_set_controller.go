@@ -286,6 +286,15 @@ func (ssc *ReconcileStatefulInstanceSet) ReconcileSet(ctx context.Context, set *
 	return reconcile.Result{RequeueAfter: durationStore.Pop(getInstanceSetKey(set))}, err
 }
 
+// ReconcileBlocked skips revision selection, adoption and creation.
+func (ssc *ReconcileStatefulInstanceSet) ReconcileBlocked(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error {
+	if satisfied, _ := rolloutStatusExpectations.IsSatisfied(set); !satisfied || lifecycleSnapshotsPending(set, active) {
+		return nil
+	}
+	defer durationStore.Pop(getInstanceSetKey(set))
+	return ssc.control.ReconcileBlocked(ctx, set, active, surplus)
+}
+
 func forgetRolloutStatusExpectation(obj interface{}) {
 	if tombstone, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
 		obj = tombstone.Obj

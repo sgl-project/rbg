@@ -252,6 +252,16 @@ func newInstanceSetClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
 		})
 }
 
+type testSetBackend func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error)
+
+func (f testSetBackend) ReconcileSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
+	return f(ctx, set)
+}
+
+func (f testSetBackend) ReconcileBlocked(context.Context, *workloadsv1alpha2.RoleInstanceSet, []*workloadsv1alpha2.RoleInstance, int) error {
+	panic("unexpected blocked reconciliation")
+}
+
 func TestRoleInstanceSetRetriesUnwatchedServiceConflict(t *testing.T) {
 	ctx := t.Context()
 	scheme := newTestScheme()
@@ -272,9 +282,9 @@ func TestRoleInstanceSetRetriesUnwatchedServiceConflict(t *testing.T) {
 	cache := newInstanceSetClientBuilder(scheme).WithObjects(set).Build()
 	live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(set, foreign).Build()
 	r := &RoleInstanceSetReconciler{client: cache, apiReader: live,
-		statefulMode: func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
+		statefulMode: testSetBackend(func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 			return reconcile.Result{}, nil
-		},
+		}),
 	}
 	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)}
 	result, err := r.Reconcile(ctx, req)
@@ -290,7 +300,7 @@ func TestRoleInstanceSetRetriesUnwatchedServiceConflict(t *testing.T) {
 }
 
 func TestRoleInstanceSetSharedServiceErrorPreservesInstanceRetries(t *testing.T) {
-	mode := func(err error) reconcile.TypedFunc[*workloadsv1alpha2.RoleInstanceSet] {
+	mode := func(err error) testSetBackend {
 		return func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 			return reconcile.Result{}, err
 		}
@@ -322,7 +332,7 @@ func TestRoleInstanceSetSharedServiceErrorPreservesInstanceRetries(t *testing.T)
 			require.ErrorIs(t, err, tc.wantErr)
 
 			var delayed reconcile.Result
-			retry := func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
+			var retry testSetBackend = func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 				return delayed, nil
 			}
 			r.statefulMode, r.statelessMode = retry, retry
@@ -1517,6 +1527,18 @@ func TestPersistRolePorts(t *testing.T) {
 	}
 }
 
+type blockedBackend struct {
+	testSetBackend
+	active  []*workloadsv1alpha2.RoleInstance
+	surplus int
+	err     error
+}
+
+func (b *blockedBackend) ReconcileBlocked(_ context.Context, _ *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error {
+	b.active, b.surplus = active, surplus
+	return b.err
+}
+
 func TestReportPortErrorRefreshesStatus(t *testing.T) {
 	for _, mode := range []string{"Stateful", "Stateless"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1547,7 +1569,7 @@ func TestReportPortErrorRefreshesStatus(t *testing.T) {
 			terminating.Name, terminating.DeletionTimestamp = "worker-1", ptr.To(metav1.Now())
 			outside := ri.DeepCopy()
 			outside.Name, outside.Labels = "worker-2", nil
-			instances := &roleInstanceSetMembers{
+			members := &roleInstanceSetMembers{
 				owned:    []*workloadsv1alpha2.RoleInstance{ri, terminating, outside},
 				selector: labels.SelectorFromSet(labels.Set{"role": "worker"}),
 			}
@@ -1561,7 +1583,18 @@ func TestReportPortErrorRefreshesStatus(t *testing.T) {
 				return live
 			}
 			before := read()
-			require.Equal(t, cause, r.reportPortError(ctx, before, instances, cause))
+			backend := &blockedBackend{err: errors.New("refresh failed")}
+			conflict := apierrors.NewConflict(workloadsv1alpha2.GroupVersion.WithResource("roleinstancesets").GroupResource(), set.Name, errors.New("stale"))
+			require.ErrorIs(t, r.reconcileBlockedPorts(ctx, before, members, backend, conflict), conflict)
+			require.Nil(t, backend.active)
+			require.Equal(t, before.ResourceVersion, read().ResourceVersion)
+
+			err := r.reconcileBlockedPorts(ctx, before, members, backend, cause)
+			require.ErrorIs(t, err, cause)
+			require.ErrorIs(t, err, backend.err)
+			instances := backend.active
+			require.Equal(t, []*workloadsv1alpha2.RoleInstance{ri}, instances)
+			require.Zero(t, backend.surplus)
 			got := read()
 			require.Equal(t, set.Generation, got.Status.ObservedGeneration)
 			require.EqualValues(t, 1, got.Status.Replicas)
