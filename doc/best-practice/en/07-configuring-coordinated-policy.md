@@ -273,18 +273,12 @@ A percentage must be a quoted string such as `"10%"` and a count must be a plain
 
 Assume Prefill has 7 instances and Decode has 3 instances, with `maxSkew: "10%"`:
 
-1. **Calculate update progress**: Each role's update progress = updated instances / total instances
-2. **Control progress difference**: The Controller ensures the update progress difference between Prefill and Decode does not exceed 10%
-3. **Coordinate update order**: If Prefill updates too fast, the Controller temporarily holds Prefill's update and waits for Decode to catch up
-
-#### Coordinated Upgrade Process (maxSkew: 10%)
-
-| Role | Instances | Update Status | Update Progress |
-| --- | --- | --- | --- |
-| Prefill | 7 | 4/7 updated | 57% |
-| Decode | 3 | 1/3 updated | 33% |
-
-Progress difference: `57% - 33% = 24%`, exceeds `10%`. The Controller temporarily holds Prefill's update and prioritizes Decode's update.
+The controller uses the lowest fraction of Ready instances on the target
+revision. If Prefill has 4/7 Ready and Decode has 1/3 Ready on that revision,
+the lowest fraction is 1/3. Adding 10 percentage points and rounding up for
+each role gives Prefill a limit of 4 and Decode a limit of 2. Decode can
+update one more instance while Prefill waits. Rounding can make the observed
+difference larger than the configured percentage.
 
 ### Choosing maxSkew (Coordinated Upgrade)
 

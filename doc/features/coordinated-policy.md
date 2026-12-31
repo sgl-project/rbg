@@ -44,11 +44,28 @@ spec:
 
 ### maxSkew
 
-Controls the maximum allowed difference in update progress between coordinated roles:
+With `rollingUpdate.maxSkew`, the controller uses the lowest fraction of target
+replicas that are Ready (`updatedReadyReplicas / desiredReplicas`) among roles
+with a positive desired size. Older controllers used updated counts, so existing
+policies may now wait longer for workers that load models slowly. Omitting
+`maxSkew` leaves roles free to progress independently within their own budgets.
 
-- `"1%"`: At most 1% difference in progress
-- `"10%"`: Allows more divergence for faster updates
-- `1`: Absolute number of pods difference
+- A positive percentage adds that many percentage points to the lowest fraction.
+  Multiply by each role's desired size and round up once.
+- A positive integer adds that many instances to each role's share of the
+  lowest fraction, rounded down.
+- Zero lets the roles at the lowest fraction advance one instance at a time.
+
+For example, with two replicas per role and `"10%"`, each role can update one
+instance immediately. If only Encoder's new instance is Ready, the limit stays
+at one. Once Prefill and Decode also have one new Ready instance each, all three
+can update their second instance. A Ready, unchanged Router at 100% does not
+accelerate the rollout.
+
+Rounding can exceed the nominal percentage. A readiness drop does not revoke
+work already allowed for that revision. A stalled role can hold back its peers.
+Plan sufficient capacity and version-aware routing if requests require compatible
+versions throughout the rollout.
 
 ### Example: Coordinated Rolling Update
 
@@ -104,10 +121,8 @@ spec:
           maxUnavailable: "10%"
 ```
 
-When the RoleBasedGroup is updated, the CoordinatedPolicy ensures:
-- Prefill and decode roles update in lockstep
-- The update progress difference stays within `maxSkew` bounds
-- At most `maxUnavailable` pods can be unavailable during update
+Prefill and Decode can advance in parallel within the window. Each role
+enforces its own `maxUnavailable` budget.
 
 ## Coordinated Scaling
 
