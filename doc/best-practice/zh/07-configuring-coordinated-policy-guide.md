@@ -179,7 +179,7 @@ EOF
 
 - 创建 4 个 prefill Pod 和 4 个 decode Pod
 - RBG 状态 Ready 后，可以同时触发两个角色的更新
-- `rollingUpdate.maxSkew: "25%"`：两个角色之间的更新进度差异最多为 25%（本案例中，最大差值即 1 个实例）
+- `rollingUpdate.maxSkew: "25%"`：按新版本就绪比例最低的角色计算，每个角色可多更新一个实例。
 
 ### 步骤 2：同时更新两个角色的环境变量
 
@@ -193,7 +193,7 @@ kubectl patch rbg -n default coordinated-rollout-demo --type='json' \
 
 - prefill 和 decode 同时进入滚动更新
 - 如果某个角色更新过快，控制器会等待另一个角色跟上
-- 更新过程中，两个角色之间的更新进度差异不超过 25%（本案例中，最大差值即 1 个实例）
+- 当两个角色的第一个新版本实例都就绪后，两个角色都可以开始下一批更新。
 
 ### 验证（协作升级）
 

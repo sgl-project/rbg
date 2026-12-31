@@ -21,7 +21,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"maps"
-	"math"
 	"reflect"
 	"slices"
 	"sort"
@@ -378,14 +377,14 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	}
 
 	// Step 3: Construct role statuses and the independent rollout completion barrier.
-	roleStatuses, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlockers)
+	observations, err := r.constructAndUpdateRoleStatuses(ctx, rbg, expectedRolesRevisionHash, entryBlockers)
 	if err != nil {
 		return reconcileStatusError(ctx, err)
 	}
 
 	// Step 4: Calculate coordination strategies for scaling and rolling update
 	// Coordination configuration is now fetched from CoordinatedPolicy CR with the same name/namespace.
-	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
+	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, observations)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -422,7 +421,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// KEP-502: report operation failures as blockers without counting conflicts.
 	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
-		roleStatuses, expectedRolesRevisionHash, entryBlockers,
+		observations.capacity, expectedRolesRevisionHash, entryBlockers,
 	)
 
 	// Step 8: Cleanup orphaned resources.
@@ -1294,12 +1293,18 @@ func (r *RoleBasedGroupReconciler) getOrCreateWorkloadReconciler(
 	return rec, nil
 }
 
+type roleObservations struct {
+	capacity []workloadsv1alpha2.RoleStatus
+	targets  map[string]*workloadsv1alpha2.RoleInstanceSet
+}
+
 func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	expectedRolesRevisionHash map[string]string,
 	entryBlockers *rbgEntryBlockers,
-) ([]workloadsv1alpha2.RoleStatus, error) {
+) (*roleObservations, error) {
+	targets := make(map[string]*workloadsv1alpha2.RoleInstanceSet, len(rbg.Spec.Roles))
 	roleStatuses := make([]workloadsv1alpha2.RoleStatus, 0, len(rbg.Spec.Roles))
 	rolloutComplete := true
 
@@ -1331,7 +1336,16 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 
 		// Capacity status can deliberately retain old counts. Never use those counts
 		// to release rollout budget before Step 7 has applied the target workload.
-		complete, err := r.roleWorkloadRolloutComplete(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
+		ris, err := r.targetRoleInstanceSet(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
+		if err != nil {
+			return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
+		}
+		targets[role.Name] = ris
+		if ris == nil || role.Replicas == nil {
+			rolloutComplete = false
+			continue
+		}
+		complete, err := r.roleInstanceSetRolloutComplete(roleCtx, ris, *role.Replicas)
 		if err != nil {
 			return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
 		}
@@ -1349,7 +1363,7 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 		return nil, err
 	}
 
-	return roleStatuses, nil
+	return &roleObservations{capacity: roleStatuses, targets: targets}, nil
 }
 
 func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
@@ -1933,7 +1947,7 @@ func raiseScalingTargetsToGangMinimum(
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
+	observations *roleObservations,
 ) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
@@ -1947,7 +1961,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	}
 
 	// Calculate target replicas for coordination scaling
-	scalingTargets, err := r.CalculateScalingForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
+	scalingTargets, err := r.CalculateScalingForAllCoordination(ctx, rbg, coordinatedPolicy, observations.capacity)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedCalculateScaling,
@@ -1957,7 +1971,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	}
 
 	// Calculate the rolling update strategy for all coordination specifications.
-	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, roleStatuses)
+	rollingUpdateStrategies, err := r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, observations.targets)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
@@ -2103,7 +2117,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policy *workloadsv1alpha2.CoordinatedPolicy,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
+	targets map[string]*workloadsv1alpha2.RoleInstanceSet,
 ) (map[string]workloadsv1alpha2.RollingUpdate, error) {
 	if policy == nil {
 		return nil, nil
@@ -2111,7 +2125,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 
 	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
 	for _, policyRule := range policy.Spec.Policies {
-		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, roleStatuses)
+		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, targets)
 		if err != nil {
 			return nil, err
 		}
@@ -2123,7 +2137,7 @@ func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
 func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
+	targets map[string]*workloadsv1alpha2.RoleInstanceSet,
 ) (map[string]workloadsv1alpha2.RollingUpdate, error) {
 	if policyRule == nil ||
 		policyRule.Strategy.RollingUpdate == nil ||
@@ -2163,7 +2177,10 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	}
 
 	// Calculate the next rolling target based on maxSkew.
-	nextRollingTarget := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, coordinationRoles)
+	nextRollingTarget, err := rollingTargets(rbg, coordinationRoles, policyRule.Strategy.RollingUpdate.MaxSkew, targets)
+	if err != nil {
+		return nil, err
+	}
 
 	// Calculate the partition based one the next rolling target.
 	for _, role := range rbg.Spec.Roles {
@@ -2202,105 +2219,69 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	return strategyRollingUpdate, nil
 }
 
-func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
-	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
-	coordinationRoles sets.Set[string],
-) map[string]int32 {
-	// single role no need coordination for skew, just return
-	if policyRule.Strategy.RollingUpdate == nil ||
-		policyRule.Strategy.RollingUpdate.MaxSkew == nil ||
-		len(policyRule.Roles) <= 1 {
-		return nil
-	}
-
-	var (
-		desiredReplicas = make(map[string]int32, len(policyRule.Roles))
-		updatedReplicas = make(map[string]int32, len(policyRule.Roles))
-		readyReplicas   = make(map[string]int32, len(policyRule.Roles))
-	)
-
-	// initialize the desired & updated replicas of each role
-	for _, role := range rbg.Spec.Roles {
-		if !coordinationRoles.Has(role.Name) {
-			continue
-		}
-		desiredReplicas[role.Name] = *role.Replicas
-	}
-	for _, status := range roleStatuses {
-		if !coordinationRoles.Has(status.Name) {
-			continue
-		}
-		readyReplicas[status.Name] = status.ReadyReplicas
-		updatedReplicas[status.Name] = status.UpdatedReplicas
-	}
-
-	maxSkewStr := policyRule.Strategy.RollingUpdate.MaxSkew.String()
-	return calculateNextRollingTarget(&maxSkewStr, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas)
+type rollingProgress struct {
+	desired int32
+	ready   int32
+	// Keep previously authorized work across readiness drops and status lag.
+	authorized int32
 }
 
-func calculateNextRollingTarget(
-	maxSkewPercent *string,
-	coordinationRoles sets.Set[string],
-	desiredReplicas, updatedReplicas, readyReplicas map[string]int32,
-) map[string]int32 {
-
-	// Get the fastest and slowest role in this coordination roles, to ensure the skew between them is not larger than maxSkew.
-	fastestRole, slowestRole := getFastestAndSlowestRole(coordinationRoles, desiredReplicas, updatedReplicas)
-	if fastestRole == "" || slowestRole == "" {
-		return nil
+func rollingTargets(rbg *workloadsv1alpha2.RoleBasedGroup, roles sets.Set[string], skew *intstr.IntOrString,
+	targets map[string]*workloadsv1alpha2.RoleInstanceSet,
+) (map[string]int32, error) {
+	if skew == nil || roles.Len() < 2 {
+		return nil, nil
 	}
-
-	// Initialize the rolling target for each role.
-	rollingTarget := make(map[string]int32, coordinationRoles.Len())
-	for role := range coordinationRoles {
-		rollingTarget[role] = updatedReplicas[role]
+	progress := make(map[string]rollingProgress, roles.Len())
+	for name := range roles {
+		p := rollingProgress{desired: utils.GetRoleReplicasV2(rbg, name)}
+		// A missing or previous-revision child contributes no progress to a new rollout.
+		if ris := targets[name]; ris != nil {
+			size := ptr.Deref(ris.Spec.Replicas, p.desired)
+			partition, err := utils.CalculatePartitionReplicas(ris.Spec.UpdateStrategy.Partition, &size)
+			if err != nil {
+				return nil, err
+			}
+			p.authorized = max(0, size-int32(partition))
+			if ris.Status.ObservedGeneration >= ris.Generation {
+				p.authorized = max(p.authorized, ris.Status.UpdatedReplicas)
+				p.ready = min(ris.Status.UpdatedReadyReplicas, p.desired)
+			}
+		}
+		progress[name] = p
 	}
-
-	// Get the max skew with absolute value, we assume the maxSkew must >= 1 so that cannot block the entire upgrade.
-	maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(*maxSkewPercent), desiredReplicas[slowestRole])
-
-	// The following codes calculate the next rolling target step for the slowest role under the constraint of maxSkew condition.
-	// We choose the fastest role as the reference, so we can get the balance threshold between the fastest and the slowest.
-	lowerBound, upperBound := calculateCoordinationUpdatedReplicasBound(intstr.FromString(*maxSkewPercent), updatedReplicas[fastestRole], desiredReplicas[fastestRole], desiredReplicas[slowestRole])
-	balanceThreshold := (lowerBound + upperBound + 1) >> 1
-	distance2Balance := max(balanceThreshold-updatedReplicas[slowestRole], 0)
-
-	// Due to the synchronization between rbg and workloads, the rbg may not get the least updatedReplicas correctly here.
-	// We add maxSkew/2 to the next rolling step to make sure the skew is not too large.
-	nextRollingStep := max(distance2Balance, maxSkew>>1)
-	if nextRollingStep == 0 && updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
-		nextRollingStep = 1
-	}
-
-	// If balance reached and the fastest role is ready, we add 1 to the next rolling step to make sure the slowest role is updated.
-	if readyReplicas[fastestRole] == desiredReplicas[fastestRole] {
-		nextRollingStep = max(nextRollingStep, 1)
-	}
-
-	// The next rolling target = current rolling target + next rolling step.
-	// `upperBound + 1` is used for limiting the maximum rolling steps in some corner cases.
-	rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, upperBound+1)
-	return rollingTarget
+	return calculateNextRollingTarget(*skew, progress)
 }
 
-func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplicas, updatedReplicas map[string]int32) (string, string) {
-	if coordinationRoles.Len() <= 1 {
-		return "", ""
-	}
-	rollingRatio := make(map[string]float64, coordinationRoles.Len())
-	for role := range coordinationRoles {
-		roleUpdatedRatio := float64(updatedReplicas[role]) / float64(desiredReplicas[role])
-		rollingRatio[role] = roleUpdatedRatio
-	}
-	roles := coordinationRoles.UnsortedList()
-	sort.Slice(roles, func(i, j int) bool {
-		if utils.ABSFloat64(rollingRatio[roles[i]]-rollingRatio[roles[j]]) > 1e-6 {
-			return rollingRatio[roles[i]] < rollingRatio[roles[j]]
+func calculateNextRollingTarget(skew intstr.IntOrString, progress map[string]rollingProgress) (map[string]int32, error) {
+	// Only positive-sized roles enter the rule. Compare fractions without rounding.
+	slowest := rollingProgress{ready: 1, desired: 1}
+	for _, p := range progress {
+		if int64(p.ready)*int64(slowest.desired) < int64(slowest.ready)*int64(p.desired) {
+			slowest = p
 		}
-		return desiredReplicas[roles[i]] > desiredReplicas[roles[j]]
-	})
-	return roles[coordinationRoles.Len()-1], roles[0]
+	}
+	value, err := intstr.GetScaledValueFromIntOrPercent(&skew, 100, true)
+	if err != nil || value < 0 {
+		return nil, fmt.Errorf("invalid rolling update maxSkew %q", skew.String())
+	}
+	result := make(map[string]int32, len(progress))
+	for name, p := range progress {
+		n, d := int64(p.desired), int64(slowest.desired)
+		scaled := n * int64(slowest.ready)
+		limit := scaled/d + int64(value)
+		if value == 0 {
+			// At zero skew let the slowest roles take one step, then wait for readiness.
+			limit = scaled/d + 1
+		} else if skew.Type == intstr.String {
+			// ceil(n * (slowest + skew/100)). Split the whole part first
+			// so products of two int32 replica counts never get multiplied by 100.
+			extra := n * int64(min(value, 100))
+			limit = scaled/d + extra/100 + (scaled%d*100+extra%100*d+100*d-1)/(100*d)
+		}
+		result[name] = int32(min(n, max(int64(p.authorized), limit)))
+	}
+	return result, nil
 }
 
 // mergeStrategyRollingUpdate merges the strategies of two coordination rules,
@@ -2339,37 +2320,6 @@ func mergeStrategyRollingUpdate(rbg *workloadsv1alpha2.RoleBasedGroup,
 		merged[role] = strategyA
 	}
 	return merged
-}
-
-// calculateCoordinationUpdatedReplicasBound calculate the updated replicas bound for the request role based on the reference role.
-// Explanation:
-// a = updated replicas of the given reference role
-// x = updated replicas of the role we want to calculate
-// b = desired replicas of the given reference role
-// d = desired replicas of the role we want to calculate
-// s = allowed percentage max-skew
-//
-// So we should have the following condition and result:
-// a/b - x/d <= s/100
-// x/d - a/b <= s/100
-// => (100*a*d - s*b*d) / (100*b) <= x <= (100*a*d + s*b*d) / (100*b)
-func calculateCoordinationUpdatedReplicasBound(maxSkew intstr.IntOrString, refUpdated, refDesired, requestDesired int32) (int32, int32) {
-	if refDesired == 0 {
-		return 0, 0
-	}
-	// We present maxSkew as a percentage using fraction, e.g., 10/100 for 10%.
-	maxSkewPercent, _ := intstr.GetScaledValueFromIntOrPercent(&maxSkew, 100, true)
-
-	// using int64 to avoid overflow and to maintain precision
-	a := int64(refUpdated)
-	b := int64(refDesired)
-	d := int64(requestDesired)
-	s := int64(maxSkewPercent)
-
-	// handle the case where `A % B != 0`, we use rounding to the nearest integer to get the result.
-	lower := math.Round(float64(max(100*a*d-s*b*d, 0)) / float64(100*b))
-	upper := math.Round(float64(max(s*b*d+100*a*d, 0)) / float64(100*b))
-	return int32(lower), int32(upper)
 }
 
 // DiscoveryConfigMapPredicate enqueues only ConfigMap deletion. Creation and

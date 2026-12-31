@@ -181,7 +181,7 @@ EOF
 
 - 4 prefill Pods and 4 decode Pods are created
 - Once the RBG status is Ready, you can trigger updates for both roles simultaneously
-- `rollingUpdate.maxSkew: "25%"`: The update progress difference between the two roles is at most 25% (in this example, the maximum difference equals 1 instance)
+- `rollingUpdate.maxSkew: "25%"`: Each role can update one instance beyond the slowest role’s Ready share of the target version.
 
 ### Step 2: Update Environment Variables for Both Roles Simultaneously
 
@@ -195,7 +195,7 @@ kubectl patch rbg -n default coordinated-rollout-demo --type='json' \
 
 - prefill and decode enter rolling update simultaneously
 - If one role updates too fast, the controller waits for the other role to catch up
-- During the update, the update progress difference between the two roles does not exceed 25% (in this example, the maximum difference equals 1 instance)
+- Both roles can start the next batch once the first new instance in each role is Ready.
 
 ### Verification (Coordinated Upgrade)
 

@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -411,6 +410,104 @@ func TestRBGPredicateExclusiveTopologyAnnotation(t *testing.T) {
 	}
 }
 
+func TestReadyPacing(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{}
+	targets := map[string]*workloadsv1alpha2.RoleInstanceSet{}
+	workers := []string{"encoder", "prefill", "decode"}
+	for _, name := range append(workers, "router") {
+		size := int32(2)
+		if name == "router" {
+			size = 1
+		}
+		rbg.Spec.Roles = append(rbg.Spec.Roles, workloadsv1alpha2.RoleSpec{Name: name, Replicas: ptr.To(size)})
+		ris := &workloadsv1alpha2.RoleInstanceSet{}
+		ris.Spec.Replicas = ptr.To(size)
+		ris.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(size - 1))
+		ris.Status.UpdatedReplicas = 1
+		ris.Status.ReadyReplicas = 1 // A ready old worker does not count.
+		targets[name] = ris
+	}
+	targets["router"].Status.UpdatedReadyReplicas = 1
+	targets["encoder"].Status.UpdatedReadyReplicas = 1
+	targets["encoder"].Status.ReadyReplicas = 2
+	r := &RoleBasedGroupReconciler{}
+	rolling := &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: ptr.To(intstr.FromString("10%"))}
+	rule := &workloadsv1alpha2.CoordinatedPolicyRule{}
+	rule.Strategy.RollingUpdate = rolling
+	check := func(want int32) {
+		t.Helper()
+		for _, names := range [][]string{workers, append(workers, "router")} {
+			rule.Roles = names
+			strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, rule, targets)
+			require.NoError(t, err)
+			for _, name := range workers {
+				require.Equal(t, ptr.To(intstr.FromInt32(want)), strategies[name].Partition, name)
+			}
+		}
+	}
+	check(1)
+	targets["prefill"].Status.UpdatedReadyReplicas = 1
+	check(1)
+	targets["decode"].Status.UpdatedReadyReplicas = 1
+	targets["decode"].Generation++ // Counts still describe the previous generation.
+	check(1)
+	targets["decode"].Status.ObservedGeneration++
+	check(0)
+	rolling.Partition = ptr.To(intstr.FromInt32(1))
+	check(1)
+	rolling.Partition = nil
+	// Once applied, a grant must survive a readiness drop before replacement starts.
+	targets["encoder"].Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(0))
+	targets["decode"].Status.UpdatedReadyReplicas = 0
+	strategies, err := r.calculateRollingUpdateForPolicyRule(rbg, rule, targets)
+	require.NoError(t, err)
+	require.Equal(t, ptr.To(intstr.FromInt32(0)), strategies["encoder"].Partition)
+	require.Equal(t, ptr.To(intstr.FromInt32(1)), strategies["prefill"].Partition)
+	// New templates have no matching target RIS yet.
+	clear(targets)
+	check(1)
+	rolling.MaxSkew = nil
+	strategies, err = r.calculateRollingUpdateForPolicyRule(rbg, rule, targets)
+	require.NoError(t, err)
+	require.Nil(t, strategies["encoder"].Partition)
+}
+
+func TestRollingSkewUnits(t *testing.T) {
+	for _, tc := range []struct {
+		skew intstr.IntOrString
+		want int32
+	}{
+		{intstr.FromString("10%"), 4}, // ceil(7 * (1/3 + 0.1))
+		{intstr.FromInt32(1), 3},
+		{intstr.FromString("0%"), 3},
+		{intstr.FromInt32(0), 3},
+		{intstr.FromString("100%"), 7},
+	} {
+		progress := map[string]rollingProgress{
+			"prefill": {desired: 7, ready: 3, authorized: 3},
+			"decode":  {desired: 3, ready: 1, authorized: 1},
+		}
+		got, err := calculateNextRollingTarget(tc.skew, progress)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got["prefill"])
+		require.Greater(t, got["decode"], int32(1))
+	}
+}
+
+func TestRollingWindowReplay(t *testing.T) {
+	for _, skew := range []intstr.IntOrString{intstr.FromString("0%"), intstr.FromString("10%"), intstr.FromInt32(1)} {
+		progress := map[string]rollingProgress{"a": {desired: 2}, "b": {desired: 2}}
+		want := map[string]int32{"a": 1, "b": 1}
+		for _, state := range []rollingProgress{{desired: 2}, {desired: 2, authorized: 1}, {desired: 2, authorized: 1, ready: 1}} {
+			progress["a"] = state
+			got, err := calculateNextRollingTarget(skew, progress)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			progress["b"] = rollingProgress{desired: 2, authorized: 1}
+		}
+	}
+}
+
 func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 	type testCase struct {
 		name            string
@@ -559,141 +656,61 @@ func Test_CalculateNextRollingTarget_WithNormalCases(t *testing.T) {
 		},
 	}
 
-	GetSkewAllowedBias := func(desired map[string]int32) int {
-		skewAllowedBias := 0
-		for _, replicas := range desired {
-			skewAllowed := int(math.Ceil(10000.0 / float64(replicas)))
-			if skewAllowed > skewAllowedBias {
-				skewAllowedBias = skewAllowed
+	// Simulate every permitted instance becoming Ready before the next observation.
+	check := func(ts testCase) {
+		t.Helper()
+		progress := map[string]rollingProgress{}
+		for name := range ts.roles {
+			progress[name] = rollingProgress{desired: ts.desiredReplicas[name], ready: ts.updatedReplicas[name], authorized: ts.updatedReplicas[name]}
+		}
+		skew := intstr.FromString(ts.maxSkew)
+		percent, err := intstr.GetScaledValueFromIntOrPercent(&skew, 100, true)
+		require.NoError(t, err)
+		for {
+			next, err := calculateNextRollingTarget(skew, progress)
+			if err != nil {
+				t.Fatal(err)
+			}
+			advanced, complete := false, true
+			for name, p := range progress {
+				n := next[name]
+				if n < p.authorized || n > p.desired {
+					t.Fatalf("invalid target: %v -> %v", progress, next)
+				}
+				for _, peer := range progress {
+					// An existing lead can exceed the window. New grants cannot.
+					if n > p.authorized && (n-1)*peer.desired*100 >= p.desired*(peer.ready*100+int32(percent)*peer.desired) {
+						t.Fatalf("skew exceeded: %v -> %v", progress, next)
+					}
+				}
+				advanced = advanced || n > p.authorized
+				complete = complete && n == p.desired
+			}
+			if complete {
+				return
+			}
+			if !advanced {
+				t.Fatalf("stalled: %v", progress)
+			}
+			for name, n := range next {
+				progress[name] = rollingProgress{desired: ts.desiredReplicas[name], ready: n, authorized: n}
 			}
 		}
-		return skewAllowedBias
 	}
-
-	GetCurrentSkew := func(fastUpdated, slowUpdated, fastDesired, slowDesired int32) int {
-		fastRatio := float64(fastUpdated) / float64(fastDesired)
-		slowRatio := float64(slowUpdated) / float64(slowDesired)
-		return int(math.Ceil(10000.0 * (fastRatio - slowRatio)))
-	}
-
-	CheckSkewSatisfied := func(fastUpdated, slowUpdated, fastDesired, slowDesired int32, maxSkew, skewAllowedBias int) bool {
-		currentSkew := GetCurrentSkew(fastUpdated, slowUpdated, fastDesired, slowDesired)
-		return currentSkew <= skewAllowedBias+maxSkew
-	}
-
-	CheckRollingSatisfied := func(updated, desired map[string]int32) bool {
-		for role, replicas := range desired {
-			if updated[role] < replicas {
-				return false
-			}
-		}
-		return true
-	}
-
 	for _, ts := range testCases {
-		t.Run(ts.name, func(t *testing.T) {
-			skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
-			for {
-				nextRollingTarget := calculateNextRollingTarget(&ts.maxSkew, ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas)
-				for role, newUpdated := range nextRollingTarget {
-					ts.updatedReplicas[role] = newUpdated
-				}
-
-				maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(ts.maxSkew), 10000)
-				fast, slow := getFastestAndSlowestRole(ts.roles, ts.desiredReplicas, ts.updatedReplicas)
-				if !CheckSkewSatisfied(ts.updatedReplicas[fast], ts.updatedReplicas[slow], ts.desiredReplicas[fast], ts.desiredReplicas[slow], int(maxSkew), skewAllowedBias) {
-					t.Fatalf("skew is out of MaxSkew: updated=%v desired=%v fast=%s(%d/%d) slow=%s(%d/%d) maxSkew=%d bias=%d",
-						ts.updatedReplicas, ts.desiredReplicas,
-						fast, ts.updatedReplicas[fast], ts.desiredReplicas[fast],
-						slow, ts.updatedReplicas[slow], ts.desiredReplicas[slow],
-						int(maxSkew), skewAllowedBias)
-				}
-				if CheckRollingSatisfied(ts.updatedReplicas, ts.desiredReplicas) {
-					break
-				}
-			}
-		})
+		t.Run(ts.name, func(t *testing.T) { check(ts) })
 	}
-
-	for prefill := 1; prefill < 100; prefill++ {
-		for decode := 1; decode < 100; decode++ {
-			ts := testCase{
-				name:    fmt.Sprintf("(%d p, %d d): maxSkew=1%%", prefill, decode),
-				maxSkew: "1%",
-				roles:   sets.New[string]("prefill", "decode"),
-				desiredReplicas: map[string]int32{
-					"prefill": int32(prefill),
-					"decode":  int32(decode),
-				},
-				updatedReplicas: map[string]int32{
-					"prefill": 0,
-					"decode":  0,
-				},
-			}
-			t.Run(ts.name, func(t *testing.T) {
-				skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
-				for {
-					nextRollingTarget := calculateNextRollingTarget(&ts.maxSkew, ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas)
-					for role, newUpdated := range nextRollingTarget {
-						ts.updatedReplicas[role] = newUpdated
+	roles := sets.New("prefill", "decode")
+	for p := int32(1); p < 100; p++ {
+		for d := int32(1); d < 100; d++ {
+			ts := testCase{roles: roles, maxSkew: "1%", desiredReplicas: map[string]int32{"prefill": p, "decode": d}}
+			check(ts)
+			if p < 20 && d < 20 {
+				for i := int32(1); i <= p; i++ {
+					for j := int32(1); j <= d; j++ {
+						ts.updatedReplicas = map[string]int32{"prefill": i, "decode": j}
+						check(ts)
 					}
-
-					maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(ts.maxSkew), 10000)
-					fast, slow := getFastestAndSlowestRole(ts.roles, ts.desiredReplicas, ts.updatedReplicas)
-					if !CheckSkewSatisfied(ts.updatedReplicas[fast], ts.updatedReplicas[slow], ts.desiredReplicas[fast], ts.desiredReplicas[slow], int(maxSkew), skewAllowedBias) {
-						t.Fatalf("skew is out of MaxSkew: updated=%v desired=%v fast=%s(%d/%d) slow=%s(%d/%d) maxSkew=%d bias=%d",
-							ts.updatedReplicas, ts.desiredReplicas,
-							fast, ts.updatedReplicas[fast], ts.desiredReplicas[fast],
-							slow, ts.updatedReplicas[slow], ts.desiredReplicas[slow],
-							int(maxSkew), skewAllowedBias)
-					}
-					if CheckRollingSatisfied(ts.updatedReplicas, ts.desiredReplicas) {
-						break
-					}
-				}
-			})
-		}
-	}
-
-	for prefill := 1; prefill < 20; prefill++ {
-		for decode := 1; decode < 20; decode++ {
-			for prefillUpdated := 1; prefillUpdated <= prefill; prefillUpdated++ {
-				for decodeUpdated := 1; decodeUpdated <= decode; decodeUpdated++ {
-					ts := testCase{
-						name:    fmt.Sprintf("(%d p, %d d): maxSkew=1%%", prefill, decode),
-						maxSkew: "1%",
-						roles:   sets.New[string]("prefill", "decode"),
-						desiredReplicas: map[string]int32{
-							"prefill": int32(prefill),
-							"decode":  int32(decode),
-						},
-						updatedReplicas: map[string]int32{
-							"prefill": int32(prefillUpdated),
-							"decode":  int32(decodeUpdated),
-						},
-					}
-					t.Run(ts.name, func(t *testing.T) {
-						skewAllowedBias := GetSkewAllowedBias(ts.desiredReplicas)
-						for {
-							nextRollingTarget := calculateNextRollingTarget(&ts.maxSkew, ts.roles, ts.desiredReplicas, ts.updatedReplicas, ts.desiredReplicas)
-							for role, newUpdated := range nextRollingTarget {
-								ts.updatedReplicas[role] = newUpdated
-							}
-
-							maxSkew, _ := utils.ParseIntStrAsNonZero(intstr.FromString(ts.maxSkew), 10000)
-							fast, slow := getFastestAndSlowestRole(ts.roles, ts.desiredReplicas, ts.updatedReplicas)
-							if !CheckSkewSatisfied(ts.updatedReplicas[fast], ts.updatedReplicas[slow], ts.desiredReplicas[fast], ts.desiredReplicas[slow], int(maxSkew), skewAllowedBias) {
-								t.Fatalf("skew is out of MaxSkew: updated=%v desired=%v fast=%s(%d/%d) slow=%s(%d/%d) maxSkew=%d bias=%d",
-									ts.updatedReplicas, ts.desiredReplicas,
-									fast, ts.updatedReplicas[fast], ts.desiredReplicas[fast],
-									slow, ts.updatedReplicas[slow], ts.desiredReplicas[slow],
-									int(maxSkew), skewAllowedBias)
-							}
-							if CheckRollingSatisfied(ts.updatedReplicas, ts.desiredReplicas) {
-								break
-							}
-						}
-					})
 				}
 			}
 		}
@@ -736,33 +753,6 @@ func TestWithoutConflicts(t *testing.T) {
 
 	if got := withoutConflicts(nil); len(got) != 0 {
 		t.Fatalf("nil error must be empty, got %v", got)
-	}
-}
-
-func Test_CalculateNextRollingTarget_MinProgressWhenNoRoleReady(t *testing.T) {
-	maxSkew := "10%"
-	roles := sets.New[string]("prefill", "decode")
-	desiredReplicas := map[string]int32{
-		"prefill": 1,
-		"decode":  1,
-	}
-	updatedReplicas := map[string]int32{
-		"prefill": 0,
-		"decode":  0,
-	}
-	readyReplicas := map[string]int32{
-		"prefill": 0,
-		"decode":  0,
-	}
-
-	nextRollingTarget := calculateNextRollingTarget(&maxSkew, roles, desiredReplicas, updatedReplicas, readyReplicas)
-
-	var progressed int32
-	for _, target := range nextRollingTarget {
-		progressed += target
-	}
-	if progressed == 0 {
-		t.Fatalf("expected rolling target to progress, got %v", nextRollingTarget)
 	}
 }
 
@@ -2018,149 +2008,6 @@ func TestRoleBasedGroupReconciler_CleanupOrphanedScalingAdapters(t *testing.T) {
 	}
 }
 
-func Test_getFastestAndSlowestRole(t *testing.T) {
-	tests := []struct {
-		name              string
-		coordinationRoles sets.Set[string]
-		desiredReplicas   map[string]int32
-		updatedReplicas   map[string]int32
-		expectedFastest   string
-		expectedSlowest   string
-	}{
-		{
-			name:              "two roles with different ratios",
-			coordinationRoles: sets.New[string]("role1", "role2"),
-			desiredReplicas: map[string]int32{
-				"role1": 100,
-				"role2": 100,
-			},
-			updatedReplicas: map[string]int32{
-				"role1": 50, // 50%
-				"role2": 10, // 10%
-			},
-			expectedFastest: "role1",
-			expectedSlowest: "role2",
-		},
-		{
-			name:              "two roles with same ratio, different desired",
-			coordinationRoles: sets.New[string]("role1", "role2"),
-			desiredReplicas: map[string]int32{
-				"role1": 200,
-				"role2": 100,
-			},
-			updatedReplicas: map[string]int32{
-				"role1": 100, // 50%
-				"role2": 50,  // 50%
-			},
-			expectedFastest: "role2", // Same ratio, but role1 has more desired replicas
-			expectedSlowest: "role1",
-		},
-		{
-			name:              "three roles with different ratios",
-			coordinationRoles: sets.New[string]("role1", "role2", "role3"),
-			desiredReplicas: map[string]int32{
-				"role1": 100,
-				"role2": 100,
-				"role3": 100,
-			},
-			updatedReplicas: map[string]int32{
-				"role1": 80, // 80%
-				"role2": 50, // 50%
-				"role3": 20, // 20%
-			},
-			expectedFastest: "role1",
-			expectedSlowest: "role3",
-		},
-		{
-			name:              "small replicas with different ratios",
-			coordinationRoles: sets.New[string]("role1", "role2"),
-			desiredReplicas: map[string]int32{
-				"role1": 10,
-				"role2": 10,
-			},
-			updatedReplicas: map[string]int32{
-				"role1": 7, // 70%
-				"role2": 3, // 30%
-			},
-			expectedFastest: "role1",
-			expectedSlowest: "role2",
-		},
-		{
-			name:              "unequal desired replicas",
-			coordinationRoles: sets.New[string]("role1", "role2"),
-			desiredReplicas: map[string]int32{
-				"role1": 200,
-				"role2": 100,
-			},
-			updatedReplicas: map[string]int32{
-				"role1": 20, // 10%
-				"role2": 15, // 15%
-			},
-			expectedFastest: "role2",
-			expectedSlowest: "role1",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fastest, slowest := getFastestAndSlowestRole(tt.coordinationRoles, tt.desiredReplicas, tt.updatedReplicas)
-			if fastest != tt.expectedFastest {
-				t.Errorf("getFastestAndSlowestRole() fastest = %v, want %v", fastest, tt.expectedFastest)
-			}
-			if slowest != tt.expectedSlowest {
-				t.Errorf("getFastestAndSlowestRole() slowest = %v, want %v", slowest, tt.expectedSlowest)
-			}
-		},
-		)
-	}
-}
-
-func Test_getFastestAndSlowestRole_EdgeCases(t *testing.T) {
-	tests := []struct {
-		name              string
-		coordinationRoles sets.Set[string]
-		desiredReplicas   map[string]int32
-		updatedReplicas   map[string]int32
-		expectedFastest   string
-		expectedSlowest   string
-	}{
-		{
-			name:              "single role",
-			coordinationRoles: sets.New[string]("role1"),
-			desiredReplicas: map[string]int32{
-				"role1": 100,
-			},
-			updatedReplicas: map[string]int32{
-				"role1": 50,
-			},
-			expectedFastest: "", // Should return empty for single role
-			expectedSlowest: "",
-		},
-		{
-			name:              "empty roles",
-			coordinationRoles: sets.New[string](),
-			desiredReplicas:   map[string]int32{},
-			updatedReplicas:   map[string]int32{},
-			expectedFastest:   "",
-			expectedSlowest:   "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(
-			tt.name, func(t *testing.T) {
-				fastest, slowest := getFastestAndSlowestRole(tt.coordinationRoles, tt.desiredReplicas, tt.updatedReplicas)
-				if fastest != tt.expectedFastest {
-					t.Errorf("getFastestAndSlowestRole() fastest = %v, want %v", fastest, tt.expectedFastest)
-				}
-				if slowest != tt.expectedSlowest {
-					t.Errorf("getFastestAndSlowestRole() slowest = %v, want %v", slowest, tt.expectedSlowest)
-				}
-			},
-		)
-	}
-}
-
 func Test_mergeStrategyRollingUpdate(t *testing.T) {
 	rbgWithReplicas := func(replicas map[string]int32) *workloadsv1alpha2.RoleBasedGroup {
 		rbg := &workloadsv1alpha2.RoleBasedGroup{}
@@ -2396,105 +2243,6 @@ func Test_mergeStrategyRollingUpdate(t *testing.T) {
 							t.Errorf("mergeStrategyRollingUpdate() Partition for %v = %v, want %v", role, *actualStrategy.Partition, *expectedStrategy.Partition)
 						}
 					}
-				}
-			},
-		)
-	}
-}
-
-func Test_calculateCoordinationUpdatedReplicasBound(t *testing.T) {
-	tests := []struct {
-		name           string
-		maxSkew        *intstr.IntOrString
-		refUpdated     int32
-		refDesired     int32
-		requestDesired int32
-		expectedLower  int32
-		expectedUpper  int32
-	}{
-		{
-			name:           "normal case with 10% maxSkew",
-			maxSkew:        ptrToIntStr(intstr.FromString("10%")),
-			refUpdated:     50,
-			refDesired:     100,
-			requestDesired: 100,
-			expectedLower:  40, // (100*50*100 - 10*100*100) / (100*100) = 40
-			expectedUpper:  60, // (10*100*100 + 100*50*100) / (100*100) = 60
-		},
-		{
-			name:           "normal case with 1% maxSkew",
-			maxSkew:        ptrToIntStr(intstr.FromString("1%")),
-			refUpdated:     20,
-			refDesired:     200,
-			requestDesired: 100,
-			expectedLower:  9,  // floor calculation
-			expectedUpper:  11, // ceil calculation
-		},
-		{
-			name:           "different desired replicas",
-			maxSkew:        ptrToIntStr(intstr.FromString("5%")),
-			refUpdated:     50,
-			refDesired:     100,
-			requestDesired: 200,
-			expectedLower:  90,  // (100*50*200 - 5*100*200) / (100*100) = 90
-			expectedUpper:  110, // (5*100*200 + 100*50*200) / (100*100) = 110
-		},
-		{
-			name:           "zero refDesired",
-			maxSkew:        ptrToIntStr(intstr.FromString("10%")),
-			refUpdated:     0,
-			refDesired:     0,
-			requestDesired: 100,
-			expectedLower:  0,
-			expectedUpper:  0,
-		},
-		{
-			name:           "small values",
-			maxSkew:        ptrToIntStr(intstr.FromString("10%")),
-			refUpdated:     1,
-			refDesired:     10,
-			requestDesired: 10,
-			expectedLower:  0, // floor calculation
-			expectedUpper:  2, // ceil calculation
-		},
-		{
-			name:           "large maxSkew",
-			maxSkew:        ptrToIntStr(intstr.FromString("50%")),
-			refUpdated:     50,
-			refDesired:     100,
-			requestDesired: 100,
-			expectedLower:  0,   // (100*50*100 - 50*100*100) / (100*100) = 0
-			expectedUpper:  100, // (50*100*100 + 100*50*100) / (100*100) = 100
-		},
-		{
-			name:           "refUpdated equals refDesired",
-			maxSkew:        ptrToIntStr(intstr.FromString("10%")),
-			refUpdated:     100,
-			refDesired:     100,
-			requestDesired: 100,
-			expectedLower:  90,  // (100*100*100 - 10*100*100) / (100*100) = 90
-			expectedUpper:  110, // (10*100*100 + 100*100*100) / (100*100) = 110
-		},
-		{
-			name:           "zero refUpdated",
-			maxSkew:        ptrToIntStr(intstr.FromString("10%")),
-			refUpdated:     0,
-			refDesired:     100,
-			requestDesired: 100,
-			expectedLower:  0,  // (100*0*100 - 10*100*100) / (100*100) = -10, max with 0 = 0
-			expectedUpper:  10, // (10*100*100 + 100*0*100) / (100*100) = 10
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(
-			tt.name, func(t *testing.T) {
-				lower, upper := calculateCoordinationUpdatedReplicasBound(*tt.maxSkew, tt.refUpdated, tt.refDesired, tt.requestDesired)
-				if lower != tt.expectedLower {
-					t.Errorf("calculateCoordinationUpdatedReplicasBound() lower = %v, want %v", lower, tt.expectedLower)
-				}
-				if upper != tt.expectedUpper {
-					t.Errorf("calculateCoordinationUpdatedReplicasBound() upper = %v, want %v", upper, tt.expectedUpper)
 				}
 			},
 		)
@@ -3697,6 +3445,65 @@ func TestBudgetStatusPatch(t *testing.T) {
 			require.NotContains(t, degraded.Message, group.Spec.Roles[5].Name)
 		})
 	}
+
+	t.Run("rolling update uses target readiness", func(t *testing.T) {
+		group := createGroup(t, "pacing", 2)
+		hashes := map[string]string{}
+		rule := workloadsv1alpha2.CoordinatedPolicyRule{Name: "workers"}
+		rule.Strategy.RollingUpdate = &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: ptr.To(intstr.FromString("10%"))}
+		for i := range group.Spec.Roles {
+			role := &group.Spec.Roles[i]
+			role.Replicas = ptr.To[int32](2)
+			hashes[role.Name] = "target"
+			rule.Roles = append(rule.Roles, role.Name)
+		}
+		require.NoError(t, direct.Update(ctx, group))
+		policy := &workloadsv1alpha2.CoordinatedPolicy{ObjectMeta: metav1.ObjectMeta{Name: group.Name, Namespace: group.Namespace}}
+		policy.Spec.Policies = []workloadsv1alpha2.CoordinatedPolicyRule{rule}
+		require.NoError(t, direct.Create(ctx, policy))
+		var slow *workloadsv1alpha2.RoleInstanceSet
+		for _, role := range group.Spec.Roles {
+			set := &workloadsv1alpha2.RoleInstanceSet{}
+			set.Name, set.Namespace = group.GetWorkloadName(&role), group.Namespace
+			set.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(group, utils.GetRbgGVK())}
+			set.Labels = map[string]string{fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name): "target"}
+			set.Spec.Replicas = role.Replicas
+			set.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(1))
+			selector := map[string]string{"app": role.Name}
+			set.Spec.Selector = &metav1.LabelSelector{MatchLabels: selector}
+			set.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: role.Name, Size: ptr.To[int32](1), Labels: selector, Template: *role.StandalonePattern.Template.DeepCopy(),
+			}}
+			require.NoError(t, direct.Create(ctx, set))
+			set.Status = workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: set.Generation, Replicas: 2, UpdatedReplicas: 1, ReadyReplicas: 2, UpdatedReadyReplicas: 1,
+				CurrentRevision: "old", UpdateRevision: "target",
+			}
+			if role.Name == rule.Roles[1] {
+				slow = set
+				set.Status.ReadyReplicas, set.Status.UpdatedReadyReplicas = 1, 0
+			}
+			require.NoError(t, direct.Status().Update(ctx, set))
+		}
+		r := newReconciler(direct, record.NewFakeRecorder(16))
+		check := func(want int32) {
+			t.Helper()
+			obs, err := r.constructAndUpdateRoleStatuses(ctx, group, hashes, nil)
+			require.NoError(t, err)
+			_, plans, err := r.handleCoordinationStrategies(ctx, group, obs)
+			require.NoError(t, err)
+			for _, name := range rule.Roles {
+				require.Equal(t, ptr.To(intstr.FromInt32(want)), plans[name].Partition)
+			}
+			require.NoError(t, direct.Get(ctx, client.ObjectKeyFromObject(group), group))
+		}
+		check(1)
+		slow.Status.ReadyReplicas, slow.Status.UpdatedReadyReplicas = 2, 1
+		require.NoError(t, direct.Status().Update(ctx, slow))
+		check(0)
+		hashes[rule.Roles[1]] = "next"
+		check(1)
+	})
 
 	t.Run("partial-read", func(t *testing.T) {
 		group := createGroup(t, "partial-read", 2)
