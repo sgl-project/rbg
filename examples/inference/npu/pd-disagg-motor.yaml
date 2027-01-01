@@ -1,0 +1,4470 @@
+# RBG 0.8.0 / v1alpha2; A2 910B; m1=P, n3=D.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: motor-pd-a2
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mindie-motor-controller
+  namespace: motor-pd-a2
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mindie-controller-role-motor-pd-a2-motor-pd
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ''
+  resources:
+  - nodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ''
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mindie-controller-binding-motor-pd-a2-motor-pd
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+subjects:
+- kind: ServiceAccount
+  name: mindie-motor-controller
+  namespace: motor-pd-a2
+roleRef:
+  kind: ClusterRole
+  name: mindie-controller-role-motor-pd-a2-motor-pd
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: motor-config
+  namespace: motor-pd-a2
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+  annotations:
+    motor-deployer/service-id: c06f1c9343af4266adf2774f870cd29b
+data:
+  boot.sh: |
+    #!/bin/bash
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    source "$SCRIPT_DIR/common.sh"
+
+    case "$ROLE" in
+        "SINGLE_CONTAINER")
+            source "$SCRIPT_DIR/all_combine_in_single_container.sh"
+            ;;
+        "encode"|"prefill"|"decode"|"union")
+            source "$SCRIPT_DIR/engine.sh"
+            ;;
+        "controller")
+            source "$SCRIPT_DIR/controller.sh"
+            ;;
+        "coordinator")
+            source "$SCRIPT_DIR/coordinator.sh"
+            ;;
+        "coordinator_controller")
+            source "$SCRIPT_DIR/coordinator_controller.sh"
+            ;;
+        "kv_store")
+            source "$SCRIPT_DIR/kv_cache_store.sh"
+            ;;
+        "render")
+            source "$SCRIPT_DIR/render.sh"
+            ;;
+        "kv_conductor")
+            source "$SCRIPT_DIR/kv_conductor.sh"
+            ;;
+        "mf_store")
+            source "$SCRIPT_DIR/mf_store.sh"
+            ;;
+        *)
+            echo "Error: Unknown ROLE=$ROLE"
+            echo "Valid roles: SINGLE_CONTAINER, encode, prefill, decode, union, controller, coordinator, coordinator_controller, kv_store, kv_conductor, mf_store, render"
+            exit 1
+            ;;
+    esac
+  common.sh: "#!/bin/bash\nfunction set_common_env() {\n    export CANN_INSTALL_PATH=/usr/local/Ascend\n    export\
+    \ ENGINE_TYPE=vllm\n    export MODEL_NAME=test-model\n    export MOTOR_LOG_ROOT_PATH=/root/ascend/log\n    export\
+    \ NORTH_PLATFORM=''\n    export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b\n}\n# Copyright (c) Huawei Technologies\
+    \ Co., Ltd. 2025-2026. All rights reserved.\n# MindIE is licensed under Mulan PSL v2.\n# You can use this software\
+    \ according to the terms and conditions of the Mulan PSL v2.\n# You may obtain a copy of Mulan PSL v2 at:\n\
+    #         http://license.coscl.org.cn/MulanPSL2\n# THIS SOFTWARE IS PROVIDED ON AN \"AS IS\" BASIS, WITHOUT\
+    \ WARRANTIES OF ANY KIND,\n# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,\n# MERCHANTABILITY\
+    \ OR FIT FOR A PARTICULAR PURPOSE.\n# See the Mulan PSL v2 for more details.\n\nMOTOR_PATCH_ROOT=\"/tmp/motor/examples/deployer/patch\"\
+    \n\nSCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n\necho \"Current node role: ROLE=$ROLE\"\
+    \n\nset_common_env\n\napply_openssl_gen_cert() {\n    local ca_path=$1\n    local base_cert_path=$2\n    local\
+    \ cert_names=$3\n    local gen_cert_script=$4\n    local ca_password=${5:-1234qwer}\n    local cert_password=${6:-5678asdf}\n\
+    \n    if [ ! -f \"$gen_cert_script\" ]; then\n        echo \"Error: Certificate generation script not found:\
+    \ $gen_cert_script\"\n        return 1\n    fi\n\n    if [ -z \"$cert_names\" ]; then\n        echo \"Error:\
+    \ cert_names parameter is required\"\n        echo \"Usage: apply_openssl_gen_cert <ca_path> <base_cert_path>\
+    \ <cert_names> <gen_cert_script> [ca_password] [cert_password]\"\n        echo \"Example: apply_openssl_gen_cert\
+    \ /path/to/ca /path/to/security \\\"infer mgmt etcd clusterd\\\" /path/to/openssl_gen_cert.sh\"\n        return\
+    \ 1\n    fi\n\n    for cert_name in $cert_names; do\n        local cert_path=\"${base_cert_path}/${cert_name}\"\
+    \n        echo \"Generating certificate for: $cert_name\"\n        echo \"Certificate path: $cert_path\"\n\n\
+    \        mkdir -p \"$cert_path\"\n\n        cat > \"${cert_path}/key_pwd.txt\" <<- EOF\n\t\t${cert_password}\n\
+    \t\tEOF\n\n        cp \"$ca_path/ca.pem\" \"$ca_path/ca.key.pem\" \"$cert_path\"\n\n        bash \"$gen_cert_script\"\
+    \ \"$ca_path\" \"$cert_path\" \"$ca_password\" \"$cert_password\"\n\n        if [ $? -ne 0 ]; then\n       \
+    \     echo \"Error: Failed to generate certificate for $cert_name\"\n            return 1\n        fi\n\n  \
+    \      echo \"Certificate generated successfully for: $cert_name\"\n        echo \"---\"\n    done\n\n    echo\
+    \ \"All certificates generated successfully!\"\n}\n\nsetup_tls_certificates() {\n    CA_PATH=\"${CA_PATH:-/mnt/cert_scripts/ca}\"\
+    \n    BASE_CERT_PATH=\"${BASE_CERT_PATH:-/usr/local/Ascend/Motor/conf/security}\"\n    CERT_NAMES=\"${CERT_NAMES:-infer\
+    \ mgmt}\"\n    GEN_CERT_SCRIPT=\"${GEN_CERT_SCRIPT:-/mnt/cert_scripts/openssl_gen_cert.sh}\"\n\n    if [ ! -f\
+    \ \"$GEN_CERT_SCRIPT\" ]; then\n        echo \"Error: Certificate generation script not found: $GEN_CERT_SCRIPT\"\
+    \n        echo \"Please copy openssl_gen_cert.sh to the specified path or set GEN_CERT_SCRIPT environment variable\"\
+    \n        return 1\n    fi\n\n    if [ ! -f \"$CA_PATH/ca.pem\" ] || [ ! -f \"$CA_PATH/ca.key.pem\" ]; then\n\
+    \        echo \"Error: CA certificate not found at $CA_PATH\"\n        echo \"Please generate CA certificate\
+    \ first:\"\n        echo \"  bash /mnt/cert_scripts/openssl_gen_ca.sh /mnt/cert_scripts/ca/\"\n        echo\
+    \ \"Or set CA_PATH environment variable to the correct CA certificate path\"\n        return 1\n    fi\n\n \
+    \   echo \"TLS is enabled, generating certificates...\"\n    echo \"CA_PATH: $CA_PATH\"\n    echo \"BASE_CERT_PATH:\
+    \ $BASE_CERT_PATH\"\n    echo \"CERT_NAMES: $CERT_NAMES\"\n    echo \"GEN_CERT_SCRIPT: $GEN_CERT_SCRIPT\"\n\
+    \    apply_openssl_gen_cert \"$CA_PATH\" \"$BASE_CERT_PATH\" \"$CERT_NAMES\" \"$GEN_CERT_SCRIPT\"\n}\n\nif [\
+    \ -n \"$ENABLE_GEN_CERT\" ] && [ \"$ENABLE_GEN_CERT\" = \"true\" ]; then\n    setup_tls_certificates\nfi\n\n\
+    setup_motor_log_path() {\n    # Default aligns with env.json motor_common_env.MOTOR_LOG_ROOT_PATH\n    MOTOR_LOG_ROOT_PATH=\"\
+    ${MOTOR_LOG_ROOT_PATH:-/root/ascend/log}\"\n    if [ -n \"$MODEL_NAME\" ] && [ -n \"$SERVICE_ID\" ]; then\n\
+    \        mkdir -p -m 750 \"$MOTOR_LOG_ROOT_PATH\"\n        mkdir -p -m 750 \"$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/motor\"\
+    \n        export MOTOR_LOG_PATH=\"$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/motor\"\n    fi\n}\n\nsetup_ascend_work_path()\
+    \ {\n    MOTOR_LOG_ROOT_PATH=\"${MOTOR_LOG_ROOT_PATH:-/root/ascend/log}\"\n    if [ -n \"$MODEL_NAME\" ] &&\
+    \ [ -n \"$SERVICE_ID\" ]; then\n        mkdir -p -m 750 \"$MOTOR_LOG_ROOT_PATH\"\n        mkdir -p -m 750 \"\
+    $MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_work_path\"\n        export ASCEND_WORK_PATH=\"$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_work_path\"\
+    \n    fi\n}\n\nsetup_ascend_cache_path() {\n    MOTOR_LOG_ROOT_PATH=\"${MOTOR_LOG_ROOT_PATH:-/root/ascend/log}\"\
+    \n    if [ -n \"$MODEL_NAME\" ] && [ -n \"$SERVICE_ID\" ]; then\n        mkdir -p -m 750 \"$MOTOR_LOG_ROOT_PATH\"\
+    \n        mkdir -p -m 750 \"$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_cache_path\"\n        export\
+    \ ASCEND_CACHE_PATH=\"$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_cache_path\"\n    fi\n}\n\napply_patches()\
+    \ {\n    local patch_root=\"${MOTOR_PATCH_ROOT}\"\n    if [ ! -f \"${patch_root}/patch_apply.py\" ] && [ -f\
+    \ \"${SCRIPT_DIR}/../patch/patch_apply.py\" ]; then\n        patch_root=\"$(cd \"${SCRIPT_DIR}/../patch\" &&\
+    \ pwd)\"\n        echo \"Using patch tree: ${patch_root} (MOTOR_PATCH_ROOT=${MOTOR_PATCH_ROOT} missing)\"\n\
+    \    fi\n    local patch_script=\"${patch_root}/patch_apply.py\"\n    if [ ! -f \"$patch_script\" ]; then\n\
+    \        echo \"Warning: patch orchestrator not found: $patch_script\"\n        return 0\n    fi\n    if ! python3\
+    \ \"$patch_script\"; then\n        echo \"ERROR: required runtime patch application failed; see the log above\"\
+    \n        return 1\n    fi\n}\n\n# Same physical node → same HCCL_LOGIC_SUPERPOD_ID (intra-node fabric OK);\n\
+    # different node names → different IDs (force inter-node RoCE).\n# Prefer NODE_NAME, then HOST_IP, then HOSTNAME.\
+    \ Do not hardcode in env.json.\nset_logic_superpod_id_per_node() {\n    local key=\"${NODE_NAME:-${HOST_IP:-${HOSTNAME:-unknown}}}\"\
+    \n    local id\n    id=$(printf '%s' \"${key}\" | cksum | awk '{print $1 % 65536}')\n    export HCCL_LOGIC_SUPERPOD_ID=\"\
+    ${id}\"\n    echo \"HCCL_LOGIC_SUPERPOD_ID=${HCCL_LOGIC_SUPERPOD_ID} (from ${key}; different node names → different\
+    \ IDs)\"\n}\n\nUSER_CONFIG_FILE=\"$CONFIGMAP_PATH/user_config.json\"\nexport USER_CONFIG_PATH=\"$USER_CONFIG_FILE\"\
+    \n\nmkdir -p \"$CONFIG_PATH\"\nchmod 750 \"$CONFIG_PATH\"\n\nUSER_CONFIG_DST=\"$CONFIG_PATH/user_config.json\"\
+    \nCONFIG_SYNC_INTERVAL=\"${CONFIG_SYNC_INTERVAL:-10}\"\nCONFIG_SYNC_PID_FILE=\"$CONFIG_PATH/user_config_sync.pid\"\
+    \n\n# Explicitly enabled for colocated CRD P/D instances; legacy configs keep their ports.\ncase \"${MOTOR_INSTANCE_PORTS_ENABLE:-0}\"\
+    \ in\n    1|true|TRUE)\n        export MOTOR_INSTANCE_CONFIG_ADAPTER=\"${MOTOR_INSTANCE_CONFIG_ADAPTER:-$CONFIGMAP_PATH/instance_config.py}\"\
+    \n        ;;\n    0|false|FALSE|'') ;;\n    *) echo \"Error: invalid MOTOR_INSTANCE_PORTS_ENABLE\" >&2; exit\
+    \ 1 ;;\nesac\n\nif [ -n \"${MOTOR_INSTANCE_CONFIG_ADAPTER:-}\" ] && \\\n   { [ \"$ROLE\" = \"prefill\" ] ||\
+    \ [ \"$ROLE\" = \"decode\" ]; }; then\n    case \"${INSTANCE_INDEX:-}\" in\n        ''|*[!0-9]*) echo \"Error:\
+    \ instance ports require a numeric INSTANCE_INDEX\" >&2; exit 1 ;;\n    esac\nfi\n\nsync_user_config() {\n \
+    \   if [ -f \"$USER_CONFIG_FILE\" ]; then\n        if [ -n \"${MOTOR_INSTANCE_CONFIG_ADAPTER:-}\" ] && \\\n\
+    \           { [ \"$ROLE\" = \"prefill\" ] || [ \"$ROLE\" = \"decode\" ]; }; then\n            if ! python3 \"\
+    $MOTOR_INSTANCE_CONFIG_ADAPTER\" config \\\n                --source \"$USER_CONFIG_FILE\" --dest \"$USER_CONFIG_DST\"\
+    \ \\\n                --role \"$ROLE\" --index \"${INSTANCE_INDEX:-0}\"; then\n                echo \"Error:\
+    \ per-instance config adaptation failed for $ROLE/${INSTANCE_INDEX:-0}\" >&2\n                return 1\n   \
+    \         fi\n        elif [ ! -f \"$USER_CONFIG_DST\" ] || ! cmp -s \"$USER_CONFIG_FILE\" \"$USER_CONFIG_DST\"\
+    ; then\n            cp -f \"$USER_CONFIG_FILE\" \"$USER_CONFIG_DST\"\n            chmod 640 \"$USER_CONFIG_DST\"\
+    \n        fi\n        export USER_CONFIG_PATH=\"$USER_CONFIG_DST\"\n    else\n        if [ -n \"${MOTOR_INSTANCE_CONFIG_ADAPTER:-}\"\
+    \ ] && \\\n           { [ \"$ROLE\" = \"prefill\" ] || [ \"$ROLE\" = \"decode\" ]; }; then\n            echo\
+    \ \"Error: per-instance source config is missing: $USER_CONFIG_FILE\" >&2\n            return 1\n        fi\n\
+    \        export USER_CONFIG_PATH=\"$USER_CONFIG_FILE\"\n    fi\n}\n\n# Called after role-specific env is set;\
+    \ never evaluate helper output as shell code.\napply_instance_port_env() {\n    if [ -z \"${MOTOR_INSTANCE_CONFIG_ADAPTER:-}\"\
+    \ ] || \\\n       { [ \"$ROLE\" != \"prefill\" ] && [ \"$ROLE\" != \"decode\" ]; }; then\n        return 0\n\
+    \    fi\n    local assignments name value ascend_port=\"\" store_port=\"\"\n    if ! assignments=$(python3 \"\
+    $MOTOR_INSTANCE_CONFIG_ADAPTER\" env \\\n        --role \"$ROLE\" --index \"${INSTANCE_INDEX:-0}\"); then\n\
+    \        echo \"Error: per-instance env adaptation failed\" >&2\n        return 1\n    fi\n    while IFS='='\
+    \ read -r name value; do\n        case \"$value\" in\n            ''|*[!0-9]*) echo \"Error: invalid per-instance\
+    \ port value\" >&2; return 1 ;;\n        esac\n        if [ \"${#value}\" -gt 5 ] || (( 10#$value < 1 || 10#$value\
+    \ > 65535 )); then\n            echo \"Error: per-instance port out of range\" >&2\n            return 1\n \
+    \       fi\n        case \"$name\" in\n            ASCEND_BASE_PORT)\n                [ -z \"$ascend_port\"\
+    \ ] || { echo \"Error: duplicate ASCEND_BASE_PORT\" >&2; return 1; }\n                ascend_port=\"$value\"\
+    \n                ;;\n            HIXL_LISTEN_PORT)\n                [ -z \"$store_port\" ] || { echo \"Error:\
+    \ duplicate HIXL_LISTEN_PORT\" >&2; return 1; }\n                store_port=\"$value\"\n                ;;\n\
+    \            *) echo \"Error: unexpected per-instance env name: $name\" >&2; return 1 ;;\n        esac\n   \
+    \ done <<< \"$assignments\"\n    if [ -z \"$ascend_port\" ] || [ -z \"$store_port\" ]; then\n        echo \"\
+    Error: incomplete per-instance port environment\" >&2\n        return 1\n    fi\n    export ASCEND_BASE_PORT=\"\
+    $ascend_port\"\n    export HIXL_LISTEN_PORT=\"$store_port\"\n    echo \"Instance $ROLE/${INSTANCE_INDEX:-0}:\
+    \ ASCEND_BASE_PORT=$ASCEND_BASE_PORT HIXL_LISTEN_PORT=$HIXL_LISTEN_PORT\"\n}\n\nsync_mmc_local_config() {\n\
+    \    # ConfigMap files are symlinks; memcache rejects symlinks, so copy to real files.\n    # Sync both templates\
+    \ unconditionally — the daemon selects the right path at runtime.\n    _sync_one_mmc_conf() {\n        local\
+    \ _template=\"$1\"\n        local _dst=\"$CONFIG_PATH/mmc-$_template.conf\"\n        local _src=\"$CONFIGMAP_PATH/kv_store_backends.memcache.mmc-$_template.conf\"\
+    \n\n        if [ ! -f \"$_src\" ]; then\n            echo \"Warning: mmc config template not found ($_src)\"\
+    \n            return 1\n        fi\n\n        if [ ! -f \"$_dst\" ] || ! cmp -s \"$_src\" \"$_dst\"; then\n\
+    \            cp -f \"$_src\" \"$_dst\"\n            chmod 640 \"$_dst\"\n        fi\n\n        # Replace hardcoded\
+    \ DNS name with the actual K8s service FQDN\n        if [ -n \"$KVS_MASTER_SERVICE\" ]; then\n            local\
+    \ _host=\"$KVS_MASTER_SERVICE\"\n            if [[ \"$_host\" == *:* && \"$_host\" != \\[*\\] ]]; then\n   \
+    \             _host=\"[$_host]\"\n            fi\n            sed -E -i.bak \"s|tcp://[^[:space:]]+:([0-9]+)|tcp://${_host}:\\\
+    1|g\" \"$_dst\"\n            rm -f \"${_dst}.bak\"\n        fi\n\n        # Replace backend_id placeholder with\
+    \ the Pod IP (kv_event node identity).\n        # On non-K8s (bare-metal) deploys POD_IP may be unset: replace\
+    \ with an\n        # empty value instead of leaving the literal \"<POD_IP>\" — memcache then\n        # falls\
+    \ back to MMC_LOCAL_SERVICE_BACKEND_ID / logs a warning, rather\n        # than broadcasting \"<POD_IP>\" as\
+    \ a bogus backend_id that silently\n        # breaks IpOnly matching.\n        local _backend_id=\"${POD_IP:-}\"\
+    \n        sed -E -i.bak \"s|^(ock\\.mmc\\.local_service\\.backend_id)\\s*=.*|\\1 = ${_backend_id}|\" \"$_dst\"\
+    \n        rm -f \"${_dst}.bak\"\n\n        # Template default is device_sdma (A3). A5 rejects SDMA\n       \
+    \ # (\"A5 or x86 not support batch extend copy\") and offload never lands.\n        # A2/A3 keep the file default\
+    \ so IPv4 deployments are unchanged.\n        # Inprocess template ships dram.size=0GB (standalone owns DRAM).\
+    \ On A5\n        # each vLLM worker is the LocalService, so a 0GB quota builds hbm{0},dram{0}\n        # and\
+    \ prefix blocks have nowhere to land. Override only the inprocess file.\n        if is_a5_hardware; then\n \
+    \           sed -E -i.bak \"s|^(ock\\\\.mmc\\\\.local_service\\\\.protocol)[[:space:]]*=.*|\\\\1 = device_urma|\"\
+    \ \"$_dst\"\n            rm -f \"${_dst}.bak\"\n            if [ \"$_template\" = \"local-inprocess\" ]; then\n\
+    \                # 32GB/worker is counted against NPU free memory on A5 and leaves\n                # KV cache\
+    \ negative (weights ~33GiB, budget 0.9 * 84GiB).\n                local _dram=\"${MMC_A5_INPROCESS_DRAM_SIZE:-16GB}\"\
+    \n                sed -E -i.bak \"s|^(ock\\\\.mmc\\\\.local_service\\\\.dram\\\\.size)[[:space:]]*=[[:space:]]*0GB|\\\
+    \\1 = ${_dram}|\" \"$_dst\"\n                rm -f \"${_dst}.bak\"\n            fi\n        fi\n    }\n\n  \
+    \  _sync_one_mmc_conf \"local-inprocess\" || return\n    _sync_one_mmc_conf \"local-standalone\"\n\n    # Default\
+    \ path for vLLM workers; standalone LS overrides at runtime.\n    export MMC_LOCAL_CONFIG_PATH=\"$CONFIG_PATH/mmc-local-inprocess.conf\"\
+    \n    echo \"MMC_LOCAL_CONFIG_PATH=$MMC_LOCAL_CONFIG_PATH\"\n\n}\n\n\nsync_user_config || exit 1\nif [ -f \"\
+    $USER_CONFIG_FILE\" ]; then\n    if [ -f \"$CONFIG_SYNC_PID_FILE\" ] && kill -0 \"$(cat \"$CONFIG_SYNC_PID_FILE\"\
+    )\" 2>/dev/null; then\n        echo \"Config sync loop already running (pid=$(cat \"$CONFIG_SYNC_PID_FILE\"\
+    ))\"\n    else\n        (\n            while true; do\n                sleep \"$CONFIG_SYNC_INTERVAL\"\n   \
+    \             if ! sync_user_config; then\n                    echo \"Error: config sync stopped after adaptation\
+    \ failure; retaining the previous valid config\" >&2\n                    exit 1\n                fi\n     \
+    \       done\n        ) &\n        echo \"$!\" > \"$CONFIG_SYNC_PID_FILE\"\n    fi\nfi\n\nif [ \"$SAVE_CORE_DUMP_FILE_ENABLE\"\
+    \ = \"1\" ]; then\n    ulimit -c 31457280\n    mkdir -p /var/coredump\n    chmod 700 /var/coredump\n    sysctl\
+    \ -w kernel.core_pattern=/var/coredump/core.%e.%p.%t\nelse\n    ulimit -c 0\nfi\n\nset_cann_env() {\n    echo\
+    \ \"[$(date '+%Y-%m-%d %H:%M:%S')] set_cann_env start\"\n    local _start_ts=$(date +%s)\n    export LD_LIBRARY_PATH=\"\
+    $LD_LIBRARY_PATH:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:/usr/local/lib\"\
+    \n    source \"$CANN_INSTALL_PATH/ascend-toolkit/set_env.sh\"\n    local _end_ts=$(date +%s)\n    echo \"[$(date\
+    \ '+%Y-%m-%d %H:%M:%S')] set_cann_env done, elapsed=$((_end_ts - _start_ts))s\"\n}\n\n_motor_deploy_hardware_type()\
+    \ {\n    local cfg=\"\"\n    if [ -n \"$USER_CONFIG_PATH\" ] && [ -f \"$USER_CONFIG_PATH\" ]; then\n       \
+    \ cfg=\"$USER_CONFIG_PATH\"\n    elif [ -n \"$USER_CONFIG_FILE\" ] && [ -f \"$USER_CONFIG_FILE\" ]; then\n \
+    \       cfg=\"$USER_CONFIG_FILE\"\n    fi\n    if [ -z \"$cfg\" ]; then\n        echo \"Error: Config file missing\"\
+    \ >&2\n        return\n    fi\n    python3 -c \"import json,sys; d=json.load(open(sys.argv[1],encoding='utf-8'));\
+    \ print(d.get('motor_deploy_config',{}).get('hardware_type',''))\" \"$cfg\" 2>/dev/null || echo \"\"\n}\n\n\
+    is_a5_hardware() {\n    local hw_type\n    hw_type=\"$(_motor_deploy_hardware_type)\"\n    case \"$hw_type\"\
+    \ in\n        Ascend950|Ascend950-Pod16)\n            return 0\n            ;;\n        *)\n            return\
+    \ 1\n            ;;\n    esac\n}\n\nset_a5_engine_env() {\n    local if_name ip\n    if_name=$(awk '$2 == \"\
+    00000000\" {print $1; exit}' /proc/net/route)\n    ip=\"${POD_IP:-$HOST_IP}\"  # POD_IP is the pod-net IP valid\
+    \ in the pod; HOST_IP (host IP) only works under hostNetwork\n\n    if [ -z \"$if_name\" ]; then\n        #\
+    \ Skip auto-detection only; never unset — the user may have exported these explicitly.\n        echo \"Warning:\
+    \ failed to detect default route interface from /proc/net/route, skip GLOO/TP/HCCL socket ifname env\" >&2\n\
+    \    elif [ -z \"${GLOO_SOCKET_IFNAME:-}\" ]; then\n        export GLOO_SOCKET_IFNAME=\"$if_name\"\n       \
+    \ export TP_SOCKET_IFNAME=\"$if_name\"\n        export HCCL_SOCKET_IFNAME=\"$if_name\"\n    fi\n\n    if [ -z\
+    \ \"$ip\" ]; then\n        # Skip auto-detection only; never unset — the user may have exported it explicitly.\n\
+    \        echo \"Warning: HOST_IP and POD_IP are both empty, skip HCCL_IF_IP env\" >&2\n    else\n        export\
+    \ HCCL_IF_IP=\"$ip\"\n    fi\n\n    export PATH=\"$PATH:/usr/local/go/bin\"\n    export LD_LIBRARY_PATH=\"/usr/local/lib:/lib64:${LD_LIBRARY_PATH:-}\"\
+    \n    # UBOE uses ASCEND_GLOBAL_RESOURCE_CONFIG. UB uses ASCEND_LOCAL_COMM_RES.\n    # Neither may fall through\
+    \ to hixlep. Legacy A5 that still uses hixlep keeps it.\n    if [ -z \"${ASCEND_LOCAL_COMM_RES_PATH:-}\" ] &&\
+    \ [ -z \"${ASCEND_LOCAL_COMM_RES:-}\" ]; then\n        case \"${ASCEND_GLOBAL_RESOURCE_CONFIG:-}\" in\n    \
+    \        *uboe:device*|*ub_ctp:device*|*ub_rtp:device*)\n                ;;\n            *)\n              \
+    \  ;;\n        esac\n    fi\n    # Physical IDs from the device plugin. HIXL loads ub_endpoint_npu_<id>.json\n\
+    \    # from ASCEND_RT_VISIBLE_DEVICES; if that is unset it uses logical IDs 0,1\n    # and creates endpoints\
+    \ for the wrong cards.\n    if [ -n \"${ASCEND_VISIBLE_DEVICES:-}\" ] && [ -z \"${ASCEND_RT_VISIBLE_DEVICES:-}\"\
+    \ ]; then\n        export ASCEND_RT_VISIBLE_DEVICES=\"$ASCEND_VISIBLE_DEVICES\"\n    fi\n}\n\nset_container_snapshot_engine_env()\
+    \ {\n    local snapshot_check_status=0\n    local snapshot_check_script=\"$MOTOR_PATCH_ROOT/patch_apply_container_snapshot.py\"\
+    \n    if [ ! -f \"$snapshot_check_script\" ]; then\n        echo \"Warning: container snapshot patch checker\
+    \ not found: $snapshot_check_script; skip snapshot environment setup\"\n        return 0\n    fi\n    python3\
+    \ \"$snapshot_check_script\" --check-enabled || snapshot_check_status=$?\n    case \"$snapshot_check_status\"\
+    \ in\n        0)\n            if [ -z \"${POD_IP:-}\" ]; then\n                echo \"Error: POD_IP is required\
+    \ when container snapshot is enabled\" >&2\n                return 1\n            fi\n            export HCCL_IF_IP=\"\
+    $POD_IP\"\n            export GLOO_SOCKET_IFNAME=\"${GLOO_SOCKET_IFNAME:-eth0}\"\n            export TP_SOCKET_IFNAME=\"\
+    ${TP_SOCKET_IFNAME:-eth0}\"\n            export HCCL_SOCKET_IFNAME=\"${HCCL_SOCKET_IFNAME:-eth0}\"\n       \
+    \     echo \"Container snapshot network environment configured\"\n            ;;\n        1) ;;\n        *)\n\
+    \            echo \"Error: failed to check whether container snapshot is enabled\" >&2\n            return 1\n\
+    \            ;;\n    esac\n}\ngen_kv_store_config() {\n    # The engine-side config must be generated for both\
+    \ addressing modes: the legacy\n    # KVS_MASTER_SERVICE env, and an explicit kv_cache_store_config.master_server_address\n\
+    \    # (which may be an HA \"etcd://...\" string, so it is intentionally not injected as env).\n    # mooncake_config.py\
+    \ validates that at least one of them is present.\n    echo \"Updating kv cache pool configuration file...\"\
+    \n    export MOONCAKE_CONFIG_PATH=\"$CONFIG_PATH/kv_cache_store_config.json\"\n    export LD_LIBRARY_PATH=\"\
+    /usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH\"\n    # In single-container\
+    \ mode the engine and mooncake_master share one Pod, so the\n    # legacy path must use POD_IP (the default\
+    \ KVS_MASTER_SERVICE is a Service name that\n    # does not exist for this deployment). Skip it when an external\
+    \ master is configured:\n    # there the explicit master_server_address wins and POD_IP would be misleading.\n\
+    \    if [ \"$ROLE\" = \"SINGLE_CONTAINER\" ] && [ \"${KV_STORE_EXTERNAL:-0}\" != \"1\" ]; then\n        export\
+    \ KVS_MASTER_SERVICE=\"$POD_IP\"\n    fi\n    if ! python3 \"$CONFIGMAP_PATH/mooncake_config.py\" pool \"$MOONCAKE_CONFIG_PATH\"\
+    \ \"$USER_CONFIG_PATH\"; then\n        # Keep the legacy behaviour for a misconfigured deployment: start the\
+    \ engine without\n        # the pool instead of failing the whole container boot.\n        echo \"Warning: kv_cache_store_config\
+    \ generation failed; mooncake KV pooling may be unavailable\" >&2\n        unset MOONCAKE_CONFIG_PATH\n    fi\n\
+    }\n\nset_mf_store_env() {\n    if [ -n \"$ASCEND_MF_STORE_URL\" ]; then\n        # IPv6 single-stack: accept\
+    \ ASCEND_MF_STORE_URL forms like\n        #   tcp://[2001:db8::1]:2379  /  [::1]:2379\n        if [[ \"$ASCEND_MF_STORE_URL\"\
+    \ =~ ^(tcp://)?\\[([0-9a-fA-F:]+)\\](:([0-9]+))?$ ]]; then\n            PROTO=\"${BASH_REMATCH[1]}\"\n     \
+    \       HOST=\"${BASH_REMATCH[2]}\"\n            PORT=\"${BASH_REMATCH[4]}\"\n            echo \"HOST is already\
+    \ IPv6 literal: $HOST\"\n        elif [[ \"$ASCEND_MF_STORE_URL\" =~ ^(tcp://)?([^:/]+)(:([0-9]+))?$ ]]; then\n\
+    \            PROTO=\"${BASH_REMATCH[1]}\"\n            HOST=\"${BASH_REMATCH[2]}\"\n            PORT=\"${BASH_REMATCH[4]}\"\
+    \n\n            if [[ ! \"$HOST\" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then\n                MAX_RETRY=5\n\
+    \                RETRY_INTERVAL=10\n                RETRY_COUNT=0\n                MF_STORE_POD_IP=\"\"\n  \
+    \              while [ \"$RETRY_COUNT\" -lt \"$MAX_RETRY\" ]; do\n                    MF_STORE_POD_IP=$(getent\
+    \ hosts \"$HOST\" | awk '{print $1}' | head -n1)\n\n                    if [ -n \"$MF_STORE_POD_IP\" ]; then\n\
+    \                        break\n                    fi\n\n                    RETRY_COUNT=$((RETRY_COUNT+1))\n\
+    \                    echo \"resolve $HOST failed, retry $RETRY_COUNT/$MAX_RETRY ...\"\n                    sleep\
+    \ \"$RETRY_INTERVAL\"\n                done\n\n                if [ -z \"$MF_STORE_POD_IP\" ]; then\n      \
+    \              echo \"get pod ip error: $HOST\"\n                    exit 1\n                else\n        \
+    \            echo \"$HOST pod ip: $MF_STORE_POD_IP\"\n                    # Wrap resolved IPv6 literals in []\
+    \ to keep the URL RFC 3986 compliant.\n                    if [[ \"$MF_STORE_POD_IP\" == *:* ]]; then\n    \
+    \                    export ASCEND_MF_STORE_URL=\"${PROTO}[${MF_STORE_POD_IP}]:${PORT}\"\n                 \
+    \   else\n                        export ASCEND_MF_STORE_URL=\"${PROTO}${MF_STORE_POD_IP}:${PORT}\"\n      \
+    \              fi\n                fi\n            else\n                echo \"HOST is already IP: $HOST\"\n\
+    \            fi\n        else\n            echo \"ASCEND_MF_STORE_URL format invalid: $ASCEND_MF_STORE_URL\"\
+    \n            exit 1\n        fi\n\n        # New memfabric reads MF_CONFIG_STORE_URL; keep ASCEND_* for compatibility.\n\
+    \        export MF_CONFIG_STORE_URL=\"$ASCEND_MF_STORE_URL\"\n        echo \"ASCEND_MF_STORE_URL: $ASCEND_MF_STORE_URL\"\
+    \n        echo \"MF_CONFIG_STORE_URL: $MF_CONFIG_STORE_URL\"\n    fi\n}\n\n# Supervise Motor processes started\
+    \ by one boot.sh role script. Optional\n# helpers such as ccae_reporter are tracked separately: their early\
+    \ exit\n# must not tear down Coordinator / Controller / NodeManager, but EXIT/INT\n# still kills them. Never\
+    \ use a bare ``wait`` here — that waits for every\n# background job, including reporters that ignore SIGINT.\n\
+    motor_child_pids=()\nmotor_helper_pids=()\n\nmotor_track_child() {\n    motor_child_pids+=(\"$1\")\n}\n\nmotor_track_helper()\
+    \ {\n    motor_helper_pids+=(\"$1\")\n}\n\nmotor_signal_pid() {\n    # Signal the process, not its process group.\
+    \ vLLM EngineCore often\n    # setpgrp(); kill -- -PID would miss those workers, and blasting the\n    # group\
+    \ bypasses the API server's own process manager.\n    local sig=$1\n    local pid=$2\n    kill \"-$sig\" \"\
+    $pid\" 2>/dev/null || true\n}\n\nmotor_reap_pid() {\n    local pid=$1\n    local i=0\n    local max=50\n   \
+    \ local grace=\"${MOTOR_INPLACE_STOP_GRACE_SEC:-5}\"\n    case \"$grace\" in\n        ''|*[!0-9.]*) max=50 ;;\n\
+    \        *)\n            max=$((${grace%%.*} * 10))\n            [ \"$max\" -lt 1 ] && max=1\n            ;;\n\
+    \    esac\n    while [ \"$i\" -lt \"$max\" ]; do\n        if ! kill -0 \"$pid\" 2>/dev/null; then\n        \
+    \    wait \"$pid\" 2>/dev/null || true\n            return\n        fi\n        sleep 0.1\n        i=$((i +\
+    \ 1))\n    done\n    motor_signal_pid KILL \"$pid\"\n    wait \"$pid\" 2>/dev/null || true\n}\n\nmotor_kill_children()\
+    \ {\n    local pid\n    for pid in \"${motor_child_pids[@]:-}\" \"${motor_helper_pids[@]:-}\"; do\n        motor_signal_pid\
+    \ TERM \"$pid\"\n    done\n    for pid in \"${motor_child_pids[@]:-}\" \"${motor_helper_pids[@]:-}\"; do\n \
+    \       motor_reap_pid \"$pid\"\n    done\n}\n\nmotor_supervise_children() {\n    local pid dead_status alive\n\
+    \    trap 'motor_kill_children; trap - EXIT INT TERM; exit 143' INT TERM\n    trap 'motor_kill_children' EXIT\n\
+    \    while true; do\n        alive=0\n        dead_status=\"\"\n        for pid in \"${motor_child_pids[@]:-}\"\
+    ; do\n            if kill -0 \"$pid\" 2>/dev/null; then\n                alive=$((alive + 1))\n            else\n\
+    \                wait \"$pid\" 2>/dev/null\n                dead_status=$?\n                echo \"Supervised\
+    \ process pid=$pid exited (status=$dead_status); stopping siblings.\"\n                trap - EXIT\n       \
+    \         motor_kill_children\n                return \"$dead_status\"\n            fi\n        done\n     \
+    \   if [ \"$alive\" -eq 0 ]; then\n            trap - EXIT INT TERM\n            return 0\n        fi\n    \
+    \    sleep 1\n    done\n}\n"
+  instance_config.py: |
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    """Render per-instance Motor configuration from the unmodified ConfigMap.
+
+    This deployment helper uses only the standard library. Always pass the original
+    ConfigMap JSON as --source; already adapted output is not a new baseline.
+    """
+
+    import argparse
+    import json
+    import os
+    import re
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    ROLE_SECTIONS = {
+        "prefill": "motor_engine_prefill_config",
+        "decode": "motor_engine_decode_config",
+    }
+
+
+    def decimal(value, name, minimum=0, maximum=None):
+        """Accept integers or decimal strings, never booleans/floats/shell text."""
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise TypeError(f"{name} must be a decimal integer")
+        if isinstance(value, str) and not re.fullmatch(r"[0-9]+", value):
+            raise ValueError(f"{name} must be a decimal integer")
+        result = int(value)
+        if result < minimum or (maximum is not None and result > maximum):
+            raise ValueError(f"{name} is outside the permitted range")
+        return result
+
+
+    def validate_role_index(role, index):
+        if role not in ROLE_SECTIONS:
+            raise ValueError("role must be prefill or decode")
+        return decimal(index, "index")
+
+
+    def stride(environ, name, default):
+        return decimal(environ.get(name, str(default)), name, minimum=1, maximum=65535)
+
+
+    def shifted_port(value, offset, name):
+        original = decimal(value, name, minimum=1, maximum=65535)
+        result = original + offset
+        if result > 65535:
+            raise ValueError(f"{name} + instance offset exceeds 65535")
+        return str(result) if isinstance(value, str) else result
+
+
+    def required_dict(parent, key):
+        value = parent.get(key)
+        if not isinstance(value, dict):
+            raise TypeError(f"required configuration object is missing: {key}")
+        return value
+
+
+    def offset_required_port(parent, key, offset):
+        if key not in parent:
+            raise ValueError(f"required explicit port is missing: {key}")
+        parent[key] = shifted_port(parent[key], offset, key)
+
+
+    def offset_kv_ports(node, offset):
+        """Visit only the selected engine's KV-transfer configuration subtree."""
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "kv_port":
+                    node[key] = shifted_port(value, offset, "kv_port")
+                else:
+                    offset_kv_ports(value, offset)
+        elif isinstance(node, list):
+            for item in node:
+                offset_kv_ports(item, offset)
+
+
+    def json_bytes(value):
+        return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+    def atomic_update(path, payload):
+        """Replace a whole file atomically, preserving mtime when bytes match."""
+        if path.is_file() and path.read_bytes() == payload:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                dir=str(path.parent),
+                delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temporary, 0o640)
+            os.replace(temporary, path)
+            temporary = None
+            return True
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
+    def adapt_config(source, dest, role, index, environ=None):
+        """Validate everything before writing destination JSON and its marker."""
+        environ = os.environ if environ is None else environ
+        index = validate_role_index(role, index)
+        source, dest = Path(source), Path(dest)
+        marker_path = dest.parent / "instance-ports.json"
+        if source.resolve() in (dest.resolve(), marker_path.resolve()):
+            raise ValueError("source must differ from destination and marker")
+        for output in (dest, marker_path):
+            if output.exists() and os.path.samefile(source, output):
+                raise ValueError("source must not alias destination or marker")
+
+        with source.open("r", encoding="utf-8") as stream:
+            config = json.load(stream)
+        if not isinstance(config, dict):
+            raise TypeError("source configuration must be a JSON object")
+        section = required_dict(config, ROLE_SECTIONS[role])
+        node_manager = required_dict(section, "motor_nodemanger_config")
+        if required_dict(node_manager, "port_allocator_config").get("enable", True) is not False:
+            raise ValueError("per-instance explicit ports require port_allocator_config.enable=false")
+        api = required_dict(node_manager, "api_config")
+        endpoints = required_dict(node_manager, "endpoint_config")
+        engine = required_dict(section, "engine_config")
+        offset = index * stride(environ, "MOTOR_INSTANCE_PORT_STRIDE", 100)
+        kv_offset = index * stride(environ, "MOTOR_INSTANCE_KV_PORT_STRIDE", 100)
+        offset_required_port(api, "node_manager_port", offset)
+        offset_required_port(endpoints, "base_port", offset)
+        offset_required_port(engine, "data_parallel_rpc_port", offset)
+        offset_kv_ports(engine.get("kv_transfer_config"), kv_offset)
+
+        marker = {
+            "role": role,
+            "index": index,
+            "effective_config": str(dest.resolve()),
+            "ports": {
+                "node_manager_port": api["node_manager_port"],
+                "base_port": endpoints["base_port"],
+                "data_parallel_rpc_port": engine["data_parallel_rpc_port"],
+            },
+        }
+        config_payload, marker_payload = json_bytes(config), json_bytes(marker)
+        atomic_update(dest, config_payload)
+        atomic_update(marker_path, marker_payload)
+        return marker
+
+
+    def adapt_env(role, index, environ=None):
+        environ = os.environ if environ is None else environ
+        index = validate_role_index(role, index)
+        settings = (
+            ("ASCEND_BASE_PORT", "MOTOR_INSTANCE_ASCEND_PORT_STRIDE", 4000),
+            ("HIXL_LISTEN_PORT", "MOTOR_INSTANCE_STORE_PORT_STRIDE", 200),
+        )
+        result = {}
+        for variable, stride_variable, default in settings:
+            if variable not in environ:
+                raise ValueError(f"required environment variable is missing: {variable}")
+            offset = index * stride(environ, stride_variable, default)
+            result[variable] = str(shifted_port(environ[variable], offset, variable))
+        return result
+
+
+    def main(argv=None):
+        parser = argparse.ArgumentParser(description=__doc__)
+        modes = parser.add_subparsers(dest="mode", required=True)
+        for name in ("config", "env"):
+            mode = modes.add_parser(name)
+            mode.add_argument("--role", required=True, choices=tuple(ROLE_SECTIONS))
+            mode.add_argument("--index", required=True)
+            if name == "config":
+                mode.add_argument("--source", required=True)
+                mode.add_argument("--dest", required=True)
+        arguments = parser.parse_args(argv)
+        try:
+            if arguments.mode == "config":
+                adapt_config(arguments.source, arguments.dest, arguments.role, arguments.index)
+            else:
+                values = adapt_env(arguments.role, arguments.index)
+                # All values are validated before printing; output is safe for a
+                # shell read/whitelist/export loop without eval or shell execution.
+                for name, value in values.items():
+                    print(f"{name}={value}")
+        except (ValueError, TypeError, OSError) as error:
+            print(f"adapt_instance: {error}", file=sys.stderr)
+            return 2
+        return 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+  probe.sh: |
+    #!/bin/bash
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    # check probe type
+    if [ -z "$1" ]; then
+        echo "Error: Missing probe type. Please provide one of 'startup', 'readiness', or 'liveness'."
+        exit 1
+    fi
+
+    probe_type=$1
+
+    if [ -z "$2" ]; then
+        role=$ROLE
+    else
+        role=$2
+    fi
+
+    # Execute probe
+    python3 "$CONFIGMAP_PATH/probe.py" "$role" "$probe_type"
+  probe.py: |
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    import ipaddress
+    import json
+    import logging
+    import os
+    import sys
+    from enum import Enum
+
+    import httpx
+
+    MOTOR_DEPLOY_CONFIG = "motor_deploy_config"
+    TLS_CONFIG = "tls_config"
+    MGMT_TLS_CONFIG = "mgmt_tls_config"
+    ENABLE_TLS = "enable_tls"
+    CA_FILE = "ca_file"
+    CERT_FILE = "cert_file"
+    KEY_FILE = "key_file"
+
+
+    class ConfigKey(Enum):
+        MOTOR_CONTROLLER = "motor_controller_config"
+        MOTOR_COORDINATOR = "motor_coordinator_config"
+        MOTOR_KV_STORE = "kv_cache_store_config"
+        MOTOR_NODEMANAGER_UNION = "motor_engine_union_config.motor_nodemanger_config"
+        MOTOR_NODEMANAGER_PREFILL = "motor_engine_prefill_config.motor_nodemanger_config"
+        MOTOR_NODEMANAGER_DECODE = "motor_engine_decode_config.motor_nodemanger_config"
+
+
+    # Set up logging
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+    logger = logging.getLogger(__name__)
+
+    # Hard-coded URLs for controller/coordinator probe types
+    PROBE_URLS = {'startup': '/startup', 'readiness': '/readiness', 'liveness': '/liveness'}
+
+    # Hard-coded URLs for instance node probe types, /startup or /liveness is related to /node-manager/status
+    # - startup/liveness: /node-manager/status (HTTP 200)
+    # - readiness: /readiness (HTTP 200/503 based on nodemanager health)
+    NODE_MANAGER_PROBE_URLS = {
+        'startup': '/node-manager/status',
+        'liveness': '/node-manager/status',
+        'readiness': '/readiness',
+    }
+
+    # Hard-coded default ports
+    DEFAULT_PORTS = {
+        'controller': 1026,
+        'coordinator': 1026,
+        'node_manager': 1026,
+        'kv_store': 50090,
+    }
+
+    API_KEYS = {
+        "controller": "controller_api_port",
+        "coordinator": "coordinator_api_mgmt_port",
+        "node_manager": "node_manager_port",
+        "kv_store": "metrics_port",
+    }
+
+    ENGINE_ROLES = ("union", "prefill", "decode")
+    KV_STORE_ROLE = "kv_store"
+
+    # New MetaService builds expose /livez so kubelet can see kill -19 (SIGSTOP).
+    # Released builds answer /health and return 404 for /livez. Try /livez first.
+    KV_STORE_LIVEZ_PATH = "/livez"
+    KV_STORE_HEALTH_FALLBACK_PATH = "/health"
+    KV_STORE_PROBE_URLS = {
+        'startup': KV_STORE_LIVEZ_PATH,
+        'readiness': KV_STORE_LIVEZ_PATH,
+        'liveness': KV_STORE_LIVEZ_PATH,
+    }
+
+    ROLE_CONFIG_PATHS = {
+        "controller": ConfigKey.MOTOR_CONTROLLER.value,
+        "coordinator": ConfigKey.MOTOR_COORDINATOR.value,
+        "union": ConfigKey.MOTOR_NODEMANAGER_UNION.value,
+        "prefill": ConfigKey.MOTOR_NODEMANAGER_PREFILL.value,
+        "decode": ConfigKey.MOTOR_NODEMANAGER_DECODE.value,
+        "kv_store": ConfigKey.MOTOR_KV_STORE.value,
+    }
+
+    # HTTP request timeout. controller/coordinator/engine keep this value.
+    TIMEOUT = 600
+    # Short timeout so a SIGSTOP'd MetaService fails the probe instead of hanging.
+    KV_STORE_HTTP_TIMEOUT = 3
+
+
+    def format_address(host, port):
+        try:
+            if isinstance(ipaddress.ip_address(host.strip("[]")), ipaddress.IPv6Address):
+                return f"[{host.strip('[]')}]:{port}"
+        except ValueError:
+            pass
+        return f"{host}:{port}"
+
+
+    def get_val_by_key_path(config, key_path):
+        keys = key_path.split('.')
+        config_element = config
+        for key in keys:
+            if not isinstance(config_element, dict) or key not in config_element:
+                logger.info("Key '%s' not found in config: %s", key, key_path)
+                return None
+            config_element = config_element[key]
+        return config_element
+
+
+    def get_builtin_default_port(role):
+        """
+        Get built-in default port when JSON config is not available.
+
+        Args:
+            role: 'controller' or 'coordinator'
+
+        Returns:
+            Built-in default port number, or -1 if not found
+        """
+        port = DEFAULT_PORTS.get(role)
+        if port is not None:
+            logger.info("Using hard-coded default port: %s", port)
+            return port
+        else:
+            logger.error("Unknown role: %s", role)
+            return -1
+
+
+    def _get_mgmt_tls_config(user_config):
+        if not isinstance(user_config, dict):
+            return None
+        deploy_config = user_config.get(MOTOR_DEPLOY_CONFIG)
+        if not isinstance(deploy_config, dict):
+            return None
+        tls_config = deploy_config.get(TLS_CONFIG)
+        if not isinstance(tls_config, dict):
+            return None
+        mgmt_tls_config = tls_config.get(MGMT_TLS_CONFIG)
+        if not isinstance(mgmt_tls_config, dict):
+            return None
+        return mgmt_tls_config
+
+
+    def get_config(role):
+        config_path = os.environ.get('CONFIG_PATH')
+        if not config_path:
+            logger.error("CONFIG_PATH environment variable not set")
+            return -1
+
+        user_config_path = config_path
+        if os.path.isdir(user_config_path):
+            user_config_path = os.path.join(user_config_path, 'user_config.json')
+
+        if not os.path.exists(user_config_path):
+            logger.error("User config file does not exist: %s", user_config_path)
+            return -1
+
+        try:
+            with open(user_config_path, 'r', encoding='utf-8') as file:
+                user_config = json.load(file)
+        except Exception as e:
+            logger.error("Failed to load JSON config %s: %s", user_config_path, e)
+            return -1
+
+        if not isinstance(user_config, dict):
+            logger.error("Invalid config format in %s, expected JSON object", user_config_path)
+            return -1
+
+        role_key = ROLE_CONFIG_PATHS.get(role)
+        if not role_key:
+            logger.error("Invalid role: %s, must be one of %s", role, list(ROLE_CONFIG_PATHS))
+            return -1
+
+        role_config = get_val_by_key_path(user_config, role_key)
+
+        if isinstance(role_config, dict):
+            config = dict(role_config)
+        else:
+            # Fallback: treat USER_CONFIG_PATH as a raw role config
+            config = dict(user_config)
+            logger.warning("Role config '%s' not found, using raw config from %s", role_key, user_config_path)
+
+        mgmt_tls_config = _get_mgmt_tls_config(user_config)
+        if isinstance(mgmt_tls_config, dict) and MGMT_TLS_CONFIG not in config:
+            config[MGMT_TLS_CONFIG] = mgmt_tls_config
+
+        return config
+
+
+    def get_probe_url(role, probe_type):
+        if role == KV_STORE_ROLE:
+            return KV_STORE_PROBE_URLS[probe_type]
+        if role == 'node_manager' or role in ENGINE_ROLES:
+            return NODE_MANAGER_PROBE_URLS[probe_type]
+        return PROBE_URLS[probe_type]
+
+
+    def _http_get_status(ip, port, url_path, config, timeout=TIMEOUT):
+        """Return the HTTP status code, or None when the request does not complete."""
+        host_port = format_address(ip, port)
+        url = f"http://{host_port}{url_path}"
+        headers = {'User-Agent': 'sh-probe', 'Content-Type': 'application/json'}
+        enable_tls = get_val_by_key_path(config, f'{MGMT_TLS_CONFIG}.{ENABLE_TLS}')
+        client_kwargs = {"headers": headers, "timeout": timeout}
+
+        try:
+            if enable_tls:
+                url = f"https://{host_port}{url_path}"
+                cert_file = get_val_by_key_path(config, f'{MGMT_TLS_CONFIG}.{CERT_FILE}')
+                key_file = get_val_by_key_path(config, f'{MGMT_TLS_CONFIG}.{KEY_FILE}')
+                ca_file = get_val_by_key_path(config, f'{MGMT_TLS_CONFIG}.{CA_FILE}')
+                password = get_val_by_key_path(config, f'{MGMT_TLS_CONFIG}.passwd_file')
+                client_kwargs["cert"] = (cert_file, key_file, password if password else None)
+                client_kwargs["verify"] = ca_file
+            with httpx.Client(**client_kwargs) as client:
+                response = client.get(url)
+            return response.status_code
+        except Exception as exc:
+            logger.error("HTTP probe %s failed: %s", url_path, exc)
+            return None
+
+
+    def send_http_request(ip, port, url_path, config, timeout=TIMEOUT):
+        """
+        Send HTTP request to the probe endpoint.
+
+        Args:
+            ip: IP address
+            port: Port number
+            url_path: URL path (e.g., '/startup')
+
+        Returns:
+            True if successful, False otherwise
+        """
+        status_code = _http_get_status(ip, port, url_path, config, timeout)
+        if status_code == 200:
+            return True
+        if status_code is not None:
+            logger.error("HTTP request failed with status code: %s", status_code)
+        return False
+
+
+    def probe_kv_store(ip, port, config, timeout=KV_STORE_HTTP_TIMEOUT):
+        """Probe MetaService without dropping kill -19 detection on new builds.
+
+        /livez is the liveness path added for SIGSTOP. Released memcache builds
+        do not implement it and return 404, so only that status falls back to
+        /health. Timeouts and other errors still fail the probe.
+        """
+        livez_status = _http_get_status(ip, port, KV_STORE_LIVEZ_PATH, config, timeout)
+        if livez_status == 200:
+            return True
+        if livez_status == 404:
+            logger.info("kv_store /livez returned 404, probing /health")
+            return _http_get_status(ip, port, KV_STORE_HEALTH_FALLBACK_PATH, config, timeout) == 200
+        logger.error("kv_store /livez probe failed, status=%s", livez_status)
+        return False
+
+
+    def main():
+        """
+        Main probe function.
+        Usage: python probe.py <role> <probe_type>
+        Where:
+            role: 'controller', 'coordinator', 'prefill', 'decode', 'union', or 'kv_store'
+            probe_type: 'startup', 'readiness', or 'liveness'
+        """
+        if len(sys.argv) != 3:
+            logger.error("Usage: python probe.py <role> <probe_type>")
+            logger.error("  role: %s", list(ROLE_CONFIG_PATHS))
+            logger.error("  probe_type: 'startup', 'readiness', or 'liveness'")
+            sys.exit(1)
+
+        role = sys.argv[1]
+        probe_type = sys.argv[2]
+
+        # Validate role
+        if role not in ROLE_CONFIG_PATHS:
+            logger.error("Invalid role: %s. Must be one of %s", role, list(ROLE_CONFIG_PATHS))
+            sys.exit(1)
+
+        # Validate probe_type
+        if probe_type not in PROBE_URLS:
+            logger.error("Invalid probe type: %s. Must be one of %s", probe_type, list(PROBE_URLS))
+            sys.exit(1)
+
+        # Get pod IP from environment
+        pod_ip = os.environ.get('POD_IP')
+        if not pod_ip:
+            logger.error("POD_IP environment variable not set")
+            sys.exit(1)
+
+        config = get_config(role)
+        logger.info("config: %s", config)
+        if config == -1:
+            logger.error("Failed to get config")
+            sys.exit(1)
+
+        if role in ENGINE_ROLES:
+            role = 'node_manager'
+
+        if role != KV_STORE_ROLE:
+            port_key = f'api_config.{API_KEYS[role]}'
+        else:
+            backend = os.environ.get('KV_STORE_BACKEND', '')
+            if backend and backend != 'memcache':
+                logger.info("kv_store backend=%s has no /livez, skip HTTP probe", backend)
+                sys.exit(0)
+            port_key = API_KEYS[role]
+
+        port = get_val_by_key_path(config, port_key)
+        if not isinstance(port, int) or port < 1024 or port > 65535:
+            logger.warning("Invalid port in config (%s=%s), using built-in default port", port_key, port)
+            port = get_builtin_default_port(role)
+            if port == -1:
+                logger.error("Failed to get port")
+                sys.exit(1)
+
+        url_path = get_probe_url(role, probe_type)
+        http_timeout = KV_STORE_HTTP_TIMEOUT if role == KV_STORE_ROLE else TIMEOUT
+        logger.info(
+            "Executing %s probe for %s at %s%s timeout=%s",
+            probe_type,
+            role,
+            format_address(pod_ip, port),
+            url_path,
+            http_timeout,
+        )
+        if role == KV_STORE_ROLE:
+            success = probe_kv_store(pod_ip, port, config, http_timeout)
+        else:
+            success = send_http_request(pod_ip, port, url_path, config, http_timeout)
+
+        if success:
+            logger.info("Service is %s", probe_type)
+            sys.exit(0)  # success
+        else:
+            logger.error("Service is not %s", probe_type)
+            sys.exit(1)  # failure
+
+
+    if __name__ == "__main__":
+        main()
+  prestop.sh: |
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    # PreStop hook entry point called by Kubernetes YAML lifecycle.preStop.exec.
+    # All output goes to stdout — collected by log_monitor.py via kubectl logs -f
+    # and written to log_collect/log/ alongside P/D instance logs.
+
+    set -e
+
+    # Redirect all output to PID 1's stdout so kubectl logs / log_monitor.py can capture it
+    exec >> /proc/1/fd/1 2>&1
+
+    echo "[prestop] Timestamp: $(date -Iseconds)"
+    echo "[prestop] CONFIGMAP_PATH: ${CONFIGMAP_PATH}"
+    echo "[prestop] Args:" "$@"
+
+    # Find NM PID before pause — NM renames itself via setproctitle to
+    # "MindIE-Motor::NodeManager", so grep for NodeManager instead of the original command.
+    NM_PID=$(ps -eo pid,args 2>/dev/null | grep "NodeManager" | grep -v grep | awk '{print $1}' | head -1)
+    if [ -z "${NM_PID}" ]; then
+        echo "[prestop] WARNING: Could not find NM process, exiting"
+        exit 1
+    fi
+    echo "[prestop] Found NM PID: ${NM_PID}"
+
+    exit_code=0
+    python3 "${CONFIGMAP_PATH}/prestop.py" "$@" 2>&1 || exit_code=$?
+
+    echo "[prestop] Exit code: ${exit_code}"
+    echo "[prestop] Timestamp: $(date -Iseconds)"
+
+    # Kill NM via SIGTERM — it has a signal handler that stops Daemon (engines),
+    # HeartbeatManager (threads), and uvicorn server gracefully.
+    kill -TERM "${NM_PID}"
+    echo "[prestop] Sent SIGTERM to NM PID ${NM_PID}"
+
+    exit "${exit_code}"
+  prestop.py: |
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    """
+    Prestop graceful shutdown for Kubernetes PreStop hook.
+
+    Flow:
+    1. Read NodeManager port from user_config.json (api_config.node_manager_port)
+    2. POST /node-manager/pause to local NodeManager → endpoints set to PAUSED
+    3. Read native engine_metrics_targets from the pause response
+    4. Poll native engine /metrics (num_requests_waiting / running) until
+       all drain to zero, then exit (Pod terminates).
+
+    Config is read from CONFIG_PATH or CONFIGMAP_PATH env var (same pattern as probe.py).
+    """
+
+    import ipaddress
+    import json
+    import logging
+    import os
+    import re
+    import subprocess
+    import sys
+    import time
+
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+    logger = logging.getLogger(__name__)
+
+    # Default values
+    DEFAULT_NM_PORT = 1026
+    DEFAULT_MAX_WAIT_SECONDS = 15
+    DEFAULT_POLL_INTERVAL = 3
+    HTTP_TIMEOUT = 10.0
+
+
+    def format_address(host, port):
+        try:
+            if isinstance(ipaddress.ip_address(host.strip("[]")), ipaddress.IPv6Address):
+                return f"[{host.strip('[]')}]:{port}"
+        except ValueError:
+            pass
+        return f"{host}:{port}"
+
+
+    def get_val_by_key_path(config, key_path):
+        keys = key_path.split('.')
+        config_element = config
+        for key in keys:
+            if not isinstance(config_element, dict) or key not in config_element:
+                return None
+            config_element = config_element[key]
+        return config_element
+
+
+    CONFIG_SEARCH_PATHS = [
+        os.environ.get("CONFIGMAP_PATH", ""),  # /mnt/configmap
+        os.environ.get("CONFIG_PATH", ""),  # /usr/local/Ascend/Motor/conf
+    ]
+
+
+    # Set only after a per-instance marker and its runtime config have been validated.
+    _INSTANCE_CONFIG_ROLE = None
+
+
+    def load_instance_config():
+        """Use a validated runtime config so PreStop addresses this instance only."""
+        global _INSTANCE_CONFIG_ROLE
+        _INSTANCE_CONFIG_ROLE = None
+        config_dir = os.environ.get("CONFIG_PATH", "")
+        if not config_dir:
+            return False, None
+        marker_path = os.path.join(config_dir, "instance-ports.json")
+        if not os.path.lexists(marker_path):
+            return False, None
+        try:
+            role = os.environ.get("ROLE", "")
+            index = os.environ.get("INSTANCE_INDEX", "0")
+            if role not in ("prefill", "decode") or not re.fullmatch(r"[0-9]+", index):
+                raise ValueError("invalid instance role or index")
+            with open(marker_path, "r", encoding="utf-8") as f:
+                marker = json.load(f)
+            if not isinstance(marker, dict):
+                raise TypeError("instance marker must be an object")
+            if (
+                marker.get("role") != role
+                or not isinstance(marker.get("index"), int)
+                or isinstance(marker.get("index"), bool)
+                or marker["index"] != int(index)
+            ):
+                raise ValueError("instance marker role/index does not match this Pod")
+            expected = os.path.realpath(os.path.join(config_dir, "user_config.json"))
+            effective_path = marker.get("effective_config")
+            if (
+                not isinstance(effective_path, str)
+                or not os.path.isabs(effective_path)
+                or os.path.realpath(effective_path) != expected
+            ):
+                raise ValueError("instance marker config path does not match CONFIG_PATH")
+            with open(expected, "r", encoding="utf-8") as f:
+                config = json.load(f)
+            if not isinstance(config, dict):
+                raise TypeError("instance runtime config must be an object")
+            nm_port = get_val_by_key_path(
+                config, f"motor_engine_{role}_config.motor_nodemanger_config.api_config.node_manager_port"
+            )
+            if isinstance(nm_port, bool) or not isinstance(nm_port, int) or not 1024 <= nm_port <= 65535:
+                raise ValueError("instance runtime config has no valid NodeManager port")
+            if not isinstance(marker.get("ports"), dict) or marker["ports"].get("node_manager_port") != nm_port:
+                raise ValueError("instance marker port does not match the runtime config")
+            _INSTANCE_CONFIG_ROLE = role
+            logger.info("Loaded instance %s/%s config from: %s", role, index, expected)
+            return True, config
+        except (OSError, ValueError, TypeError) as exc:
+            logger.error("Refusing PreStop with an invalid instance config: %s", exc)
+            return True, None
+
+
+    def load_config():
+        """Load user_config.json — tries configmap mount first, then CONFIG_PATH."""
+        has_instance_config, instance_config = load_instance_config()
+        if has_instance_config:
+            return instance_config
+        for base_path in CONFIG_SEARCH_PATHS:
+            if not base_path:
+                continue
+            user_config_path = base_path
+            if os.path.isdir(user_config_path):
+                user_config_path = os.path.join(user_config_path, "user_config.json")
+            if os.path.exists(user_config_path):
+                try:
+                    with open(user_config_path, "r", encoding="utf-8") as f:
+                        config = json.load(f)
+                    if isinstance(config, dict):
+                        logger.info("Loaded config from: %s", user_config_path)
+                        return config
+                except (OSError, ValueError, TypeError) as e:
+                    logger.warning("Failed to load config from %s: %s", user_config_path, e)
+                    continue
+
+        logger.error("user_config.json not found in any search path")
+        return None
+
+
+    NM_PORT_PATHS = [
+        "motor_nodemanger_config.api_config.node_manager_port",
+        "motor_engine_prefill_config.motor_nodemanger_config.api_config.node_manager_port",
+        "motor_engine_decode_config.motor_nodemanger_config.api_config.node_manager_port",
+    ]
+
+
+    def get_nm_port(config):
+        """Read NodeManager port from config JSON, with default fallback."""
+        if _INSTANCE_CONFIG_ROLE is not None:
+            return get_val_by_key_path(
+                config,
+                f"motor_engine_{_INSTANCE_CONFIG_ROLE}_config.motor_nodemanger_config.api_config.node_manager_port",
+            )
+        for path in NM_PORT_PATHS:
+            port = get_val_by_key_path(config, path)
+            if isinstance(port, int) and 1024 <= port <= 65535:
+                return port
+        logger.info("node_manager_port not in config, using default %d", DEFAULT_NM_PORT)
+        return DEFAULT_NM_PORT
+
+
+    def get_infer_tls_config(config):
+        """Return the inference TLS section used by native engine endpoints."""
+        tls_config = get_val_by_key_path(config, "motor_deploy_config.tls_config.infer_tls_config")
+        return tls_config if isinstance(tls_config, dict) else {}
+
+
+    def build_curl_tls_args(tls_config):
+        """Map Motor inference TLS fields to curl arguments."""
+        if not tls_config.get("enable_tls", False):
+            return []
+
+        args = []
+        field_to_option = (
+            ("ca_file", "--cacert"),
+            ("cert_file", "--cert"),
+            ("key_file", "--key"),
+            ("crl_file", "--crlfile"),
+        )
+        for field, option in field_to_option:
+            value = tls_config.get(field)
+            if value:
+                args.extend([option, str(value)])
+        return args
+
+
+    def _http_post_json(url, timeout=10):
+        """HTTP POST via curl. Returns (status_code, body_text) or (None, None)."""
+        try:
+            result = subprocess.run(  # nosec B607
+                [
+                    "curl",
+                    "-s",
+                    "-w",
+                    "\n%{http_code}",
+                    "-X",
+                    "POST",
+                    url,
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    "{}",
+                    "--connect-timeout",
+                    str(timeout),
+                    "--max-time",
+                    str(timeout),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout + 2,
+                check=False,
+            )
+            output = result.stdout.strip()
+            if not output:
+                return None, None
+            lines = output.rsplit("\n", 1)
+            if len(lines) == 2:
+                return int(lines[1]), lines[0]
+            return None, output
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            logger.error("curl POST failed: %s", e)
+            return None, None
+
+
+    def _http_get_text(url, timeout=5, extra_args=None):
+        """HTTP GET via curl. Returns response body text or None."""
+        try:
+            command = ["curl", "-s", "-X", "GET", url]
+            command.extend(extra_args or [])
+            command.extend(["--connect-timeout", str(timeout), "--max-time", str(timeout)])
+            result = subprocess.run(  # nosec B607
+                command,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 2,
+                check=False,
+            )
+            if result.returncode == 0 and result.stdout:
+                return result.stdout
+            logger.debug("curl GET failed: returncode=%s, stderr=%s", result.returncode, result.stderr[:200])
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.debug("curl GET failed: %s", e)
+        return None
+
+
+    def send_pause(node_manager_url, config):
+        """POST /node-manager/pause to local NodeManager.
+
+        Returns parsed JSON response dict, or None on failure.
+        """
+        url = f"{node_manager_url}/node-manager/pause"
+        status, body = _http_post_json(url, timeout=HTTP_TIMEOUT)
+        if status == 200 and body:
+            try:
+                result = json.loads(body)
+                logger.info("Pause response: %s", result)
+                return result
+            except json.JSONDecodeError as e:
+                logger.error("Failed to parse pause response: %s", e)
+        else:
+            logger.error("Pause failed: status=%s, body=%s", status, body)
+        return None
+
+
+    ENGINE_METRIC_NAMES = {
+        "vllm": ("vllm:num_requests_waiting", "vllm:num_requests_running"),
+        "sglang": ("sglang:num_waiting_reqs", "sglang:num_running_reqs"),
+    }
+
+
+    def get_engine_type(config):
+        """Read the active engine type from a role-specific or union section."""
+        role = os.environ.get("ROLE", "").strip().lower()
+        section_names = {
+            "prefill": ("motor_engine_prefill_config",),
+            "decode": ("motor_engine_decode_config",),
+            "union": ("motor_engine_union_config",),
+            "both": ("motor_engine_union_config",),
+        }.get(role, ())
+        candidates = section_names + (
+            "motor_engine_union_config",
+            "motor_engine_prefill_config",
+            "motor_engine_decode_config",
+        )
+        for section_name in candidates:
+            section = config.get(section_name)
+            if isinstance(section, dict) and section.get("engine_type"):
+                return str(section["engine_type"]).strip().lower()
+        return "vllm"
+
+
+    def get_engine_metrics(metrics_target, tls_config, engine_type="vllm"):
+        """Query a native engine metrics URL and sum waiting/running requests."""
+        text = _http_get_text(
+            metrics_target,
+            timeout=10,
+            extra_args=build_curl_tls_args(tls_config),
+        )
+        if not text:
+            return None
+
+        metric_names = ENGINE_METRIC_NAMES.get(str(engine_type).strip().lower())
+        if metric_names is None:
+            logger.error("Unsupported engine type for prestop metrics: %s", engine_type)
+            return None
+        waiting_name, running_name = metric_names
+        waiting = 0
+        running = 0
+        found_waiting = False
+        found_running = False
+        for line in text.split("\n"):
+            if line.startswith("#") or not line.strip():
+                continue
+            m = re.search(r'\b(\d+(?:\.\d+)?)\s*$', line)
+            if not m:
+                continue
+            val = int(float(m.group(1)))
+            metric_name = line.split("{", 1)[0].split(None, 1)[0]
+            if metric_name == waiting_name:
+                waiting += val
+                found_waiting = True
+            elif metric_name == running_name:
+                running += val
+                found_running = True
+
+        if not found_waiting or not found_running:
+            logger.warning(
+                "Required %s drain metrics are missing from %s",
+                engine_type,
+                metrics_target,
+            )
+            return None
+
+        return {"waiting": waiting, "running": running}
+
+
+    def wait_for_engine_drain(engine_metrics_targets, tls_config, engine_type, max_wait, poll_interval):
+        """Wait until every engine reports zero active requests or the deadline expires."""
+        start_time = time.monotonic()
+        while time.monotonic() - start_time < max_wait:
+            total_waiting = 0
+            total_running = 0
+            metrics_available = True
+
+            for target in engine_metrics_targets:
+                metrics = get_engine_metrics(target, tls_config, engine_type)
+                if metrics is None:
+                    logger.warning("Engine drain metrics unavailable from %s; retrying", target)
+                    metrics_available = False
+                    break
+                total_waiting += metrics["waiting"]
+                total_running += metrics["running"]
+
+            if metrics_available:
+                total_active = total_waiting + total_running
+                logger.info("active=%d (waiting=%d, running=%d)", total_active, total_waiting, total_running)
+                if total_active == 0:
+                    elapsed = time.monotonic() - start_time
+                    logger.info("All requests drained after %.1fs", elapsed)
+                    return True
+
+            time.sleep(poll_interval)
+
+        elapsed = time.monotonic() - start_time
+        logger.info("Timeout after %.1fs, stopping anyway", elapsed)
+        return False
+
+
+    def main():
+        """Main prestop function.
+
+        Usage: python prestop.py [--max-wait SECONDS] [--poll-interval SECONDS]
+        """
+        import argparse
+
+        parser = argparse.ArgumentParser(description="Prestop graceful shutdown")
+        parser.add_argument(
+            "--max-wait",
+            type=int,
+            default=DEFAULT_MAX_WAIT_SECONDS,
+            help=f"Max wait seconds (default: {DEFAULT_MAX_WAIT_SECONDS})",
+        )
+        parser.add_argument(
+            "--poll-interval",
+            type=int,
+            default=DEFAULT_POLL_INTERVAL,
+            help=f"Poll interval seconds (default: {DEFAULT_POLL_INTERVAL})",
+        )
+        args = parser.parse_args()
+
+        # Load config (same pattern as probe.py)
+        config = load_config()
+        if config is None:
+            logger.error("Failed to load config, exiting")
+            sys.exit(0)
+
+        nm_port = get_nm_port(config)
+        pod_ip = os.environ.get("POD_IP", "127.0.0.1")
+        nm_url = f"http://{format_address(pod_ip, nm_port)}"
+        logger.info("NodeManager URL: %s", nm_url)
+
+        # Step 1: Send pause to NodeManager
+        logger.info("Sending pause to NodeManager at %s", nm_url)
+        response = send_pause(nm_url, config)
+        if response is None:
+            logger.warning("Terminate request failed, exiting anyway")
+            sys.exit(0)
+
+        engine_metrics_targets = response.get("engine_metrics_targets", [])
+        if not engine_metrics_targets:
+            logger.error("No engine_metrics_targets in pause response, exiting")
+            sys.exit(0)
+
+        logger.info("Native engine metrics targets: %s", engine_metrics_targets)
+        infer_tls_config = get_infer_tls_config(config)
+        engine_type = get_engine_type(config)
+
+        # Step 2: Poll engine /metrics locally until requests drain
+        logger.info("Polling engine metrics...")
+        wait_for_engine_drain(
+            engine_metrics_targets,
+            infer_tls_config,
+            engine_type,
+            args.max_wait,
+            args.poll_interval,
+        )
+
+        sys.exit(0)
+
+
+    if __name__ == "__main__":
+        main()
+  kv_store_backends.mooncake.mooncake.sh: |
+    #!/bin/bash
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    export LD_LIBRARY_PATH=/driver/lib64/driver:/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:$LD_LIBRARY_PATH
+    export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
+
+    mooncake_master --port "$KV_CACHE_STORE_PORT" \
+        --eviction_high_watermark_ratio "$KV_STORE_EVICTION_HIGH_WATERMARK_RATIO" \
+        --eviction_ratio "$KV_STORE_EVICTION_RATIO" --default_kv_lease_ttl "$DEFAULT_KV_LEASE_TTL" \
+        --metrics_port "${MOONCAKE_METRICS_PORT:-50090}"
+  mooncake_config.py: |
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    import json
+    import logging
+    import os
+    import sys
+    import ipaddress
+    from typing import Any
+
+    ENCODING_UTF8 = "utf-8"
+
+    KV_STORE_CONFIG_KEY = "kv_cache_store_config"
+    KV_CONDUCTOR_CONFIG_KEY = "kv_conductor_config"
+    MASTER_SERVER_ADDRESS = "master_server_address"
+    ENDPOINT_ADDRESS = "endpoint"
+    MODEL_NAME = "modelname"
+    MASTER_SERVER_PORT_KEY = "port"
+    DEFAULT_MASTER_SERVER_PORT = "50088"
+    KVEVENT_INSTANCE = "kvevent_instance"
+    MOONCAKE_MASTER = "mooncake_master"
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(message)s",
+    )
+
+
+    def format_address(host: str, port) -> str:
+        try:
+            if isinstance(ipaddress.ip_address(host.strip("[]")), ipaddress.IPv6Address):
+                return f"[{host.strip('[]')}]:{port}"
+        except ValueError:
+            pass
+        return f"{host}:{port}"
+
+
+    def resolve_model_name(engine_section, default="Unknown"):
+        """
+        Resolve model_name from engine_config (native) or model_config (legacy).
+
+        Checks engine_config first using engine-type-specific keys, then falls back
+        to the deprecated model_config.
+        """
+        engine_config = engine_section.get("engine_config", {})
+        engine_type = engine_section.get("engine_type", "vllm")
+        if engine_type == "sglang":
+            name = engine_config.get("served-model-name")
+        else:
+            name = engine_config.get("served_model_name")
+            if "served_model_name" in engine_config:
+                return name or engine_config.get("model", default)
+        if name:
+            return name
+        model_config = engine_section.get("model_config", {})
+        if engine_type == "vllm":
+            return model_config.get("model_name") or engine_config.get("model") or default
+        return model_config.get("model_name", default)
+
+
+    def ensure_parent_dir(path: str) -> None:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+
+    def read_json(path: str) -> dict[str, Any]:
+        with open(path, "r", encoding=ENCODING_UTF8) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object at root, got: {type(data)}")
+        return data
+
+
+    def write_json(path: str, data: dict[str, Any]) -> None:
+        ensure_parent_dir(path)
+        with open(path, "w", encoding=ENCODING_UTF8) as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+    def resolve_master_server_address(kv_cfg: dict[str, Any]) -> str:
+        """Return the explicit ``master_server_address`` or ``""`` when not configured.
+
+        The value is passed through verbatim so that HA connection strings such as
+        ``etcd://10.0.0.1:2379;10.0.0.2:2379`` or ``redis://10.0.0.1:6379`` survive; they must
+        never be run through ``format_address`` (that would append a port to the whole string).
+        """
+        explicit = kv_cfg.get(MASTER_SERVER_ADDRESS, "")
+        if not isinstance(explicit, str):
+            return ""
+        return explicit.strip()
+
+
+    def is_self_describing(address: str) -> bool:
+        """Return True when the address already carries its own endpoints.
+
+        Both URI forms (``etcd://...`` / ``redis://...``) and semicolon-separated multi-endpoint
+        lists (``h1:2379;h2:2379``) describe themselves; appending a port or a ``tcp://`` prefix
+        would corrupt them. Only a plain ``host:port`` may be passed to ``format_address``.
+        """
+        return "://" in address or ";" in address
+
+
+    def generate_kv_cache_store_config(output_path: str, user_config_path: str) -> bool:
+        if not os.path.exists(user_config_path):
+            logging.error("user_config.json does not exist: %s", user_config_path)
+            return False
+
+        user_cfg = read_json(user_config_path)
+        kv_cfg = user_cfg.get(KV_STORE_CONFIG_KEY)
+        if not kv_cfg:
+            logging.error("KV cache pool config not provided, skipping kv_cache_store_config generation")
+            return False
+
+        out_cfg: dict[str, Any] = dict(kv_cfg)
+
+        out_cfg.setdefault("metadata_server", "P2PHANDSHAKE")
+
+        # Standalone: the store process contributes memory; engines contribute nothing but keep a staging buffer.
+        if kv_cfg.get("store_mode") == "standalone":
+            out_cfg["global_segment_size"] = 0
+            out_cfg["local_buffer_size"] = kv_cfg.get("local_buffer_size") or "1GB"
+
+        explicit_master = resolve_master_server_address(kv_cfg)
+        if explicit_master:
+            out_cfg[MASTER_SERVER_ADDRESS] = explicit_master
+        else:
+            kvp_master_service = os.getenv("KVS_MASTER_SERVICE", "")
+            if not kvp_master_service:
+                logging.error("Env KVS_MASTER_SERVICE is required but not set, cannot generate kv_cache_store_config")
+                return False
+            master_server_port = kv_cfg.get(MASTER_SERVER_PORT_KEY, DEFAULT_MASTER_SERVER_PORT)
+            out_cfg[MASTER_SERVER_ADDRESS] = format_address(kvp_master_service, master_server_port)
+
+        write_json(output_path, out_cfg)
+        logging.info("kv_cache_store_config generated: %s", output_path)
+        return True
+
+
+    def generate_kv_conductor_config(output_path: str, user_config_path: str) -> bool:
+        if not os.path.exists(user_config_path):
+            logging.error("user_config.json does not exist: %s", user_config_path)
+            return False
+
+        user_cfg = read_json(user_config_path)
+        kv_cfg = user_cfg.get(KV_CONDUCTOR_CONFIG_KEY)
+        if not kv_cfg:
+            logging.error("KV cache conductor config not provided, skipping kv_conductor_config generation")
+            return False
+
+        logging.info("kv_conductor_config generated: %s", output_path)
+
+        out_cfg: dict[str, Any] = dict(kv_cfg)
+        kvevent_instance = out_cfg.get(KVEVENT_INSTANCE, None)
+        if kvevent_instance is None:
+            logging.info("KV cache conductor config kvevent_instance is None")
+            write_json(output_path, out_cfg)
+            return True
+
+        kv_store_cfg = user_cfg.get(KV_STORE_CONFIG_KEY)
+        if not kv_store_cfg:
+            logging.error("KV cache pool config not provided, skipping kv_cache_store_config generation")
+            return False
+
+        kvp_master_service = os.getenv("KVS_MASTER_SERVICE", "")
+        explicit_master = resolve_master_server_address(kv_store_cfg)
+        mooncake_master = out_cfg[KVEVENT_INSTANCE][MOONCAKE_MASTER]
+        if not mooncake_master.get(ENDPOINT_ADDRESS):
+            if explicit_master and not is_self_describing(explicit_master):
+                mooncake_master[ENDPOINT_ADDRESS] = f"tcp://{explicit_master}"
+            elif explicit_master:
+                # Self-describing addresses (URI or semicolon-separated endpoints) resolve to the
+                # current leader at runtime; there is no static host to derive the kv-events
+                # endpoint from.
+                logging.warning(
+                    "master_server_address %r is a self-describing address; cannot derive the kv-events "
+                    "endpoint. Set kvevent_instance.mooncake_master.endpoint explicitly if KV events "
+                    "or pool registration are required.",
+                    explicit_master,
+                )
+            else:
+                if not kvp_master_service:
+                    logging.error("Env KVS_MASTER_SERVICE is required but not set, cannot generate kv_cache_store_config")
+                    return False
+                master_server_port = kv_store_cfg.get(MASTER_SERVER_PORT_KEY, DEFAULT_MASTER_SERVER_PORT)
+                mooncake_master[ENDPOINT_ADDRESS] = f"tcp://{format_address(kvp_master_service, master_server_port)}"
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+        mooncake_master[MODEL_NAME] = resolve_model_name(user_cfg["motor_engine_prefill_config"])
+        write_json(output_path, out_cfg)
+        return True
+
+
+    def main() -> None:
+        if len(sys.argv) < 4:
+            logging.info("Usage: python3 mooncake_config.py <pool|conductor> <output_config_path> <user_config_path>")
+            sys.exit(1)
+
+        config_type = sys.argv[1]
+        output_path = sys.argv[2]
+        user_config_path = sys.argv[3]
+
+        if config_type == "pool":
+            success = generate_kv_cache_store_config(output_path, user_config_path)
+        elif config_type == "conductor":
+            success = generate_kv_conductor_config(output_path, user_config_path)
+        else:
+            logging.error("Unknown config type: %s. Expected 'pool' or 'conductor'", config_type)
+            sys.exit(1)
+
+        sys.exit(0 if success else 1)
+
+
+    if __name__ == "__main__":
+        main()
+  kv_store_backends.memcache.memcache.sh: |
+    #!/bin/bash
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    MEMCACHE_HOME="$(dirname "${BASH_SOURCE[0]}")"
+    python3 "$MEMCACHE_HOME/kv_store_backends.memcache.memcache_meta_service.py"
+  kv_store_backends.memcache.memcache_meta_service.py: |
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    import ipaddress
+    import os
+
+    from memcache_hybrid import MetaService, MetaConfig
+
+
+    def _extract_port(url, default):
+        """Extract port from a URL like tcp://host:port or http://host:port."""
+        return url.rsplit(":", 1)[-1] if url else str(default)
+
+
+    def _format_address(host, port):
+        """Format an IPv4, IPv6, or DNS host with a port."""
+        raw_host = host.strip("[]")
+        try:
+            if isinstance(ipaddress.ip_address(raw_host), ipaddress.IPv6Address):
+                return f"[{raw_host}]:{port}"
+        except ValueError:
+            pass
+        return f"{host}:{port}"
+
+
+    def main():
+        pod_ip = os.environ.get("POD_IP", "127.0.0.1")
+
+        # Always use Pod IP; only extract port from env vars if set
+        config_store_port = _extract_port(os.environ.get("MMC_CONFIG_STORE_URL", ""), 50089)
+        metrics_port = _extract_port(os.environ.get("MMC_METRICS_URL", ""), 50090)
+
+        config = MetaConfig()
+        config.meta_service_url = f"tcp://{_format_address(pod_ip, os.environ.get('KV_CACHE_STORE_PORT', '12345'))}"
+        config.config_store_url = f"tcp://{_format_address(pod_ip, config_store_port)}"
+        config.metrics_url = f"http://{_format_address(pod_ip, metrics_port)}"
+        config.ha_enable = False
+        config.log_level = "info"
+        config.log_output_target = "both"
+
+        # ── KV events broadcast (for kv-conductor cache-aware scheduling) ──
+        # Disabled by default. To enable: uncomment the block below, fill in
+        # model_name / block_size, then restart kv_store. When enabling:
+        # 1) The kv_events_endpoint port must match the port referenced by
+        #    kv_conductor_config.pool_endpoint (e.g. tcp://mindie-motor-kvs-master:5557),
+        #    and the K8s Service mindie-motor-kvs-master must expose that port
+        #    (see the kv-events port in kv_cache_store_template.yaml).
+        # 2) kv_events_model_name / kv_events_block_size must match the
+        #    modelname / block_size registered in kv_conductor_config,
+        #    otherwise events will not hit the kv-conductor index.
+        # 3) The LocalService backend_id is pre-configured in mmc-local-*.conf
+        #    as the Pod IP (replaced by common.sh at deploy time); nothing to
+        #    configure here.
+        # config.kv_events_enable = True
+        # config.kv_events_endpoint = f"tcp://{_format_address(pod_ip, 5557)}"
+        # config.kv_events_model_name = "<model_name>"
+        # config.kv_events_block_size = 128
+
+        MetaService.setup(config)
+        MetaService.main()
+
+
+    if __name__ == "__main__":
+        main()
+  kv_store_backends.memcache.mmc-local-inprocess.conf: |
+    ## MetaService address. The K8s service FQDN placeholder is replaced by
+    ## common.sh at deploy time using $KVS_MASTER_SERVICE.
+    ock.mmc.meta_service_url = tcp://mindie-motor-kvs-master:50088
+
+    ## ConfigStore address for MetaService. Same DNS replacement as above.
+    ock.mmc.local_service.config_store_url = tcp://mindie-motor-kvs-master:50089
+
+    ## Backend identity for kv_event broadcasting, e.g. Pod IP. The placeholder
+    ## is replaced by common.sh at deploy time using $POD_IP.
+    ock.mmc.local_service.backend_id = <POD_IP>
+
+    ## Log level: debug, info, warn, error
+    ock.mmc.log_level = info
+
+    ## Maximum supported rank count.
+    ock.mmc.local_service.world_size = 256
+
+    ## Data transfer protocol — configure based on hardware type:
+    ##   A2 (800I_A2 / 800T_A2)  →  device_rdma
+    ##   A3                       →  device_sdma
+    ##   A5                       →  device_urma
+    ock.mmc.local_service.protocol = device_sdma
+
+    ## Per-process DRAM pool size.
+    ##   inprocess:  each vLLM worker's DRAM quota (total pool ÷ worker count).
+    ##   standalone: set to 0GB (vLLM does not manage DRAM; standalone LS owns it).
+    ock.mmc.local_service.dram.size = 0GB
+
+    ## Maximum DRAM pool size per process.
+    ock.mmc.local_service.max.dram.size = 1024GB
+
+    ## Best-effort DRAM allocation: if the configured dram.size exceeds actual
+    ## available memory, LocalService starts with the available amount rather
+    ## than failing. Recommended to leave enabled.
+    ock.mmc.local_service.dram.best_effort.enabled = true
+
+    ## Whether to enable SSD cache (L3).
+    ##   ubsio.disk.path is empty → false.
+    ##   ubsio.disk.path is set:
+    ##     dram.size = 0GB → false (DRAM managed by another process).
+    ##     dram.size > 0GB → true  (this process manages its own DRAM pool).
+    ock.mmc.local_service.storage.enabled = false
+
+    ## ---------------------------------------------------------------------------
+    ## UBSIO / SSD cache (L3) configuration
+    ## ---------------------------------------------------------------------------
+
+    ## SSD cache device paths (from partition_disks.sh output). Leave empty for no-disk mode.
+    ubsio.disk.path =
+
+    ## UBSIO memory pool size in GB.
+    ubsio.mem.size_in_gb = 10
+
+    ## Write-cache memory eviction water level (percentage of write-cache memory).
+    ubsio.wcache.evict_water_level = 0
+
+    ## Write-cache disk eviction water level (percentage of configured SSD cache capacity).
+    ## Only meaningful when ubsio.disk.path is non-empty.
+    ubsio.wcache.disk_evict_water_level = 90
+
+    ## Number of DRAM-enabled local_service processes.
+    ##   standalone: 1  |  inprocess:  endpoints_count * local_world_size
+    ubsio.standalone.device_count = 1
+  kv_store_backends.memcache.mmc-local-standalone.conf: |
+    ## MetaService address. The K8s service FQDN placeholder is replaced by
+    ## common.sh at deploy time using $KVS_MASTER_SERVICE.
+    ock.mmc.meta_service_url = tcp://mindie-motor-kvs-master:50088
+
+    ## ConfigStore address for MetaService. Same DNS replacement as above.
+    ock.mmc.local_service.config_store_url = tcp://mindie-motor-kvs-master:50089
+
+    ## Backend identity for kv_event broadcasting, e.g. Pod IP. The placeholder
+    ## is replaced by common.sh at deploy time using $POD_IP.
+    ock.mmc.local_service.backend_id = <POD_IP>
+
+    ## Log level: debug, info, warn, error
+    ock.mmc.log_level = info
+
+    ## Maximum supported rank count.
+    ock.mmc.local_service.world_size = 256
+
+    ## Data transfer protocol — configure based on hardware type:
+    ##   A2 (800I_A2 / 800T_A2)  →  device_rdma
+    ##   A3                       →  device_sdma
+    ##   A5                       →  device_urma
+    ock.mmc.local_service.protocol = device_sdma
+
+    ## Per-process DRAM pool size.
+    ##   inprocess:  each vLLM worker's DRAM quota (total pool ÷ worker count).
+    ##   standalone: set to 0GB (vLLM does not manage DRAM; standalone LS owns it).
+    ock.mmc.local_service.dram.size = 0GB
+
+    ## Maximum DRAM pool size per process.
+    ock.mmc.local_service.max.dram.size = 1024GB
+
+    ## Best-effort DRAM allocation: if the configured dram.size exceeds actual
+    ## available memory, LocalService starts with the available amount rather
+    ## than failing. Recommended to leave enabled.
+    ock.mmc.local_service.dram.best_effort.enabled = true
+
+    ## Whether to enable SSD cache (L3).
+    ##   ubsio.disk.path is empty → false.
+    ##   ubsio.disk.path is set:
+    ##     dram.size = 0GB → false (DRAM managed by another process).
+    ##     dram.size > 0GB → true  (this process manages its own DRAM pool).
+    ock.mmc.local_service.storage.enabled = false
+
+    ## ---------------------------------------------------------------------------
+    ## UBSIO / SSD cache (L3) configuration
+    ## ---------------------------------------------------------------------------
+
+    ## SSD cache device paths (from partition_disks.sh output). Leave empty for no-disk mode.
+    ubsio.disk.path =
+
+    ## UBSIO memory pool size in GB.
+    ubsio.mem.size_in_gb = 10
+
+    ## Write-cache memory eviction water level (percentage of write-cache memory).
+    ubsio.wcache.evict_water_level = 0
+
+    ## Write-cache disk eviction water level (percentage of configured SSD cache capacity).
+    ## Only meaningful when ubsio.disk.path is non-empty.
+    ubsio.wcache.disk_evict_water_level = 90
+
+    ## Number of DRAM-enabled local_service processes.
+    ##   standalone: 1  |  inprocess:  endpoints_count * local_world_size
+    ubsio.standalone.device_count = 1
+  all_combine_in_single_container.sh: |
+    #!/bin/bash
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    if [ "$ROLE" != "SINGLE_CONTAINER" ]; then
+        echo "Error: This script is for SINGLE_CONTAINER role only. Current ROLE=$ROLE"
+        exit 1
+    fi
+
+    # Multiple components start in one container; disable ASCII logo to avoid log spam.
+    export MOTOR_DISABLE_LOG_LOGO=1
+
+    export CONTROLLER_SERVICE="$POD_IP"
+    export COORDINATOR_SERVICE="$POD_IP"
+
+    # Coordinator registers pool_endpoint from its own environment. The default
+    # KVS_MASTER_SERVICE is a k8s Service name, which does not exist here. Rewrite
+    # it before any child starts; the memcache and mooncake branches repeat this
+    # for processes they launch later.
+    if [ -n "${KV_STORE_BACKEND:-}" ] && [ "${KV_STORE_EXTERNAL:-0}" != "1" ] && [ -n "${POD_IP:-}" ]; then
+        export KVS_MASTER_SERVICE="$POD_IP"
+    fi
+
+    # Claim Coordinator, Controller, KV store, Render, Conductor and NodeManager
+    # ports before any child binds. A later auto-scan in each process would move
+    # its own copy and the others would still dial the old number.
+    if ! python3 -m motor.common.utils.single_container_ports; then
+        echo "Error: single-container port planning failed" >&2
+        exit 1
+    fi
+    _port_env_file="$(dirname "$USER_CONFIG_PATH")/single_container_ports.env"
+    if [ ! -f "$_port_env_file" ]; then
+        echo "Error: single-container port plan was not written" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "$_port_env_file"
+
+    # set_kv_store_env is generated at deploy time and exports the original ports.
+    # Put the planned ports back after it runs.
+    apply_planned_kv_env() {
+        if [ -n "${MOTOR_KV_CACHE_STORE_PORT:-}" ]; then
+            export KV_CACHE_STORE_PORT="$MOTOR_KV_CACHE_STORE_PORT"
+        fi
+        if [ -n "${MOTOR_MMC_CONFIG_STORE_URL:-}" ]; then
+            export MMC_CONFIG_STORE_URL="$MOTOR_MMC_CONFIG_STORE_URL"
+        fi
+        if [ -n "${MOTOR_MMC_METRICS_URL:-}" ]; then
+            export MMC_METRICS_URL="$MOTOR_MMC_METRICS_URL"
+        fi
+        if [ -n "${MOTOR_MOONCAKE_METRICS_PORT:-}" ]; then
+            export MOONCAKE_METRICS_PORT="$MOTOR_MOONCAKE_METRICS_PORT"
+        fi
+    }
+
+    # Worker configs keep the template port. Point them at the planned port.
+    rewrite_planned_mmc_ports() {
+        local _dst="$1"
+        [ -f "$_dst" ] || return 0
+        if [ -n "${MOTOR_KV_CACHE_STORE_PORT:-}" ]; then
+            sed -E -i.bak "s|^(ock\\.mmc\\.meta_service_url[[:space:]]*=[[:space:]]*tcp://[^[:space:]]+:)[0-9]+|\\1${MOTOR_KV_CACHE_STORE_PORT}|" "$_dst"
+            rm -f "${_dst}.bak"
+        fi
+        if [ -n "${MOTOR_MMC_CONFIG_STORE_URL:-}" ]; then
+            local _cfg_port="${MOTOR_MMC_CONFIG_STORE_URL##*:}"
+            sed -E -i.bak "s|^(ock\\.mmc\\.local_service\\.config_store_url[[:space:]]*=[[:space:]]*tcp://[^[:space:]]+:)[0-9]+|\\1${_cfg_port}|" "$_dst"
+            rm -f "${_dst}.bak"
+        fi
+    }
+
+    set_cann_env
+
+    if is_a5_hardware; then
+        set_a5_engine_env
+    fi
+
+    apply_patches || exit 1
+
+    set_coordinator_env
+
+    # not necessary if no ccae
+    python3 -m ccae_reporter.run Coordinator &
+    motor_track_helper $!
+
+    ROLE=coordinator python3 -m motor.coordinator.main &
+    motor_track_child $!
+
+    set_controller_env
+
+    # not necessary if no ccae
+    python3 -m ccae_reporter.run Controller &
+    motor_track_helper $!
+
+    ROLE=controller python3 -m motor.controller.main --config "$USER_CONFIG_PATH" &
+    motor_track_child $!
+
+    case "${KV_STORE_BACKEND:-}" in
+        mooncake)
+            gen_kv_store_config
+            set_kv_store_env
+            apply_planned_kv_env
+            if [ "${KV_STORE_EXTERNAL:-0}" = "1" ]; then
+                echo "KV_STORE_EXTERNAL=1: using external mooncake master, skip local mooncake_master"
+            else
+                ROLE=kv_store mooncake_master --port "$KV_CACHE_STORE_PORT" \
+                    --eviction_high_watermark_ratio "$KV_STORE_EVICTION_HIGH_WATERMARK_RATIO" \
+                    --eviction_ratio "$KV_STORE_EVICTION_RATIO" --default_kv_lease_ttl "$DEFAULT_KV_LEASE_TTL" \
+                    --metrics_port "${MOONCAKE_METRICS_PORT:-50090}" &
+                motor_track_child $!
+            fi
+            ;;
+        memcache)
+            # Single-container has no k8s Service named mindie-motor-kvs-master.
+            # sync_mmc_local_config rewrites meta/config-store URLs only when this is set.
+            if [ "${KV_STORE_EXTERNAL:-0}" != "1" ]; then
+                export KVS_MASTER_SERVICE="$POD_IP"
+            fi
+            sync_mmc_local_config
+            rewrite_planned_mmc_ports "$CONFIG_PATH/mmc-local-inprocess.conf"
+            rewrite_planned_mmc_ports "$CONFIG_PATH/mmc-local-standalone.conf"
+            set_kv_store_env
+            apply_planned_kv_env
+            ROLE=kv_store python3 "$CONFIGMAP_PATH/kv_store_backends.memcache.memcache_meta_service.py" &
+            motor_track_child $!
+            ;;
+    esac
+
+    # Started after the KV store so it inherits KVS_MASTER_SERVICE, same as the k8s
+    # kv-conductor container. KV_CONDUCTOR_PORT is exported only when
+    # kv_conductor_config.http_server_port is configured.
+    if [ -n "${KV_CONDUCTOR_PORT:-}" ]; then
+        set_kv_conductor_env
+        ROLE=kv_conductor python3 -m motor.kv_conductor --host 0.0.0.0 --port "$KV_CONDUCTOR_PORT" &
+        motor_track_child $!
+        echo "pull up kv conductor: ${KV_CONDUCTOR_SERVICE:-$POD_IP}:$KV_CONDUCTOR_PORT"
+    fi
+
+    # RENDER_PORT is exported only by the single-container start script. K8s runs
+    # Render as the vllm-render sidecar and leaves this unset.
+    if [ -n "${RENDER_PORT:-}" ]; then
+        if [ -z "${MOTOR_DEPLOYER_DIR:-}" ] || [ ! -d "$MOTOR_DEPLOYER_DIR" ]; then
+            echo "Error: MOTOR_DEPLOYER_DIR is required to start Render in this container."
+            exit 1
+        fi
+        ROLE=render PYTHONPATH="${MOTOR_DEPLOYER_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
+            python3 -c "from lib.generator.render import exec_render_in_place
+    import json, os
+    exec_render_in_place(json.load(open(os.environ['USER_CONFIG_PATH'], encoding='utf-8')))" &
+        motor_track_child $!
+        echo "pull up render: 127.0.0.1:$RENDER_PORT"
+    fi
+
+    if grep -q '"motor_engine_union_config"' "$USER_CONFIG_PATH"; then
+        hybrid_instances_num=$(grep '"hybrid_instances_num"' "$USER_CONFIG_PATH" | sed 's/.*:[[:space:]]*\([0-9.]*\).*/\1/')
+        if [ -z "$hybrid_instances_num" ] || [ "$hybrid_instances_num" -lt 1 ]; then
+            echo "Error: PD hybrid single container requires hybrid_instances_num >= 1"
+            exit 1
+        fi
+
+        set_union_env
+        for i in $(seq 0 $((hybrid_instances_num - 1))); do
+            ROLE=union INDEX=$i JOB_NAME=u$i python3 -m motor.node_manager.main &
+            motor_track_child $!
+            echo "pull up instance: ROLE=union INDEX=$i JOB_NAME=u$i python3 -m motor.node_manager.main &"
+        done
+    else
+        p_instances_num=$(grep '"p_instances_num"' "$USER_CONFIG_PATH" | sed 's/.*:[[:space:]]*\([0-9.]*\).*/\1/')
+        d_instances_num=$(grep '"d_instances_num"' "$USER_CONFIG_PATH" | sed 's/.*:[[:space:]]*\([0-9.]*\).*/\1/')
+
+        set_prefill_env
+        for i in $(seq 0 $((p_instances_num - 1))); do
+            ROLE=prefill INDEX=$i JOB_NAME=p$i python3 -m motor.node_manager.main &
+            motor_track_child $!
+            echo "pull up instance: ROLE=prefill INDEX=$i JOB_NAME=p$i python3 -m motor.node_manager.main &"
+        done
+
+        set_decode_env
+        for i in $(seq 0 $((d_instances_num - 1))); do
+            ROLE=decode INDEX=$i JOB_NAME=d$i python3 -m motor.node_manager.main &
+            motor_track_child $!
+            echo "pull up instance: ROLE=decode INDEX=$i JOB_NAME=d$i python3 -m motor.node_manager.main &"
+        done
+    fi
+
+    motor_supervise_children
+    exit $?
+  controller.sh: |
+    #!/bin/bash
+    function set_controller_env() {
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+    }
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    if [ "$ROLE" != "controller" ]; then
+        echo "Error: This script is for controller role only. Current ROLE=$ROLE"
+        exit 1
+    fi
+
+    set_controller_env
+    setup_motor_log_path
+
+    NODEPORT_WARN_FILE="${CONFIGMAP_PATH}/nodeport_conflict_controller.txt"
+    if [ -f "$NODEPORT_WARN_FILE" ] && [ -s "$NODEPORT_WARN_FILE" ]; then
+        echo "========== [NodePort] CONFLICT WARNING =========="
+        cat "$NODEPORT_WARN_FILE"
+        echo "================================================="
+    fi
+
+    # not necessary if no ccae
+    python3 -m ccae_reporter.run Controller &
+
+    python3 -m motor.controller.main --config "$USER_CONFIG_PATH"
+  coordinator.sh: |
+    #!/bin/bash
+    function set_coordinator_env() {
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+    }
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    if [ "$ROLE" != "coordinator" ]; then
+        echo "Error: This script is for coordinator role only. Current ROLE=$ROLE"
+        exit 1
+    fi
+
+    set_coordinator_env
+    setup_motor_log_path
+
+    NODEPORT_WARN_FILE="${CONFIGMAP_PATH}/nodeport_conflict_coordinator.txt"
+    if [ -f "$NODEPORT_WARN_FILE" ] && [ -s "$NODEPORT_WARN_FILE" ]; then
+        echo "========== [NodePort] CONFLICT WARNING =========="
+        cat "$NODEPORT_WARN_FILE"
+        echo "================================================="
+    fi
+
+     set_cann_env
+
+    # not necessary if no ccae
+    python3 -m ccae_reporter.run Coordinator &
+
+    python3 -m motor.coordinator.main
+  coordinator_controller.sh: |
+    #!/bin/bash
+    function set_coordinator_env() {
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+    }
+    function set_controller_env() {
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+    }
+    # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    if [ "$ROLE" != "coordinator_controller" ]; then
+        echo "Error: This script is for coordinator_controller role only. Current ROLE=$ROLE"
+        exit 1
+    fi
+
+    # Both components start in one container; disable ASCII logo to avoid log spam.
+    export MOTOR_DISABLE_LOG_LOGO=1
+
+    set_cann_env
+    setup_motor_log_path
+
+    for warn_file in \
+        "${CONFIGMAP_PATH}/nodeport_conflict_coordinator.txt" \
+        "${CONFIGMAP_PATH}/nodeport_conflict_controller.txt"
+    do
+        if [ -f "$warn_file" ] && [ -s "$warn_file" ]; then
+            echo "========== [NodePort] CONFLICT WARNING =========="
+            cat "$warn_file"
+            echo "================================================="
+        fi
+    done
+
+    set_coordinator_env
+    # not necessary if no ccae
+    python3 -m ccae_reporter.run Coordinator &
+    motor_track_helper $!
+
+    ROLE=coordinator python3 -m motor.coordinator.main &
+    motor_track_child $!
+
+    set_controller_env
+    # not necessary if no ccae
+    python3 -m ccae_reporter.run Controller &
+    motor_track_helper $!
+    ROLE=controller python3 -m motor.controller.main --config "$USER_CONFIG_PATH" &
+    motor_track_child $!
+
+    motor_supervise_children
+    exit $?
+  engine.sh: |
+    #!/bin/bash
+    function set_union_env() {
+        export ASCEND_BUFFER_POOL=0:0
+        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export GLOO_SOCKET_IFNAME=eth0
+        export HCCL_BUFFSIZE=200
+        export HCCL_INTRA_ROCE_ENABLE=1
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_SOCKET_IFNAME=eth0
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export OMP_NUM_THREADS=8
+        export OMP_PROC_BIND=false
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+        export TP_SOCKET_IFNAME=eth0
+    }
+    function set_decode_env() {
+        export ASCEND_BUFFER_POOL=0:0
+        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export GLOO_SOCKET_IFNAME=eth0
+        export HCCL_BUFFSIZE=200
+        export HCCL_INTRA_ROCE_ENABLE=1
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_SOCKET_IFNAME=eth0
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export OMP_NUM_THREADS=8
+        export OMP_PROC_BIND=false
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+        export TP_SOCKET_IFNAME=eth0
+    }
+    function set_prefill_env() {
+        export ASCEND_BUFFER_POOL=0:0
+        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export GLOO_SOCKET_IFNAME=eth0
+        export HCCL_BUFFSIZE=200
+        export HCCL_INTRA_ROCE_ENABLE=1
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_SOCKET_IFNAME=eth0
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export OMP_NUM_THREADS=8
+        export OMP_PROC_BIND=false
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+        export TP_SOCKET_IFNAME=eth0
+    }
+    function set_encode_env() {
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+    }
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    if [ "$ROLE" != "encode" ] && [ "$ROLE" != "prefill" ] && [ "$ROLE" != "decode" ] && [ "$ROLE" != "union" ]; then
+        echo "Error: This script is for encode/prefill/decode/union role only. Current ROLE=$ROLE"
+        exit 1
+    fi
+
+    # RBG uses a Downward API RI ordinal; fail before starting an incorrectly grouped member.
+    if [ "${MOTOR_DEPLOY_MODE:-}" = "rbg" ]; then
+        case "${INSTANCE_INDEX:-}" in
+            ''|*[!0-9]*) echo "Error: RBG requires a numeric INSTANCE_INDEX" >&2; exit 1 ;;
+        esac
+        if [ "${INFER_SERVICE_INDEX:-}" != "0" ] || [ "${INSTANCE_ROLE:-}" != "$ROLE" ] || [ -z "${JOB_NAME:-}" ]; then
+            echo "Error: invalid RBG Motor instance identity" >&2
+            exit 1
+        fi
+    fi
+
+    # set up kv store backend
+    case "${KV_STORE_BACKEND:-}" in
+        mooncake) gen_kv_store_config ;;
+        memcache) sync_mmc_local_config ;;
+    esac
+
+    set_cann_env
+
+    if is_a5_hardware; then
+        set_a5_engine_env
+    fi
+
+    apply_patches || exit 1
+
+    # for SGLang
+    set_mf_store_env
+
+    # CRD scenario: refresh JOB_NAME with INFER_SERVICE_INDEX and INSTANCE_INDEX injected by CRD
+    # Final format: {namespace}-{InferServiceSet_name}-{INFER_SERVICE_INDEX}-p/d/u{INSTANCE_INDEX}
+    if [ -n "$INFER_SERVICE_INDEX" ] && [ -n "$INSTANCE_INDEX" ]; then
+        if [ "$ROLE" = "encode" ]; then
+            export JOB_NAME="${JOB_NAME}-${INFER_SERVICE_INDEX}-e${INSTANCE_INDEX}"
+        elif [ "$ROLE" = "prefill" ]; then
+            export JOB_NAME="${JOB_NAME}-${INFER_SERVICE_INDEX}-p${INSTANCE_INDEX}"
+        elif [ "$ROLE" = "decode" ]; then
+            export JOB_NAME="${JOB_NAME}-${INFER_SERVICE_INDEX}-d${INSTANCE_INDEX}"
+        elif [ "$ROLE" = "union" ]; then
+            export JOB_NAME="${JOB_NAME}-${INFER_SERVICE_INDEX}-u${INSTANCE_INDEX}"
+        fi
+        echo "CRD mode: JOB_NAME refreshed to $JOB_NAME"
+    fi
+
+    setup_motor_log_path
+    setup_ascend_work_path
+    setup_ascend_cache_path
+
+    if [ "$ROLE" = "encode" ]; then
+        set_encode_env
+    elif [ "$ROLE" = "decode" ]; then
+        set_decode_env
+    elif [ "$ROLE" = "prefill" ]; then
+        set_prefill_env
+    elif [ "$ROLE" = "union" ]; then
+        set_union_env
+    fi
+
+    apply_instance_port_env || exit 1
+
+    set_container_snapshot_engine_env || exit 1
+
+    # Only when inter-node HCCS is disabled: assign per-node logic SuperPod ID
+    # so cross-node traffic (esp. multi-node decode) is forced onto RoCE.
+    # When HCCS remains available, skip so pods can stay in one SuperPod.
+    if [ "${HCCL_INTER_HCCS_DISABLE:-}" = "TRUE" ] || \
+       [ "${HCCL_INTER_HCCS_DISABLE:-}" = "true" ] || \
+       [ "${HCCL_INTER_HCCS_DISABLE:-}" = "1" ]; then
+        set_logic_superpod_id_per_node
+    else
+        echo "Skip set_logic_superpod_id_per_node (HCCL_INTER_HCCS_DISABLE=${HCCL_INTER_HCCS_DISABLE:-unset}; keep HCCS SuperPod)"
+    fi
+
+    echo "pull up $ROLE instance"
+    python3 -m motor.node_manager.main
+  kv_cache_store.sh: |
+    #!/bin/bash
+    function set_kv_store_env() {
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+    }
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    if [ "$ROLE" != "kv_store" ]; then
+        echo "Error: This script is for kv_store role only. Current ROLE=$ROLE"
+        exit 1
+    fi
+
+    set_kv_store_env
+
+    BACKEND="${KV_STORE_BACKEND:-memcache}"
+    BACKEND_SCRIPT="$SCRIPT_DIR/kv_store_backends.${BACKEND}.${BACKEND}.sh"
+
+    if [ -f "$BACKEND_SCRIPT" ]; then
+        source "$BACKEND_SCRIPT"
+    else
+        echo "Error: Unsupported KV store backend '${BACKEND}' (script not found: ${BACKEND_SCRIPT})"
+        exit 1
+    fi
+  kv_conductor.sh: |
+    #!/bin/bash
+    function set_kv_conductor_env() {
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export KV_CONDUCTOR_PORT=14444
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+    }
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    set_kv_conductor_env
+
+    KV_CONDUCTOR_PORT=${KV_CONDUCTOR_PORT:-13333}
+    KV_CONDUCTOR_HOST=${KV_CONDUCTOR_HOST:-0.0.0.0}
+
+    # If KV_CONDUCTOR_PORT is a full URL (e.g. "tcp://10.98.27.88:13333"),
+    # extract just the trailing port number for the --port argument.
+    if [[ "$KV_CONDUCTOR_PORT" == *":"* ]]; then
+        KV_CONDUCTOR_PORT="${KV_CONDUCTOR_PORT##*:}"
+    fi
+
+    echo "Starting KV Conductor on ${KV_CONDUCTOR_HOST}:${KV_CONDUCTOR_PORT}"
+
+    # kv-conductor is bundled inside the motor Python package.
+    # RUST_LOG can be set via env to control tracing verbosity (default: info).
+    exec python -m motor.kv_conductor \
+        --host "$KV_CONDUCTOR_HOST" \
+        --port "$KV_CONDUCTOR_PORT"
+  mf_store.sh: |
+    #!/bin/bash
+    function set_mf_store_env() {
+        export CANN_INSTALL_PATH=/usr/local/Ascend
+        export ENGINE_TYPE=vllm
+        export MODEL_NAME=test-model
+        export MOTOR_LOG_ROOT_PATH=/root/ascend/log
+        export NORTH_PLATFORM=''
+        export SERVICE_ID=c06f1c9343af4266adf2774f870cd29b
+    }
+    # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    if [ "$ROLE" != "mf_store" ]; then
+        echo "Error: This script is for mf_store role only. Current ROLE=$ROLE"
+        exit 1
+    fi
+
+    # memfabric_hybrid.launch_ascend_mf_store requires MF_CONFIG_STORE_URL;
+    # keep ASCEND_* for older clients / deprecation transition.
+    # IPv6: wrap POD_IP in [] so tcp://host:port stays RFC 3986 compliant.
+    MF_STORE_HOST="$POD_IP"
+    if [[ "$MF_STORE_HOST" == *:* && "$MF_STORE_HOST" != \[*\] ]]; then
+        MF_STORE_HOST="[$MF_STORE_HOST]"
+    fi
+    export ASCEND_MF_STORE_URL="tcp://$MF_STORE_HOST:$ASCEND_MF_STORE_PORT"
+    export MF_CONFIG_STORE_URL="$ASCEND_MF_STORE_URL"
+    export ASCEND_MF_LOG_LEVEL=0
+    export MF_LOG_LEVEL=0
+
+    python3 -m memfabric_hybrid.launch_ascend_mf_store
+  render.sh: |
+    #!/bin/bash
+    # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+    # MindIE is licensed under Mulan PSL v2.
+    # You can use this software according to the terms and conditions of the Mulan PSL v2.
+    # You may obtain a copy of Mulan PSL v2 at:
+    #         http://license.coscl.org.cn/MulanPSL2
+    # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+    # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+    # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    # See the Mulan PSL v2 for more details.
+
+    if [ "$ROLE" != "render" ]; then
+        echo "Error: This script is for render role only. Current ROLE=$ROLE"
+        exit 1
+    fi
+
+    if [ -z "${MOTOR_DEPLOYER_DIR:-}" ] || [ ! -d "$MOTOR_DEPLOYER_DIR" ]; then
+        echo "Error: MOTOR_DEPLOYER_DIR is not set to the examples/deployer directory."
+        exit 1
+    fi
+
+    export PYTHONPATH="${MOTOR_DEPLOYER_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+    exec python3 -c "from lib.generator.render import exec_render_in_place
+    import json, os
+    exec_render_in_place(json.load(open(os.environ['USER_CONFIG_PATH'], encoding='utf-8')))
+    "
+  user_config.json: |
+    {
+      "kv_cache_store_config": {
+        "backend": "mooncake",
+        "enable": true,
+        "eviction_high_watermark_ratio": 0.9,
+        "eviction_ratio": 0.1,
+        "global_segment_size": "1GB"
+      },
+      "kv_conductor_config": {
+        "block_size": 128,
+        "http_server_port": 14444
+      },
+      "motor_controller_config": {
+        "fault_tolerance_config": {
+          "enable_scale_p2d": false
+        }
+      },
+      "motor_coordinator_config": {
+        "render_config": {
+          "enable": true,
+          "launch_args": {
+            "renderer_num_workers": 1
+          }
+        },
+        "scheduler_config": {
+          "enable_pd_separation_fallback_to_hybrid": false,
+          "prefill_scheduler_type": "kv_cache_affinity"
+        }
+      },
+      "motor_deploy_config": {
+        "controller_node_selector": {
+          "kubernetes.io/hostname": "n3"
+        },
+        "coordinator_node_selector": {
+          "kubernetes.io/hostname": "n3"
+        },
+        "d_instances_num": 1,
+        "d_pod_npu_num": 2,
+        "decode_node_selector": {
+          "kubernetes.io/hostname": "n3"
+        },
+        "deploy_mode": "rbg",
+        "hardware_type": "800I_A2",
+        "image_name": "swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12",
+        "job_id": "motor-pd-a2",
+        "kv_conductor_node_selector": {
+          "kubernetes.io/hostname": "n3"
+        },
+        "kv_pool_node_selector": {
+          "kubernetes.io/hostname": "n3"
+        },
+        "p_instances_num": 1,
+        "p_pod_npu_num": 2,
+        "prefill_node_selector": {
+          "kubernetes.io/hostname": "m1"
+        },
+        "rbg_config": {
+          "gang_scheduling": false,
+          "logical_service_name": "vllm",
+          "name": "motor-pd",
+          "restart_policy_by_role": {
+            "decode": "RecreateRoleInstanceOnPodRestart",
+            "prefill": "RecreateRoleInstanceOnPodRestart"
+          },
+          "scheduler_name": "default-scheduler"
+        },
+        "single_d_instance_pod_num": 2,
+        "single_p_instance_pod_num": 2,
+        "weight_mount_path": "/home/llm_cache"
+      },
+      "motor_engine_decode_config": {
+        "engine_config": {
+          "data_parallel_rpc_port": 9000,
+          "data_parallel_size": 2,
+          "data_parallel_size_local": 1,
+          "enable_expert_parallel": true,
+          "gpu_memory_utilization": 0.8,
+          "kv_cache_memory_bytes": 268435456,
+          "kv_transfer_config": {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {
+              "connectors": [
+                {
+                  "kv_buffer_device": "npu",
+                  "kv_connector": "MooncakeConnectorV1",
+                  "kv_connector_extra_config": {
+                    "decode": {
+                      "dp_size": 2,
+                      "tp_size": 2
+                    },
+                    "prefill": {
+                      "dp_size": 2,
+                      "tp_size": 2
+                    }
+                  },
+                  "kv_port": "40000",
+                  "kv_role": "kv_consumer"
+                },
+                {
+                  "kv_connector": "AscendStoreConnector",
+                  "kv_connector_extra_config": {
+                    "backend": "mooncake"
+                  },
+                  "kv_role": "kv_consumer"
+                }
+              ]
+            },
+            "kv_role": "kv_consumer"
+          },
+          "max_model_len": 512,
+          "max_num_batched_tokens": 2048,
+          "max_num_seqs": 4,
+          "model": "/home/llm_cache/rbg-pd-test-Qwen3-30B-A3B",
+          "pipeline_parallel_size": 1,
+          "served_model_name": "test-model",
+          "tensor_parallel_size": 2
+        },
+        "engine_type": "vllm",
+        "motor_nodemanger_config": {}
+      },
+      "motor_engine_prefill_config": {
+        "engine_config": {
+          "data_parallel_rpc_port": 9000,
+          "data_parallel_size": 2,
+          "data_parallel_size_local": 1,
+          "enable_expert_parallel": true,
+          "enforce-eager": true,
+          "gpu_memory_utilization": 0.8,
+          "kv-events-config": {
+            "enable_kv_cache_events": true,
+            "endpoint": "tcp://*:5557",
+            "publisher": "zmq",
+            "topic": "kv-events"
+          },
+          "kv_cache_memory_bytes": 268435456,
+          "kv_transfer_config": {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {
+              "connectors": [
+                {
+                  "kv_buffer_device": "npu",
+                  "kv_connector": "MooncakeConnectorV1",
+                  "kv_connector_extra_config": {
+                    "decode": {
+                      "dp_size": 2,
+                      "tp_size": 2
+                    },
+                    "prefill": {
+                      "dp_size": 2,
+                      "tp_size": 2
+                    }
+                  },
+                  "kv_port": "40000",
+                  "kv_role": "kv_producer"
+                },
+                {
+                  "kv_connector": "AscendStoreConnector",
+                  "kv_connector_extra_config": {
+                    "backend": "mooncake"
+                  },
+                  "kv_role": "kv_producer"
+                }
+              ]
+            },
+            "kv_role": "kv_producer"
+          },
+          "max_model_len": 512,
+          "max_num_batched_tokens": 2048,
+          "max_num_seqs": 4,
+          "model": "/home/llm_cache/rbg-pd-test-Qwen3-30B-A3B",
+          "pipeline_parallel_size": 1,
+          "served_model_name": "test-model",
+          "tensor_parallel_size": 2
+        },
+        "engine_type": "vllm",
+        "motor_nodemanger_config": {}
+      },
+      "version": "v2.0"
+    }
+  env.json: |
+    {
+      "motor_common_env": {
+        "CANN_INSTALL_PATH": "/usr/local/Ascend",
+        "ENGINE_TYPE": "vllm",
+        "MODEL_NAME": "test-model",
+        "MOTOR_LOG_ROOT_PATH": "/root/ascend/log",
+        "NORTH_PLATFORM": "",
+        "SERVICE_ID": "c06f1c9343af4266adf2774f870cd29b"
+      },
+      "motor_controller_env": {},
+      "motor_coordinator_env": {},
+      "motor_engine_decode_env": {
+        "ASCEND_BUFFER_POOL": "0:0",
+        "ASCEND_LOCAL_COMM_RES": "{\"version\":\"1.3\"}",
+        "GLOO_SOCKET_IFNAME": "eth0",
+        "HCCL_BUFFSIZE": 200,
+        "HCCL_INTRA_ROCE_ENABLE": "1",
+        "HCCL_OP_EXPANSION_MODE": "AIV",
+        "HCCL_SOCKET_IFNAME": "eth0",
+        "OMP_NUM_THREADS": 8,
+        "OMP_PROC_BIND": "false",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+        "TP_SOCKET_IFNAME": "eth0"
+      },
+      "motor_engine_prefill_env": {
+        "ASCEND_BUFFER_POOL": "0:0",
+        "ASCEND_LOCAL_COMM_RES": "{\"version\":\"1.3\"}",
+        "GLOO_SOCKET_IFNAME": "eth0",
+        "HCCL_BUFFSIZE": 200,
+        "HCCL_INTRA_ROCE_ENABLE": "1",
+        "HCCL_OP_EXPANSION_MODE": "AIV",
+        "HCCL_SOCKET_IFNAME": "eth0",
+        "OMP_NUM_THREADS": 8,
+        "OMP_PROC_BIND": "false",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+        "TP_SOCKET_IFNAME": "eth0"
+      },
+      "motor_engine_union_env": {
+        "ASCEND_BUFFER_POOL": "0:0",
+        "ASCEND_LOCAL_COMM_RES": "{\"version\":\"1.3\"}",
+        "GLOO_SOCKET_IFNAME": "eth0",
+        "HCCL_BUFFSIZE": 200,
+        "HCCL_INTRA_ROCE_ENABLE": "1",
+        "HCCL_OP_EXPANSION_MODE": "AIV",
+        "HCCL_SOCKET_IFNAME": "eth0",
+        "OMP_NUM_THREADS": 8,
+        "OMP_PROC_BIND": "false",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+        "TP_SOCKET_IFNAME": "eth0"
+      },
+      "motor_kv_cache_store_env": {},
+      "motor_kv_conductor_env": {
+        "KV_CONDUCTOR_PORT": 14444
+      },
+      "version": "2.0.0"
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mindie-motor-service-vllm-0-controller
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+    rbg.workloads.x-k8s.io/role-name: controller
+  namespace: motor-pd-a2
+spec:
+  ports:
+  - port: 1026
+    protocol: TCP
+    targetPort: 1026
+  selector:
+    app: mindie-motor-controller
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    rbg.workloads.x-k8s.io/role-name: controller
+  sessionAffinity: None
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mindie-motor-observability-vllm-0-controller
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+    rbg.workloads.x-k8s.io/role-name: controller
+    app: mindie-motor-controller
+  namespace: motor-pd-a2
+spec:
+  ports:
+  - nodePort: 31027
+    port: 1027
+    protocol: TCP
+    targetPort: 1027
+  selector:
+    app: mindie-motor-controller
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    rbg.workloads.x-k8s.io/role-name: controller
+  sessionAffinity: None
+  type: NodePort
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mindie-motor-coordinator-infer-vllm-0-coordinator
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+    rbg.workloads.x-k8s.io/role-name: coordinator
+  namespace: motor-pd-a2
+spec:
+  ports:
+  - nodePort: 31015
+    port: 1025
+    protocol: TCP
+    targetPort: 1025
+  selector:
+    app: mindie-motor-coordinator
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    rbg.workloads.x-k8s.io/role-name: coordinator
+  sessionAffinity: None
+  type: NodePort
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mindie-motor-coordinator-mgmt-vllm-0-coordinator
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+    rbg.workloads.x-k8s.io/role-name: coordinator
+  namespace: motor-pd-a2
+spec:
+  ports:
+  - port: 1026
+    protocol: TCP
+    targetPort: 1026
+  selector:
+    app: mindie-motor-coordinator
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    rbg.workloads.x-k8s.io/role-name: coordinator
+  sessionAffinity: None
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mindie-motor-coordinator-obs-vllm-0-coordinator
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+    rbg.workloads.x-k8s.io/role-name: coordinator
+    app: mindie-motor-coordinator
+  namespace: motor-pd-a2
+spec:
+  ports:
+  - nodePort: 31017
+    port: 1027
+    protocol: TCP
+    targetPort: 1027
+  selector:
+    app: mindie-motor-coordinator
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    rbg.workloads.x-k8s.io/role-name: coordinator
+  sessionAffinity: None
+  type: NodePort
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mindie-motor-kvs-master-vllm-0-kv-store
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+    rbg.workloads.x-k8s.io/role-name: kv-store
+  namespace: motor-pd-a2
+spec:
+  ports:
+  - name: business
+    port: 50088
+    protocol: TCP
+    targetPort: 50088
+  - name: config-store
+    port: 50089
+    protocol: TCP
+    targetPort: 50089
+  - name: metrics
+    port: 50090
+    protocol: TCP
+    targetPort: 50090
+  - name: kv-events
+    port: 5557
+    protocol: TCP
+    targetPort: 5557
+  selector:
+    app: mindie-motor-kv-store
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    rbg.workloads.x-k8s.io/role-name: kv-store
+  sessionAffinity: None
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kv-conductor-vllm-0-kv-conductor
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+    rbg.workloads.x-k8s.io/role-name: kv-conductor
+  namespace: motor-pd-a2
+spec:
+  ports:
+  - port: 14444
+    protocol: TCP
+    targetPort: 14444
+  selector:
+    app: mindie-motor-kv-conductor
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    rbg.workloads.x-k8s.io/role-name: kv-conductor
+  sessionAffinity: None
+  type: ClusterIP
+---
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: CoordinatedPolicy
+metadata:
+  name: motor-pd
+  namespace: motor-pd-a2
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+spec:
+  policies:
+  - name: engine-scaling
+    roles:
+    - prefill
+    - decode
+    strategy:
+      scaling:
+        maxSkew: 100%
+        progression: OrderReady
+---
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: RoleBasedGroup
+metadata:
+  name: motor-pd
+  namespace: motor-pd-a2
+  labels:
+    rbg.workloads.x-k8s.io/group-name: motor-pd
+    app.kubernetes.io/managed-by: motor-deployer
+    infer.huawei.com/inferservice-name: vllm-0
+  annotations:
+    rbg.workloads.x-k8s.io/group-gang-scheduling: 'false'
+spec:
+  roles:
+  - name: controller
+    standalonePattern:
+      template:
+        metadata:
+          labels:
+            app: mindie-motor-controller
+            deploy-name: mindie-motor-controller
+            rbg.workloads.x-k8s.io/group-name: motor-pd
+            app.kubernetes.io/managed-by: motor-deployer
+            infer.huawei.com/inferservice-name: vllm-0
+            rbg.workloads.x-k8s.io/role-name: controller
+          annotations:
+            motor-deployer/startup-digest: ff6fabedb7998ebcfdf98edcb893500cb517d3823082eedf56480466a22e84a5
+        spec:
+          serviceAccountName: mindie-motor-controller
+          terminationGracePeriodSeconds: 5
+          securityContext:
+            fsGroup: 1001
+          tolerations:
+          - key: node.kubernetes.io/not-ready
+            operator: Exists
+            effect: NoExecute
+            tolerationSeconds: 30
+          - key: node.kubernetes.io/unreachable
+            operator: Exists
+            effect: NoExecute
+            tolerationSeconds: 30
+          containers:
+          - image: swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12
+            imagePullPolicy: IfNotPresent
+            name: mindie-motor-controller
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              seccompProfile:
+                type: Unconfined
+            startupProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh startup
+              periodSeconds: 10
+              failureThreshold: 100
+            readinessProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh readiness
+              periodSeconds: 10
+              timeoutSeconds: 30
+            livenessProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh liveness
+              periodSeconds: 10
+              timeoutSeconds: 30
+            env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: CONFIGMAP_PATH
+              value: /mnt/configmap
+            - name: CONFIG_PATH
+              value: /usr/local/Ascend/pyMotor/conf
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: ROLE
+              value: controller
+            - name: JOB_NAME
+              value: motor-pd-a2-vllm-controller-c06f1c9343af4266adf2774f870cd29b
+            - name: MOTOR_DEPLOY_MODE
+              value: rbg
+            - name: CONTROLLER_SERVICE
+              value: mindie-motor-service-vllm-0-controller.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_SERVICE
+              value: mindie-motor-coordinator-mgmt-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_INFER_SERVICE
+              value: mindie-motor-coordinator-infer-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_OBS_SERVICE
+              value: mindie-motor-coordinator-obs-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            command:
+            - /bin/bash
+            - -c
+            - source /mnt/configmap/boot.sh;
+            resources:
+              requests:
+                memory: 2Gi
+                cpu: '4'
+              limits:
+                memory: 4Gi
+                cpu: '8'
+            volumeMounts:
+            - name: motor-config
+              mountPath: /mnt/configmap
+            - name: coredump
+              mountPath: /var/coredump
+            - name: mnt
+              mountPath: /mnt
+          volumes:
+          - name: motor-config
+            configMap:
+              name: motor-config
+              defaultMode: 360
+          - name: coredump
+            hostPath:
+              path: /var/coredump
+              type: DirectoryOrCreate
+          - name: mnt
+            hostPath:
+              path: /mnt
+          restartPolicy: Always
+          schedulerName: default-scheduler
+          nodeSelector:
+            kubernetes.io/hostname: n3
+    replicas: 1
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    labels:
+      rbg.workloads.x-k8s.io/group-name: motor-pd
+      app.kubernetes.io/managed-by: motor-deployer
+      infer.huawei.com/inferservice-name: vllm-0
+      rbg.workloads.x-k8s.io/role-name: controller
+  - name: coordinator
+    standalonePattern:
+      template:
+        metadata:
+          labels:
+            app: mindie-motor-coordinator
+            rbg.workloads.x-k8s.io/group-name: motor-pd
+            app.kubernetes.io/managed-by: motor-deployer
+            infer.huawei.com/inferservice-name: vllm-0
+            rbg.workloads.x-k8s.io/role-name: coordinator
+          annotations:
+            motor-deployer/startup-digest: 719934e345053108f691db26b9ae4cdda0d088836087ab74c0deb11070412895
+        spec:
+          terminationGracePeriodSeconds: 5
+          automountServiceAccountToken: false
+          securityContext:
+            fsGroup: 1001
+          tolerations:
+          - key: node.kubernetes.io/not-ready
+            operator: Exists
+            effect: NoExecute
+            tolerationSeconds: 30
+          - key: node.kubernetes.io/unreachable
+            operator: Exists
+            effect: NoExecute
+            tolerationSeconds: 30
+          containers:
+          - image: swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12
+            imagePullPolicy: IfNotPresent
+            name: mindie-motor-coordinator
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              seccompProfile:
+                type: Unconfined
+            startupProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh startup
+              periodSeconds: 10
+              failureThreshold: 100
+            readinessProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh readiness
+              periodSeconds: 10
+              timeoutSeconds: 30
+              failureThreshold: 5
+            livenessProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh liveness
+              periodSeconds: 10
+              timeoutSeconds: 30
+              failureThreshold: 5
+            env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: CONFIGMAP_PATH
+              value: /mnt/configmap
+            - name: CONFIG_PATH
+              value: /usr/local/Ascend/pyMotor/conf
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: ROLE
+              value: coordinator
+            - name: JOB_NAME
+              value: motor-pd-a2-vllm-coordinator-c06f1c9343af4266adf2774f870cd29b
+            - name: MOTOR_DEPLOY_MODE
+              value: rbg
+            - name: CONTROLLER_SERVICE
+              value: mindie-motor-service-vllm-0-controller.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_SERVICE
+              value: mindie-motor-coordinator-mgmt-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_INFER_SERVICE
+              value: mindie-motor-coordinator-infer-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_OBS_SERVICE
+              value: mindie-motor-coordinator-obs-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: KV_STORE_BACKEND
+              value: mooncake
+            - name: KVS_MASTER_SERVICE
+              value: mindie-motor-kvs-master-vllm-0-kv-store.motor-pd-a2.svc.cluster.local
+            - name: KV_CONDUCTOR_SERVICE
+              value: kv-conductor-vllm-0-kv-conductor.motor-pd-a2.svc.cluster.local
+            command:
+            - /bin/bash
+            - -c
+            - source /mnt/configmap/boot.sh;
+            resources:
+              requests:
+                memory: 4Gi
+                cpu: '16'
+              limits:
+                memory: 128Gi
+                cpu: '64'
+            volumeMounts:
+            - name: motor-config
+              mountPath: /mnt/configmap
+            - name: coredump
+              mountPath: /var/coredump
+            - name: mnt
+              mountPath: /mnt
+            - name: weight-mount
+              mountPath: /home/llm_cache
+              readOnly: true
+          - name: vllm-render
+            image: swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
+              source /usr/local/Ascend/nnal/atb/set_env.sh 2>/dev/null || true
+              export LD_LIBRARY_PATH="/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}"
+              bootstrap_root="${VLLM_CACHE_ROOT}/bootstrap"
+              mkdir -p "${bootstrap_root}"
+              printf '%s' "$2" > "${bootstrap_root}/sitecustomize.py"
+              export PYTHONPATH="${bootstrap_root}:${PYTHONPATH:-}"
+              exec python3 -c "$1" "${@:3}"
+            - render-entrypoint
+            - from vllm.entrypoints.cli.main import main; main()
+            - |
+              import importlib.util
+
+              _find_spec = importlib.util.find_spec
+              importlib.util.find_spec = lambda name, *args, **kwargs: (
+                  None if name in {"triton", "pytorch-triton-xpu"} else _find_spec(name, *args, **kwargs)
+              )
+              import vllm.triton_utils
+              importlib.util.find_spec = _find_spec
+
+              from vllm import platforms
+              from vllm.platforms.cpu import CpuPlatform
+
+              platforms.current_platform = CpuPlatform()
+            - launch
+            - render
+            - /home/llm_cache/rbg-pd-test-Qwen3-30B-A3B
+            - --served-model-name
+            - test-model
+            - --host
+            - 0.0.0.0
+            - --port
+            - '8100'
+            - --disable-access-log-for-endpoints
+            - /health,/v1/chat/completions/derender,/v1/completions/derender
+            - --renderer-num-workers
+            - '1'
+            - --max-model-len
+            - '512'
+            - --hf-overrides
+            - '{"quantization_config":null}'
+            env:
+            - name: HF_HUB_OFFLINE
+              value: '1'
+            - name: TRANSFORMERS_OFFLINE
+              value: '1'
+            - name: VLLM_LOGGING_LEVEL
+              value: INFO
+            - name: VLLM_MLA_DISABLE
+              value: '1'
+            - name: OMP_NUM_THREADS
+              value: '4'
+            - name: VLLM_PLUGINS
+              value: ''
+            - name: TORCH_DEVICE_BACKEND_AUTOLOAD
+              value: '0'
+            - name: VLLM_CACHE_ROOT
+              value: /tmp/vllm-render-cache
+            - name: TRITON_CACHE_DIR
+              value: /tmp/vllm-render-cache/triton
+            ports:
+            - name: render
+              containerPort: 8100
+              protocol: TCP
+            startupProbe:
+              httpGet:
+                path: /health
+                port: render
+              periodSeconds: 5
+              timeoutSeconds: 3
+              failureThreshold: 120
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: render
+              periodSeconds: 5
+              timeoutSeconds: 3
+              failureThreshold: 3
+            livenessProbe:
+              httpGet:
+                path: /health
+                port: render
+              periodSeconds: 10
+              timeoutSeconds: 3
+              failureThreshold: 5
+            resources:
+              requests:
+                cpu: '4'
+                memory: 8Gi
+              limits:
+                cpu: '16'
+                memory: 32Gi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              seccompProfile:
+                type: Unconfined
+            volumeMounts:
+            - name: mnt
+              mountPath: /mnt
+              readOnly: true
+            - name: weight-mount
+              mountPath: /home/llm_cache
+            - name: ascend-driver-lib64
+              mountPath: /usr/local/Ascend/driver/lib64
+              readOnly: true
+          volumes:
+          - name: motor-config
+            configMap:
+              name: motor-config
+              defaultMode: 360
+          - name: coredump
+            hostPath:
+              path: /var/coredump
+              type: DirectoryOrCreate
+          - name: mnt
+            hostPath:
+              path: /mnt
+          - name: weight-mount
+            hostPath:
+              path: /home/llm_cache
+          - name: ascend-driver-lib64
+            hostPath:
+              path: /usr/local/Ascend/driver/lib64
+              type: Directory
+          restartPolicy: Always
+          schedulerName: default-scheduler
+          nodeSelector:
+            kubernetes.io/hostname: n3
+    replicas: 1
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    labels:
+      rbg.workloads.x-k8s.io/group-name: motor-pd
+      app.kubernetes.io/managed-by: motor-deployer
+      infer.huawei.com/inferservice-name: vllm-0
+      rbg.workloads.x-k8s.io/role-name: coordinator
+  - name: prefill
+    customComponentsPattern:
+      components:
+      - name: engine
+        template:
+          metadata:
+            labels:
+              app: mindie-server
+              ring-controller.atlas: ascend-910b
+              rbg.workloads.x-k8s.io/group-name: motor-pd
+              app.kubernetes.io/managed-by: motor-deployer
+              infer.huawei.com/inferservice-name: vllm-0
+              rbg.workloads.x-k8s.io/role-name: prefill
+            annotations:
+              motor-deployer/startup-digest: 8debf1e2c1c2ddd176912b06a5684895fddb4acafaa3a29d94abae57bb95ba51
+          spec:
+            schedulerName: default-scheduler
+            nodeSelector:
+              accelerator: huawei-Ascend910
+              accelerator-type: module-910b-8
+              kubernetes.io/hostname: m1
+            terminationGracePeriodSeconds: 30
+            automountServiceAccountToken: false
+            securityContext:
+              fsGroup: 1001
+            containers:
+            - image: swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12
+              imagePullPolicy: IfNotPresent
+              name: mindie-server
+              securityContext:
+                allowPrivilegeEscalation: false
+                seccompProfile:
+                  type: Unconfined
+              env:
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: HOST_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.hostIP
+              - name: CONFIGMAP_PATH
+                value: /mnt/configmap
+              - name: CONFIG_PATH
+                value: /usr/local/Ascend/pyMotor/conf
+              - name: ROLE
+                value: prefill
+              - name: JOB_NAME
+                value: motor-pd-a2-vllm
+              - name: MOTOR_DEPLOY_MODE
+                value: rbg
+              - name: CONTROLLER_SERVICE
+                value: mindie-motor-service-vllm-0-controller.motor-pd-a2.svc.cluster.local
+              - name: COORDINATOR_SERVICE
+                value: mindie-motor-coordinator-mgmt-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+              - name: COORDINATOR_INFER_SERVICE
+                value: mindie-motor-coordinator-infer-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+              - name: COORDINATOR_OBS_SERVICE
+                value: mindie-motor-coordinator-obs-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+              - name: INFER_SERVICE_INDEX
+                value: '0'
+              - name: INSTANCE_ROLE
+                value: prefill
+              - name: INFER_SERVICE_NAME
+                value: vllm-0
+              - name: INSTANCE_INDEX
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['rbg.workloads.x-k8s.io/role-instance-index']
+              - name: KV_STORE_BACKEND
+                value: mooncake
+              - name: KVS_MASTER_SERVICE
+                value: mindie-motor-kvs-master-vllm-0-kv-store.motor-pd-a2.svc.cluster.local
+              lifecycle:
+                preStop:
+                  exec:
+                    command:
+                    - bash
+                    - -c
+                    - $CONFIGMAP_PATH/prestop.sh
+              command:
+              - /bin/bash
+              - -c
+              - source /mnt/configmap/boot.sh;
+              resources:
+                requests:
+                  memory: 64Gi
+                  cpu: '16'
+                  huawei.com/Ascend910: 2
+                limits:
+                  huawei.com/Ascend910: 2
+              volumeMounts:
+              - name: data
+                mountPath: /data
+              - name: motor-config
+                mountPath: /mnt/configmap
+              - name: queue-schedule
+                mountPath: /var/queue_schedule
+              - name: dshm
+                mountPath: /dev/shm
+              - name: coredump
+                mountPath: /var/coredump
+              - name: mnt
+                mountPath: /mnt
+              - name: hccn-conf
+                mountPath: /etc/hccn.conf
+              - name: ascend-driver
+                mountPath: /usr/local/Ascend/driver
+                readOnly: true
+              - name: weight-mount
+                mountPath: /home/llm_cache
+              - name: plog-path
+                mountPath: /root/ascend/log
+              - name: cache-path
+                mountPath: /root/.cache
+              - name: dcmi
+                mountPath: /usr/local/dcmi
+                readOnly: true
+              - name: npu-smi
+                mountPath: /usr/local/bin/npu-smi
+                readOnly: true
+              - name: ascend-install-info
+                mountPath: /etc/ascend_install.info
+                readOnly: true
+              - name: hccn-tool
+                mountPath: /usr/bin/hccn_tool
+                readOnly: true
+            volumes:
+            - name: data
+              hostPath:
+                path: /data
+            - name: motor-config
+              configMap:
+                name: motor-config
+                defaultMode: 360
+            - name: queue-schedule
+              hostPath:
+                path: /var/queue_schedule
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 256Gi
+            - name: coredump
+              hostPath:
+                path: /var/coredump
+                type: DirectoryOrCreate
+            - name: mnt
+              hostPath:
+                path: /mnt
+            - name: hccn-conf
+              hostPath:
+                path: /etc/hccn.conf
+            - name: ascend-driver
+              hostPath:
+                path: /usr/local/Ascend/driver
+            - name: weight-mount
+              hostPath:
+                path: /home/llm_cache
+            - name: plog-path
+              hostPath:
+                path: /root/ascend/log
+                type: DirectoryOrCreate
+            - name: cache-path
+              hostPath:
+                path: /root/.cache
+                type: DirectoryOrCreate
+            - name: dcmi
+              hostPath:
+                path: /usr/local/dcmi
+            - name: npu-smi
+              hostPath:
+                path: /usr/local/bin/npu-smi
+                type: File
+            - name: ascend-install-info
+              hostPath:
+                path: /etc/ascend_install.info
+                type: File
+            - name: hccn-tool
+              hostPath:
+                path: /usr/bin/hccn_tool
+                type: File
+            restartPolicy: Always
+        size: 2
+      restartPolicyConfig:
+        type: RecreateRoleInstanceOnPodRestart
+        baseDelaySeconds: 30
+        maxDelaySeconds: 600
+    replicas: 1
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    labels:
+      rbg.workloads.x-k8s.io/group-name: motor-pd
+      app.kubernetes.io/managed-by: motor-deployer
+      infer.huawei.com/inferservice-name: vllm-0
+      rbg.workloads.x-k8s.io/role-name: prefill
+  - name: decode
+    customComponentsPattern:
+      components:
+      - name: engine
+        template:
+          metadata:
+            labels:
+              app: mindie-server
+              ring-controller.atlas: ascend-910b
+              rbg.workloads.x-k8s.io/group-name: motor-pd
+              app.kubernetes.io/managed-by: motor-deployer
+              infer.huawei.com/inferservice-name: vllm-0
+              rbg.workloads.x-k8s.io/role-name: decode
+            annotations:
+              motor-deployer/startup-digest: f06a19d31fbb067fa5195edbf8314a99110b41457ea00ff4243dc2e6cad1ec58
+          spec:
+            schedulerName: default-scheduler
+            nodeSelector:
+              accelerator: huawei-Ascend910
+              accelerator-type: module-910b-8
+              kubernetes.io/hostname: n3
+            terminationGracePeriodSeconds: 30
+            automountServiceAccountToken: false
+            securityContext:
+              fsGroup: 1001
+            containers:
+            - image: swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12
+              imagePullPolicy: IfNotPresent
+              name: mindie-server
+              securityContext:
+                allowPrivilegeEscalation: false
+                seccompProfile:
+                  type: Unconfined
+              env:
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: HOST_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.hostIP
+              - name: CONFIGMAP_PATH
+                value: /mnt/configmap
+              - name: CONFIG_PATH
+                value: /usr/local/Ascend/pyMotor/conf
+              - name: ROLE
+                value: decode
+              - name: JOB_NAME
+                value: motor-pd-a2-vllm
+              - name: MOTOR_DEPLOY_MODE
+                value: rbg
+              - name: CONTROLLER_SERVICE
+                value: mindie-motor-service-vllm-0-controller.motor-pd-a2.svc.cluster.local
+              - name: COORDINATOR_SERVICE
+                value: mindie-motor-coordinator-mgmt-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+              - name: COORDINATOR_INFER_SERVICE
+                value: mindie-motor-coordinator-infer-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+              - name: COORDINATOR_OBS_SERVICE
+                value: mindie-motor-coordinator-obs-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+              - name: INFER_SERVICE_INDEX
+                value: '0'
+              - name: INSTANCE_ROLE
+                value: decode
+              - name: INFER_SERVICE_NAME
+                value: vllm-0
+              - name: INSTANCE_INDEX
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['rbg.workloads.x-k8s.io/role-instance-index']
+              - name: KV_STORE_BACKEND
+                value: mooncake
+              - name: KVS_MASTER_SERVICE
+                value: mindie-motor-kvs-master-vllm-0-kv-store.motor-pd-a2.svc.cluster.local
+              lifecycle:
+                preStop:
+                  exec:
+                    command:
+                    - bash
+                    - -c
+                    - $CONFIGMAP_PATH/prestop.sh
+              command:
+              - /bin/bash
+              - -c
+              - source /mnt/configmap/boot.sh;
+              resources:
+                requests:
+                  memory: 64Gi
+                  cpu: '16'
+                  huawei.com/Ascend910: 2
+                limits:
+                  huawei.com/Ascend910: 2
+              volumeMounts:
+              - name: data
+                mountPath: /data
+              - name: motor-config
+                mountPath: /mnt/configmap
+              - name: queue-schedule
+                mountPath: /var/queue_schedule
+              - name: dshm
+                mountPath: /dev/shm
+              - name: coredump
+                mountPath: /var/coredump
+              - name: mnt
+                mountPath: /mnt
+              - name: hccn-conf
+                mountPath: /etc/hccn.conf
+              - name: ascend-driver
+                mountPath: /usr/local/Ascend/driver
+                readOnly: true
+              - name: weight-mount
+                mountPath: /home/llm_cache
+              - name: plog-path
+                mountPath: /root/ascend/log
+              - name: cache-path
+                mountPath: /root/.cache
+              - name: dcmi
+                mountPath: /usr/local/dcmi
+                readOnly: true
+              - name: npu-smi
+                mountPath: /usr/local/bin/npu-smi
+                readOnly: true
+              - name: ascend-install-info
+                mountPath: /etc/ascend_install.info
+                readOnly: true
+              - name: hccn-tool
+                mountPath: /usr/bin/hccn_tool
+                readOnly: true
+            volumes:
+            - name: data
+              hostPath:
+                path: /data
+            - name: motor-config
+              configMap:
+                name: motor-config
+                defaultMode: 360
+            - name: queue-schedule
+              hostPath:
+                path: /var/queue_schedule
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 256Gi
+            - name: coredump
+              hostPath:
+                path: /var/coredump
+                type: DirectoryOrCreate
+            - name: mnt
+              hostPath:
+                path: /mnt
+            - name: hccn-conf
+              hostPath:
+                path: /etc/hccn.conf
+            - name: ascend-driver
+              hostPath:
+                path: /usr/local/Ascend/driver
+            - name: weight-mount
+              hostPath:
+                path: /home/llm_cache
+            - name: plog-path
+              hostPath:
+                path: /root/ascend/log
+                type: DirectoryOrCreate
+            - name: cache-path
+              hostPath:
+                path: /root/.cache
+                type: DirectoryOrCreate
+            - name: dcmi
+              hostPath:
+                path: /usr/local/dcmi
+            - name: npu-smi
+              hostPath:
+                path: /usr/local/bin/npu-smi
+                type: File
+            - name: ascend-install-info
+              hostPath:
+                path: /etc/ascend_install.info
+                type: File
+            - name: hccn-tool
+              hostPath:
+                path: /usr/bin/hccn_tool
+                type: File
+            restartPolicy: Always
+        size: 2
+      restartPolicyConfig:
+        type: RecreateRoleInstanceOnPodRestart
+        baseDelaySeconds: 30
+        maxDelaySeconds: 600
+    replicas: 1
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    labels:
+      rbg.workloads.x-k8s.io/group-name: motor-pd
+      app.kubernetes.io/managed-by: motor-deployer
+      infer.huawei.com/inferservice-name: vllm-0
+      rbg.workloads.x-k8s.io/role-name: decode
+  - name: kv-store
+    standalonePattern:
+      template:
+        metadata:
+          labels:
+            app: mindie-motor-kv-store
+            deploy-name: mindie-motor-kv-store
+            rbg.workloads.x-k8s.io/group-name: motor-pd
+            app.kubernetes.io/managed-by: motor-deployer
+            infer.huawei.com/inferservice-name: vllm-0
+            rbg.workloads.x-k8s.io/role-name: kv-store
+          annotations:
+            motor-deployer/startup-digest: 754d1d2411c7b57fc3c7ff3b39d6c8be5f6058978319cfbdd66b076ab660355f
+        spec:
+          terminationGracePeriodSeconds: 5
+          automountServiceAccountToken: false
+          securityContext:
+            fsGroup: 1001
+          containers:
+          - image: swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12
+            imagePullPolicy: IfNotPresent
+            name: mindie-motor-kv-store
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              seccompProfile:
+                type: Unconfined
+            env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CONFIGMAP_PATH
+              value: /mnt/configmap
+            - name: CONFIG_PATH
+              value: /usr/local/Ascend/pyMotor/conf
+            - name: ROLE
+              value: kv_store
+            - name: JOB_NAME
+              value: motor-pd-a2-vllm-kv-store-c06f1c9343af4266adf2774f870cd29b
+            - name: MOTOR_DEPLOY_MODE
+              value: rbg
+            - name: CONTROLLER_SERVICE
+              value: mindie-motor-service-vllm-0-controller.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_SERVICE
+              value: mindie-motor-coordinator-mgmt-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_INFER_SERVICE
+              value: mindie-motor-coordinator-infer-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_OBS_SERVICE
+              value: mindie-motor-coordinator-obs-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: KVS_MASTER_SERVICE
+              value: mindie-motor-kvs-master-vllm-0-kv-store.motor-pd-a2.svc.cluster.local
+            - name: KV_STORE_BACKEND
+              value: mooncake
+            - name: KV_CACHE_STORE_PORT
+              value: '50088'
+            - name: KV_STORE_EVICTION_HIGH_WATERMARK_RATIO
+              value: '0.9'
+            - name: KV_STORE_EVICTION_RATIO
+              value: '0.1'
+            - name: DEFAULT_KV_LEASE_TTL
+              value: '11000'
+            command:
+            - /bin/bash
+            - -c
+            - source /mnt/configmap/boot.sh;
+            startupProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh startup
+              failureThreshold: 30
+              periodSeconds: 10
+              timeoutSeconds: 3
+            livenessProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh liveness
+              periodSeconds: 10
+              timeoutSeconds: 3
+              failureThreshold: 3
+            readinessProbe:
+              exec:
+                command:
+                - bash
+                - -c
+                - $CONFIGMAP_PATH/probe.sh readiness
+              periodSeconds: 5
+              timeoutSeconds: 3
+              failureThreshold: 2
+            resources:
+              requests:
+                memory: 2Gi
+                cpu: '4'
+              limits:
+                memory: 4Gi
+                cpu: '8'
+            volumeMounts:
+            - name: motor-config
+              mountPath: /mnt/configmap
+            - name: mnt
+              mountPath: /mnt
+            - name: coredump
+              mountPath: /var/coredump
+            - name: ascend-driver
+              mountPath: /usr/local/Ascend/driver
+            - name: driver
+              mountPath: /driver
+            - name: varlog
+              mountPath: /var/log
+          volumes:
+          - name: motor-config
+            configMap:
+              name: motor-config
+              defaultMode: 360
+          - name: mnt
+            hostPath:
+              path: /mnt
+          - name: coredump
+            hostPath:
+              path: /var/coredump
+              type: DirectoryOrCreate
+          - name: ascend-driver
+            hostPath:
+              path: /usr/local/Ascend/driver
+          - name: driver
+            hostPath:
+              path: /driver
+          - name: varlog
+            hostPath:
+              path: /var/log
+              type: DirectoryOrCreate
+          restartPolicy: Always
+          schedulerName: default-scheduler
+          nodeSelector:
+            kubernetes.io/hostname: n3
+    replicas: 1
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    labels:
+      rbg.workloads.x-k8s.io/group-name: motor-pd
+      app.kubernetes.io/managed-by: motor-deployer
+      infer.huawei.com/inferservice-name: vllm-0
+      rbg.workloads.x-k8s.io/role-name: kv-store
+  - name: kv-conductor
+    standalonePattern:
+      template:
+        metadata:
+          labels:
+            app: mindie-motor-kv-conductor
+            deploy-name: mindie-motor-kv-conductor
+            rbg.workloads.x-k8s.io/group-name: motor-pd
+            app.kubernetes.io/managed-by: motor-deployer
+            infer.huawei.com/inferservice-name: vllm-0
+            rbg.workloads.x-k8s.io/role-name: kv-conductor
+          annotations:
+            motor-deployer/startup-digest: d7347a8ad51932d3e2675696ff732db67bb897dd522a94c1348266edfe3d33e0
+        spec:
+          terminationGracePeriodSeconds: 5
+          automountServiceAccountToken: false
+          securityContext:
+            fsGroup: 1001
+          containers:
+          - image: swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12
+            imagePullPolicy: IfNotPresent
+            name: mindie-motor-kv-conductor
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              seccompProfile:
+                type: Unconfined
+            env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CONFIGMAP_PATH
+              value: /mnt/configmap
+            - name: CONFIG_PATH
+              value: /usr/local/Ascend/pyMotor/conf
+            - name: ROLE
+              value: kv_conductor
+            - name: JOB_NAME
+              value: motor-pd-a2-vllm-kv-conductor-c06f1c9343af4266adf2774f870cd29b
+            - name: MOTOR_DEPLOY_MODE
+              value: rbg
+            - name: CONTROLLER_SERVICE
+              value: mindie-motor-service-vllm-0-controller.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_SERVICE
+              value: mindie-motor-coordinator-mgmt-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_INFER_SERVICE
+              value: mindie-motor-coordinator-infer-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: COORDINATOR_OBS_SERVICE
+              value: mindie-motor-coordinator-obs-vllm-0-coordinator.motor-pd-a2.svc.cluster.local
+            - name: KVS_MASTER_SERVICE
+              value: mindie-motor-kvs-master-vllm-0-kv-store.motor-pd-a2.svc.cluster.local
+            - name: KV_CONDUCTOR_PORT
+              value: '14444'
+            command:
+            - /bin/bash
+            - -c
+            - source /mnt/configmap/boot.sh;
+            resources:
+              requests:
+                memory: 2Gi
+                cpu: '4'
+              limits:
+                memory: 4Gi
+                cpu: '8'
+            volumeMounts:
+            - name: motor-config
+              mountPath: /mnt/configmap
+            - name: mnt
+              mountPath: /mnt
+            - name: coredump
+              mountPath: /var/coredump
+          volumes:
+          - name: motor-config
+            configMap:
+              name: motor-config
+              defaultMode: 360
+          - name: mnt
+            hostPath:
+              path: /mnt
+          - name: coredump
+            hostPath:
+              path: /var/coredump
+              type: DirectoryOrCreate
+          restartPolicy: Always
+          schedulerName: default-scheduler
+          nodeSelector:
+            kubernetes.io/hostname: n3
+    replicas: 1
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    labels:
+      rbg.workloads.x-k8s.io/group-name: motor-pd
+      app.kubernetes.io/managed-by: motor-deployer
+      infer.huawei.com/inferservice-name: vllm-0
+      rbg.workloads.x-k8s.io/role-name: kv-conductor
+  - name: encode
+    customComponentsPattern:
+      components:
+      - name: engine
+        template:
+          metadata:
+            labels:
+              app: mindie-server
+              ring-controller.atlas: ascend-910b
+            annotations: {}
+          spec:
+            schedulerName: default-scheduler
+            nodeSelector:
+              accelerator: huawei-Ascend910
+            terminationGracePeriodSeconds: 30
+            automountServiceAccountToken: false
+            securityContext:
+              fsGroup: 1001
+            containers:
+            - image: mindie:1.0.0-aarch64-800I-A2
+              imagePullPolicy: IfNotPresent
+              name: mindie-server
+              securityContext:
+                allowPrivilegeEscalation: false
+                seccompProfile:
+                  type: Unconfined
+              env:
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: HOST_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.hostIP
+              - name: CONFIGMAP_PATH
+                value: /mnt/configmap
+              - name: CONFIG_PATH
+                value: /usr/local/Ascend/pyMotor/conf
+              lifecycle:
+                preStop:
+                  exec:
+                    command:
+                    - bash
+                    - -c
+                    - $CONFIGMAP_PATH/prestop.sh
+              command:
+              - /bin/bash
+              - -c
+              - source /mnt/configmap/boot.sh;
+              resources:
+                requests:
+                  memory: 64Gi
+                  cpu: '16'
+                  huawei.com/Ascend910: 1
+                limits:
+                  huawei.com/Ascend910: 1
+              volumeMounts:
+              - name: data
+                mountPath: /data
+              - name: motor-config
+                mountPath: /mnt/configmap
+              - name: queue-schedule
+                mountPath: /var/queue_schedule
+              - name: dshm
+                mountPath: /dev/shm
+              - name: coredump
+                mountPath: /var/coredump
+              - name: mnt
+                mountPath: /mnt
+              - name: hccn-conf
+                mountPath: /etc/hccn.conf
+              - name: ascend-driver
+                mountPath: /usr/local/Ascend/driver
+                readOnly: true
+              - name: weight-mount
+                mountPath: /mnt/weight
+              - name: plog-path
+                mountPath: /root/ascend/log
+              - name: cache-path
+                mountPath: /root/.cache
+              - name: dcmi
+                mountPath: /usr/local/dcmi
+                readOnly: true
+              - name: npu-smi
+                mountPath: /usr/local/bin/npu-smi
+                readOnly: true
+              - name: ascend-install-info
+                mountPath: /etc/ascend_install.info
+                readOnly: true
+              - name: hccn-tool
+                mountPath: /usr/bin/hccn_tool
+                readOnly: true
+            volumes:
+            - name: data
+              hostPath:
+                path: /data
+            - name: motor-config
+              configMap:
+                name: motor-config
+                defaultMode: 360
+            - name: queue-schedule
+              hostPath:
+                path: /var/queue_schedule
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 256Gi
+            - name: coredump
+              hostPath:
+                path: /var/coredump
+                type: DirectoryOrCreate
+            - name: mnt
+              hostPath:
+                path: /mnt
+            - name: hccn-conf
+              hostPath:
+                path: /etc/hccn.conf
+            - name: ascend-driver
+              hostPath:
+                path: /usr/local/Ascend/driver
+            - name: weight-mount
+              hostPath:
+                path: /mnt/weight
+            - name: plog-path
+              hostPath:
+                path: /root/ascend/log
+                type: DirectoryOrCreate
+            - name: cache-path
+              hostPath:
+                path: /root/.cache
+                type: DirectoryOrCreate
+            - name: dcmi
+              hostPath:
+                path: /usr/local/dcmi
+            - name: npu-smi
+              hostPath:
+                path: /usr/local/bin/npu-smi
+                type: File
+            - name: ascend-install-info
+              hostPath:
+                path: /etc/ascend_install.info
+                type: File
+            - name: hccn-tool
+              hostPath:
+                path: /usr/bin/hccn_tool
+                type: File
+        size: 1
+      restartPolicyConfig:
+        type: RecreateRoleInstanceOnPodRestart
+        baseDelaySeconds: 30
+        maxDelaySeconds: 600
+    replicas: 0
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    scalingAdapter:
+      enable: false
+  - name: union
+    customComponentsPattern:
+      components:
+      - name: engine
+        template:
+          metadata:
+            labels:
+              app: mindie-server
+              ring-controller.atlas: ascend-910b
+            annotations: {}
+          spec:
+            schedulerName: default-scheduler
+            nodeSelector:
+              accelerator: huawei-Ascend910
+            terminationGracePeriodSeconds: 30
+            automountServiceAccountToken: false
+            securityContext:
+              fsGroup: 1001
+            containers:
+            - image: mindie:1.0.0-aarch64-800I-A2
+              imagePullPolicy: IfNotPresent
+              name: mindie-server
+              securityContext:
+                allowPrivilegeEscalation: false
+                seccompProfile:
+                  type: Unconfined
+              env:
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: HOST_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.hostIP
+              - name: CONFIGMAP_PATH
+                value: /mnt/configmap
+              - name: CONFIG_PATH
+                value: /usr/local/Ascend/pyMotor/conf
+              lifecycle:
+                preStop:
+                  exec:
+                    command:
+                    - bash
+                    - -c
+                    - $CONFIGMAP_PATH/prestop.sh
+              command:
+              - /bin/bash
+              - -c
+              - source /mnt/configmap/boot.sh;
+              resources:
+                requests:
+                  memory: 64Gi
+                  cpu: '16'
+                  huawei.com/Ascend910: 1
+                limits:
+                  huawei.com/Ascend910: 1
+              volumeMounts:
+              - name: data
+                mountPath: /data
+              - name: motor-config
+                mountPath: /mnt/configmap
+              - name: queue-schedule
+                mountPath: /var/queue_schedule
+              - name: dshm
+                mountPath: /dev/shm
+              - name: coredump
+                mountPath: /var/coredump
+              - name: mnt
+                mountPath: /mnt
+              - name: hccn-conf
+                mountPath: /etc/hccn.conf
+              - name: ascend-driver
+                mountPath: /usr/local/Ascend/driver
+                readOnly: true
+              - name: weight-mount
+                mountPath: /mnt/weight
+              - name: plog-path
+                mountPath: /root/ascend/log
+              - name: cache-path
+                mountPath: /root/.cache
+              - name: dcmi
+                mountPath: /usr/local/dcmi
+                readOnly: true
+              - name: npu-smi
+                mountPath: /usr/local/bin/npu-smi
+                readOnly: true
+              - name: ascend-install-info
+                mountPath: /etc/ascend_install.info
+                readOnly: true
+              - name: hccn-tool
+                mountPath: /usr/bin/hccn_tool
+                readOnly: true
+            volumes:
+            - name: data
+              hostPath:
+                path: /data
+            - name: motor-config
+              configMap:
+                name: motor-config
+                defaultMode: 360
+            - name: queue-schedule
+              hostPath:
+                path: /var/queue_schedule
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 256Gi
+            - name: coredump
+              hostPath:
+                path: /var/coredump
+                type: DirectoryOrCreate
+            - name: mnt
+              hostPath:
+                path: /mnt
+            - name: hccn-conf
+              hostPath:
+                path: /etc/hccn.conf
+            - name: ascend-driver
+              hostPath:
+                path: /usr/local/Ascend/driver
+            - name: weight-mount
+              hostPath:
+                path: /mnt/weight
+            - name: plog-path
+              hostPath:
+                path: /root/ascend/log
+                type: DirectoryOrCreate
+            - name: cache-path
+              hostPath:
+                path: /root/.cache
+                type: DirectoryOrCreate
+            - name: dcmi
+              hostPath:
+                path: /usr/local/dcmi
+            - name: npu-smi
+              hostPath:
+                path: /usr/local/bin/npu-smi
+                type: File
+            - name: ascend-install-info
+              hostPath:
+                path: /etc/ascend_install.info
+                type: File
+            - name: hccn-tool
+              hostPath:
+                path: /usr/bin/hccn_tool
+                type: File
+        size: 1
+      restartPolicyConfig:
+        type: RecreateRoleInstanceOnPodRestart
+        baseDelaySeconds: 30
+        maxDelaySeconds: 600
+    replicas: 0
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    scalingAdapter:
+      enable: false
+  - name: mf-store
+    standalonePattern:
+      template:
+        metadata:
+          labels:
+            app: mindie-motor-mf-store
+            deploy-name: mindie-motor-mf-store
+          annotations: {}
+        spec:
+          terminationGracePeriodSeconds: 0
+          automountServiceAccountToken: false
+          securityContext:
+            fsGroup: 1001
+          containers:
+          - image: mindie:1.0.0-aarch64-800I-A2
+            imagePullPolicy: IfNotPresent
+            name: mindie-motor-mf-store
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              seccompProfile:
+                type: RuntimeDefault
+            env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CONFIGMAP_PATH
+              value: /mnt/configmap
+            - name: CONFIG_PATH
+              value: /usr/local/Ascend/pyMotor/conf
+            - name: ROLE
+              value: mf_store
+            command:
+            - /bin/bash
+            - -c
+            - source /mnt/configmap/boot.sh;
+            resources:
+              requests:
+                memory: 2Gi
+                cpu: '4'
+              limits:
+                memory: 4Gi
+                cpu: '8'
+            volumeMounts:
+            - name: motor-config
+              mountPath: /mnt/configmap
+            - name: coredump
+              mountPath: /var/coredump
+            - name: ascend-driver
+              mountPath: /usr/local/Ascend/driver
+          volumes:
+          - name: motor-config
+            configMap:
+              name: motor-config
+              defaultMode: 360
+          - name: coredump
+            hostPath:
+              path: /var/coredump
+              type: DirectoryOrCreate
+          - name: ascend-driver
+            hostPath:
+              path: /usr/local/Ascend/driver
+          schedulerName: default-scheduler
+    replicas: 0
+    podManagementPolicy: Parallel
+    annotations:
+      rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+    rolloutStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        type: RecreatePod
+        maxUnavailable: 1
+        maxSurge: 0
+        partition: 0
+    scalingAdapter:
+      enable: false
