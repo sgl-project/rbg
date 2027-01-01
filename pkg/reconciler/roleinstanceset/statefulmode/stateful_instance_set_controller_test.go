@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instancelisters "sigs.k8s.io/rbgs/client-go/listers/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 )
 
 // fixedRevisionControl keeps the A/B history fixed while exercising the real
@@ -74,7 +75,7 @@ type cachedRollbackReconciler struct {
 	set           *workloadsv1alpha2.RoleInstanceSet
 	setCache      cache.Indexer
 	instanceCache cache.Indexer
-	api           client.Client
+	api           client.WithWatch
 	control       *fixedRevisionControl
 	objects       *fakeInstanceObjectManager
 	reconciler    *ReconcileStatefulInstanceSet
@@ -141,6 +142,7 @@ func newCachedRollbackReconciler(t *testing.T) *cachedRollbackReconciler {
 	}
 	t.Cleanup(func() {
 		rolloutStatusExpectations.Delete(set)
+		roleinstanceset.ForgetStatusWrite(h.request.NamespacedName)
 		updateExpectations.DeleteExpectations(getInstanceSetKey(set))
 		durationStore.Pop(getInstanceSetKey(set))
 		instanceUnhealthySince.Delete(h.request.NamespacedName)

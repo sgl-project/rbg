@@ -19,14 +19,18 @@ package statefulmode
 import (
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +39,7 @@ import (
 	workloadconstants "sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	instancelisters "sigs.k8s.io/rbgs/client-go/listers/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 )
 
 func TestPersistRolloutReplacementState(t *testing.T) {
@@ -123,8 +128,49 @@ func TestPersistRolloutReplacementState(t *testing.T) {
 	}
 }
 
+func TestStatusUpdateSkipsOnlyUnchangedStatus(t *testing.T) {
+	set := newRevisionTestSet("nginx:1.0")
+	set.UID, set.ResourceVersion = types.UID(t.Name()), "1"
+	t.Cleanup(func() { roleinstanceset.ForgetStatusWrite(client.ObjectKeyFromObject(set)) })
+	earlier := metav1.NewTime(time.Unix(100, 0))
+	later := metav1.NewTime(time.Unix(200, 0))
+	set.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionFalse, LastTransitionTime: earlier,
+	}}
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	writes := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(set).WithObjects(set).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				writes++
+				return c.SubResource(subresource).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	recorder := record.NewFakeRecorder(3)
+	updater := NewRealStatefulInstanceSetStatusUpdater(c, nil, recorder)
+	desired := set.Status.DeepCopy()
+	desired.Conditions[0].LastTransitionTime = later
+	require.NoError(t, updater.UpdateInstanceSetStatus(t.Context(), set, desired))
+	require.Zero(t, writes)
+	require.Equal(t, "1", set.ResourceVersion)
+	require.Equal(t, later, desired.Conditions[0].LastTransitionTime)
+
+	desired.Conditions[0].Status = corev1.ConditionTrue
+	require.NoError(t, updater.UpdateInstanceSetStatus(t.Context(), set, desired))
+	require.Equal(t, 1, writes)
+	require.True(t, set.Status.Conditions[0].LastTransitionTime.Equal(&later))
+	desired.Conditions[0].Message = "another instance exhausted its restart budget"
+	require.NoError(t, updater.UpdateInstanceSetStatus(t.Context(), set, desired))
+	require.Equal(t, 2, writes)
+	require.Equal(t, desired.Conditions[0].Message, set.Status.Conditions[0].Message)
+	require.NoError(t, updater.UpdateInstanceSetStatus(t.Context(), set, desired))
+	require.Equal(t, 2, writes)
+	require.Len(t, recorder.Events, 1)
+}
+
 func TestStatusUpdateDoesNotOverwriteChangedRolloutScope(t *testing.T) {
-	for _, change := range []string{"metadata only", "set UID", "generation", "replacement state"} {
+	for _, change := range []string{"metadata only", "already applied", "set UID", "generation", "replacement state", "deleting"} {
 		t.Run(change, func(t *testing.T) {
 			ctx := context.Background()
 			scheme := runtime.NewScheme()
@@ -132,10 +178,20 @@ func TestStatusUpdateDoesNotOverwriteChangedRolloutScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			cached := newRevisionTestSet("nginx:1.0")
+			t.Cleanup(func() { roleinstanceset.ForgetStatusWrite(client.ObjectKeyFromObject(cached)) })
 			cached.ResourceVersion = "1"
 			latest := cached.DeepCopy()
 			latest.ResourceVersion = "2"
 			switch change {
+			case "already applied":
+				latest.Status.ReadyReplicas = 1
+				latest.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+					Type: workloadsv1alpha2.RoleInstanceSetDegraded, Status: corev1.ConditionFalse, LastTransitionTime: metav1.Unix(100, 0),
+				}}
+			case "deleting":
+				now := metav1.NewTime(time.Now().Truncate(time.Second))
+				latest.DeletionTimestamp = &now
+				latest.Finalizers = []string{"example.org/hold"}
 			case "set UID":
 				latest.UID = "recreated-set"
 			case "generation":
@@ -158,13 +214,17 @@ func TestStatusUpdateDoesNotOverwriteChangedRolloutScope(t *testing.T) {
 			updater := NewRealStatefulInstanceSetStatusUpdater(c, instancelisters.NewRoleInstanceSetLister(indexer), nil)
 			desired := cached.Status.DeepCopy()
 			desired.ReadyReplicas = 1
+			if change == "already applied" {
+				desired = latest.Status.DeepCopy()
+				desired.Conditions[0].LastTransitionTime = metav1.Unix(200, 0)
+			}
 			err := updater.UpdateInstanceSetStatus(ctx, cached, desired)
 			if change == "metadata only" {
 				if err != nil || updates != 2 {
 					t.Fatalf("safe conflict retry: error=%v, writes=%d, want success after two writes", err, updates)
 				}
 			} else if err != nil || updates != 1 {
-				t.Fatalf("stale status write: error=%v, writes=%d, want to discard after one write", err, updates)
+				t.Fatalf("status conflict: error=%v, writes=%d, want no second write", err, updates)
 			}
 			stored := &workloadsv1alpha2.RoleInstanceSet{}
 			if err := c.Get(ctx, client.ObjectKeyFromObject(latest), stored); err != nil {
@@ -173,6 +233,9 @@ func TestStatusUpdateDoesNotOverwriteChangedRolloutScope(t *testing.T) {
 			wantStatus := latest.Status
 			if change == "metadata only" {
 				wantStatus = *desired
+			} else if change == "already applied" {
+				require.Equal(t, latest.Status, cached.Status)
+				require.Equal(t, latest.ResourceVersion, cached.ResourceVersion)
 			} else if cached.Status.ReadyReplicas != 0 {
 				t.Fatal("discarded write mutated the reconcile snapshot")
 			}
@@ -181,6 +244,65 @@ func TestStatusUpdateDoesNotOverwriteChangedRolloutScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStatusUpdateDoesNotSkipRevertedStatusBeforeCacheCatchesUp(t *testing.T) {
+	for _, write := range []string{"ready count", "lost response", "degraded patch"} {
+		t.Run(write, func(t *testing.T) {
+			h := newCachedRollbackReconciler(t)
+			ctx := t.Context()
+			updater := h.control.core.statusUpdater
+			initial := h.set.Status.DeepCopy()
+			roleinstanceset.ApplySetDegradedCondition(h.set, initial, nil)
+			require.NoError(t, updater.UpdateInstanceSetStatus(ctx, h.set, initial))
+			stale := h.set.DeepCopy()
+			next := stale.Status.DeepCopy()
+			next.ReadyReplicas++
+			switch write {
+			case "degraded patch":
+				cause := errors.New("revision failed")
+				ri := h.instance(0, h.control.current.Name, false)
+				ri.Status.RestartBudgetExhausted = true
+				require.ErrorIs(t, updater.ReportRevisionError(ctx, h.set, []*workloadsv1alpha2.RoleInstance{ri}, cause), cause)
+			case "lost response":
+				writer := interceptor.NewClient(h.api, interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						require.NoError(t, c.SubResource(subresource).Update(ctx, obj.DeepCopyObject().(client.Object), opts...))
+						return io.ErrUnexpectedEOF
+					},
+				})
+				first := NewRealStatefulInstanceSetStatusUpdater(writer, nil, nil)
+				require.ErrorIs(t, first.UpdateInstanceSetStatus(ctx, h.set, next), io.ErrUnexpectedEOF)
+			case "ready count":
+				require.NoError(t, updater.UpdateInstanceSetStatus(ctx, h.set, next))
+			}
+			// A second RI event reverses the change while the set informer still
+			// has the old status. Only the conflict retry sees the newer set.
+			latest := h.advanceSetCache(t)
+			require.NotEqual(t, stale.Status, latest.Status)
+			desired := stale.Status.DeepCopy()
+			require.NoError(t, updater.UpdateInstanceSetStatus(ctx, stale, desired))
+			require.Equal(t, *desired, h.advanceSetCache(t).Status)
+		})
+	}
+}
+
+func TestStatusUpdateMissingListerEntryDoesNotMaskConflict(t *testing.T) {
+	set := newRevisionTestSet("nginx:1.0")
+	t.Cleanup(func() { roleinstanceset.ForgetStatusWrite(client.ObjectKeyFromObject(set)) })
+	set.ResourceVersion = "1"
+	latest := set.DeepCopy()
+	latest.ResourceVersion = "2"
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(set).WithObjects(latest).Build()
+	lister := instancelisters.NewRoleInstanceSetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil))
+	updater := NewRealStatefulInstanceSetStatusUpdater(c, lister, nil)
+	desired := set.Status.DeepCopy()
+	desired.ReadyReplicas++
+	err := updater.UpdateInstanceSetStatus(t.Context(), set, desired)
+	require.True(t, apierrors.IsConflict(err), "expected a conflict, got %v", err)
+	require.Equal(t, latest.Status, set.Status)
 }
 
 func TestPersistRolloutReplacementStateRejectsChangedSet(t *testing.T) {
