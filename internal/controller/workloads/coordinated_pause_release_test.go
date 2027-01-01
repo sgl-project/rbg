@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -50,13 +51,17 @@ type recordingClient struct {
 	client.Client
 	mu             sync.Mutex
 	patches        []string
+	trace          []string
 	failChildApply bool
+	// failPodList makes every Pod List fail, the read the coordination scaler makes.
+	failPodList bool
 }
 
 func (c *recordingClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 	if data, err := patch.Data(obj); err == nil {
 		c.mu.Lock()
 		c.patches = append(c.patches, string(data))
+		c.trace = append(c.trace, "patch "+string(data))
 		c.mu.Unlock()
 	}
 	return c.Client.Patch(ctx, obj, patch, opts...)
@@ -74,6 +79,26 @@ func (c *recordingClient) Apply(ctx context.Context, obj runtime.ApplyConfigurat
 		return fmt.Errorf("the desired strategy write was rejected")
 	}
 	return c.Client.Apply(ctx, obj, opts...)
+}
+
+// List can be made to fail for Pods, which is the read the coordination scaler needs.
+func (c *recordingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.PodList); ok {
+		c.mu.Lock()
+		c.trace = append(c.trace, "list pods")
+		c.mu.Unlock()
+		if c.failPodList {
+			return fmt.Errorf("injected Pod List failure")
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// ordered returns the writes and the Pod Lists in the order the reconciler made them.
+func (c *recordingClient) ordered() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.trace...)
 }
 
 func (c *recordingClient) written() []string {
@@ -306,4 +331,69 @@ func TestHoldIsWrittenBeforeAnEarlierTierFails(t *testing.T) {
 
 	assert.True(t, f.child(t, "prefill").Spec.UpdateStrategy.Paused,
 		"the child must be held although its tier was never visited")
+}
+
+// TestHoldIsWrittenBeforeScalingFails is the review case: the classification and the holds
+// must run before the scaling query, because a scaling failure returns from the reconcile.
+// A child with an unparsable partition must still be held, and the partition left alone.
+func TestHoldIsWrittenBeforeScalingFails(t *testing.T) {
+	f := newPauseReleaseFixture(t, false)
+
+	// Give the policy a scaling strategy so the scaler runs, and make its Pod List fail.
+	policy := &workloadsv1alpha2.CoordinatedPolicy{}
+	require.NoError(t, f.client.Get(f.ctx, client.ObjectKey{Namespace: "default", Name: "group"}, policy))
+	policy.Spec.Policies[0].Strategy.Scaling = &workloadsv1alpha2.ScalingCoordinationStrategy{
+		MaxSkew: ptr.To(intstr.FromString("10%")),
+	}
+	require.NoError(t, f.client.Update(f.ctx, policy))
+
+	before := f.child(t, "prefill")
+	require.False(t, before.Spec.UpdateStrategy.Paused)
+	require.Equal(t, int32(10), before.Status.Replicas, "the fixture must report current replicas")
+	partition := before.Spec.UpdateStrategy.Partition.String()
+	written := len(f.client.written())
+	traced := len(f.client.ordered())
+
+	f.client.failPodList = true
+	_, err := f.r.Reconcile(f.ctx, f.request)
+	require.ErrorContains(t, err, "failed to query Pod scheduling counts")
+
+	prefill := f.child(t, "prefill")
+	assert.True(t, prefill.Spec.UpdateStrategy.Paused,
+		"the hold must be written before the scaling query can fail")
+	assert.Equal(t, partition, prefill.Spec.UpdateStrategy.Partition.String(),
+		"the unparsable partition must be left untouched by the hold")
+
+	// This filter counts patches that carry the pause path, not every write to the child:
+	// status writes go through the status subresource and are not part of it.
+	var toPrefill []string
+	for _, patch := range f.client.written()[written:] {
+		if strings.Contains(patch, "/spec/updateStrategy/paused") {
+			toPrefill = append(toPrefill, patch)
+		}
+	}
+	require.Len(t, toPrefill, 1, "writes to the child: %v", toPrefill)
+	assert.JSONEq(t,
+		`[{"op":"test","path":"/metadata/uid","value":"ris-prefill"},{"op":"add","path":"/spec/updateStrategy/paused","value":true}]`,
+		toPrefill[0])
+
+	// Final state alone would also pass an implementation that ran scaling first and wrote
+	// the hold while unwinding its error, so the order itself is asserted: the hold patch
+	// must appear in the trace before the Pod List that fails.
+	// Only the reconcile's own trace is examined, from the baseline taken just before it, so
+	// setup that later adds a Pod List or a hold cannot make the order assertion lie.
+	reconcileTrace := f.client.ordered()[traced:]
+	holdAt, listAt := -1, -1
+	for i, entry := range reconcileTrace {
+		if holdAt < 0 && strings.Contains(entry, "/spec/updateStrategy/paused") {
+			holdAt = i
+		}
+		if listAt < 0 && entry == "list pods" {
+			listAt = i
+		}
+	}
+	require.NotEqual(t, -1, holdAt, "the hold must be in the reconcile trace: %v", reconcileTrace)
+	require.NotEqual(t, -1, listAt, "the scaler's Pod List must be in the reconcile trace: %v", reconcileTrace)
+	assert.Less(t, holdAt, listAt,
+		"the hold must be written before the Pod List that can fail: %v", reconcileTrace)
 }

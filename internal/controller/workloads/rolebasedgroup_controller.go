@@ -2043,6 +2043,13 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 		return nil, client.IgnoreNotFound(err)
 	}
 
+	// Derive the progress of the paced roles from the children read in Step 3. A child that
+	// must stop updating is held right away, before anything below can fail: the holds come
+	// before the scaling query, whose Pod List can fail and return from here.
+	results := r.classifyRolloutProgress(ctx, rbg, coordinatedPolicy, plan.statuses, plan.hashes, plan.observations, plan.deferred)
+	r.holdRollouts(ctx, rbg, results, plan.observations)
+	progress := usableRolloutProgress(rbg, results, plan.deferred)
+
 	// Calculate target replicas for coordination scaling
 	plan.scalingTargets, err = r.CalculateScalingForAllCoordination(ctx, rbg, coordinatedPolicy, plan.statuses)
 	if err != nil {
@@ -2052,12 +2059,6 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 		)
 		return nil, err
 	}
-
-	// Derive the progress of the paced roles from the children read in Step 3. A child that
-	// must stop updating is held right away, before anything below can fail.
-	results := r.classifyRolloutProgress(ctx, rbg, coordinatedPolicy, plan.statuses, plan.hashes, plan.observations, plan.deferred)
-	r.holdRollouts(ctx, rbg, results, plan.observations)
-	progress := usableRolloutProgress(rbg, results, plan.deferred)
 
 	// Calculate the rolling update strategy for all coordination specifications, from the
 	// progress values alone. Each planned partition carries the child it was derived from.
