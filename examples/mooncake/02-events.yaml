@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mooncake-runtime-events
+data:
+  events.yaml: |
+    event_callbacks:
+      start:
+        - master_wait_ready
+      hook:
+        - signal: "mooncake.runtime/segment=verify"
+          callback: segment_verify_ready
+        - signal: "mooncake.runtime/store=drain"
+          callback: store_drain

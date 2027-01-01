@@ -1,0 +1,32 @@
+# Replace the placeholder image with a runtime image your cluster can pull.
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: ClusterEngineRuntimeProfile
+metadata:
+  name: mooncake-runtime-v0-1-0
+spec:
+  containers:
+    - name: mooncake-runtime
+      image: docker.io/rolebasedgroup/mooncake-runtime:v0.1.0-81d7440
+      env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef: {fieldPath: status.podIP}
+        - name: LIFECYCLE_RI_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: "metadata.labels['rbg.workloads.x-k8s.io/role-instance-name']"
+        - name: EVENT_SIGNAL_INTERVAL
+          value: "3"
+        - name: MOONCAKE_DRAIN_TIMEOUT
+          value: "600"
+      volumeMounts:
+        - name: mooncake-runtime-events
+          mountPath: /etc/mooncake
+          readOnly: true
+      resources:
+        requests: {cpu: "50m", memory: "64Mi"}
+        limits: {cpu: "500m", memory: "128Mi"}
+  volumes:
+    - name: mooncake-runtime-events
+      configMap:
+        name: mooncake-runtime-events

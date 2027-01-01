@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mooncake-runtime
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mooncake-runtime-roleinstance-hooks
+rules:
+  - apiGroups: ["workloads.x-k8s.io"]
+    resources: ["roleinstances"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mooncake-runtime-roleinstance-hooks
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mooncake-runtime-roleinstance-hooks
+subjects:
+  - kind: ServiceAccount
+    name: mooncake-runtime
