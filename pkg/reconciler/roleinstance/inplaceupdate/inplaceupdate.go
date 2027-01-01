@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/appscode/jsonpatch"
@@ -34,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
+	componentdiscovery "sigs.k8s.io/rbgs/pkg/component-discovery"
 	inplaceutils "sigs.k8s.io/rbgs/pkg/inplace/pod"
 	clientdapter "sigs.k8s.io/rbgs/pkg/inplace/pod/clientadapter"
 	podinplaceupdate "sigs.k8s.io/rbgs/pkg/inplace/pod/inplaceupdate"
@@ -70,12 +72,11 @@ func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevi
 		// Gang scheduling also checks members already at the target revision.
 		return oldRevision != nil && newRevision != nil && oldRevision.Name == newRevision.Name
 	}
-	componentRevisions, err := c.groupComponentControllerRevision(ctx, oldRevision, newRevision)
+	revisions, err := c.groupComponentControllerRevision(ctx, oldRevision, newRevision)
 	if err != nil {
 		return false
 	}
-	for componentName := range componentRevisions {
-		rvHistory := componentRevisions[componentName]
+	for componentName, rvHistory := range revisions {
 		// A component the old revision lacks is newly added: it has no member
 		// Pods to update in place, so it cannot block in-place updates of the
 		// existing components. Its member Pods are created by scaling. A nil
@@ -83,7 +84,7 @@ func (c *realControl) CanUpdateInPlace(ctx context.Context, oldRevision, newRevi
 		if rvHistory.oldRevision == nil {
 			continue
 		}
-		if isComponentExtensionSpecChanged(rvHistory) {
+		if revisions.requiresRecreate(componentName, opts) {
 			return false
 		}
 		if !c.componentCanUpdateInPlace(
@@ -108,24 +109,17 @@ func (c *realControl) Update(ctx context.Context, pod *v1.Pod, oldRevision, newR
 	if opts != nil && opts.ForceRecreate {
 		return podinplaceupdate.UpdateResult{}
 	}
-	componentsRvHistory, err := c.groupComponentControllerRevision(ctx, oldRevision, newRevision)
+	revisions, err := c.groupComponentControllerRevision(ctx, oldRevision, newRevision)
 	if err != nil {
 		return podinplaceupdate.UpdateResult{UpdateErr: err}
 	}
 	componentName := instanceutil.GetPodComponentName(pod)
-	rvHistory, ok := componentsRvHistory[componentName]
+	rvHistory, ok := revisions[componentName]
 	if !ok {
 		return podinplaceupdate.UpdateResult{UpdateErr: fmt.Errorf("find new type component %s pod", componentName)}
 	}
-	if isComponentExtensionSpecChanged(rvHistory) {
+	if revisions.requiresRecreate(componentName, opts) {
 		return podinplaceupdate.UpdateResult{}
-	}
-	// Workers also depend on the leader's Service through their immutable address env var.
-	if opts != nil && opts.RoleTemplateType == constants.LeaderWorkerSetTemplateType && componentName == string(constants.WorkerComponentType) {
-		leader, found := componentsRvHistory[string(constants.LeaderComponentType)]
-		if !found || isComponentExtensionSpecChanged(leader) {
-			return podinplaceupdate.UpdateResult{}
-		}
 	}
 	oldPodTemplateRevision, newPodTemplateRevision := rvHistory.GetOldPodTemplateRevision(), rvHistory.GetNewPodTemplateRevision()
 	changed, err := c.isPodTemplateChanged(oldPodTemplateRevision, newPodTemplateRevision)
@@ -168,13 +162,39 @@ func (c *realControl) GetUpdatedContainerNames(ctx context.Context, pod *v1.Pod,
 	return names
 }
 
-func isComponentExtensionSpecChanged(rH revisionHistory) bool {
-	if rH.oldRevision == nil {
+type componentRevisions map[string]revisionHistory
+
+func (r componentRevisions) serviceChanged(name string) bool {
+	h := r[name]
+	return h.oldRevision == nil || h.newRevision == nil || h.oldRevision.serviceName != h.newRevision.serviceName
+}
+
+// Pod creation sets the subdomain and injects addresses into immutable env
+// vars. Only direct Service dependencies matter, even if a target is rebuilt.
+func (r componentRevisions) requiresRecreate(name string, opts *podinplaceupdate.UpdateOptions) bool {
+	if r.serviceChanged(name) {
 		return true
 	}
-	oldSVCName := rH.oldRevision.componentExtensionSpecRevision["serviceName"]
-	newSVCName := rH.newRevision.componentExtensionSpecRevision["serviceName"]
-	return oldSVCName != newSVCName
+	if opts != nil && opts.RoleTemplateType == constants.LeaderWorkerSetTemplateType &&
+		name == string(constants.WorkerComponentType) && r.serviceChanged(string(constants.LeaderComponentType)) {
+		return true
+	}
+	h := r[name]
+	// A malformed directive on one component must not force unrelated
+	// components to fall back to recreation.
+	old, next := h.oldRevision.discovery, h.newRevision.discovery
+	if old == nil || next == nil {
+		return true
+	}
+	if !slices.Equal(old.AddressRefs, next.AddressRefs) || !slices.Equal(old.PortRefs, next.PortRefs) {
+		return true
+	}
+	for _, ref := range next.AddressRefs {
+		if r.serviceChanged(ref.Component) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *realControl) componentCanUpdateInPlace(oldRevision, newRevision *apps.ControllerRevision, opts *podinplaceupdate.UpdateOptions) bool {
@@ -185,8 +205,9 @@ func (c *realControl) componentCanUpdateInPlace(oldRevision, newRevision *apps.C
 }
 
 type componentRevision struct {
-	podTemplateRevision            *apps.ControllerRevision
-	componentExtensionSpecRevision map[string]interface{}
+	podTemplateRevision *apps.ControllerRevision
+	serviceName         string
+	discovery           *componentdiscovery.ComponentDiscoveryConfig
 }
 
 type revisionHistory struct {
@@ -202,7 +223,7 @@ func (r *revisionHistory) GetNewPodTemplateRevision() *apps.ControllerRevision {
 	return r.newRevision.podTemplateRevision
 }
 
-func (c *realControl) groupComponentControllerRevision(ctx context.Context, oldRevision, newRevision *apps.ControllerRevision) (map[string]revisionHistory, error) {
+func (c *realControl) groupComponentControllerRevision(ctx context.Context, oldRevision, newRevision *apps.ControllerRevision) (componentRevisions, error) {
 	logger := log.FromContext(ctx)
 	oldRolesRevisions, err := c.splitComponentControllerRevision(oldRevision)
 	if err != nil {
@@ -214,7 +235,7 @@ func (c *realControl) groupComponentControllerRevision(ctx context.Context, oldR
 		logger.Error(err, "fail to split new role controllerRevision", "newRevision", klog.KObj(newRevision))
 		return nil, err
 	}
-	groupRevisions := make(map[string]revisionHistory, len(newRolesRevisions))
+	groupRevisions := make(componentRevisions, len(newRolesRevisions))
 	for roleType := range newRolesRevisions {
 		groupRevisions[roleType] = revisionHistory{
 			oldRevision: oldRolesRevisions[roleType],
@@ -239,6 +260,18 @@ func (c *realControl) splitComponentControllerRevision(revision *apps.Controller
 	for i := range components {
 		component := components[i].(map[string]interface{})
 		componentName := component["name"].(string)
+		serviceName, _ := component["serviceName"].(string)
+		// The injector consumes this directive at creation. Keep it out of
+		// metadata patches, including when only its JSON formatting changed.
+		template, _ := component["template"].(map[string]interface{})
+		metadata, _ := template["metadata"].(map[string]interface{})
+		annotations, _ := metadata["annotations"].(map[string]interface{})
+		discovery := &componentdiscovery.ComponentDiscoveryConfig{}
+		if value, ok := annotations[componentdiscovery.ComponentDiscoveryAnnotationKey].(string); ok {
+			// A parse failure leaves discovery nil for requiresRecreate.
+			discovery, _ = componentdiscovery.ParseComponentDiscoveryConfig(value)
+			delete(annotations, componentdiscovery.ComponentDiscoveryAnnotationKey)
+		}
 		objCopy := make(map[string]interface{})
 		objCopy["spec"] = map[string]interface{}{
 			"template": component["template"],
@@ -247,13 +280,13 @@ func (c *realControl) splitComponentControllerRevision(revision *apps.Controller
 		if err != nil {
 			return nil, err
 		}
-		delete(component, "template")
 		revisions[componentName] = &componentRevision{
 			podTemplateRevision: &apps.ControllerRevision{
 				ObjectMeta: revision.ObjectMeta,
 				Data:       runtime.RawExtension{Raw: patch},
 			},
-			componentExtensionSpecRevision: component,
+			serviceName: serviceName,
+			discovery:   discovery,
 		}
 	}
 	return revisions, nil
