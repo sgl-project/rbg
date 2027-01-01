@@ -280,7 +280,7 @@ func TestBudgetDrainPreservesRestartingWithStaleInformer(t *testing.T) {
 				baseClient := c.Client
 				switch drain {
 				case "waiting":
-					_, err = c.deletePods(ctx, instance, members)
+					_, err = c.deletePods(ctx, instance, members, false, "")
 					require.NoError(t, err)
 				case "delete-error":
 					c.Client = &budgetFailingDeleteClient{Client: c.Client, fail: true}
@@ -606,7 +606,7 @@ func TestRestartBudgetRevisionChangePreservesActiveWave(t *testing.T) {
 				members, accepted, err := c.acceptBudgetRestart(ctx, instance, budgetTemplateRevision(t, instance))
 				require.NoError(t, err)
 				require.True(t, accepted)
-				_, err = c.deletePods(ctx, instance, members)
+				_, err = c.deletePods(ctx, instance, members, false, "")
 				require.NoError(t, err)
 				instance = liveBudgetInstance(t, c, instance)
 				tracking := instance.Status.DeepCopy()
@@ -1693,7 +1693,7 @@ func TestBudgetDeniedRestartDoesNotEmitRecreation(t *testing.T) {
 			}
 			recorder := c.recorder.(*record.FakeRecorder)
 			if denial == "backoff" {
-				diff, err := c.calculateDiffsWithExpectation(ctx, instance, nil, nil, nil, pods[1:], pods[:1])
+				diff, err := c.calculateDiffsWithExpectation(ctx, instance, restartSnapshot{pods: pods}, nil, nil, pods[1:], pods[:1])
 				require.NoError(t, err)
 				require.Positive(t, diff.requeueAfter)
 			} else {

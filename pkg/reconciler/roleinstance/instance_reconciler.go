@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
@@ -343,6 +344,15 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	if updateInstance.Spec.GetUpdatePolicy().RecreatesPods() {
 		filteredPods, inactivePods = prepareRecreatePods(updateInstance, updateRevision.Name, filteredPods, inactivePods)
 	}
+	if synccontrol.IsGangSchedulingEnabled(updateInstance) {
+		// Scale and Update must use the same history even if the revision
+		// watch is behind the Pod watch during rollback.
+		revisions, err = r.completeGangHistory(ctx, updateInstance, updateRevision, revisions, filteredPods)
+		if err != nil {
+			return syncResult{err: err}
+		}
+		updateInstance.Status.SetRestartContainerBaselines(newStatus.GetRestartContainerBaselines())
+	}
 
 	var scaleRequeue time.Duration
 	scaling, scaleRequeue, podsScaleErr = r.syncControl.Scale(ctx, updateInstance, currentRevision, updateRevision, revisions, filteredPods, inactivePods)
@@ -357,11 +367,10 @@ func (r *reconciler) syncInstance(ctx context.Context, instance *workloadsv1alph
 	// leaving the old value on this copy is what lets inconsistentStatus detect
 	// and persist the completion transition.
 	removeStaleRestartingCondition(instance, updateInstance)
-	// A gang-drain retarget records in-place update baselines on the revision
-	// copy (updatePod writes them into its status argument). Propagate them
-	// before the early returns below so the retargeted containers keep their
-	// crash-detection baselines even though the drain skips Update.
-	if baselines := updateInstance.Status.GetRestartContainerBaselines(); len(baselines) > 0 {
+	// Gang Scale can add a baseline during retargeting or prune the last
+	// legacy entry while confirming a DELETE. Carry both changes across
+	// early returns, including a requeue while the Pod watch catches up.
+	if baselines := updateInstance.Status.GetRestartContainerBaselines(); len(baselines) > 0 || synccontrol.IsGangSchedulingEnabled(updateInstance) {
 		newStatus.SetRestartContainerBaselines(baselines)
 	}
 	if podsScaleErr != nil {
@@ -478,6 +487,40 @@ func removeStaleRestartingCondition(dst, src *workloadsv1alpha2.RoleInstance) {
 	dst.Status.Conditions = filtered
 }
 
+func (r *reconciler) completeGangHistory(ctx context.Context, instance *workloadsv1alpha2.RoleInstance, target *apps.ControllerRevision,
+	revisions []*apps.ControllerRevision, pods []*v1.Pod) ([]*apps.ControllerRevision, error) {
+	// A missing or foreign revision is also a completed lookup for this
+	// reconcile. Retry it on the next pass, never once per sibling.
+	checked := sets.New[string]()
+	for _, pod := range pods {
+		if !synccontrol.IsDesiredMember(instance, pod) || instanceutil.EqualToRevisionHash("", pod, target.Name) {
+			continue
+		}
+		hash := instanceutil.GetShortHash(pod.Labels[apps.ControllerRevisionHashLabelKey])
+		if hash == "" || checked.Has(hash) || slices.ContainsFunc(revisions, func(rev *apps.ControllerRevision) bool {
+			return instanceutil.EqualToRevisionHash("", pod, rev.Name)
+		}) {
+			continue
+		}
+		checked.Insert(hash)
+		key := client.ObjectKey{Namespace: instance.Namespace, Name: history.ControllerRevisionName(instance.Name, hash)}
+		live := &apps.ControllerRevision{}
+		if err := r.apiReader.Get(ctx, key, live); err != nil {
+			if apierrors.IsNotFound(err) {
+				// Scale may skip a member with superseded grace. Later
+				// members still need their own revision checks.
+				continue
+			}
+			return nil, fmt.Errorf("confirm gang revision %s: %w", key, err)
+		}
+		if !metav1.IsControlledBy(live, instance) {
+			continue
+		}
+		revisions = append(revisions, live)
+	}
+	return revisions, nil
+}
+
 func (r *reconciler) getOwnedPods(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) ([]*v1.Pod, []*v1.Pod, error) {
 	opts := &client.ListOptions{
 		Namespace:     instance.Namespace,
@@ -489,7 +532,12 @@ func (r *reconciler) getOwnedPods(ctx context.Context, instance *workloadsv1alph
 	}
 	// The owner UID index includes non-controller references, which are not members.
 	foreign := func(pod *v1.Pod) bool { return !metav1.IsControlledBy(pod, instance) }
-	return slices.DeleteFunc(active, foreign), slices.DeleteFunc(inactive, foreign), nil
+	active, inactive = slices.DeleteFunc(active, foreign), slices.DeleteFunc(inactive, foreign)
+	// Slot labels are corrected the same way for the restart budget's live
+	// reads (listBudgetPods), so both paths identify members identically.
+	synccontrol.NormalizeGangSlots(instance, active)
+	synccontrol.NormalizeGangSlots(instance, inactive)
+	return active, inactive, nil
 }
 
 func (r *reconciler) getActiveRevisions(instance *workloadsv1alpha2.RoleInstance, revisions []*apps.ControllerRevision) (
