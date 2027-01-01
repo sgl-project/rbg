@@ -463,6 +463,61 @@ func TestRoleInstanceSetReconciler_LeaderWorkerPattern_ComponentServiceName(t *t
 	}
 }
 
+func TestRoleInstanceSetReconciler_RoleVersions(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+
+	for _, tc := range []struct {
+		name    string
+		custom  bool
+		version string
+	}{
+		{name: "custom components agree", custom: true, version: "v1"},
+		{name: "custom components disagree", custom: true, version: "v2"},
+		{name: "worker patch keeps image tag", version: "v1"},
+		{name: "worker patch changes image tag", version: "v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			role := wrappersv2.BuildLeaderWorkerRole("inference").Obj()
+			if tc.custom {
+				component := func(name, version string) workloadsv1alpha2.InstanceComponent {
+					template := wrappersv2.BuildBasicPodTemplateSpec()
+					template.Annotations = map[string]string{constants.RoleVersionAnnotationKey: version}
+					return workloadsv1alpha2.InstanceComponent{Name: name, Template: template, Size: ptr.To(int32(1))}
+				}
+				role.LeaderWorkerPattern = nil
+				role.CustomComponentsPattern = &workloadsv1alpha2.CustomComponentsPattern{
+					Components: []workloadsv1alpha2.InstanceComponent{component("first", "v1"), component("second", tc.version)},
+				}
+			} else {
+				pattern := role.LeaderWorkerPattern
+				pattern.Template.Annotations = map[string]string{constants.RoleVersionSourceAnnotationKey: "image-tag"}
+				container := &pattern.Template.Spec.Containers[0]
+				container.Image = "model:v1"
+				pattern.WorkerTemplatePatch = buildRawExtension(t, map[string]any{
+					"spec": corev1.PodSpec{Containers: []corev1.Container{{Name: container.Name, Image: "worker:" + tc.version}}},
+				})
+			}
+
+			rbg := wrappersv2.BuildBasicRoleBasedGroup("group", "default").WithRoles([]workloadsv1alpha2.RoleSpec{role}).Obj()
+			r := NewRoleInstanceSetReconciler(scheme, fake.NewClientBuilder().WithScheme(scheme).Build())
+			set, err := r.constructRoleInstanceSetApplyConfiguration(t.Context(), rbg, &role, nil, "rev-1", nil)
+			if tc.version != "v1" {
+				require.ErrorContains(t, err, "all components must resolve to the same role-version")
+				return
+			}
+			require.NoError(t, err)
+			components := set.Spec.RoleInstanceTemplate.Components
+			require.Len(t, components, 2)
+			for _, component := range components {
+				require.Equal(t, "v1", component.Template.Annotations[constants.RoleVersionAnnotationKey])
+				require.NotContains(t, component.Template.Annotations, constants.RoleVersionSourceAnnotationKey)
+			}
+		})
+	}
+}
+
 // TestRoleInstanceSetReconciler_LeaderWorkerPattern_TemplateIsolation verifies
 // that mutations during leader reconciliation do not leak into worker template.
 func TestRoleInstanceSetReconciler_LeaderWorkerPattern_TemplateIsolation(t *testing.T) {

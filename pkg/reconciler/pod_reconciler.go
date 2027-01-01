@@ -138,6 +138,10 @@ func (r *PodReconciler) ConstructPodTemplateSpecApplyConfiguration(
 		}
 		podTemplateSpec = resolvedTemplate
 	}
+	// Resolve after pattern patches but before injecting sidecars.
+	if err := resolveRoleVersion(&podTemplateSpec); err != nil {
+		return nil, fmt.Errorf("role %q: %w", role.Name, err)
+	}
 	podAnnotations := podTemplateSpec.Annotations
 	if podAnnotations == nil {
 		podAnnotations = make(map[string]string)

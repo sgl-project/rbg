@@ -58,6 +58,11 @@ const (
 
 // Role level annotations
 const (
+	// RoleVersionAnnotationKey pins the serving version to each component Pod template.
+	RoleVersionAnnotationKey = RBGPrefix + "role-version"
+	// RoleVersionSourceAnnotationKey derives the version from a container image or annotation.
+	RoleVersionSourceAnnotationKey = RBGPrefix + "role-version-source"
+
 	// RoleSizeAnnotationKey identifies the role replica size
 	RoleSizeAnnotationKey = RBGPrefix + "role-size"
 

@@ -185,6 +185,24 @@ spec:
 
 ---
 
+### Role 版本
+
+在各 Role 的基础 Pod 模板中任选一种注解，例如在
+`spec.roles[].standalonePattern.template.metadata.annotations` 下配置。
+
+- `rbg.workloads.x-k8s.io/role-version: "v2"` 显式指定版本。
+- `rbg.workloads.x-k8s.io/role-version-source: "image-tag:model"` 读取容器
+  `model` 的显式镜像标签。单容器可使用 `image-tag`，也可使用
+  `annotation:<key>` 读取模板中的其他注解。
+
+RBG 在应用模板补丁后、注入边车容器前解析版本。同一 Role 的所有组件必须解析出相同版本。
+来源缺失或有歧义会阻止该 Role 的渲染。Pod 上只写入解析后的
+`rbg.workloads.x-k8s.io/role-version` 版本注解。未配置时保持原有行为。
+
+如果只升级 Prefill 镜像，希望 Decode 同步切换版本，需要同时修改 Decode 的版本配置。
+版本的新增、修改和移除遵循 Role 的滚动更新策略及适用的 `CoordinatedPolicy`。
+原地更新可以保留 Pod 并修改注解。Service 选择器无法匹配注解。
+
 ## 🖥️ CLI 工具
 
 kubectl-rbg 是管理 RBG 资源和 LLM 部署的 CLI 工具。

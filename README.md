@@ -188,6 +188,27 @@ spec:
 
 ---
 
+### Role versions
+
+Set one annotation on each Role's base Pod template, for example under
+`spec.roles[].standalonePattern.template.metadata.annotations`.
+
+- `rbg.workloads.x-k8s.io/role-version: "v2"` sets an explicit version.
+- `rbg.workloads.x-k8s.io/role-version-source: "image-tag:model"` reads the
+  explicit image tag of container `model`. Use `image-tag` for a single
+  container or `annotation:<key>` to read another template annotation.
+
+RBG resolves the version after template patches and before sidecar injection.
+All components of a Role must agree. Missing or ambiguous sources block that
+Role's render. Pods receive only the resolved `rbg.workloads.x-k8s.io/role-version`
+annotation. Omitting both keys preserves existing behavior.
+
+When upgrading only the Prefill image, change Decode's version explicitly if
+it should move with Prefill. Adding, changing or removing a version follows
+the Role's rolling update strategy and any applicable `CoordinatedPolicy`.
+In-place updates can change the annotation without replacing the Pod.
+Service selectors cannot match annotations.
+
 ## 🖥️ CLI Tool
 
 kubectl-rbg is a CLI tool for managing RBG resources and LLM deployments.
