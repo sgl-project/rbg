@@ -148,11 +148,11 @@ func TestStatelessCommittedRecordBlocksCleanupAndDispatch(t *testing.T) {
 			statefulCalls, statelessCalls := 0, 0
 			r := &RoleInstanceSetReconciler{
 				client: c, recorder: recorder,
-				statefulMode: reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+				statefulMode: testSetBackend(func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 					statefulCalls++
 					return reconcile.Result{}, nil
 				}),
-				statelessMode: reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+				statelessMode: testSetBackend(func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 					statelessCalls++
 					return reconcile.Result{}, nil
 				}),

@@ -109,22 +109,7 @@ func (r *realStatusUpdater) inconsistentStatus(set *workloadsv1alpha2.RoleInstan
 }
 
 func (r *realStatusUpdater) calculateStatus(set *workloadsv1alpha2.RoleInstanceSet, newStatus *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
-	coreControl := core.New(set)
-	for _, instance := range instances {
-		newStatus.Replicas++
-		if coreControl.IsInstanceUpdateReady(instance, 0) {
-			newStatus.ReadyReplicas++
-		}
-		if sync.IsInstanceAvailable(coreControl, instance, set.Spec.MinReadySeconds) {
-			newStatus.AvailableReplicas++
-		}
-		if utils.EqualToRevisionHash("", instance, newStatus.UpdateRevision) {
-			newStatus.UpdatedReplicas++
-		}
-		if utils.EqualToRevisionHash("", instance, newStatus.UpdateRevision) && coreControl.IsInstanceUpdateReady(instance, 0) {
-			newStatus.UpdatedReadyReplicas++
-		}
-	}
+	CountReplicas(set, newStatus, instances)
 	// Consider the update revision as stable if revisions of all instances are consistent to it, no need to wait all of them ready
 	if newStatus.UpdatedReplicas == newStatus.Replicas {
 		newStatus.CurrentRevision = newStatus.UpdateRevision
@@ -135,6 +120,34 @@ func (r *realStatusUpdater) calculateStatus(set *workloadsv1alpha2.RoleInstanceS
 	} else {
 		if partition, err := utils2.CalculatePartitionReplicas(set.Spec.UpdateStrategy.Partition, set.Spec.Replicas); err == nil {
 			newStatus.ExpectedUpdatedReplicas = *set.Spec.Replicas - int32(partition)
+		}
+	}
+}
+
+// CountReplicas refreshes replica counts without advancing either revision.
+func CountReplicas(set *workloadsv1alpha2.RoleInstanceSet, status *workloadsv1alpha2.RoleInstanceSetStatus, instances []*workloadsv1alpha2.RoleInstance) {
+	status.Replicas = 0
+	status.ReadyReplicas = 0
+	status.AvailableReplicas = 0
+	status.CurrentReplicas = 0
+	status.UpdatedReplicas = 0
+	status.UpdatedReadyReplicas = 0
+
+	coreControl := core.New(set)
+	for _, instance := range instances {
+		status.Replicas++
+		ready := coreControl.IsInstanceUpdateReady(instance, 0)
+		if ready {
+			status.ReadyReplicas++
+		}
+		if sync.IsInstanceAvailable(coreControl, instance, set.Spec.MinReadySeconds) {
+			status.AvailableReplicas++
+		}
+		if status.UpdateRevision != "" && utils.EqualToRevisionHash("", instance, status.UpdateRevision) {
+			status.UpdatedReplicas++
+			if ready {
+				status.UpdatedReadyReplicas++
+			}
 		}
 	}
 }

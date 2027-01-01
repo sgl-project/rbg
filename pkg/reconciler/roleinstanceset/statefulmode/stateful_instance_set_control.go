@@ -187,6 +187,7 @@ func pushUnhealthyRetry(set *workloadsv1alpha2.RoleInstanceSet, inst *workloadsv
 
 // StatefulInstanceSetControlInterface implements the control logic for updating InstanceSets managing Instances
 type StatefulInstanceSetControlInterface interface {
+	ReconcileBlocked(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error
 	// UpdateStatefulInstanceSet implements the control logic for Instance creation, update, and deletion
 	UpdateStatefulInstanceSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, instances []*workloadsv1alpha2.RoleInstance) error
 	// ListRevisions returns a array of the ControllerRevisions that represent the revisions of set.
@@ -528,7 +529,7 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 	status.CollisionCount = ptr.To[int32](collisionCount)
 	status.LabelSelector = selector.String()
 	status.ExpectedUpdatedReplicas = int32(topo.replicas - topo.partition)
-	updateStatus(&status, minReadySeconds, currentRevision, updateRevision, instances)
+	CountReplicas(&status, minReadySeconds, instances)
 
 	// ===============  Phase B — scale & identity  ==================
 	// Partition instances into in-range slots and condemned (out-of-range).
@@ -545,13 +546,8 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 			condemned = append(condemned, instances[i])
 		}
 	}
-	// Fill empty in-range slots. ord < partition uses currentRev (per
-	// newVersionedInstance), the rest get updateRev — including surge slots.
-	for ord := topo.startOrdinal; ord < topo.endOrdinal; ord++ {
-		idx := ord - topo.startOrdinal
-		if replicas[idx] == nil {
-			replicas[idx] = newVersionedInstance(currentSet, updateSet, currentRevision.Name, updateRevision.Name, topo.ordinal(ord), ord)
-		}
+	if err := fillMissingReplicas(replicas, topo, currentSet, updateSet, currentRevision.Name, updateRevision.Name); err != nil {
+		return &status, err
 	}
 	sort.Sort(descendingOrdinal(condemned))
 	_, firstUnhealthyInstance := countUnhealthy(replicas, condemned)
@@ -576,7 +572,7 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 		if replicas[i] == nil || !isCreated(replicas[i]) {
 			continue
 		}
-		if _, duration, err := ssc.refreshInstanceState(set, replicas[i], updateRevision.Name); err != nil {
+		if _, duration, err := ssc.refreshInstanceState(set, replicas[i]); err != nil {
 			return &status, err
 		} else if duration > 0 {
 			durationStore.Push(getInstanceSetKey(set), duration)
@@ -603,32 +599,54 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 				return &status, updateErr
 			}
 		}
-		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+		CountReplicas(&status, minReadySeconds, replicas, condemned)
 		return &status, err
 	}
-	processCondemnedFn := func(i int) (bool, error) {
-		return ssc.processCondemned(ctx, set, firstUnhealthyInstance, monotonic, condemned, i)
-	}
-	if shouldExit, err := runForAll(condemned, processCondemnedFn, monotonic); shouldExit || err != nil {
-		updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+	if shouldExit, err := ssc.deleteCondemned(ctx, set, firstUnhealthyInstance, condemned); shouldExit || err != nil {
+		CountReplicas(&status, minReadySeconds, replicas, condemned)
 		return &status, err
 	}
 
 	// ===============  Phase C — progress rolling update  ===========
 	if topo.inRollout {
 		if _, err := ssc.progressUpdate(ctx, set, &status, currentRevision, updateRevision, revisions, instances, replicas, minReadySeconds, topo); err != nil {
-			updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+			CountReplicas(&status, minReadySeconds, replicas, condemned)
 			return &status, err
 		}
 	}
 
 	// ===============  Phase D — final status & advance  ============
-	updateStatus(&status, minReadySeconds, currentRevision, updateRevision, replicas, condemned)
+	CountReplicas(&status, minReadySeconds, replicas, condemned)
 	if shouldAdvanceCurrentRevision(set, replicas, updateRevision.Name, topo) {
 		klog.V(2).InfoS("Advancing CurrentRevision", "instanceSet", klog.KObj(set), "from", status.CurrentRevision, "to", updateRevision.Name)
 		status.CurrentRevision = updateRevision.Name
+	} else if shouldRecheckRestoredRevision(set, &status, topo) {
+		klog.V(4).InfoS("Rechecking restored update revision", "instanceSet", klog.KObj(set), "revision", updateRevision.Name)
+		durationStore.Push(getInstanceSetKey(set), time.Second)
 	}
 	return &status, nil
+}
+
+func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topology,
+	currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string,
+) error {
+	// The preflight checked the desired template. A partition can still
+	// create from a previous revision with different ports.
+	checkPrevious := portallocator.IsEnabled() && currentSet.DeletionTimestamp == nil && currentRevision != updateRevision
+	for i, replica := range replicas {
+		if replica != nil {
+			continue
+		}
+		position := i + topo.startOrdinal
+		if checkPrevious && position < topo.partition {
+			if err := portallocator.ValidateReplacementPorts(currentSet); err != nil {
+				return err
+			}
+			checkPrevious = false
+		}
+		replicas[i] = newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, topo.ordinal(position), position)
+	}
+	return nil
 }
 
 func inheritedRolloutReplacementState(
@@ -774,7 +792,7 @@ func (ssc *defaultStatefulInstanceSetControl) progressUpdate(
 			"instanceSet", klog.KObj(set), "dirty", dirty, "updateRevision", updateRevision.Name)
 		return status, nil
 	}
-	if modified, err := ssc.refreshAllInstanceStates(set, instances, updateRevision.Name); err != nil {
+	if modified, err := ssc.refreshAllInstanceStates(set, instances); err != nil {
 		return status, err
 	} else if modified {
 		return status, nil
@@ -1072,6 +1090,13 @@ func (ssc *defaultStatefulInstanceSetControl) persistRolloutReplacementState(
 	return nil
 }
 
+// A target restored after a blocked port plan may already be ready.
+// Its first status write needs a second observation but emits no RI event.
+func shouldRecheckRestoredRevision(set *workloadsv1alpha2.RoleInstanceSet, status *workloadsv1alpha2.RoleInstanceSetStatus, topo topology) bool {
+	return topo.inRollout && topo.partition == 0 && set.Status.UpdateRevision == "" &&
+		status.UpdatedReadyReplicas >= status.ExpectedUpdatedReplicas
+}
+
 // shouldAdvanceCurrentRevision decides whether status.CurrentRevision can be
 // advanced to updateRev this reconcile. Multi-layer guard:
 //
@@ -1147,14 +1172,13 @@ func shouldAdvanceCurrentRevision(
 func (ssc *defaultStatefulInstanceSetControl) refreshAllInstanceStates(
 	set *workloadsv1alpha2.RoleInstanceSet,
 	instances []*workloadsv1alpha2.RoleInstance,
-	updateRevisionName string,
 ) (bool, error) {
 	var modified bool
 	for _, instance := range instances {
 		if instance == nil {
 			continue
 		}
-		refreshed, duration, err := ssc.refreshInstanceState(set, instance, updateRevisionName)
+		refreshed, duration, err := ssc.refreshInstanceState(set, instance)
 		if err != nil {
 			return false, err
 		}
@@ -1282,6 +1306,49 @@ func (ssc *defaultStatefulInstanceSetControl) processReplica(
 	return false, false, nil
 }
 
+// ReconcileBlocked can finish the active revision, but must never fill an
+// ordinal hole or remove a surge instance that a rollout still depends on.
+func (ssc *defaultStatefulInstanceSetControl) ReconcileBlocked(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error {
+	if modified, err := ssc.refreshAllInstanceStates(set, active); err != nil || modified || surplus == 0 {
+		return err
+	}
+	ordinals, err := set.CommittedOrdinals()
+	if err != nil {
+		return err
+	}
+	retain := sets.New(ordinals...)
+	condemned := make([]*workloadsv1alpha2.RoleInstance, 0, surplus)
+	for _, instance := range active {
+		if !identityMatches(set, instance) || getInstanceRevision(instance) != set.Status.CurrentRevision || instanceinplace.DefaultCheckInPlaceUpdateCompleted(instance) != nil {
+			return nil
+		}
+		ordinal := getOrdinal(instance)
+		if !retain.Has(ordinal) {
+			condemned = append(condemned, instance)
+			continue
+		}
+		if !isInstanceAvailable(instance, set.Spec.MinReadySeconds) ||
+			instancelifecycle.GetRoleInstanceLifecycleState(instance) == constants.RoleInstanceLifecycleStatePreparingDelete {
+			return nil
+		}
+		retain.Delete(ordinal)
+	}
+	if len(retain) != 0 || len(condemned) != surplus {
+		return nil
+	}
+	sort.Sort(descendingOrdinal(condemned))
+	_, firstUnhealthy := countUnhealthy(nil, condemned)
+	_, err = ssc.deleteCondemned(ctx, set, firstUnhealthy, condemned)
+	return err
+}
+
+func (ssc *defaultStatefulInstanceSetControl) deleteCondemned(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, firstUnhealthy *workloadsv1alpha2.RoleInstance, condemned []*workloadsv1alpha2.RoleInstance) (bool, error) {
+	monotonic := !allowsBurst(set)
+	return runForAll(condemned, func(i int) (bool, error) {
+		return ssc.processCondemned(ctx, set, firstUnhealthy, monotonic, condemned, i)
+	}, monotonic)
+}
+
 // processCondemned processes a condemned instance for deletion
 func (ssc *defaultStatefulInstanceSetControl) processCondemned(
 	_ context.Context,
@@ -1367,7 +1434,6 @@ func (o descendingOrdinal) Less(i, j int) bool {
 func (ssc *defaultStatefulInstanceSetControl) refreshInstanceState(
 	set *workloadsv1alpha2.RoleInstanceSet,
 	instance *workloadsv1alpha2.RoleInstance,
-	_ string,
 ) (bool, time.Duration, error) {
 	opts := &instanceinplace.UpdateOptions{}
 	opts = instanceinplace.SetOptionsDefaults(opts)
@@ -1427,6 +1493,7 @@ func (ssc *defaultStatefulInstanceSetControl) inPlaceUpdateInstance(
 	// path, whose template replacement would otherwise silently drop the
 	// snapshot. Only RecreatePod requires stable port configuration.
 	opts.RecreatePod = set.Spec.UpdateStrategy.Type == workloadsv1alpha2.RecreatePodUpdateStrategyType
+	opts.RoleScopedPortSource = set
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 
 	if currentRevision == nil {

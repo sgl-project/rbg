@@ -68,10 +68,14 @@ Three paths still replace the RoleInstance object itself:
   change, giving the new group fresh restart budgets. A change in role template
   type also requires replacement because it can change Pod names even if
   the component names and sizes stay the same.
-- Changes to a component’s port allocator annotation use the creation path
-  to allocate ports. Before replacing an instance, the controller checks that
-  the set already has the required `RoleScoped` assignments. Adding a shared
-  port without an assignment blocks replacement and keeps the old instance.
+- Changes to a component’s port allocator annotation replace the instance.
+  With port allocation enabled, the RoleInstanceSet saves any new `RoleScoped`
+  assignments before replacement. Adding RPC to a component that already
+  has HTTP preserves the HTTP port. If the controller cannot allocate a port
+  or finds conflicting values, it keeps the old instance and reports the
+  blocker in the set’s `Progressing` condition. An in-place update already
+  underway can still finish. A stable set can also scale down if the retained
+  instances are available and no replacement is needed.
   For unchanged configurations, the controller checks existing assignments
   before committing a Pod-affecting update. Missing or invalid assignments
   block the update until corrected. Policy-only changes skip this check.

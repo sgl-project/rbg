@@ -161,13 +161,13 @@ func validateReusablePorts(instance *workloadsv1alpha2.RoleInstance, spec *Updat
 	}
 	for i := range spec.NewTemplate.Components {
 		component := &spec.NewTemplate.Components[i]
-		if !portallocator.HasPortAllocatorConfig(&component.Template) {
+		if portallocator.ComponentPortAnnotation(component) == "" {
 			continue
 		}
 		if spec.OldTemplate != nil && reflect.DeepEqual(spec.OldTemplate.Components, spec.NewTemplate.Components) {
 			return nil // Controller-only changes leave every Pod running.
 		}
-		config, err := portallocator.ParsePortAllocatorConfigFromTemplate(&component.Template)
+		config, err := portallocator.ParseComponentPortConfig(component)
 		if err != nil {
 			return fmt.Errorf("invalid port configuration for %s: %w", component.Name, err)
 		}
@@ -206,7 +206,7 @@ func canNotInPlaceUpdate(newTemplate, oldTemplate *workloadsv1alpha2.RoleInstanc
 		next := &newTemplate.Components[i]
 		old := remaining[next.Name]
 		if old == nil || inplaceutil.GetComponentSize(old) != inplaceutil.GetComponentSize(next) ||
-			recreatePod && old.Template.Annotations[portallocator.PortAllocatorAnnotationKey] != next.Template.Annotations[portallocator.PortAllocatorAnnotationKey] {
+			recreatePod && portallocator.ComponentPortAnnotation(old) != portallocator.ComponentPortAnnotation(next) {
 			return true
 		}
 		delete(remaining, next.Name)

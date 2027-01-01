@@ -91,11 +91,11 @@ var (
 	instanceUnhealthySince sync.Map // map[types.NamespacedName]*instanceHealthState
 )
 
-// NewReconciler creates a new reconcile.Reconciler for external usage.
+// NewReconciler creates the Stateful backend.
 // It returns an error instead of panicking when the manager cache cannot back
 // the listers this controller needs (for example when the cache is configured
 // with cache.Options.DefaultNamespaces).
-func NewReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
+func NewReconciler(mgr manager.Manager) (*ReconcileStatefulInstanceSet, error) {
 	// newReconciler's errors already carry their own context; the caller
 	// (internal/controller/workloads) adds the constructor layer once.
 	return newReconciler(mgr)
@@ -137,9 +137,9 @@ func sharedIndexInformerForKind(cacher ctrlcache.Cache, gvk schema.GroupVersionK
 	return sharedInformer, nil
 }
 
-// newReconciler returns a new reconcile.Reconciler, or an error if the manager
+// newReconciler returns the Stateful backend, or an error if the manager
 // cache cannot provide the shared-index informers for its listers.
-func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
+func newReconciler(mgr manager.Manager) (*ReconcileStatefulInstanceSet, error) {
 	cacher := mgr.GetCache()
 	instanceSetInformer, err := sharedIndexInformerForKind(cacher, controllerKind)
 	if err != nil {
@@ -213,6 +213,22 @@ func (ssc *ReconcileStatefulInstanceSet) Reconcile(ctx context.Context, request 
 	namespace := request.Namespace
 	name := request.Name
 
+	set, err := ssc.roleInstanceSetLister.RoleInstanceSets(namespace).Get(name)
+	if errors.IsNotFound(err) {
+		klog.InfoS("InstanceSet deleted", "instanceSet", key)
+		updateExpectations.DeleteExpectations(key)
+		return reconcile.Result{}, nil
+	}
+	if err != nil {
+		utilruntime.HandleError(fmt.Errorf("unable to retrieve InstanceSet %v from store: %v", key, err))
+		return reconcile.Result{}, err
+	}
+	return ssc.ReconcileSet(ctx, set)
+}
+
+// ReconcileSet consumes the same snapshot that passed the shared preflight.
+func (ssc *ReconcileStatefulInstanceSet) ReconcileSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet) (res reconcile.Result, retErr error) {
+	request := sigsclient.ObjectKeyFromObject(set)
 	startTime := time.Now()
 	defer func() {
 		if retErr == nil {
@@ -228,18 +244,6 @@ func (ssc *ReconcileStatefulInstanceSet) Reconcile(ctx context.Context, request 
 
 	ssc.pruneInstanceHealth(startTime)
 
-	set, err := ssc.roleInstanceSetLister.RoleInstanceSets(namespace).Get(name)
-	if errors.IsNotFound(err) {
-		klog.InfoS("InstanceSet deleted", "instanceSet", key)
-		updateExpectations.DeleteExpectations(key)
-		return reconcile.Result{}, nil
-	}
-	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to retrieve InstanceSet %v from store: %v", key, err))
-		return reconcile.Result{}, err
-	}
-	// The lister can see a newer set than the dispatcher validated.
-	// Check this exact template before adoption or first-instance creation.
 	if set.DeletionTimestamp == nil {
 		if err := workloadsv1alpha2.ValidateRoleInstanceSetLifecycle(set); err != nil {
 			return reconcile.Result{}, err
@@ -253,14 +257,14 @@ func (ssc *ReconcileStatefulInstanceSet) Reconcile(ctx context.Context, request 
 
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("error converting InstanceSet %v selector: %v", key, err))
+		utilruntime.HandleError(fmt.Errorf("error converting InstanceSet %v selector: %v", request, err))
 		// This is a non-transient error, so don't retry.
 		return reconcile.Result{}, nil
 	}
 
 	if err := ssc.adoptOrphanRevisions(ctx, set); err != nil {
 		// Observe existing owners without adopting or releasing instances on this error path.
-		instances, listErr := ssc.roleInstanceLister.RoleInstances(namespace).List(labels.Everything())
+		instances, listErr := ssc.roleInstanceLister.RoleInstances(set.Namespace).List(labels.Everything())
 		if listErr != nil {
 			return reconcile.Result{}, setprogressing.ReportSetDegradedObservationError(ctx, sigsruntimeClient, set, stderrors.Join(err, listErr))
 		}
@@ -280,6 +284,15 @@ func (ssc *ReconcileStatefulInstanceSet) Reconcile(ctx context.Context, request 
 
 	err = ssc.syncStatefulInstanceSet(ctx, set, instances)
 	return reconcile.Result{RequeueAfter: durationStore.Pop(getInstanceSetKey(set))}, err
+}
+
+// ReconcileBlocked skips revision selection, adoption and creation.
+func (ssc *ReconcileStatefulInstanceSet) ReconcileBlocked(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet, active []*workloadsv1alpha2.RoleInstance, surplus int) error {
+	if satisfied, _ := rolloutStatusExpectations.IsSatisfied(set); !satisfied || lifecycleSnapshotsPending(set, active) {
+		return nil
+	}
+	defer durationStore.Pop(getInstanceSetKey(set))
+	return ssc.control.ReconcileBlocked(ctx, set, active, surplus)
 }
 
 func forgetRolloutStatusExpectation(obj interface{}) {

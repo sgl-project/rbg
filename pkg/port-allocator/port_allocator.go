@@ -38,10 +38,11 @@ var portAllocator = &PortAllocator{
 var paFactory = make(map[AllocateStrategy]func(startPort, portRange int32) (PortAllocatorInterface, error))
 
 type PortAllocator struct {
-	enabled  bool
-	strategy AllocateStrategy
-	pa       PortAllocatorInterface
-	client   client.Client
+	startPort, portRange int32
+	enabled              bool
+	strategy             AllocateStrategy
+	pa                   PortAllocatorInterface
+	client               client.Client
 }
 
 type PortAllocatorInterface interface {
@@ -120,6 +121,7 @@ func (alloc *PortAllocator) configure(client client.Client, strategy AllocateStr
 		return fmt.Errorf("failed to create port allocator instance: %w", err)
 	}
 	alloc.pa = pa
+	alloc.startPort, alloc.portRange = startPort, portRange
 	alloc.enabled = true
 	return nil
 }

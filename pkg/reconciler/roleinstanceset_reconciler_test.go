@@ -43,6 +43,7 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/revision"
 	"sigs.k8s.io/rbgs/pkg/utils"
@@ -1240,4 +1241,94 @@ func TestRoleInstanceSetReconciler_DropsRecoverAnnotationAtRoleBoundary(t *testi
 	assert.NoError(t, err)
 	assert.NotContains(t, ris.Annotations, constants.RoleInstanceRecoverAnnotationKey)
 	assert.Equal(t, "a", ris.Annotations["team"], "user annotations on the role must still reach the RoleInstanceSet")
+}
+
+func TestRoleScopedPortHandoff(t *testing.T) {
+	const (
+		ports     = `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP_PORT"},{"name":"rpc","env":"RPC_PORT"}]}`
+		malformed = `{"allocations":[{"name":"http","scope":"RoleScoped","env":"HTTP_PORT"},{"name":"bad/key","scope":"RoleScoped","env":"INVALID"}]}`
+		http      = "worker.http"
+	)
+	claim := func(manager string, operation metav1.ManagedFieldsOperationType) metav1.ManagedFieldsEntry {
+		return metav1.ManagedFieldsEntry{
+			Manager: manager, Operation: operation, FieldsType: "FieldsV1",
+			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{"f:worker.http":{},"f:worker.stale":{}}}}`)},
+		}
+	}
+	rbg := claim(utils.FieldManager, metav1.ManagedFieldsOperationApply)
+	ris := claim(portallocator.RolePortFieldManager, metav1.ManagedFieldsOperationApply)
+	other := claim("other", metav1.ManagedFieldsOperationUpdate)
+	for _, tc := range []struct {
+		name                 string
+		owners               []metav1.ManagedFieldsEntry
+		oldConfig, newConfig string
+		keep, conflict       bool
+	}{
+		{name: "create with colliding annotation", newConfig: ports},
+		{name: "legacy SSA", owners: []metav1.ManagedFieldsEntry{rbg}, oldConfig: ports, newConfig: ports, keep: true},
+		{name: "selective merge patch", owners: []metav1.ManagedFieldsEntry{claim(utils.FieldManager, metav1.ManagedFieldsOperationUpdate)}, oldConfig: ports, newConfig: ports, keep: true},
+		{name: "same-value handoff", owners: []metav1.ManagedFieldsEntry{rbg, ris}, oldConfig: ports, newConfig: ports},
+		{name: "RIS alone", owners: []metav1.ManagedFieldsEntry{ris}, oldConfig: ports, newConfig: ports},
+		{name: "external", owners: []metav1.ManagedFieldsEntry{other}, oldConfig: ports, newConfig: ports},
+		{name: "co-owned", owners: []metav1.ManagedFieldsEntry{other, rbg}, oldConfig: ports, newConfig: ports},
+		{name: "unmanaged", oldConfig: ports, newConfig: ports},
+		{name: "remove before handoff", owners: []metav1.ManagedFieldsEntry{rbg}, oldConfig: ports, conflict: true},
+		{name: "remove after handoff", owners: []metav1.ManagedFieldsEntry{rbg, ris}, oldConfig: ports},
+		{name: "already removed", owners: []metav1.ManagedFieldsEntry{ris}},
+		{name: "correct malformed declaration", owners: []metav1.ManagedFieldsEntry{rbg}, oldConfig: malformed, newConfig: ports, keep: true},
+		{name: "remove malformed declaration", owners: []metav1.ManagedFieldsEntry{rbg}, oldConfig: malformed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group, old, scheme := selectiveTestObjects(t, 1, "")
+			role := &group.Spec.Roles[0]
+			role.Annotations[http] = "32000"
+			role.Annotations["worker.rpc"] = "unrelated"
+			if tc.newConfig != "" {
+				role.StandalonePattern.Template.Annotations = map[string]string{portallocator.PortAllocatorAnnotationKey: tc.newConfig}
+			}
+			if tc.oldConfig != "" || len(tc.owners) > 0 {
+				old.ManagedFields = tc.owners
+				old.Annotations = map[string]string{http: "31001", "worker.stale": "old"}
+				old.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+					Name: "worker", Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{portallocator.PortAllocatorAnnotationKey: tc.oldConfig}}},
+				}}
+			} else {
+				old = nil
+			}
+			r := NewRoleInstanceSetReconciler(scheme, fake.NewClientBuilder().WithScheme(scheme).Build())
+			cfg, err := r.constructRoleInstanceSetApplyConfiguration(t.Context(), group, role, nil, "stable", old)
+			require.NoError(t, err)
+			before, err := json.Marshal(cfg.Spec.RoleInstanceTemplate)
+			require.NoError(t, err)
+			err = preserveRoleScopedPorts(cfg, old)
+			if tc.conflict {
+				require.True(t, apierrors.IsConflict(err), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			after, err := json.Marshal(cfg.Spec.RoleInstanceTemplate)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.Equal(t, "unrelated", cfg.Annotations["worker.rpc"])
+			require.Equal(t, "32000", role.Annotations[http])
+			if tc.keep {
+				require.Equal(t, "31001", cfg.Annotations[http])
+			} else {
+				require.NotContains(t, cfg.Annotations, http)
+			}
+			if old == nil {
+				return
+			}
+			desired := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: cfg.Annotations, OwnerReferences: old.OwnerReferences}}
+			merged := mergeSelectiveTarget(old, desired, "")
+			if tc.oldConfig == malformed && tc.newConfig == "" {
+				require.NotContains(t, merged.Annotations, http)
+			} else {
+				require.Equal(t, "31001", merged.Annotations[http])
+			}
+			if tc.keep {
+				require.NotContains(t, merged.Annotations, "worker.stale")
+			}
+		})
+	}
 }

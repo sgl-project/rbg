@@ -18,6 +18,7 @@ package port_allocator
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -93,7 +94,10 @@ func AllocatePodScopedPorts(config *PortAllocatorConfig, podName string) (map[st
 // instance is used to determine the role template type for reference port resolution
 // componentName is used to look up RoleScoped ports
 func InjectPortsIntoPod(pod *corev1.Pod, instance *workloadsv1alpha2.RoleInstance, config *PortAllocatorConfig, componentName string) error {
-	if config == nil || len(instance.Annotations) == 0 {
+	if config == nil {
+		return nil
+	}
+	if len(instance.Annotations) == 0 && (!IsEnabled() || len(config.GetRoleScopedAllocations()) == 0) {
 		return nil
 	}
 	portAnnotations := instance.Annotations
@@ -325,10 +329,7 @@ func CollectAllPortsForInstance(instanceSetAnnotations map[string]string, compon
 func ValidateReplacementPorts(set *workloadsv1alpha2.RoleInstanceSet) error {
 	for i := range set.Spec.RoleInstanceTemplate.Components {
 		component := &set.Spec.RoleInstanceTemplate.Components[i]
-		if !HasPortAllocatorConfig(&component.Template) {
-			continue
-		}
-		config, err := ParsePortAllocatorConfigFromTemplate(&component.Template)
+		config, err := ParseComponentPortConfig(component)
 		if err != nil {
 			return fmt.Errorf("invalid port configuration for %s: %w", component.Name, err)
 		}
@@ -345,18 +346,84 @@ func ValidateReplacementPorts(set *workloadsv1alpha2.RoleInstanceSet) error {
 	return nil
 }
 
+// SyncRoleScopedPortsForUpdate protects live assignments while adopting the
+// set's values for newly declared ports, even if old metadata has the same key.
+func SyncRoleScopedPortsForUpdate(previous, updated *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet) error {
+	if !IsEnabled() {
+		return nil
+	}
+	requests, err := RequestedRolePorts(updated.Spec.Components)
+	if err != nil || len(requests) == 0 {
+		return err
+	}
+	active := map[string]string{}
+	if err := requests.observe(previous, active); err != nil {
+		return err
+	}
+	annotations := maps.Clone(updated.Annotations)
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	for _, keys := range requests {
+		for _, key := range keys {
+			value := set.Annotations[key]
+			if _, err := parsePortValue(value); err != nil {
+				return fmt.Errorf("missing or invalid RoleScoped port %s on RoleInstanceSet %s", key, set.Name)
+			}
+			if old := active[key]; old != "" && old != value {
+				return fmt.Errorf("conflicting RoleScoped port %s: set has %s, instance %s has %s", key, value, previous.Name, old)
+			}
+			annotations[key] = value
+		}
+	}
+	updated.Annotations = annotations
+	return nil
+}
+
+// FillRoleScopedPortsForInstance uses the instance's own revision and never reallocates PodScoped ports.
+func FillRoleScopedPortsForInstance(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet) bool {
+	if !IsEnabled() {
+		return false
+	}
+	changed := false
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		config, err := ParseComponentPortConfig(component)
+		if err != nil || config == nil {
+			continue
+		}
+		for _, alloc := range config.GetRoleScopedAllocations() {
+			key := FormatRoleScopedPortKey(component.Name, alloc.Name)
+			if _, err := parsePortValue(instance.Annotations[key]); err == nil || ValidateRolePortKey(key) != nil {
+				continue
+			}
+			value := set.Annotations[key]
+			if _, err := parsePortValue(value); err != nil {
+				continue
+			}
+			if !changed {
+				instance.Annotations = maps.Clone(instance.Annotations)
+				if instance.Annotations == nil {
+					instance.Annotations = map[string]string{}
+				}
+			}
+			instance.Annotations[key] = value
+			changed = true
+		}
+	}
+	return changed
+}
+
 // AllocatePortsForInstance derives RoleScoped ports and allocates PodScoped ports for an instance
 func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) {
 	if instance.Annotations == nil {
 		instance.Annotations = make(map[string]string)
 	}
 
-	for _, component := range instance.Spec.Components {
-		if !HasPortAllocatorConfig(&component.Template) {
-			continue
-		}
-		config, err := ParsePortAllocatorConfigFromTemplate(&component.Template)
-		if err != nil {
+	for i := range instance.Spec.Components {
+		component := &instance.Spec.Components[i]
+		config, err := ParseComponentPortConfig(component)
+		if err != nil || config == nil {
 			continue
 		}
 
@@ -369,7 +436,7 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 		}
 
 		// Allocate PodScoped ports for each pod that will be created
-		size := instanceutil.GetComponentSize(&component)
+		size := instanceutil.GetComponentSize(component)
 		for id := int32(0); id < size; id++ {
 			roleTemplateType := instance.GetRoleTemplateType()
 			podName := roleinstanceutil.FormatComponentPodName(instance.Name, component.Name, id, roleTemplateType)

@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -46,13 +47,19 @@ import (
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode"
 	"sigs.k8s.io/rbgs/pkg/utils"
+	"sigs.k8s.io/rbgs/pkg/utils/fieldindex"
 )
 
 const sharedServiceMaxRetryDelay = 5 * time.Second
 
+type instanceSetBackend interface {
+	ReconcileSet(context.Context, *v1alpha2.RoleInstanceSet) (reconcile.Result, error)
+	ReconcileBlocked(ctx context.Context, set *v1alpha2.RoleInstanceSet, active []*v1alpha2.RoleInstance, surplus int) error
+}
+
 type RoleInstanceSetReconciler struct {
-	statelessMode     reconcile.Reconciler
-	statefulMode      reconcile.Reconciler
+	statelessMode     instanceSetBackend
+	statefulMode      instanceSetBackend
 	client            client.Client
 	apiReader         client.Reader
 	recorder          record.EventRecorder
@@ -106,7 +113,7 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 	}
 
 	serviceErr := roleinstanceset.NewServiceReconciler(r.client, r.apiReader).Reconcile(ctx, set)
-	result, err := r.reconcileInstances(ctx, request, set)
+	result, err := r.reconcileInstances(ctx, set)
 	if serviceErr == nil {
 		return result, err
 	}
@@ -123,7 +130,7 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 	return reconcile.Result{}, stderrors.Join(serviceErr, err)
 }
 
-func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, request reconcile.Request, set *v1alpha2.RoleInstanceSet) (reconcile.Result, error) {
+func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 	// Sync lifecycle snapshots before any cleanup or pattern dispatch can
 	// delete instances: the snapshot is what lets the RoleInstance controller
 	// install the reserved preDelete finalizer before deletion starts.
@@ -131,37 +138,44 @@ func (r *RoleInstanceSetReconciler) reconcileInstances(ctx context.Context, requ
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	// Clean up RoleInstances that belong to a different pattern than the current one.
-	// This handles the case where the pattern annotation is changed (stateful ↔ stateless),
-	// leaving behind instances from the old pattern that the new reconciler won't manage.
-	if requeue, err := r.cleanupStaleInstances(ctx, set, instances); err != nil {
-		return reconcile.Result{}, err
-	} else if requeue {
-		return reconcile.Result{RequeueAfter: time.Second}, nil
-	}
-
-	// Dispatch based on the role instance pattern annotation
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
+	var backend instanceSetBackend
 	switch pattern {
 	case constants.StatelessPattern:
-		return r.statelessMode.Reconcile(ctx, request)
+		backend = r.statelessMode
 	case constants.StatefulPattern, "":
-		// Empty pattern defaults to stateful mode as the default behavior
-		return r.statefulMode.Reconcile(ctx, request)
+		backend = r.statefulMode
 	default:
 		err := fmt.Errorf("unknown role instance pattern %q", pattern)
 		r.recorder.Event(set, corev1.EventTypeWarning, "UnknownRoleInstancePattern", err.Error())
 		return reconcile.Result{}, err
 	}
+	changed, err := r.reconcileRolePorts(ctx, set, instances.owned)
+	if err != nil && (set.Spec.Replicas == nil || *set.Spec.Replicas != 0) {
+		return reconcile.Result{}, r.reconcileBlockedPorts(ctx, set, instances, backend, err)
+	}
+	if changed {
+		return reconcile.Result{}, nil
+	}
+	if requeue, err := r.cleanupStaleInstances(ctx, set, instances); err != nil {
+		return reconcile.Result{}, err
+	} else if requeue {
+		return reconcile.Result{RequeueAfter: time.Second}, nil
+	}
+	return backend.ReconcileSet(ctx, set)
 }
 
-// listAndSyncRoleInstances selects members once for snapshot propagation and
-// stale-pattern cleanup. It propagates the desired KEP-527 lifecycle
-// configuration to existing RoleInstances without changing the workload
-// revision. The patch records the generation it creates in the same write, so
-// a lifecycle change never reclassifies the instance as mid-update and never
-// bypasses preRecover.
-func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) ([]v1alpha2.RoleInstance, error) {
+// Stateless replicas outside the selector can hold the last copy of a shared port.
+// Lifecycle propagation and stale-pattern cleanup still require a selector match.
+type roleInstanceSetMembers struct {
+	owned    []*v1alpha2.RoleInstance
+	selector labels.Selector
+}
+
+// listAndSyncRoleInstances propagates lifecycle snapshots without changing
+// workload revisions. Recording the generation in the same patch prevents
+// a lifecycle-only change from bypassing preRecover.
+func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) (*roleInstanceSetMembers, error) {
 	desired := set.Spec.RoleInstanceTemplate.Lifecycle.Effective()
 	if set.DeletionTimestamp == nil {
 		// Admission may be disabled. Validate before writing routing metadata
@@ -182,17 +196,22 @@ func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context
 	instanceList := &v1alpha2.RoleInstanceList{}
 	if err := r.client.List(ctx, instanceList,
 		client.InNamespace(set.Namespace),
-		client.MatchingLabelsSelector{Selector: selector},
+		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(set.UID)},
 	); err != nil {
 		return nil, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
 	}
-	if set.DeletionTimestamp != nil {
-		return instanceList.Items, nil
+	members := &roleInstanceSetMembers{
+		owned:    make([]*v1alpha2.RoleInstance, 0, len(instanceList.Items)),
+		selector: selector,
 	}
 	var failures []error
 	for i := range instanceList.Items {
 		instance := &instanceList.Items[i]
 		if !metav1.IsControlledBy(instance, set) {
+			continue
+		}
+		members.owned = append(members.owned, instance)
+		if set.DeletionTimestamp != nil || !selector.Matches(labels.Set(instance.Labels)) {
 			continue
 		}
 		if equality.Semantic.DeepEqual(instance.Spec.Lifecycle.Effective(), desired) {
@@ -209,7 +228,7 @@ func (r *RoleInstanceSetReconciler) listAndSyncRoleInstances(ctx context.Context
 	if err := stderrors.Join(failures...); err != nil {
 		return nil, err
 	}
-	return instanceList.Items, nil
+	return members, nil
 }
 
 // syncLifecycleRoutingLabel keeps the controller-set label that scopes the
@@ -256,8 +275,13 @@ func (r *RoleInstanceSetReconciler) patchLifecycleSnapshot(
 	}
 	updated.Annotations[constants.RoleInstanceLifecycleSnapshotGenerationAnnotationKey] =
 		fmt.Sprintf("%d:%d", instanceutil.WorkloadGeneration(instance), instance.Generation+1)
-	return r.client.Patch(ctx, updated,
-		client.MergeFromWithOptions(instance, client.MergeFromWithOptimisticLock{}))
+	if err := r.client.Patch(ctx, updated,
+		client.MergeFromWithOptions(instance, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	// A port repair in this reconcile needs the new resource version.
+	*instance = *updated
+	return nil
 }
 
 const invalidCommittedOrdinalsReason = "InvalidCommittedOrdinals"
@@ -326,6 +350,7 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 		if err := r.client.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
+		*set = *updated
 	}
 	return validationErr
 }
@@ -392,15 +417,11 @@ func (r *RoleInstanceSetReconciler) drainPreDeleteInstances(ctx context.Context,
 
 // cleanupStaleInstances keeps pattern dispatch paused while old instances
 // wait for a preDelete guard or for deletion to complete.
-func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet, instances []v1alpha2.RoleInstance) (bool, error) {
+func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet, instances *roleInstanceSetMembers) (bool, error) {
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
 	var pending bool
-	for i := range instances {
-		instance := &instances[i]
-		if !metav1.IsControlledBy(instance, set) {
-			continue
-		}
-		if instanceBelongsToPattern(instance, set, pattern) {
+	for _, instance := range instances.owned {
+		if instanceBelongsToPattern(instance, set, pattern) || !instances.selector.Matches(labels.Set(instance.Labels)) {
 			continue
 		}
 		pending = true

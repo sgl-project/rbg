@@ -253,10 +253,10 @@ func buildSelectivePatch(old, updated *workloadsv1alpha2.RoleInstanceSet, record
 	}
 	spec["replicas"] = *updated.Spec.Replicas
 	metadata := content["metadata"].(map[string]interface{})
-	annotations, ok := metadata["annotations"].(map[string]interface{})
+	annotations, ok := metadata[metadataAnnotations].(map[string]interface{})
 	if !ok {
 		annotations = map[string]interface{}{}
-		metadata["annotations"] = annotations
+		metadata[metadataAnnotations] = annotations
 	}
 	if record == "" {
 		annotations[constants.CommittedSkipOrdinalsAnnotationKey] = nil
@@ -269,6 +269,8 @@ func buildSelectivePatch(old, updated *workloadsv1alpha2.RoleInstanceSet, record
 	}
 	return patch, nil
 }
+
+const metadataAnnotations = "annotations"
 
 type metadataKey struct {
 	kind string
@@ -293,7 +295,7 @@ func metadataOwnership(entries []metav1.ManagedFieldsEntry) (map[metadataKey]boo
 			claims = owned
 		}
 		metadata, _ := fields["f:metadata"].(map[string]interface{})
-		for _, kind := range []string{"annotations", "labels"} {
+		for _, kind := range []string{metadataAnnotations, "labels"} {
 			keys, _ := metadata["f:"+kind].(map[string]interface{})
 			for field := range keys {
 				if len(field) >= 2 && field[:2] == "f:" {
@@ -315,7 +317,7 @@ func removePreviouslyOwnedMetadata(old, updated, desired *workloadsv1alpha2.Role
 		return
 	}
 	for field := range owned {
-		if other[field] || (field.kind == "annotations" && field.key == constants.CommittedSkipOrdinalsAnnotationKey) {
+		if other[field] || (field.kind == metadataAnnotations && field.key == constants.CommittedSkipOrdinalsAnnotationKey) {
 			continue
 		}
 		target, want := updated.Annotations, desired.Annotations

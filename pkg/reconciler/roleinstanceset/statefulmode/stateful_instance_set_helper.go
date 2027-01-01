@@ -196,12 +196,10 @@ func SetMatchesRevision(
 	return false
 }
 
-// updateStatus updates the status fields of set based on the current and update revisions and instances
-func updateStatus(
+// CountReplicas refreshes replica counts without advancing either revision.
+func CountReplicas(
 	status *workloadsv1alpha2.RoleInstanceSetStatus,
 	minReadySeconds int32,
-	currentRevision *apps.ControllerRevision,
-	updateRevision *apps.ControllerRevision,
 	instanceLists ...[]*workloadsv1alpha2.RoleInstance) {
 
 	status.Replicas = 0
@@ -231,12 +229,12 @@ func updateStatus(
 			}
 
 			// count current instances
-			if getInstanceRevision(instances[i]) == currentRevision.Name {
+			if status.CurrentRevision != "" && getInstanceRevision(instances[i]) == status.CurrentRevision {
 				status.CurrentReplicas++
 			}
 
 			// count updated instances
-			if getInstanceRevision(instances[i]) == updateRevision.Name {
+			if status.UpdateRevision != "" && getInstanceRevision(instances[i]) == status.UpdateRevision {
 				status.UpdatedReplicas++
 				// The revision label moves before the RI observes its new spec.
 				inst := instances[i]

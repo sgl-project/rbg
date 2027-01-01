@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
 // ParsePortAllocatorConfig parses the PortAllocatorConfig from Pod annotations
@@ -29,21 +30,7 @@ func ParsePortAllocatorConfig(pod *corev1.Pod) (*PortAllocatorConfig, error) {
 		return nil, nil
 	}
 
-	annotationValue, exists := pod.Annotations[PortAllocatorAnnotationKey]
-	if !exists || annotationValue == "" {
-		return nil, nil
-	}
-
-	config := &PortAllocatorConfig{}
-	if err := json.Unmarshal([]byte(annotationValue), config); err != nil {
-		return nil, fmt.Errorf("failed to parse port allocator config: %w", err)
-	}
-
-	if err := validatePortAllocatorConfig(config); err != nil {
-		return nil, err
-	}
-
-	return config, nil
+	return ParsePortAllocatorConfigFromAnnotations(pod.Annotations)
 }
 
 // ParsePortAllocatorConfigFromTemplate parses the PortAllocatorConfig from PodTemplateSpec annotations
@@ -52,21 +39,22 @@ func ParsePortAllocatorConfigFromTemplate(template *corev1.PodTemplateSpec) (*Po
 		return nil, nil
 	}
 
-	annotationValue, exists := template.Annotations[PortAllocatorAnnotationKey]
-	if !exists || annotationValue == "" {
-		return nil, nil
-	}
+	return ParsePortAllocatorConfigFromAnnotations(template.Annotations)
+}
 
-	config := &PortAllocatorConfig{}
-	if err := json.Unmarshal([]byte(annotationValue), config); err != nil {
-		return nil, fmt.Errorf("failed to parse port allocator config: %w", err)
+// ComponentPortAnnotation keeps the legacy template-only lookup when allocation is disabled.
+func ComponentPortAnnotation(component *workloadsv1alpha2.RoleInstanceComponent) string {
+	if component == nil {
+		return ""
 	}
-
-	if err := validatePortAllocatorConfig(config); err != nil {
-		return nil, err
+	if value, ok := component.Annotations[PortAllocatorAnnotationKey]; IsEnabled() && ok {
+		return value
 	}
+	return component.Template.Annotations[PortAllocatorAnnotationKey]
+}
 
-	return config, nil
+func ParseComponentPortConfig(component *workloadsv1alpha2.RoleInstanceComponent) (*PortAllocatorConfig, error) {
+	return parsePortAllocatorConfig(ComponentPortAnnotation(component))
 }
 
 // validatePortAllocatorConfig validates the PortAllocatorConfig
@@ -161,12 +149,11 @@ func HasPortAllocatorConfigFromAnnotations(annotations map[string]string) bool {
 
 // ParsePortAllocatorConfigFromAnnotations parses the PortAllocatorConfig from annotations map
 func ParsePortAllocatorConfigFromAnnotations(annotations map[string]string) (*PortAllocatorConfig, error) {
-	if annotations == nil {
-		return nil, nil
-	}
+	return parsePortAllocatorConfig(annotations[PortAllocatorAnnotationKey])
+}
 
-	annotationValue, exists := annotations[PortAllocatorAnnotationKey]
-	if !exists || annotationValue == "" {
+func parsePortAllocatorConfig(annotationValue string) (*PortAllocatorConfig, error) {
+	if annotationValue == "" {
 		return nil, nil
 	}
 

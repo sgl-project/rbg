@@ -776,19 +776,19 @@ func (c *realControl) createPods(ctx context.Context, updateInstance *workloadsv
 	componentPortConfigs := make(map[string]*portallocator.PortAllocatorConfig)
 	componentDiscoveryEnabled := make(map[string]bool)
 
-	for _, component := range updateInstance.Spec.Components {
+	for i := range updateInstance.Spec.Components {
+		component := &updateInstance.Spec.Components[i]
 		updatePods, err := coreControl.NewUpdatePods(updateRevision, component.Name, sets.List(expectedCreations[component.Name]))
 		if err != nil {
 			return false, err
 		}
 		newPods = append(newPods, updatePods...)
 
-		// Parse port allocator config from component template
-		if portallocator.HasPortAllocatorConfig(&component.Template) {
-			config, err := portallocator.ParsePortAllocatorConfigFromTemplate(&component.Template)
-			if err != nil {
-				return false, fmt.Errorf("failed to parse port allocator config for component %s: %w", component.Name, err)
-			}
+		config, err := portallocator.ParseComponentPortConfig(component)
+		if err != nil {
+			return false, fmt.Errorf("failed to parse port allocator config for component %s: %w", component.Name, err)
+		}
+		if config != nil {
 			componentPortConfigs[component.Name] = config
 		}
 

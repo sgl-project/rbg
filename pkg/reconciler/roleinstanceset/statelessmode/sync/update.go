@@ -49,22 +49,9 @@ func (rc *realControl) Update(
 	coreControl := core.New(set)
 
 	// 1. refresh states for all instances
-	var modified bool
-	for _, instance := range instances {
-		patchedState, duration, err := rc.refreshInstanceState(set, coreControl, instance)
-		if err != nil {
-			return err
-		} else if duration > 0 {
-			utils.DurationStore.Push(key, duration)
-		}
-		if patchedState {
-			modified = true
-		}
+	if modified, err := rc.refreshInstances(set, coreControl, instances); err != nil || modified {
+		return err
 	}
-	if modified {
-		return nil
-	}
-
 	if set.Spec.UpdateStrategy.Paused {
 		return nil
 	}
@@ -137,6 +124,23 @@ func (rc *realControl) Update(
 	}
 
 	return nil
+}
+
+func (rc *realControl) refreshInstances(set *workloadsv1alpha2.RoleInstanceSet, coreControl core.Control, instances []*workloadsv1alpha2.RoleInstance) (bool, error) {
+	key := utils.GetControllerKey(set)
+	var modified bool
+	for _, instance := range instances {
+		patchedState, duration, err := rc.refreshInstanceState(set, coreControl, instance)
+		if err != nil {
+			return false, err
+		} else if duration > 0 {
+			utils.DurationStore.Push(key, duration)
+		}
+		if patchedState {
+			modified = true
+		}
+	}
+	return modified, nil
 }
 
 func (rc *realControl) refreshInstanceState(gs *workloadsv1alpha2.RoleInstanceSet, coreControl core.Control, instance *workloadsv1alpha2.RoleInstance) (bool, time.Duration, error) {
@@ -268,6 +272,7 @@ func (rc *realControl) updateInstance(set *workloadsv1alpha2.RoleInstanceSet, co
 			// the set-level strategy, so a template value cannot silently
 			// change the rollout behavior. A default strategy still renders nil
 			// (upgrading does not rewrite existing objects).
+			opts.RoleScopedPortSource = set
 			opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 			res := rc.inplaceControl.Update(instance, oldRevision, updateRevision, opts)
 			if res.InPlaceUpdate {
@@ -361,6 +366,7 @@ func (rc *realControl) moveInstanceSpecForRecreatePod(
 
 	opts := coreControl.GetUpdateOptions()
 	opts.RecreatePod = true
+	opts.RoleScopedPortSource = set
 	opts.PostPatchSpecFuncs = append(opts.PostPatchSpecFuncs, instancepolicy.PropagateControllerState(set))
 	if !rc.inplaceControl.CanUpdateInPlace(oldRevision, updateRevision, opts) {
 		return false, nil

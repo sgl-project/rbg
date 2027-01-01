@@ -23,6 +23,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 )
 
 const (
@@ -48,10 +49,10 @@ func RegisterFieldIndexes(c cache.Cache) error {
 		ctx = context.Background()
 	)
 	registerOnce.Do(func() {
-		// pod ownerReference
 		if err = c.IndexField(ctx, &v1.Pod{}, IndexNameForOwnerRefUID, ownerIndexFunc); err != nil {
 			return
 		}
+		err = c.IndexField(ctx, &v1alpha2.RoleInstance{}, IndexNameForOwnerRefUID, ownerIndexFunc)
 	})
 	return err
 }

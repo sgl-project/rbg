@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	metaapplyv1 "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
@@ -344,14 +345,6 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 		return nil, constructErr
 	}
 
-	// Allocate RoleScoped ports and add to annotations.
-	// todo: Move this to RoleInstanceSet mutating webhook. Handle it only when created, not updated
-	if portallocator.IsEnabled() {
-		if err := allocateRoleScopedPortAnnotations(roleInstanceTemplateConfig.Components, old, roleInstanceSetAnnotation); err != nil {
-			return nil, err
-		}
-	}
-
 	if role.RolloutStrategy != nil && role.RolloutStrategy.RollingUpdate != nil {
 		if role.RolloutStrategy.RollingUpdate.InPlaceUpdateStrategy != nil {
 			// Propagate grace period as annotation so RoleInstance controller can read it.
@@ -360,19 +353,12 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 	}
 
 	// 2. construct roleinstanceset configuration
-	keys, overrides := sharedServiceAnnotations(role.Annotations, roleInstanceSetAnnotation)
-	service := workloadsv1alpha2client.SharedHeadlessServiceSpec().
-		WithName(svcName).
-		WithSelector(selector).
-		WithAnnotationKeys(keys...).
-		WithAnnotations(overrides)
 	roleInstanceSetConfig := workloadsv1alpha2client.RoleInstanceSet(rbg.GetWorkloadName(role), rbg.Namespace).
 		WithSpec(
 			workloadsv1alpha2client.RoleInstanceSetSpec().
 				WithSelector(metaapplyv1.LabelSelector().WithMatchLabels(maps.Clone(matchLabels))).
 				WithReplicas(*role.Replicas).
 				WithRoleInstanceTemplate(roleInstanceTemplateConfig).
-				WithSharedHeadlessService(service).
 				WithMinReadySeconds(role.MinReadySeconds).
 				WithPodManagementPolicy(role.PodManagementPolicy),
 		).
@@ -437,6 +423,18 @@ func (r *RoleInstanceSetReconciler) constructRoleInstanceSetApplyConfiguration(
 		)
 	}
 
+	if portallocator.IsEnabled() {
+		if err := preserveRoleScopedPorts(roleInstanceSetConfig, old); err != nil {
+			return nil, err
+		}
+	}
+	// A role annotation shadowed by an allocated port stays literal on the Service.
+	keys, overrides := sharedServiceAnnotations(role.Annotations, roleInstanceSetConfig.Annotations)
+	roleInstanceSetConfig.Spec.WithSharedHeadlessService(workloadsv1alpha2client.SharedHeadlessServiceSpec().
+		WithName(svcName).
+		WithSelector(selector).
+		WithAnnotationKeys(keys...).
+		WithAnnotations(overrides))
 	return roleInstanceSetConfig, nil
 }
 
@@ -730,40 +728,92 @@ func (r *RoleInstanceSetReconciler) CleanupOrphanedWorkloads(
 	return CleanupOrphanedRoleInstanceSets(ctx, r.client, rbg)
 }
 
-// allocateRoleScopedPortAnnotations allocates or copies RoleScoped port annotations for all components.
-// This function should only be called when the port allocator is enabled.
-func allocateRoleScopedPortAnnotations(
-	components []workloadsv1alpha2client.RoleInstanceComponentApplyConfiguration,
-	old *workloadsv1alpha2.RoleInstanceSet,
-	annotations map[string]string,
-) error {
-	for _, component := range components {
-		if !portallocator.HasPortAllocatorConfigFromAnnotations(component.Template.Annotations) {
-			continue
+// Exclude the port keys after merging all role annotations. Until RIS takes
+// ownership, omitting a legacy rbg-only key would delete it on both write paths.
+func preserveRoleScopedPorts(desired *workloadsv1alpha2client.RoleInstanceSetApplyConfiguration, old *workloadsv1alpha2.RoleInstanceSet) error {
+	requested := sets.New[string]()
+	for _, component := range desired.Spec.RoleInstanceTemplate.Components {
+		annotations := component.Template.Annotations
+		if portallocator.HasPortAllocatorConfigFromAnnotations(component.Annotations) {
+			annotations = component.Annotations
 		}
-
-		config, err := portallocator.ParsePortAllocatorConfigFromAnnotations(component.Template.Annotations)
+		config, err := portallocator.ParsePortAllocatorConfigFromAnnotations(annotations)
 		if err != nil {
 			return fmt.Errorf("failed to parse port allocator config for component %s: %w", *component.Name, err)
 		}
+		for _, allocation := range config.GetRoleScopedAllocations() {
+			key := portallocator.FormatRoleScopedPortKey(*component.Name, allocation.Name)
+			if err := portallocator.ValidateRolePortKey(key); err != nil {
+				return err
+			}
+			requested.Insert(key)
+			delete(desired.Annotations, key)
+		}
+	}
+	if old == nil || len(old.Annotations) == 0 {
+		return nil
+	}
 
-		needCreate := old.Name == ""
-		if needCreate {
-			// Allocate RoleScoped ports for this component.
-			portAnnotations, err := portallocator.AllocateRoleScopedPorts(config, *component.Name)
-			if err != nil {
-				return fmt.Errorf("failed to allocate role-scoped ports for component %s: %w", *component.Name, err)
-			}
-			for k, v := range portAnnotations {
-				annotations[k] = v
-			}
-		} else {
-			// Directly copy from old roleInstanceSet annotations to avoid reallocating.
-			portAnnotations := portallocator.CollectRoleScopedPortsFromInstanceSet(old.Annotations, *component.Name, config)
-			for k, v := range portAnnotations {
-				annotations[k] = v
-			}
+	// RIS can retain keys for an older revision even after a declaration is gone.
+	managed, err := portallocator.ManagedPortKeys(old, portallocator.RolePortFieldManager)
+	if err != nil {
+		return err
+	}
+	for key := range managed {
+		delete(desired.Annotations, key)
+	}
+	return preserveLegacyPorts(desired.Annotations, old, requested, managed)
+}
+
+func preserveLegacyPorts(annotations map[string]string, old *workloadsv1alpha2.RoleInstanceSet, requested, managed sets.Set[string]) error {
+	legacy := legacyRolePorts(old, managed)
+	if len(legacy) == 0 {
+		return nil
+	}
+	owned, other, err := metadataOwnership(old.ManagedFields)
+	if err != nil {
+		return err
+	}
+	var removed string
+	for key, value := range legacy {
+		delete(annotations, key)
+		field := metadataKey{kind: metadataAnnotations, key: key}
+		if !owned[field] || other[field] {
+			continue
+		}
+		if requested.Has(key) {
+			annotations[key] = value
+			continue
+		}
+		if port, err := strconv.ParseUint(value, 10, 16); err == nil && port > 0 {
+			removed = key
+		}
+	}
+	// RIS needs the old declaration to claim the key. Never wait for
+	// a handoff that a malformed old template would prevent.
+	if removed != "" {
+		if _, err := portallocator.RequestedRolePorts(old.Spec.RoleInstanceTemplate.Components); err == nil {
+			return apierrors.NewConflict(workloadsv1alpha2.GroupVersion.WithResource("roleinstancesets").GroupResource(),
+				old.Name, fmt.Errorf("waiting for RoleInstanceSet to claim shared port %s", removed))
 		}
 	}
 	return nil
+}
+
+func legacyRolePorts(old *workloadsv1alpha2.RoleInstanceSet, managed sets.Set[string]) map[string]string {
+	legacy := map[string]string{}
+	for i := range old.Spec.RoleInstanceTemplate.Components {
+		component := &old.Spec.RoleInstanceTemplate.Components[i]
+		config, err := portallocator.ParseComponentPortConfig(component)
+		if err != nil {
+			continue
+		}
+		for _, allocation := range config.GetRoleScopedAllocations() {
+			key := portallocator.FormatRoleScopedPortKey(component.Name, allocation.Name)
+			if value, exists := old.Annotations[key]; exists && !managed.Has(key) && portallocator.ValidateRolePortKey(key) == nil {
+				legacy[key] = value
+			}
+		}
+	}
+	return legacy
 }

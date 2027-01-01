@@ -657,6 +657,45 @@ func (f *fakeInplaceControl) Refresh(_ *workloadsv1alpha2.RoleInstance, _ *insta
 	return instanceinplace.RefreshResult{}
 }
 
+func TestBlockedScaleInPreservesStatefulMembership(t *testing.T) {
+	h := newRollbackTestHarness(t, "blocked", 2, 0, 1)
+	h.set.Status.UpdateRevision = ""
+	h.set.Annotations = map[string]string{constants.CommittedSkipOrdinalsAnnotationKey: "1"}
+	member := func(ordinal int) *workloadsv1alpha2.RoleInstance {
+		ri := h.instance(ordinal, h.current.Name, true)
+		updateIdentity(h.set, ri)
+		return ri
+	}
+	first, second, extra := member(0), member(2), member(3)
+	check := func(instances ...*workloadsv1alpha2.RoleInstance) {
+		t.Helper()
+		require.NoError(t, h.control.ReconcileBlocked(t.Context(), h.set, instances, 1))
+		require.Empty(t, h.objects.created)
+	}
+	// A spare count alone does not prove the committed ordinals are present.
+	check(first, member(1), extra)
+	h.assertDeleted(t)
+	extra.Labels[apps.ControllerRevisionHashLabelKey] = h.intermediate.Name
+	check(first, second, extra)
+	h.assertDeleted(t)
+	extra = member(3)
+	second.Generation++
+	check(first, second, extra)
+	h.assertDeleted(t)
+	second.Status.ObservedGeneration = second.Generation
+	second.Status.Conditions[0].Status = v1.ConditionFalse
+	check(first, second, extra)
+	h.assertDeleted(t)
+
+	second.Status.Conditions[0].Status = v1.ConditionTrue
+	h.set.Spec.RoleInstanceTemplate.Lifecycle = &workloadsv1alpha2.RoleInstanceLifecycle{PreDelete: &workloadsv1alpha2.RoleInstanceLifecycleHook{}}
+	check(first, second, extra)
+	h.assertDeleted(t)
+	extra.Finalizers = []string{constants.RoleInstancePreDeleteFinalizer}
+	check(first, second, extra)
+	h.assertDeleted(t, extra.Name)
+}
+
 func TestApplyTargetUpdateShapeChangeFallsBackToReplacement(t *testing.T) {
 	oldSet := buildSet("shape-fallback", 1, nil, nil)
 	oldSet.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
@@ -2604,10 +2643,10 @@ func TestRecreateUpdatedReadyWaitsForMembers(t *testing.T) {
 	moved.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
 	moved.Spec.Components = []workloadsv1alpha2.RoleInstanceComponent{{Name: "worker"}}
 	moved.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "worker", Size: 1, ReadyReplicas: 1, UpdatedReplicas: 1}}
-	status := &workloadsv1alpha2.RoleInstanceSetStatus{}
+	status := &workloadsv1alpha2.RoleInstanceSetStatus{CurrentRevision: h.current.Name, UpdateRevision: target.Name}
 	check := func(want int32) {
 		t.Helper()
-		updateStatus(status, 0, h.current, target, []*workloadsv1alpha2.RoleInstance{moved})
+		CountReplicas(status, 0, []*workloadsv1alpha2.RoleInstance{moved})
 		require.EqualValues(t, 1, status.UpdatedReplicas)
 		require.Equal(t, want, status.UpdatedReadyReplicas)
 		topo, err := computeTopology(h.set, withSurge, h.current.Name, target.Name, false)
@@ -2621,4 +2660,28 @@ func TestRecreateUpdatedReadyWaitsForMembers(t *testing.T) {
 	check(0)
 	moved.Status.ComponentStatuses[0].UpdatedReplicas = 1
 	check(1)
+}
+
+func TestResumeReadyRevisionAfterBlockedPortPlan(t *testing.T) {
+	h := newRollbackTestHarness(t, "resume-after-port-block", 1, 0, 0)
+	h.set.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstrutil.FromInt32(1))
+	h.set.Status.UpdateRevision = ""
+	instance := h.instance(0, h.intermediate.Name, true)
+	reconcile := func() time.Duration {
+		status, err := h.control.updateStatefulInstanceSet(context.Background(), h.set, h.current, h.intermediate, 0,
+			[]*workloadsv1alpha2.RoleInstance{instance}, []*apps.ControllerRevision{h.current, h.intermediate})
+		require.NoError(t, err)
+		h.set.Status = *status.DeepCopy()
+		return durationStore.Pop(getInstanceSetKey(h.set))
+	}
+
+	wait := reconcile()
+	require.Equal(t, h.current.Name, h.set.Status.CurrentRevision)
+	require.Equal(t, h.intermediate.Name, h.set.Status.UpdateRevision)
+	require.EqualValues(t, 1, h.set.Status.UpdatedReadyReplicas)
+	require.Positive(t, wait)
+	require.Zero(t, reconcile())
+	require.Equal(t, h.intermediate.Name, h.set.Status.CurrentRevision)
+	require.Empty(t, h.objects.deleted)
+	require.Empty(t, h.objects.created)
 }
