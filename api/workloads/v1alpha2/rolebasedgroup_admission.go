@@ -154,6 +154,9 @@ func (v *RoleBasedGroupValidator) ValidateCreate(ctx context.Context, obj runtim
 	if err := ValidateRoleDependencies(rbg); err != nil {
 		allErrs = append(allErrs, err)
 	}
+	if err := ValidateRoleChildNameCollisions(rbg); err != nil {
+		allErrs = append(allErrs, err)
+	}
 	allErrs = append(allErrs, validateRBGStaticSpec(rbg)...)
 	if err := validateRoleInstanceLifecycleList("spec.roles", nil, rbg.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)
@@ -282,6 +285,13 @@ func ratchetUpdateableSpec(oldRBG, rbg *RoleBasedGroup, oldManaged, newManaged b
 	newErrs = append(newErrs, validateRBGStaticSpec(rbg)...)
 	oldErrs = append(oldErrs, validateRBGStaticSpec(oldRBG)...)
 
+	// Child name collisions are compared by their membership rather than by their
+	// message. Repairing one collision of a stored group leaves the remaining roles
+	// colliding under the same child name with a different owner and different role
+	// indices, so a key built from the diagnostic text would read the repair as a
+	// newly introduced collision and reject it.
+	storedCollisions := roleChildNameCollisions(oldRBG)
+
 	oldViolation := make(map[string]bool, len(oldErrs))
 	for _, err := range oldErrs {
 		for _, key := range violationKeys(err) {
@@ -293,6 +303,12 @@ func ratchetUpdateableSpec(oldRBG, rbg *RoleBasedGroup, oldManaged, newManaged b
 		if ratchetError(err, oldViolation) != nil {
 			ratcheted = append(ratcheted, err)
 		}
+	}
+	for _, collision := range roleChildNameCollisions(rbg) {
+		if collision.persistedIn(storedCollisions) {
+			continue
+		}
+		ratcheted = append(ratcheted, collision.err())
 	}
 	return ratcheted
 }

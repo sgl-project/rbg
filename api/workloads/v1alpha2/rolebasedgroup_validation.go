@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -59,6 +60,134 @@ func ValidateRollingUpdate(rbg *RoleBasedGroup) error {
 		}
 	}
 	return utilerrors.NewAggregate(allErrs)
+}
+
+// ValidateRoleChildNameCollisions rejects a group in which two roles resolve to
+// the same child object name. GetWorkloadName builds "<rbg>-<role>" and
+// GetServiceName builds "s-<rbg>-<role>", and both cut the result to the 63-byte
+// name limit, so two long role names that share the bytes before the cut produce
+// one child RoleInstanceSet and one Service for both roles. The controller keys the child object, the rollout
+// status, the scaling adapter and the progressing condition on that name, so
+// the second role's apply overwrites the first role's template and one role's
+// readiness is reported from the other's workload.
+func ValidateRoleChildNameCollisions(rbg *RoleBasedGroup) error {
+	collisions := roleChildNameCollisions(rbg)
+	if len(collisions) == 0 {
+		return nil
+	}
+	allErrs := make([]error, 0, len(collisions))
+	for _, collision := range collisions {
+		allErrs = append(allErrs, collision.err())
+	}
+	return utilerrors.NewAggregate(allErrs)
+}
+
+// childNameCollision is one child name that more than one role resolves to. It is
+// kept as structure rather than as message text because the update ratchet has to
+// compare the collision itself: repairing one collision of a stored group leaves
+// the remaining roles colliding under the same child name, with a different owner
+// and different role indices, so a key built from the diagnostic text would read
+// that repair as a newly introduced violation.
+type childNameCollision struct {
+	// kind is "workload" or "service", the child object the name belongs to.
+	kind string
+	// name is the shared child name.
+	name string
+	// roles are the roles that generate the name, sorted by role name.
+	roles []childNameCollisionRole
+}
+
+// childNameCollisionRole is one role of a collision, kept with its index so the
+// diagnostic can name the spec field.
+type childNameCollisionRole struct {
+	index int
+	name  string
+}
+
+// roleChildNameCollisions returns one entry per child name that more than one role
+// resolves to, for the workload name and the service name. GetWorkloadName builds
+// "<rbg>-<role>" and GetServiceName builds "s-<rbg>-<role>", and both cut the result
+// to the 63-byte name limit, so two long role names that share the bytes before the
+// cut resolve to one child object. The entries are ordered by kind and name so the
+// diagnostics are stable.
+func roleChildNameCollisions(rbg *RoleBasedGroup) []childNameCollision {
+	if rbg == nil || len(rbg.Spec.Roles) < 2 {
+		return nil
+	}
+	kinds := []struct {
+		kind string
+		name func(*RoleSpec) string
+	}{
+		{"workload", rbg.GetWorkloadName},
+		{"service", rbg.GetServiceName},
+	}
+	var collisions []childNameCollision
+	for _, kind := range kinds {
+		owners := make(map[string][]childNameCollisionRole, len(rbg.Spec.Roles))
+		var names []string
+		for i := range rbg.Spec.Roles {
+			role := &rbg.Spec.Roles[i]
+			childName := kind.name(role)
+			if _, ok := owners[childName]; !ok {
+				names = append(names, childName)
+			}
+			owners[childName] = append(owners[childName], childNameCollisionRole{index: i, name: role.Name})
+		}
+		sort.Strings(names)
+		for _, childName := range names {
+			roles := owners[childName]
+			if len(roles) < 2 {
+				continue
+			}
+			sorted := slices.Clone(roles)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i].name < sorted[j].name })
+			collisions = append(collisions, childNameCollision{kind: kind.kind, name: childName, roles: sorted})
+		}
+	}
+	return collisions
+}
+
+// err renders the collision for the API response. The text names every role and its
+// index; nothing keys on it, because it changes when any of the roles is removed.
+func (c childNameCollision) err() error {
+	parts := make([]string, 0, len(c.roles))
+	for _, role := range c.roles {
+		parts = append(parts, fmt.Sprintf("spec.roles[%d] (role %q)", role.index, role.name))
+	}
+	return fmt.Errorf("%s: generated %s name %q is shared by more than one role; "+
+		"the name is cut to 63 characters, so the roles must differ before that point",
+		strings.Join(parts, ", "), c.kind, c.name)
+}
+
+// persistedIn reports whether this collision already existed in a stored group. A
+// collision is pre-existing when the stored group had the same child name shared by
+// every one of these roles and possibly others: removing a colliding role leaves a
+// subset of the original collision, which is a repair, while adding a role produces
+// a set the stored group never had.
+func (c childNameCollision) persistedIn(stored []childNameCollision) bool {
+	for _, old := range stored {
+		if old.kind != c.kind || old.name != c.name {
+			continue
+		}
+		if old.covers(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// covers reports whether every role of other collides under this collision's name.
+func (c childNameCollision) covers(other childNameCollision) bool {
+	stored := make(map[string]struct{}, len(c.roles))
+	for _, role := range c.roles {
+		stored[role.name] = struct{}{}
+	}
+	for _, role := range other.roles {
+		if _, ok := stored[role.name]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateRestartPolicyWorkloadCompatibility rejects policies that the backing
