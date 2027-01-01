@@ -39,6 +39,70 @@ import (
 	"sigs.k8s.io/rbgs/test/envtest/testutil"
 )
 
+var _ = DescribeTable("RoleInstanceSet observes scale and readiness changes", func(pattern constants.InstancePatternType) {
+	ctx, cli := testutil.Ctx, testutil.K8sClient
+	ns := fmt.Sprintf("test-ris-scale-%d", time.Now().UnixNano())
+	testutil.CreateNamespace(ns)
+	DeferCleanup(testutil.DeleteNamespace, ns)
+
+	set := newRolloutRecoverySet("scale", ns)
+	set.Annotations[constants.RoleInstancePatternKey] = string(pattern)
+	Expect(cli.Create(ctx, set)).To(Succeed())
+	key := client.ObjectKeyFromObject(set)
+	waitForStatus := func(replicas, ready int32) {
+		Eventually(func(g Gomega) {
+			var current workloadsv1alpha2.RoleInstanceSet
+			g.Expect(cli.Get(ctx, key, &current)).To(Succeed())
+			g.Expect(current.Status.ObservedGeneration).To(Equal(current.Generation))
+			g.Expect(current.Status.Replicas).To(Equal(replicas))
+			g.Expect(current.Status.ReadyReplicas).To(Equal(ready))
+		}, 25*time.Second, 250*time.Millisecond).Should(Succeed())
+	}
+	waitForMembers := func(count int) []rolloutInstance {
+		members := make([]rolloutInstance, count)
+		Eventually(func(g Gomega) {
+			var instances workloadsv1alpha2.RoleInstanceList
+			g.Expect(cli.List(ctx, &instances, client.InNamespace(ns))).To(Succeed())
+			g.Expect(instances.Items).To(HaveLen(count))
+			for i := range instances.Items {
+				ri := &instances.Items[i]
+				g.Expect(metav1.IsControlledBy(ri, set)).To(BeTrue())
+				g.Expect(ri.DeletionTimestamp).To(BeNil())
+				var pods corev1.PodList
+				g.Expect(cli.List(ctx, &pods, client.InNamespace(ns),
+					client.MatchingLabels{constants.RoleInstanceNameLabelKey: ri.Name})).To(Succeed())
+				g.Expect(pods.Items).To(HaveLen(1))
+				g.Expect(metav1.IsControlledBy(&pods.Items[0], ri)).To(BeTrue())
+				members[i] = rolloutInstance{RoleInstance: ri, pod: &pods.Items[0]}
+			}
+		}, 25*time.Second, 250*time.Millisecond).Should(Succeed())
+		return members
+	}
+
+	waitForStatus(1, 0)
+	makeRolloutPodReady(waitForMembers(1)[0])
+	waitForStatus(1, 1)
+
+	By("observing both creates before any further Pod status change")
+	updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) { s.Spec.Replicas = ptr.To[int32](3) })
+	waitForStatus(3, 1)
+	for _, member := range waitForMembers(3) {
+		if !podutil.IsPodReady(member.pod) {
+			makeRolloutPodReady(member)
+		}
+	}
+	waitForStatus(3, 3)
+
+	By("observing both deletes and subsequent readiness changes on the survivor")
+	updateRolloutSpec(key, func(s *workloadsv1alpha2.RoleInstanceSet) { s.Spec.Replicas = ptr.To[int32](1) })
+	waitForStatus(1, 1)
+	survivor := waitForMembers(1)[0]
+	Expect(setPodReady(survivor.pod, false)).To(Succeed())
+	waitForStatus(1, 0)
+	makeRolloutPodReady(survivor)
+	waitForStatus(1, 1)
+}, Entry("Stateful", constants.StatefulPattern), Entry("Stateless", constants.StatelessPattern))
+
 var _ = Describe("Stateful RoleInstanceSet rollout recovery", func() {
 	const (
 		timeout  = 25 * time.Second

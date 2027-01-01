@@ -86,6 +86,7 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 	set := &v1alpha2.RoleInstanceSet{}
 	if err := r.client.Get(ctx, request.NamespacedName, set); err != nil {
 		if apierrors.IsNotFound(err) {
+			roleinstanceset.ForgetStatusWrite(request.NamespacedName)
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
@@ -323,7 +324,9 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 		roleinstanceset.SetDegradedObservationIncomplete(set, &updated.Status, "cannot confirm recovery state with invalid committed membership")
 	}
 	if len(updated.Status.Conditions) != len(set.Status.Conditions) || validationErr != nil {
-		if err := r.client.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
+		err := r.client.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{}))
+		roleinstanceset.RecordStatusWrite(set, updated, err)
+		if err != nil {
 			return err
 		}
 	}

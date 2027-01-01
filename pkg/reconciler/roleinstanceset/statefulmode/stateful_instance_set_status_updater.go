@@ -86,13 +86,25 @@ func (ssu *realStatefulInstanceSetStatusUpdater) UpdateInstanceSetStatus(
 	}
 	expectedUID, expectedGeneration := set.UID, set.Generation
 	expectedReplacementState := set.Status.RolloutReplacementState.DeepCopy()
-	working := set.DeepCopy()
+	observed := set
 	// don't wait due to limited number of clients, but backoff after the default number of steps
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		previousConditions := working.Status.Conditions
-		working.Status = *status.DeepCopy()
-		setprogressing.PreserveConditionTransitionTimes(previousConditions, &working.Status)
+		previousConditions := observed.Status.Conditions
+		desired := status.DeepCopy()
+		setprogressing.PreserveConditionTransitionTimes(previousConditions, desired)
+		// RI readiness can flip back before the set informer sees our last
+		// write. Status-only set events do not trigger another reconcile.
+		if !setprogressing.StatusWritePending(observed) && equality.Semantic.DeepEqual(&observed.Status, desired) {
+			if observed != set {
+				set.Status = *observed.Status.DeepCopy()
+				set.ResourceVersion = observed.ResourceVersion
+			}
+			return nil
+		}
+		working := observed.DeepCopy()
+		working.Status = *desired
 		updateErr := ssu.client.Status().Update(ctx, working)
+		setprogressing.RecordStatusWrite(observed, working, updateErr)
 		if updateErr == nil {
 			setprogressing.EmitSetDegradedEvent(ssu.recorder, working, previousConditions, &working.Status)
 			if !equality.Semantic.DeepEqual(expectedReplacementState, working.Status.RolloutReplacementState) {
@@ -110,12 +122,10 @@ func (ssu *realStatefulInstanceSetStatusUpdater) UpdateInstanceSetStatus(
 				!equality.Semantic.DeepEqual(updated.Status.RolloutReplacementState, expectedReplacementState) {
 				return nil
 			}
-			// make a copy so we don't mutate the shared cache
-			working = updated.DeepCopy()
-			// Re-check deletion timestamp after refreshing from lister
-			if working.DeletionTimestamp != nil {
+			if updated.DeletionTimestamp != nil {
 				return nil
 			}
+			observed = updated
 		} else {
 			utilruntime.HandleError(fmt.Errorf("error getting updated RoleInstanceSet %s/%s from lister: %v", set.Namespace, set.Name, err))
 		}

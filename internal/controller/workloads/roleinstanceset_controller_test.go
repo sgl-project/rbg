@@ -42,7 +42,32 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset"
 )
+
+func TestRoleInstanceSetForgetsPendingStatusOnDeletionOrReplacement(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	r := &RoleInstanceSetReconciler{client: fake.NewClientBuilder().WithScheme(scheme).Build()}
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "pending", Namespace: "default", UID: "old", ResourceVersion: "1",
+	}}
+	key := client.ObjectKeyFromObject(set)
+	t.Cleanup(func() { roleinstanceset.ForgetStatusWrite(key) })
+	written := set.DeepCopy()
+	written.ResourceVersion = "2"
+	roleinstanceset.RecordStatusWrite(set, written, nil)
+	require.True(t, roleinstanceset.StatusWritePending(set))
+	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.False(t, roleinstanceset.StatusWritePending(set))
+
+	roleinstanceset.RecordStatusWrite(set, written, nil)
+	replacement := set.DeepCopy()
+	replacement.UID = "new"
+	require.False(t, roleinstanceset.StatusWritePending(replacement))
+	require.False(t, roleinstanceset.StatusWritePending(set))
+}
 
 // TestValidateCommittedMembershipReplacesProgressing covers the KEP-502 condition
 // write: an invalid committed-ordinals spec must replace any existing Progressing

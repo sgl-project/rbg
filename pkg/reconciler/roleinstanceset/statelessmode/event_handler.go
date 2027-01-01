@@ -127,6 +127,11 @@ func (e *roleInstanceEventHandler) Update(ctx context.Context, evt event.TypedUp
 
 	// If it has a ControllerRef, that's all that matters.
 	if curControllerRef != nil {
+		// Owns already enqueues stable owners. Keep the group/kind fallback
+		// for older references that the REST mapper cannot resolve.
+		if !controllerRefChanged && curControllerRef.APIVersion == workloadsv1alpha2.GroupVersion.String() {
+			return
+		}
 		req := resolveControllerRef(curRoleInstance.Namespace, curControllerRef)
 		if req == nil {
 			return

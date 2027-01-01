@@ -24,10 +24,12 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -35,6 +37,44 @@ import (
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	"sigs.k8s.io/rbgs/pkg/utils"
 )
+
+type statusVersion struct {
+	uid types.UID
+	rv  string
+}
+
+var pendingStatusWrites sync.Map // client.ObjectKey -> statusVersion
+
+// RecordStatusWrite remembers the version used for an optimistic write,
+// including when its response was lost. Reconciles for a key run serially,
+// so a later informer version supersedes that precondition.
+func RecordStatusWrite(before, after *workloadsv1alpha2.RoleInstanceSet, err error) {
+	key := client.ObjectKeyFromObject(before)
+	if err == nil && after.ResourceVersion == before.ResourceVersion {
+		ForgetStatusWrite(key)
+		return
+	}
+	pendingStatusWrites.Store(key, statusVersion{before.UID, before.ResourceVersion})
+}
+
+// StatusWritePending reports whether the snapshot may predate our last write.
+func StatusWritePending(set *workloadsv1alpha2.RoleInstanceSet) bool {
+	key := client.ObjectKeyFromObject(set)
+	version, ok := pendingStatusWrites.Load(key)
+	if !ok {
+		return false
+	}
+	if version == (statusVersion{set.UID, set.ResourceVersion}) {
+		return true
+	}
+	ForgetStatusWrite(key)
+	return false
+}
+
+// ForgetStatusWrite releases the record when the set disappears.
+func ForgetStatusWrite(key client.ObjectKey) {
+	pendingStatusWrites.Delete(key)
+}
 
 // familyPriority is the blocker-family reporting order from KEP-502. RIS does not
 // own the configuration family. Restart-budget exhaustion is intentionally absent:
@@ -264,7 +304,9 @@ func ReportSetRevisionError(ctx context.Context, c client.Client, recorder recor
 
 func patchSetDegraded(ctx context.Context, c client.Client, recorder record.EventRecorder, set, updated *workloadsv1alpha2.RoleInstanceSet, cause error) error {
 	// A stale observation must not overwrite more recent exhaustion or rollout status.
-	if err := c.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
+	err := c.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{}))
+	RecordStatusWrite(set, updated, err)
+	if err != nil {
 		return errors.Join(cause, fmt.Errorf("report RoleInstanceSet recovery observation: %w", err))
 	}
 	EmitSetDegradedEvent(recorder, updated, set.Status.Conditions, &updated.Status)
