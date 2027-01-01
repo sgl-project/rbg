@@ -244,3 +244,51 @@ func TestRoleInstanceSetValidatorRatchetsPersistedLifecycleViolations(t *testing
 		t.Fatal("new lifecycle violation on a valid set accepted")
 	}
 }
+
+func TestRoleInstanceSetValidatorRejectsAdditionalSelectorForm(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		selector  *metav1.LabelSelector
+		mutate    func(*metav1.LabelSelector)
+		wantError string
+	}{
+		{
+			name:     "MatchLabels gains MatchExpressions",
+			selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "rbg"}},
+			mutate: func(selector *metav1.LabelSelector) {
+				selector.MatchExpressions = []metav1.LabelSelectorRequirement{{Key: "app", Operator: metav1.LabelSelectorOpExists}}
+			},
+			wantError: `spec.roleInstanceTemplate.lifecycle.preUpdate.signalLabels[app] collides with owning selector expression "app"`,
+		},
+		{
+			name: "MatchExpressions gains MatchLabels",
+			selector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "app", Operator: metav1.LabelSelectorOpExists},
+			}},
+			mutate: func(selector *metav1.LabelSelector) {
+				selector.MatchLabels = map[string]string{"app": "rbg"}
+			},
+			wantError: `spec.roleInstanceTemplate.lifecycle.preUpdate.signalLabels[app] collides with the owning selector`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			oldSet := &RoleInstanceSet{Spec: RoleInstanceSetSpec{
+				Selector: test.selector,
+				RoleInstanceTemplate: RoleInstanceTemplate{RoleInstanceSpec: RoleInstanceSpec{
+					Lifecycle: &RoleInstanceLifecycle{PreUpdate: &RoleInstanceLifecycleHook{
+						SignalLabels: map[string]string{"app": "wait"},
+					}},
+				}},
+			}}
+			newSet := oldSet.DeepCopy()
+			test.mutate(newSet.Spec.Selector)
+			_, err := (&RoleInstanceSetValidator{}).ValidateUpdate(context.Background(), oldSet, newSet)
+			if err == nil {
+				t.Fatal("adding a second selector form for the same key was exempted")
+			}
+			if err.Error() != test.wantError {
+				t.Fatalf("got diagnostic %q, want only the newly added collision %q", err, test.wantError)
+			}
+		})
+	}
+}
