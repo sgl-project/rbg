@@ -131,3 +131,62 @@ func TestRatchetAllowsUpdatesToPersistedChildNameCollision(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "generated workload name")
 }
+
+// collidingRoles returns count roles whose names all share the bytes before the
+// 63-byte cut, so every one of them resolves to the same child name.
+func collidingRoles(count int) []RoleSpec {
+	suffixes := []string{"-blue", "-green", "-red"}
+	roles := make([]RoleSpec, 0, count)
+	for i := 0; i < count && i < len(suffixes); i++ {
+		roles = append(roles, patternedRole("worker-"+strings.Repeat("x", 26)+suffixes[i]))
+	}
+	return roles
+}
+
+func collisionGroup(roles ...RoleSpec) *RoleBasedGroup {
+	return &RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "serving-" + strings.Repeat("a", 30), Namespace: "default"},
+		Spec:       RoleBasedGroupSpec{Roles: roles},
+	}
+}
+
+// The ratchet compares the collision itself, not the diagnostic text that reports
+// it. Repairing a stored collision leaves the surviving roles colliding under the
+// same child name with a different owner and different role indices, which is a
+// partial repair and must stay allowed; adding a collider is a new violation.
+func TestRatchetComparesChildNameCollisionMembership(t *testing.T) {
+	v := &RoleBasedGroupValidator{Client: newFakeValidatorClient(t)}
+
+	t.Run("removing the first of three colliders is a repair", func(t *testing.T) {
+		oldRBG := collisionGroup(collidingRoles(3)...)
+		require.Error(t, ValidateRoleChildNameCollisions(oldRBG))
+
+		updated := oldRBG.DeepCopy()
+		updated.Spec.Roles = updated.Spec.Roles[1:]
+		require.Error(t, ValidateRoleChildNameCollisions(updated), "the surviving pair still collides")
+
+		_, err := v.ValidateUpdate(context.Background(), oldRBG, updated)
+		require.NoError(t, err, "a partial repair must not be rejected as a new collision: %v", err)
+	})
+
+	t.Run("removing an unrelated preceding role shifts indices only", func(t *testing.T) {
+		oldRBG := collisionGroup(append([]RoleSpec{patternedRole("head")}, collidingRoles(2)...)...)
+		updated := oldRBG.DeepCopy()
+		updated.Spec.Roles = updated.Spec.Roles[1:]
+		require.Error(t, ValidateRoleChildNameCollisions(updated), "the shifted pair still collides")
+
+		_, err := v.ValidateUpdate(context.Background(), oldRBG, updated)
+		require.NoError(t, err, "a shifted collision is the same collision: %v", err)
+	})
+
+	t.Run("adding a collider to an already-invalid group is rejected", func(t *testing.T) {
+		oldRBG := collisionGroup(collidingRoles(2)...)
+		updated := oldRBG.DeepCopy()
+		updated.Spec.Roles = append(updated.Spec.Roles, collidingRoles(3)[2])
+
+		_, err := v.ValidateUpdate(context.Background(), oldRBG, updated)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "generated workload name")
+		assert.Contains(t, err.Error(), "generated service name")
+	})
+}
