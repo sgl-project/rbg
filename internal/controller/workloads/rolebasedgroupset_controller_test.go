@@ -1568,6 +1568,35 @@ func TestRoleBasedGroupSetReconciler_Reconcile_DeletesUnplaceableChild(t *testin
 	}
 }
 
+// A child controlled by another UID keeps its broken identity labels and its owner, even though its name
+// matches an ordinal of this set. Without the ordinal label the listing still returns it; without the
+// set-name label only the create for its ordinal finds it.
+func TestRoleBasedGroupSetReconciler_Reconcile_LeavesForeignChildLabels(t *testing.T) {
+	for name, key := range map[string]string{
+		"ordinal missing":  constants.GroupSetIndexLabelKey,
+		"set name missing": constants.GroupSetNameLabelKey,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, set := identityLabelTestReconciler(t, "test-0", "test-1")
+			foreign := identityLabelTestGetChild(t, r, "test-1")
+			foreign.OwnerReferences[0].UID = "old-set-uid"
+			delete(foreign.Labels, key)
+			require.NoError(t, r.client.Update(context.Background(), foreign))
+
+			for range 2 {
+				_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)})
+				require.NoError(t, err)
+			}
+
+			after := identityLabelTestGetChild(t, r, "test-1")
+			assert.Equal(t, foreign.UID, after.UID)
+			assert.Equal(t, foreign.Labels, after.Labels)
+			assert.Equal(t, foreign.OwnerReferences, after.OwnerReferences)
+			assert.Equal(t, foreign.Spec, after.Spec)
+		})
+	}
+}
+
 // identityLabelTestReconciler returns a set named "test" with two replicas and no rolloutStrategy, and
 // a reconciler that holds it with the named children. The children still run the previous template.
 func identityLabelTestReconciler(
