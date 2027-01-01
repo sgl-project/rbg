@@ -18,6 +18,8 @@ package reconciler
 
 import (
 	"context"
+	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -25,6 +27,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -43,6 +46,12 @@ import (
 	"sigs.k8s.io/rbgs/pkg/scheduler"
 	"sigs.k8s.io/rbgs/pkg/scheduler/common"
 	"sigs.k8s.io/rbgs/pkg/utils"
+)
+
+// jsonPatchPath is the JSON-patch member that carries the pointer an operation acts on.
+const (
+	jsonPatchPath  = "path"
+	jsonPatchValue = "value"
 )
 
 type RoleInstanceSetReconciler struct {
@@ -92,6 +101,29 @@ func (r *RoleInstanceSetReconciler) Reconciler(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
 	rollingUpdateStrategy *workloadsv1alpha2.RollingUpdate, revisionKey string,
 ) error {
+	return r.reconcileRoleInstanceSet(ctx, rbg, role, rollingUpdateStrategy, revisionKey, nil)
+}
+
+// ReconcilerFromPlan writes the role's child, but only while that child is still the one the
+// strategy was planned from. The plan describes the counts the caller read; the child can
+// change between that read and this write, and the write-time preconditions alone do not
+// cover that window: they compare against the read made here, not against the read the plan
+// was derived from.
+//
+// A refused plan is not retried here. The plan is shared by every role of the coordination
+// rule, so it cannot be recomputed for one role without observing all of them again; the
+// caller re-observes and plans again on its retry.
+func (r *RoleInstanceSetReconciler) ReconcilerFromPlan(
+	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+	rollingUpdateStrategy *workloadsv1alpha2.RollingUpdate, revisionKey string, basis RolloutPlanBasis,
+) error {
+	return r.reconcileRoleInstanceSet(ctx, rbg, role, rollingUpdateStrategy, revisionKey, &basis)
+}
+
+func (r *RoleInstanceSetReconciler) reconcileRoleInstanceSet(
+	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+	rollingUpdateStrategy *workloadsv1alpha2.RollingUpdate, revisionKey string, basis *RolloutPlanBasis,
+) error {
 	logger := log.FromContext(ctx)
 	logger.V(1).Info("start to reconciling roleinstanceset workload")
 	if err := workloadsv1alpha2.ValidateRoleExcludedOrdinals(rbg, role); err != nil {
@@ -112,6 +144,14 @@ func (r *RoleInstanceSetReconciler) Reconciler(
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
+	// The child the plan was derived from is the only child the plan describes. Check it
+	// before anything is written, on every branch below: create, sparse membership and the
+	// ordinary apply all write the planned strategy.
+	if basis != nil {
+		if err := checkRolloutPlanBasis(*basis, oldRoleInstanceSet, err); err != nil {
+			return fmt.Errorf("role %s: %w", role.Name, err)
+		}
+	}
 	if err == nil {
 		if err := checkWorkloadClaimable(oldRoleInstanceSet, rbg); err != nil {
 			return err
@@ -121,7 +161,7 @@ func (r *RoleInstanceSetReconciler) Reconciler(
 	// They never pass through forced apply: omitting previously owned fields
 	// there could remove the committed record or reset replicas to a default.
 	if usesSelectiveScaleDown(role, oldRoleInstanceSet) {
-		return r.reconcileSelectiveMembership(ctx, rbg, role, rollingUpdateStrategy, revisionKey)
+		return r.reconcileSelectiveMembership(ctx, rbg, role, rollingUpdateStrategy, revisionKey, basis)
 	}
 
 	// Create and conditional merge-patch writes use rbg/Update ownership.
@@ -162,6 +202,56 @@ func (r *RoleInstanceSetReconciler) Reconciler(
 	return err
 }
 
+// ErrStaleRolloutPlan marks a strategy that was planned from a child which changed before
+// the write. The plan is refused, and the caller observes the children and plans again.
+var ErrStaleRolloutPlan = stderrors.New("the rollout plan is stale")
+
+// IsStaleRolloutPlan reports whether err is a plan refused because its child changed.
+func IsStaleRolloutPlan(err error) bool { return stderrors.Is(err, ErrStaleRolloutPlan) }
+
+// checkRolloutPlanBasis compares the child a plan was derived from with the child read at
+// write time. The plan is refused when that child is gone, was replaced, or has a different
+// spec generation, because its counts describe the child the caller observed.
+//
+// A status-only update bumps the resourceVersion but not the generation, so it leaves the
+// plan valid. Absence is part of the comparison: a child that appeared since the plan is as
+// stale as one that changed.
+func checkRolloutPlanBasis(
+	basis RolloutPlanBasis, current *workloadsv1alpha2.RoleInstanceSet, readErr error,
+) error {
+	switch {
+	case apierrors.IsNotFound(readErr):
+		return checkRolloutPlanBasisGone(basis)
+	case readErr != nil:
+		return readErr
+	}
+	return checkRolloutPlanBasisAgainst(basis, current)
+}
+
+// checkRolloutPlanBasisGone is the comparison for a read that found no child.
+func checkRolloutPlanBasisGone(basis RolloutPlanBasis) error {
+	if basis.UID == "" {
+		// There was no child when the plan was made, and there is none now.
+		return nil
+	}
+	return fmt.Errorf("%w: the RoleInstanceSet it was derived from is gone", ErrStaleRolloutPlan)
+}
+
+// checkRolloutPlanBasisAgainst compares the plan basis with a child that was read.
+func checkRolloutPlanBasisAgainst(basis RolloutPlanBasis, current *workloadsv1alpha2.RoleInstanceSet) error {
+	switch {
+	case basis.UID != current.UID:
+		if basis.UID == "" {
+			return fmt.Errorf("%w: the RoleInstanceSet was created after the plan", ErrStaleRolloutPlan)
+		}
+		return fmt.Errorf("%w: the RoleInstanceSet was replaced", ErrStaleRolloutPlan)
+	case basis.Generation != current.Generation:
+		return fmt.Errorf("%w: the RoleInstanceSet changed from generation %d to %d",
+			ErrStaleRolloutPlan, basis.Generation, current.Generation)
+	}
+	return nil
+}
+
 // Reject an outdated CRD instead of silently pruning spec.sharedHeadlessService.
 func (r *RoleInstanceSetReconciler) createRoleInstanceSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet) error {
 	return r.client.Create(ctx, set, client.FieldOwner(utils.FieldManager), client.FieldValidation(metav1.FieldValidationStrict))
@@ -192,6 +282,36 @@ func applyRoleLifecycle(lifecycle *workloadsv1alpha2.RoleInstanceLifecycle, labe
 		config.WithPreDelete(workloadsv1alpha2client.RoleInstanceLifecycleHook().WithSignalLabels(lifecycle.PreDelete.SignalLabels))
 	}
 	template.WithLifecycle(config)
+}
+
+// HoldUpdates pauses a child's updates. The RoleBasedGroup holds a stateless set whose stored
+// partition cannot be parsed and whose generation is not observed yet: the set reads such a
+// partition as zero, keeps moving members to the new revision without the group counting
+// them, and the repair that follows then moves the uncounted ones back. The hold keeps the
+// count authoritative until the set observes the generation.
+//
+// There is no release here. The ordinary strategy write releases the hold together with the
+// repaired partition, and keeps a pause the user asked for.
+//
+// Only the field the group owns is patched, and the patch tests the child's UID so a same-name
+// replacement cannot inherit the pause.
+func (r *RoleInstanceSetReconciler) HoldUpdates(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet) error {
+	if set == nil || set.Spec.UpdateStrategy.Paused {
+		return nil
+	}
+	patch, err := json.Marshal([]map[string]interface{}{
+		{"op": "test", jsonPatchPath: "/metadata/uid", jsonPatchValue: set.UID},
+		{"op": "add", jsonPatchPath: "/spec/updateStrategy/paused", jsonPatchValue: true},
+	})
+	if err != nil {
+		return err
+	}
+	updated := set.DeepCopy()
+	if err = r.client.Patch(ctx, updated, client.RawPatch(types.JSONPatchType, patch)); err != nil {
+		return fmt.Errorf("hold the updates of RoleInstanceSet %s: %w", set.Name, err)
+	}
+	*set = *updated
+	return nil
 }
 
 // upgradeRoleInstanceSetOwnership transfers only the controller's main-resource
@@ -699,6 +819,29 @@ func (r *RoleInstanceSetReconciler) ConstructRoleStatus(
 	return ConstructWorkloadRoleStatus(ctx, rbg, role,
 		roleInstanceSet.Status.Replicas, roleInstanceSet.Status.ReadyReplicas, roleInstanceSet.Status.UpdatedReplicas,
 		roleInstanceSet.Generation, roleInstanceSet.Status.ObservedGeneration), nil
+}
+
+// templateMatches reports whether set already carries the instance template that role renders to.
+// The template is stored without a schema, so the API server does not default or prune it.
+func (r *RoleInstanceSetReconciler) templateMatches(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+	set *workloadsv1alpha2.RoleInstanceSet,
+) (bool, error) {
+	config, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, role.DeepCopy(), nil, "", set)
+	if err != nil {
+		return false, err
+	}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(config)
+	if err != nil {
+		return false, err
+	}
+	desired := &workloadsv1alpha2.RoleInstanceSet{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj, desired); err != nil {
+		return false, err
+	}
+	return apiequality.Semantic.DeepEqual(desired.Spec.RoleInstanceTemplate, set.Spec.RoleInstanceTemplate), nil
 }
 
 func (r *RoleInstanceSetReconciler) CheckWorkloadReady(

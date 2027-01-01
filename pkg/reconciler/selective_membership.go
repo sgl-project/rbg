@@ -61,7 +61,7 @@ func usesSelectiveScaleDown(role *workloadsv1alpha2.RoleSpec, set *workloadsv1al
 // one conditional writer while selective scaling is active. Ordinary SSA and its
 // ownership handoff resume only after E and the sparse record are cleared.
 // Conflicts return to the workqueue for a fresh parent/child read and plan.
-func (r *RoleInstanceSetReconciler) reconcileSelectiveMembership(ctx context.Context, observed *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, strategy *workloadsv1alpha2.RollingUpdate, revision string) error {
+func (r *RoleInstanceSetReconciler) reconcileSelectiveMembership(ctx context.Context, observed *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, strategy *workloadsv1alpha2.RollingUpdate, revision string, basis *RolloutPlanBasis) error {
 	parent, err := r.readSelectiveParent(ctx, observed, role)
 	if err != nil {
 		return err
@@ -69,6 +69,20 @@ func (r *RoleInstanceSetReconciler) reconcileSelectiveMembership(ctx context.Con
 	old, exists, err := r.readSelectiveChild(ctx, parent, role)
 	if err != nil {
 		return err
+	}
+	// This path reads the child a second time, for the optimistic lock of its patch, and the
+	// plan was validated against the first read. A child that changed in between would carry
+	// a plan-derived partition it never saw, so the basis is checked again here.
+	if basis != nil {
+		var staleErr error
+		if exists {
+			staleErr = checkRolloutPlanBasisAgainst(*basis, old)
+		} else {
+			staleErr = checkRolloutPlanBasisGone(*basis)
+		}
+		if staleErr != nil {
+			return fmt.Errorf("role %s: %w", role.Name, staleErr)
+		}
 	}
 	next, err := planSelectiveMembership(old, exists, role)
 	if err != nil {

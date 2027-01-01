@@ -143,7 +143,9 @@ type RoleBasedGroupReconciler struct {
 	recorder           record.EventRecorder
 	workloadReconciler map[string]reconciler.WorkloadReconciler
 	reconcilerMu       sync.RWMutex
-	gangScheduler      scheduler.GangScheduler
+	// warnedRolloutDeferrals holds the deferral message already emitted per role.
+	warnedRolloutDeferrals sync.Map
+	gangScheduler          scheduler.GangScheduler
 	// NodeBindings is the in-place scheduling binding store, shared with
 	// the RoleInstance reconciler. Injected at wire-up time so both consumers
 	// operate on the same instance.
@@ -382,6 +384,10 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	if err != nil {
 		return reconcileStatusError(ctx, err)
 	}
+	// A role whose child could not be read is deferred: its write waits for the retry while
+	// its peers are reconciled. The read failure is what schedules that retry, so it is part
+	// of every result from here on, also when the reconcile ends before the role is reached.
+	withReadFailures := func(err error) error { return joinUnreported(err, rbg, plan.deferred) }
 
 	// Step 6: Reconcile PodGroup for gang scheduling.
 	// The strategy is resolved once here and carried on ctx so that the PodGroup
@@ -392,13 +398,17 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	}
 	if gangErr != nil && !gangcommon.IsIncompatibleGangConfig(gangErr) {
 		r.recorder.Event(rbg, corev1.EventTypeWarning, FailedReconcilePodGroup, gangErr.Error())
-		return ctrl.Result{}, gangErr
+		return ctrl.Result{}, withReadFailures(gangErr)
 	}
 	if err := r.setGangConfiguredCondition(ctx, rbg, gangStrategy, gangErr); err != nil {
-		return reconcileStatusError(ctx, err)
+		return reconcileStatusError(ctx, withReadFailures(err))
 	}
 	if gangErr != nil {
-		return r.handleIncompatibleGangConfig(ctx, rbg, entryBlockers, gangErr)
+		result, err := r.handleIncompatibleGangConfig(ctx, rbg, entryBlockers, gangErr)
+		if err = withReadFailures(err); err != nil {
+			return ctrl.Result{}, err
+		}
+		return result, nil
 	}
 
 	if raised := raiseScalingTargetsToGangMinimum(plan.scalingTargets, rbg, gangStrategy); len(raised) > 0 {
@@ -411,7 +421,8 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// (a status condition is future work); the resolver and the render
 	// passes emit their events at the failure site, so the error simply
 	// fails the reconcile.
-	roleErr := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, plan.scalingTargets, plan.rollingUpdates)
+	roleErr := withReadFailures(
+		r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, plan.scalingTargets, plan.rollingUpdates, plan.planBases, plan.deferred))
 	// KEP-502: report operation failures as blockers without counting conflicts.
 	statusErr := r.reportRoleReconcileOutcome(
 		ctx, rbg, stderrors.Join(roleErr, discoveryConfigErr),
@@ -484,6 +495,11 @@ func (r *RoleBasedGroupReconciler) reportRoleReconcileOutcome(
 	}
 
 	roleFailure := stderrors.Join(roleFailures...)
+	if onlyObservationErrors(roleFailures) {
+		// Every failure is a child that could not be read. That is an incomplete
+		// observation, not an operation blocker, and it is reported as one.
+		return r.recordRoleObservationError(ctx, rbg, entryBlockers, roleFailure)
+	}
 	reason := setprogressing.ClassifySetOperationError(roleFailure)
 	if stderrors.Is(roleErr, errInvalidRoleSpec) ||
 		stderrors.Is(roleErr, errInvalidDiscoverySpec) ||
@@ -1102,6 +1118,8 @@ func (r *RoleBasedGroupReconciler) reconcileRoles(
 	expectedRolesRevisionHash map[string]string,
 	scalingTargets map[string]int32,
 	rollingUpdateStrategies map[string]workloadsv1alpha2.RollingUpdate,
+	planBases map[string]reconciler.RolloutPlanBasis,
+	deferredRoles map[string]error,
 ) error {
 	// Process roles in dependency order
 	dependencyManager := dependency.NewDefaultDependencyManager(r.scheme, r.client)
@@ -1124,7 +1142,7 @@ func (r *RoleBasedGroupReconciler) reconcileRoles(
 			logger := log.FromContext(ctx)
 			roleCtx := log.IntoContext(ctx, logger.WithValues("role", role.Name))
 			if err := r.reconcileSingleRole(roleCtx, rbg, role, dependencyManager,
-				expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies); err != nil {
+				expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies, planBases, deferredRoles); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -1143,6 +1161,8 @@ func (r *RoleBasedGroupReconciler) reconcileSingleRole(
 	expectedRolesRevisionHash map[string]string,
 	scalingTargets map[string]int32,
 	rollingUpdateStrategies map[string]workloadsv1alpha2.RollingUpdate,
+	planBases map[string]reconciler.RolloutPlanBasis,
+	deferredRoles map[string]error,
 ) error {
 	if err := workloadsv1alpha2.ValidateRoleExcludedOrdinals(rbg, role); err != nil {
 		return fmt.Errorf("%w: %w", errInvalidRoleSpec, err)
@@ -1158,10 +1178,19 @@ func (r *RoleBasedGroupReconciler) reconcileSingleRole(
 		return err
 	}
 
+	// A role whose child could not be read has nothing to compare a write against. Its
+	// peers, the later tiers and the cleanup still run, and this failure is what schedules
+	// the retry.
+	if err := deferredRoles[role.Name]; err != nil {
+		r.recordRolloutDeferralEventf(rbg, role.Name, err)
+		return err
+	}
+	r.warnedRolloutDeferrals.Delete(rolloutDeferralKey(rbg, role.Name))
+
 	logger := log.FromContext(ctx)
 
 	// Get or create workload reconciler
-	reconciler, err := r.getOrCreateWorkloadReconciler(ctx, role.GetWorkloadSpec())
+	workloadReconciler, err := r.getOrCreateWorkloadReconciler(ctx, role.GetWorkloadSpec())
 	if err != nil {
 		logger.Error(err, "Failed to get workload reconciler")
 		r.recorder.Eventf(
@@ -1190,13 +1219,28 @@ func (r *RoleBasedGroupReconciler) reconcileSingleRole(
 	}
 
 	// Reconcile workload
-	if err := reconciler.Reconciler(ctx, rbg, roleToReconcile, rollingUpdateStrategy, expectedRolesRevisionHash[role.Name]); err != nil {
-		logger.Error(err, "Failed to reconcile workload")
+	// A strategy that carries a planned partition is only safe to write to the child it was
+	// planned from, so it goes through the guarded writer.
+	var reconcileErr error
+	if basis, planned := planBases[role.Name]; planned {
+		guard, ok := workloadReconciler.(reconciler.RolloutPlanGuard)
+		if !ok {
+			return fmt.Errorf(
+				"the workload of role %s cannot apply a coordinated rollout plan safely", role.Name)
+		}
+		reconcileErr = guard.ReconcilerFromPlan(
+			ctx, rbg, roleToReconcile, rollingUpdateStrategy, expectedRolesRevisionHash[role.Name], basis)
+	} else {
+		reconcileErr = workloadReconciler.Reconciler(
+			ctx, rbg, roleToReconcile, rollingUpdateStrategy, expectedRolesRevisionHash[role.Name])
+	}
+	if reconcileErr != nil {
+		logger.Error(reconcileErr, "Failed to reconcile workload")
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedReconcileWorkload,
-			"Failed to reconcile role %s: %v", role.Name, err,
+			"Failed to reconcile role %s: %v", role.Name, reconcileErr,
 		)
-		return err
+		return reconcileErr
 	}
 
 	// Reconcile scaling adapter
@@ -1289,6 +1333,14 @@ type roleReconcilePlan struct {
 	rollingUpdates  map[string]workloadsv1alpha2.RollingUpdate
 	rolloutComplete bool
 	atPartition     bool
+
+	// The children read once in Step 3. Coordinated pacing classifies them and the writer is
+	// told which one each planned partition was derived from.
+	observations map[string]liveRoleInstanceSet
+	planBases    map[string]reconciler.RolloutPlanBasis
+	hashes       map[string]string
+	// deferred holds the roles that must not be written in this reconcile, with the reason.
+	deferred map[string]error
 }
 
 func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
@@ -1300,6 +1352,10 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 	plan := &roleReconcilePlan{
 		statuses:        make([]workloadsv1alpha2.RoleStatus, 0, len(rbg.Spec.Roles)),
 		rolloutComplete: true,
+		observations:    make(map[string]liveRoleInstanceSet, len(rbg.Spec.Roles)),
+		planBases:       map[string]reconciler.RolloutPlanBasis{},
+		hashes:          expectedRolesRevisionHash,
+		deferred:        map[string]error{},
 	}
 	settled := rbg.Labels[constants.GroupSetNameLabelKey] != ""
 
@@ -1331,16 +1387,30 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 
 		// Capacity status can deliberately retain old counts. Never use those counts
 		// to release rollout budget before Step 7 has applied the target workload.
-		ris, err := r.targetRoleInstanceSet(roleCtx, rbg, &role, expectedRolesRevisionHash[role.Name])
-		if err != nil {
-			return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
+		// The child is read once: the completion check judges the observation, and
+		// coordinated pacing classifies the same one.
+		observation := r.readLiveRoleInstanceSet(roleCtx, rbg, &role)
+		plan.observations[role.Name] = observation
+		if observation.err != nil {
+			// Without the child nothing can be compared, so the role's write waits for the
+			// retry while its peers are still reconciled.
+			plan.deferred[role.Name] = &roleObservationError{role: role.Name, err: observation.err}
+			continue
 		}
+		ris := observation.rolloutTarget(rbg, &role, expectedRolesRevisionHash[role.Name])
 		complete, err := r.roleInstanceSetRolloutComplete(roleCtx, ris, role.Replicas)
 		if err != nil {
-			return nil, r.reportRoleObservationError(ctx, rbg, entryBlockers, err)
+			plan.deferred[role.Name] = &roleObservationError{role: role.Name, err: err}
+			continue
 		}
 		plan.rolloutComplete = plan.rolloutComplete && complete
 		settled = settled && roleSettledAtTarget(ris, &role, roleStatus, complete)
+	}
+	if len(plan.deferred) > 0 && plan.rolloutComplete {
+		// Every role that could be read is complete, and the others say nothing. A failed
+		// read must not confirm a rollout, and it must not start one either: keep what the
+		// status already says about this generation.
+		plan.rolloutComplete = rolloutConfirmed(rbg)
 	}
 
 	policy, coordinationErr := r.handleCoordinationStrategies(ctx, rbg, plan)
@@ -1354,10 +1424,26 @@ func (r *RoleBasedGroupReconciler) constructAndUpdateRoleStatuses(
 				"Failed to update status for %s: %v", rbg.Name, err,
 			)
 		}
-		return nil, err
+		// The reconcile ends here, so the roles are not reached and a failed read would go
+		// unreported. Return it with the status error: a conflict alone is retried silently,
+		// a failed read is not.
+		return nil, stderrors.Join(joinUnreported(nil, rbg, plan.deferred), err)
 	}
 
 	return plan, coordinationErr
+}
+
+// deferredReadError returns the failure that made a role unobservable, or nil when every
+// role was read.
+func deferredReadError(deferred map[string]error) error {
+	var err error
+	for _, cause := range deferred {
+		var observation *roleObservationError
+		if stderrors.As(cause, &observation) {
+			err = stderrors.Join(err, cause)
+		}
+	}
+	return err
 }
 
 func (r *RoleBasedGroupReconciler) deleteOrphanRoles(ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup) error {
@@ -1452,7 +1538,11 @@ func (r *RoleBasedGroupReconciler) updateRBGStatus(
 
 	// Record the KEP-502 Progressing condition before the unchanged-status check so
 	// condition-only changes still produce an SSA patch.
-	preservedEvidence := r.updateRBGWorkloadConditions(ctx, rbg, roleStatuses, expectedRolesRevisionHash, r.observeRuntimeFacts(ctx, rbg), entryBlockers)
+	facts := r.observeRuntimeFacts(ctx, rbg)
+	// A role whose child could not be read leaves the rollout verdict unknown rather than
+	// confirmed, and the Progressing condition says the observation is incomplete.
+	facts.childReadErr = deferredReadError(plan.deferred)
+	preservedEvidence := r.updateRBGWorkloadConditions(ctx, rbg, roleStatuses, expectedRolesRevisionHash, facts, entryBlockers)
 
 	// update role status
 	for i := range roleStatuses {
@@ -1953,6 +2043,13 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 		return nil, client.IgnoreNotFound(err)
 	}
 
+	// Derive the progress of the paced roles from the children read in Step 3. A child that
+	// must stop updating is held right away, before anything below can fail: the holds come
+	// before the scaling query, whose Pod List can fail and return from here.
+	results := r.classifyRolloutProgress(ctx, rbg, coordinatedPolicy, plan.statuses, plan.hashes, plan.observations, plan.deferred)
+	r.holdRollouts(ctx, rbg, results, plan.observations)
+	progress := usableRolloutProgress(rbg, results, plan.deferred)
+
 	// Calculate target replicas for coordination scaling
 	plan.scalingTargets, err = r.CalculateScalingForAllCoordination(ctx, rbg, coordinatedPolicy, plan.statuses)
 	if err != nil {
@@ -1963,8 +2060,9 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 		return nil, err
 	}
 
-	// Calculate the rolling update strategy for all coordination specifications.
-	plan.rollingUpdates, err = r.CalculateRollingUpdateForAllCoordination(ctx, rbg, coordinatedPolicy, plan.statuses)
+	// Calculate the rolling update strategy for all coordination specifications, from the
+	// progress values alone. Each planned partition carries the child it was derived from.
+	plan.rollingUpdates, plan.planBases, err = r.CalculateRollingUpdateForAllCoordination(rbg, coordinatedPolicy, progress)
 	if err != nil {
 		r.recorder.Eventf(
 			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
@@ -2107,35 +2205,38 @@ func (r *RoleBasedGroupReconciler) getPodSchedulingCounts(
 
 // CalculateRollingUpdateForAllCoordination calculates rolling update strategies for all coordination policies.
 func (r *RoleBasedGroupReconciler) CalculateRollingUpdateForAllCoordination(
-	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policy *workloadsv1alpha2.CoordinatedPolicy,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
-) (map[string]workloadsv1alpha2.RollingUpdate, error) {
+	progress map[string]reconciler.RolloutProgress,
+) (map[string]workloadsv1alpha2.RollingUpdate, map[string]reconciler.RolloutPlanBasis, error) {
 	if policy == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var strategyRollingUpdate map[string]workloadsv1alpha2.RollingUpdate
+	planBases := map[string]reconciler.RolloutPlanBasis{}
 	for _, policyRule := range policy.Spec.Policies {
-		strategyByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, roleStatuses)
+		strategyByCoord, basesByCoord, err := r.calculateRollingUpdateForPolicyRule(rbg, &policyRule, progress)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		strategyRollingUpdate = mergeStrategyRollingUpdate(rbg, strategyByCoord, strategyRollingUpdate)
+		// A role in several rules is planned from the same observation in each, so the bases
+		// agree; a role any rule planned keeps its basis.
+		maps.Copy(planBases, basesByCoord)
 	}
-	return strategyRollingUpdate, nil
+	return strategyRollingUpdate, planBases, nil
 }
 
 func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
-) (map[string]workloadsv1alpha2.RollingUpdate, error) {
+	progress map[string]reconciler.RolloutProgress,
+) (map[string]workloadsv1alpha2.RollingUpdate, map[string]reconciler.RolloutPlanBasis, error) {
 	if policyRule == nil ||
 		policyRule.Strategy.RollingUpdate == nil ||
 		len(policyRule.Roles) <= 1 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// The roles that are under controlled by this coordination.
@@ -2162,7 +2263,7 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		if policyRule.Strategy.RollingUpdate.Partition != nil {
 			partition, err := utils.CalculatePartitionReplicas(policyRule.Strategy.RollingUpdate.Partition, role.Replicas)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			strategy.Partition = ptr.To(intstr.FromInt32(int32(partition)))
 		}
@@ -2170,7 +2271,9 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 	}
 
 	// Calculate the next rolling target based on maxSkew.
-	nextRollingTarget := calculateNextRollingTargetFromPolicy(rbg, policyRule, roleStatuses, coordinationRoles)
+	nextRollingTarget := planRolloutTargets(rbg, policyRule, coordinationRoles, progress)
+	// The child each planned partition was derived from.
+	planBases := map[string]reconciler.RolloutPlanBasis{}
 
 	// Calculate the partition based one the next rolling target.
 	for _, role := range rbg.Spec.Roles {
@@ -2188,7 +2291,7 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		if strategy.Partition != nil && role.Replicas != nil {
 			finalPartitionInt, err := intstr.GetScaledValueFromIntOrPercent(strategy.Partition, int(*role.Replicas), true)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			finalPartition = int32(finalPartitionInt)
 		}
@@ -2199,51 +2302,16 @@ func (r *RoleBasedGroupReconciler) calculateRollingUpdateForPolicyRule(
 		}
 		stepPartition := max(*role.Replicas-updatedTarget, 0)
 
-		if stepPartition > finalPartition {
-			strategy.Partition = ptr.To(intstr.FromInt32(stepPartition))
-		} else {
-			strategy.Partition = ptr.To(intstr.FromInt32(finalPartition))
-		}
+		// The floor can win, and the limit it sets may not come from the counts at all. The
+		// write is still an ordinary write to the child the plan classified, so whether it is
+		// safe depends on that child either way: an unobserved stateless child with an
+		// invalid partition would have to be held instead. Carry the observation on both
+		// branches, and skip it only for a role the plan gave no target.
+		strategy.Partition = ptr.To(intstr.FromInt32(max(stepPartition, finalPartition)))
+		planBases[role.Name] = progress[role.Name].Basis
 		strategyRollingUpdate[role.Name] = strategy
 	}
-	return strategyRollingUpdate, nil
-}
-
-func calculateNextRollingTargetFromPolicy(rbg *workloadsv1alpha2.RoleBasedGroup,
-	policyRule *workloadsv1alpha2.CoordinatedPolicyRule,
-	roleStatuses []workloadsv1alpha2.RoleStatus,
-	coordinationRoles sets.Set[string],
-) map[string]int32 {
-	// single role no need coordination for skew, just return
-	if policyRule.Strategy.RollingUpdate == nil ||
-		policyRule.Strategy.RollingUpdate.MaxSkew == nil ||
-		len(policyRule.Roles) <= 1 {
-		return nil
-	}
-
-	var (
-		desiredReplicas = make(map[string]int32, len(policyRule.Roles))
-		updatedReplicas = make(map[string]int32, len(policyRule.Roles))
-		readyReplicas   = make(map[string]int32, len(policyRule.Roles))
-	)
-
-	// initialize the desired & updated replicas of each role
-	for _, role := range rbg.Spec.Roles {
-		if !coordinationRoles.Has(role.Name) {
-			continue
-		}
-		desiredReplicas[role.Name] = *role.Replicas
-	}
-	for _, status := range roleStatuses {
-		if !coordinationRoles.Has(status.Name) {
-			continue
-		}
-		readyReplicas[status.Name] = status.ReadyReplicas
-		updatedReplicas[status.Name] = status.UpdatedReplicas
-	}
-
-	maxSkewStr := policyRule.Strategy.RollingUpdate.MaxSkew.String()
-	return calculateNextRollingTarget(&maxSkewStr, coordinationRoles, desiredReplicas, updatedReplicas, readyReplicas)
+	return strategyRollingUpdate, planBases, nil
 }
 
 func calculateNextRollingTarget(
@@ -2297,7 +2365,29 @@ func getFastestAndSlowestRole(coordinationRoles sets.Set[string], desiredReplica
 	}
 	roles := coordinationRoles.UnsortedList()
 	sort.Slice(roles, func(i, j int) bool {
-		return rollsSlower(updatedReplicas[roles[i]], desiredReplicas[roles[i]], updatedReplicas[roles[j]], desiredReplicas[roles[j]])
+		left, right := roles[i], roles[j]
+		leftDesired, rightDesired := desiredReplicas[left], desiredReplicas[right]
+		// Compare the progress fractions by cross multiplication. The float form of this
+		// comparison used an epsilon, and epsilon equality is not transitive: it can call two
+		// adjacent ratios equal while ordering the endpoints, which leaves the sort without a
+		// total order and the pick to map iteration. The products fit in int64 for any replica
+		// count, so this orders the same fractions without the epsilon.
+		if leftDesired > 0 && rightDesired > 0 {
+			leftScaled := int64(updatedReplicas[left]) * int64(rightDesired)
+			rightScaled := int64(updatedReplicas[right]) * int64(leftDesired)
+			if leftScaled != rightScaled {
+				return leftScaled < rightScaled
+			}
+		}
+		// Equal progress: the role with more desired replicas is the one with more work left, so
+		// it stays ahead of the smaller role. The order must be total, because a coordinated
+		// template change starts every role at zero updated replicas, which makes this tie the
+		// normal first step: flipping the pick raises a partition lowered on the previous
+		// reconcile and rolls an already updated instance back in stateless mode.
+		if leftDesired != rightDesired {
+			return leftDesired > rightDesired
+		}
+		return left < right
 	})
 	return roles[coordinationRoles.Len()-1], roles[0]
 }
@@ -2510,4 +2600,20 @@ func hasValidOwnerRef(obj client.Object, targetGVK schema.GroupVersionKind) bool
 		return false
 	}
 	return utils.CheckOwnerReference(refs, targetGVK)
+}
+
+func (r *RoleBasedGroupReconciler) recordRolloutDeferralEventf(
+	rbg *workloadsv1alpha2.RoleBasedGroup, roleName string, cause error,
+) {
+	message := fmt.Sprintf("Failed to reconcile role %s: %v", roleName, cause)
+	if previous, warned := r.warnedRolloutDeferrals.Swap(rolloutDeferralKey(rbg, roleName), message); warned && previous == message {
+		return
+	}
+	if r.recorder != nil {
+		r.recorder.Event(rbg, corev1.EventTypeWarning, FailedReconcileWorkload, message)
+	}
+}
+
+func rolloutDeferralKey(rbg *workloadsv1alpha2.RoleBasedGroup, roleName string) string {
+	return string(rbg.UID) + "/" + roleName
 }

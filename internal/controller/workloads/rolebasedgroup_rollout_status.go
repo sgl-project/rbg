@@ -22,6 +22,7 @@ import (
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -63,6 +64,62 @@ func (r *RoleBasedGroupReconciler) finalizeRolloutStatus(
 	return r.applyGroupStatus(ctx, rbg, false)
 }
 
+// liveRoleInstanceSet is the RoleInstanceSet of one role, read once before any write of a
+// reconcile. The rollout completion check and coordinated pacing both start from it, so they
+// judge the same child: each applies its own filter and neither reads the child again.
+type liveRoleInstanceSet struct {
+	// current is nil when the role has no RoleInstanceSet.
+	current *workloadsv1alpha2.RoleInstanceSet
+	// err is set when the child or its instances could not be read. Nothing is known about
+	// the child then.
+	err error
+}
+
+// readLiveRoleInstanceSet reads a role's RoleInstanceSet uncached and unfiltered: cached
+// capacity counts may describe the previous revision even after the RBG has observed a new
+// generation.
+//
+// v0.10.0 reconciles only RoleInstanceSet; preCheck rejects every other workload
+// kind before the status path runs. The kind guard below stays as a fail-safe for
+// a hypothetical caller that skips preCheck, rather than silently reporting an
+// unknown workload as complete.
+func (r *RoleBasedGroupReconciler) readLiveRoleInstanceSet(
+	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+) liveRoleInstanceSet {
+	if role.GetWorkloadSpec().Kind != "RoleInstanceSet" {
+		return liveRoleInstanceSet{err: fmt.Errorf("unsupported rollout workload kind %q", role.GetWorkloadSpec().Kind)}
+	}
+	ris := &workloadsv1alpha2.RoleInstanceSet{}
+	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
+	if err := r.apiReader.Get(ctx, key, ris); err != nil {
+		if apierrors.IsNotFound(err) {
+			return liveRoleInstanceSet{}
+		}
+		return liveRoleInstanceSet{err: err}
+	}
+	return liveRoleInstanceSet{current: ris}
+}
+
+// rolloutTarget returns the observed RoleInstanceSet when it is the one the rollout
+// completion check may judge: owned by this group, not being deleted, and carrying the
+// expected role revision. Pacing reads the same observation without this filter, because it
+// has to look at exactly the children this one discards.
+func (o liveRoleInstanceSet) rolloutTarget(
+	rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, expectedHash string,
+) *workloadsv1alpha2.RoleInstanceSet {
+	ris := o.current
+	if ris == nil || !metav1.IsControlledBy(ris, rbg) || !ris.GetDeletionTimestamp().IsZero() ||
+		expectedHash == "" || ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] != expectedHash {
+		return nil
+	}
+	return ris
+}
+
+func rolloutConfirmed(rbg *workloadsv1alpha2.RoleBasedGroup) bool {
+	condition := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupRollingUpdateInProgress))
+	return condition != nil && condition.Status == metav1.ConditionFalse && condition.ObservedGeneration >= rbg.Generation
+}
+
 // targetRoleInstanceSet uses uncached reads: cached capacity counts may describe the
 // previous revision even after the RBG has observed a new generation.
 //
@@ -93,7 +150,8 @@ func (r *RoleBasedGroupReconciler) roleWorkloadRolloutComplete(
 ) (bool, error) {
 	ris, err := r.targetRoleInstanceSet(ctx, rbg, role, expectedHash)
 	if err != nil {
-		return false, err
+		// A failed read is a deferral, not an operation failure: name the role it belongs to.
+		return false, &roleObservationError{role: role.Name, err: err}
 	}
 	return r.roleInstanceSetRolloutComplete(ctx, ris, role.Replicas)
 }

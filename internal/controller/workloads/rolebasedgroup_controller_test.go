@@ -133,7 +133,7 @@ func TestReconcileRolesIsolatesFailures(t *testing.T) {
 			}
 			run := func() error {
 				writes.targets = make(map[string]int32)
-				return r.reconcileRoles(t.Context(), group, nil, map[string]int32{"d": 2}, nil)
+				return r.reconcileRoles(t.Context(), group, nil, map[string]int32{"d": 2}, nil, nil, nil)
 			}
 			for range 2 {
 				err := run()
@@ -2207,6 +2207,52 @@ func Test_getFastestAndSlowestRole(t *testing.T) {
 	}
 }
 
+// Test_getFastestAndSlowestRoleIsATotalOrder covers the comparator on its own. The coordinated
+// rollout tests show that one fixture keeps its partitions across reconciles; they cannot show
+// that every pair of roles has an order, and a comparator that is not a total order can still
+// look stable in a single fixture.
+func Test_getFastestAndSlowestRoleIsATotalOrder(t *testing.T) {
+	t.Run("equal progress and equal desired fall back to the role name", func(t *testing.T) {
+		roles := sets.New[string]("prefill", "decode", "encoder")
+		desired := map[string]int32{"prefill": 10, "decode": 10, "encoder": 10}
+		updated := map[string]int32{"prefill": 0, "decode": 0, "encoder": 0}
+
+		// The sort is ascending by progress and the slowest role is its first element, so the
+		// lowest name is paced first and the highest name is the fastest.
+		for i := 0; i < 200; i++ {
+			fastest, slowest := getFastestAndSlowestRole(roles, desired, updated)
+			require.Equal(t, "prefill", fastest, "run %d", i)
+			require.Equal(t, "decode", slowest, "run %d", i)
+		}
+	})
+
+	t.Run("ratios an epsilon would call tied are still ordered", func(t *testing.T) {
+		// 1/2, 800001/1600000 and 400001/800000 are 6.25e-7 apart in adjacent pairs and 1.25e-6
+		// apart end to end, so a 1e-6 epsilon called both adjacent pairs equal while ordering the
+		// endpoints. That is the shape a pairwise epsilon cannot order.
+		roles := sets.New[string]("low", "mid", "high")
+		desired := map[string]int32{"low": 2, "mid": 1600000, "high": 800000}
+		updated := map[string]int32{"low": 1, "mid": 800001, "high": 400001}
+
+		fastest, slowest := getFastestAndSlowestRole(roles, desired, updated)
+		require.Equal(t, "high", fastest)
+		require.Equal(t, "low", slowest)
+	})
+
+	t.Run("a role scaled to zero is ordered without a division", func(t *testing.T) {
+		roles := sets.New[string]("scaled", "prefill")
+		desired := map[string]int32{"scaled": 0, "prefill": 4}
+		updated := map[string]int32{"scaled": 0, "prefill": 2}
+
+		// A role with no replicas has no progress to compare, so the desired count decides and
+		// the empty role takes the fastest position. That is the order the float form produced
+		// through its NaN comparison, and the exact form keeps it.
+		fastest, slowest := getFastestAndSlowestRole(roles, desired, updated)
+		require.Equal(t, "scaled", fastest)
+		require.Equal(t, "prefill", slowest)
+	})
+}
+
 func Test_getFastestAndSlowestRole_EdgeCases(t *testing.T) {
 	tests := []struct {
 		name              string
@@ -3612,7 +3658,7 @@ func TestUpdateRBGStatusUpdatedReplicas(t *testing.T) {
 			}
 			r := &RoleBasedGroupReconciler{client: c}
 			for i := 0; i < 2; i++ {
-				if err := r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: observed}, nil, nil); err != nil {
+				if err := r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: observed, rolloutComplete: false}, nil, nil); err != nil {
 					t.Fatal(err)
 				}
 				if !reflect.DeepEqual(rbg.Status.RoleStatuses, want) {
@@ -3688,7 +3734,7 @@ func TestUpdateRBGStatusPreservesMissingChildEvidence(t *testing.T) {
 		},
 	}).Build()
 	r := &RoleBasedGroupReconciler{client: c}
-	if err := r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: observed}, nil, nil); err != nil {
+	if err := r.updateRBGStatus(ctx, rbg, &roleReconcilePlan{statuses: observed, rolloutComplete: false}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(rbg.Status.RoleStatuses, want) {
@@ -3767,8 +3813,8 @@ func TestBudgetStatusPatch(t *testing.T) {
 			}
 			recorder := record.NewFakeRecorder(8)
 			r := newReconciler(fake.NewClientBuilder().WithScheme(scheme).WithObjects(children...).Build(), recorder)
-			require.NoError(t, r.updateRBGStatus(ctx, group, &roleReconcilePlan{statuses: statuses}, nil, nil))
-			require.True(t, apierrors.IsConflict(r.updateRBGStatus(ctx, stale, &roleReconcilePlan{statuses: statuses}, nil, nil)))
+			require.NoError(t, r.updateRBGStatus(ctx, group, &roleReconcilePlan{statuses: statuses, rolloutComplete: false}, nil, nil))
+			require.True(t, apierrors.IsConflict(r.updateRBGStatus(ctx, stale, &roleReconcilePlan{statuses: statuses, rolloutComplete: false}, nil, nil)))
 			if tc.want == metav1.ConditionTrue {
 				require.Len(t, recorder.Events, 1)
 				require.Contains(t, <-recorder.Events, "Warning GroupRestartBudgetExceeded")

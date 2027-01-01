@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -395,4 +396,28 @@ func TestRemovePreviouslyOwnedMetadata(t *testing.T) {
 	updated := old.DeepCopy()
 	removePreviouslyOwnedMetadata(old, updated, &workloadsv1alpha2.RoleInstanceSet{})
 	require.Equal(t, "1,3", updated.Annotations[constants.CommittedSkipOrdinalsAnnotationKey])
+}
+
+// TestSelectiveMembershipRechecksPlanBasis covers the second read on the sparse path. The
+// plan is validated against the writer's first read, and the sparse patch then reads the
+// child again for its optimistic lock. A child that changed in between must refuse the write
+// rather than receive a plan-derived partition it never saw.
+func TestSelectiveMembershipRechecksPlanBasis(t *testing.T) {
+	ctx := context.Background()
+	group, child, scheme := selectiveTestObjects(t, 3, "1,3")
+	child.Generation = 3
+	c := &membershipPatchClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(group, child).Build()}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(group), group))
+	r := NewRoleInstanceSetReconciler(scheme, c)
+	strategy := &workloadsv1alpha2.RollingUpdate{Partition: ptr.To(intstr.FromInt32(0))}
+
+	stale := RolloutPlanBasis{UID: child.UID, Generation: 2}
+	err := r.reconcileSelectiveMembership(ctx, group, &group.Spec.Roles[0], strategy, "revision", &stale)
+	require.Error(t, err)
+	require.True(t, IsStaleRolloutPlan(err), "want a stale plan, got %v", err)
+	require.Empty(t, c.patches, "a refused plan must not patch the child")
+
+	current := RolloutPlanBasis{UID: child.UID, Generation: 3}
+	require.NoError(t, r.reconcileSelectiveMembership(ctx, group, &group.Spec.Roles[0], strategy, "revision", &current))
+	require.NotEmpty(t, c.patches, "the child the plan was derived from is written")
 }
