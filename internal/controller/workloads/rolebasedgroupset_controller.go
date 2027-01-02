@@ -560,6 +560,18 @@ func normalizeRolloutUpdateTypes(roles []workloadsv1alpha2.RoleSpec) {
 	}
 }
 
+// healLegacyUpdateStrategyTypes rewrites only the legacy spellings that needsUpdateStrategyTypeHeal
+// reports. An unset type stays unset. Callers must pass a slice they own.
+func healLegacyUpdateStrategyTypes(roles []workloadsv1alpha2.RoleSpec) {
+	for i := range roles {
+		ru := roles[i].RolloutStrategy
+		if ru == nil || ru.RollingUpdate == nil || ru.RollingUpdate.Type == "" {
+			continue
+		}
+		ru.RollingUpdate.Type = workloadsv1alpha2.NormalizeUpdateStrategyType(ru.RollingUpdate.Type)
+	}
+}
+
 // normalizedGroupTemplateRoles returns a deep copy of the set's GroupTemplate roles
 // with legacy update-strategy type values normalized. Children must be created and
 // updated from this form: the RBGS defaulter only fires on RoleBasedGroupSet spec

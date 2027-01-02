@@ -744,6 +744,8 @@ func (r *RoleBasedGroupSetReconciler) createRollingGroupSetChild(
 
 // restoreGroupSetChildIdentity sets the set-name and ordinal labels of a child this set controls,
 // and reports whether it wrote. The revision label is left alone: it records what the child runs.
+// The patch also rewrites a stored legacy update-strategy type: without validation ratcheting, the API
+// server rejects any write that leaves one in place, even a label-only one.
 // The patch carries an optimistic lock, so a conflict comes back as an error.
 func (r *RoleBasedGroupSetReconciler) restoreGroupSetChildIdentity(
 	ctx context.Context, child *workloadsv1alpha2.RoleBasedGroup, setName, ordinal string,
@@ -757,6 +759,7 @@ func (r *RoleBasedGroupSetReconciler) restoreGroupSetChildIdentity(
 	if maps.Equal(child.Labels, repaired.Labels) {
 		return false, nil
 	}
+	healLegacyUpdateStrategyTypes(repaired.Spec.Roles)
 	return true, r.client.Patch(ctx, repaired, client.MergeFromWithOptions(child, client.MergeFromWithOptimisticLock{}))
 }
 

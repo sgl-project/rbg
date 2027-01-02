@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -35,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -1539,6 +1541,62 @@ func TestRoleBasedGroupSetReconciler_Reconcile_RepairsChildIdentityLabels(t *tes
 			result, err := r.Reconcile(context.Background(), req)
 			require.NoError(t, err)
 			assert.True(t, result.IsZero(), "the set must settle once the labels are repaired")
+		})
+	}
+}
+
+// An API server without validation ratcheting rejects every write that leaves the legacy "Recreate" type
+// in a child, so the label repair has to rewrite it in the same patch. An unset type is valid and stays.
+func TestRoleBasedGroupSetReconciler_Reconcile_RepairsLabelsOfLegacyChild(t *testing.T) {
+	for name, key := range map[string]string{
+		"ordinal missing":  constants.GroupSetIndexLabelKey,
+		"set name missing": constants.GroupSetNameLabelKey,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, set := identityLabelTestReconciler(t, "test-0", "test-1")
+			broken := identityLabelTestGetChild(t, r, "test-1")
+			delete(broken.Labels, key)
+			withType := func(role string, updateType workloadsv1alpha2.UpdateStrategyType) workloadsv1alpha2.RoleSpec {
+				return workloadsv1alpha2.RoleSpec{Name: role, RolloutStrategy: &workloadsv1alpha2.RolloutStrategy{
+					RollingUpdate: &workloadsv1alpha2.RollingUpdate{Type: updateType},
+				}}
+			}
+			broken.Spec.Roles = []workloadsv1alpha2.RoleSpec{
+				withType("legacy", workloadsv1alpha2.LegacyRecreateUpdateStrategyType), withType("unset", ""),
+			}
+			require.NoError(t, r.client.Update(context.Background(), broken))
+
+			var written []workloadsv1alpha2.RoleSpec
+			r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
+					opts ...client.PatchOption,
+				) error {
+					if child, ok := obj.(*workloadsv1alpha2.RoleBasedGroup); ok && child.Name == "test-1" {
+						if r.needsUpdateStrategyTypeHeal(child) {
+							return apierrors.NewInvalid(workloadsv1alpha2.GroupVersion.WithKind("RoleBasedGroup").GroupKind(),
+								child.Name, nil)
+						}
+						if written == nil {
+							written = deepCopyRoles(child.Spec.Roles)
+						}
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+
+			for range 2 {
+				_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)})
+				require.NoError(t, err)
+			}
+
+			require.Len(t, written, 2)
+			assert.Equal(t, workloadsv1alpha2.RecreatePodUpdateStrategyType, written[0].RolloutStrategy.RollingUpdate.Type)
+			assert.Empty(t, written[1].RolloutStrategy.RollingUpdate.Type)
+			child := identityLabelTestGetChild(t, r, "test-1")
+			assert.Equal(t, types.UID("test-1"), child.UID, "the child must be kept, not replaced")
+			assert.Equal(t, "test", child.Labels[constants.GroupSetNameLabelKey])
+			assert.Equal(t, "1", child.Labels[constants.GroupSetIndexLabelKey])
+			assert.Equal(t, "new-role", child.Spec.Roles[0].Name)
 		})
 	}
 }
