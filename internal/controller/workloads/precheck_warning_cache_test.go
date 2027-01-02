@@ -95,16 +95,15 @@ func TestPreCheckWarningCache(t *testing.T) {
 	})
 
 	t.Run("eviction brings a warning back", func(t *testing.T) {
-		var c preCheckWarningCache
-		c.entries = nil
+		// The size-one cache is in place before the first entry is recorded, so uid-1 is
+		// dropped by eviction when uid-2 arrives rather than by never being stored.
+		c := preCheckWarningCache{entries: lru.New(1)}
 		assert.True(t, c.shouldEmit("uid-1", 3, batch(InvalidGangSchedulingAnnotations, "a")))
-		// Force a one-entry cache so the next object evicts this one.
-		c.mu.Lock()
-		c.entries = lru.New(1)
-		c.mu.Unlock()
+		assert.False(t, c.shouldEmit("uid-1", 3, batch(InvalidGangSchedulingAnnotations, "a")),
+			"a resident entry suppresses the repeat")
 		assert.True(t, c.shouldEmit("uid-2", 3, batch(InvalidGangSchedulingAnnotations, "a")))
 		assert.True(t, c.shouldEmit("uid-1", 3, batch(InvalidGangSchedulingAnnotations, "a")),
-			"an evicted entry must report the failure again rather than lose it")
+			"uid-1 was evicted by uid-2, so its failure must be reported again")
 	})
 }
 
