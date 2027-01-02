@@ -1384,6 +1384,8 @@ func TestRoleBasedGroupReconciler_PreCheckWarningGate(t *testing.T) {
 				wrappersv2.BuildStandaloneRole("worker").WithWorkload("apps/v1", "StatefulSet").Obj(),
 			}).Obj()
 			rbg.Generation = 3
+			// The warning cache keys on the object's UID, as a stored object always has one.
+			rbg.UID = "gate-uid"
 			if tc.setup != nil {
 				tc.setup(rbg)
 			}
@@ -4063,6 +4065,7 @@ func TestRoleBasedGroupReconciler_PreCheckWarningsWaitForStatusWrite(t *testing.
 		wrappersv2.BuildStandaloneRole("decode").WithWorkload("apps/v1", "StatefulSet").Obj(),
 	}).Obj()
 	group.Generation = 7
+	group.UID = "wait-for-write-uid"
 	var statusPatches int
 	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(group).WithInterceptorFuncs(interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {

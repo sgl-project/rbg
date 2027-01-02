@@ -157,6 +157,10 @@ type RoleBasedGroupReconciler struct {
 	// scalingAdapterLabelBackfillFailures holds *scalingAdapterLabelBackfillFailureState
 	// per object while its label patch keeps failing.
 	scalingAdapterLabelBackfillFailures sync.Map
+	// preCheckWarnings remembers the last preCheck warning batch per object so retries of the
+	// same failure stay quiet. Its zero value is usable, which keeps reconcilers built
+	// directly in tests working.
+	preCheckWarnings preCheckWarningCache
 }
 
 func NewRoleBasedGroupReconciler(mgr ctrl.Manager, schedulerName scheduler.SchedulerPluginType, schedulerProfileName string, bindings *instancesync.NodeBindingStore) (*RoleBasedGroupReconciler, error) {
@@ -281,6 +285,7 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	if !rbg.DeletionTimestamp.IsZero() {
 		r.forgetScalingAdapterLabelBackfill(req.NamespacedName)
+		r.preCheckWarnings.forget(rbg.UID)
 		return ctrl.Result{}, nil
 	}
 
@@ -337,23 +342,14 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 	// generation write: record observedGeneration together with the configuration-family
 	// blocker before returning.
 	if events, err := r.preCheck(ctx, rbg); err != nil {
-		// Snapshot the persisted condition before the write below replaces it: the gate
-		// compares that condition with the one the write stores, and emits the whole buffer
-		// only when the controller-owned failure behind it is new.
-		previous := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
-		if previous != nil {
-			previous = previous.DeepCopy()
-		}
 		own := err.Error()
 		statusErr := r.reportRBGProgressingBlocker(ctx, rbg, entryBlockers, constants.ProgressingReasonInvalidSpec, own)
 		if statusErr == nil {
-			r.emitPreCheckEvents(rbg, previous, own, events)
+			// The blocker is durable, so the whole buffer may be emitted once. The cache is
+			// updated only here: a write that failed leaves it untouched, so the next retry
+			// emits the batch instead of losing it.
+			r.emitPreCheckEvents(rbg, events)
 		} else {
-			// A write that was committed but reported as an ambiguous error (timeout, reset)
-			// lands here: the blocker is durable and the next retry's gate sees it unchanged,
-			// so the buffered warning is dropped rather than replayed. That is the accepted
-			// trade-off: one best-effort event can be lost, the durable blocker message the
-			// gate reads cannot.
 			logger.V(1).Info("preCheck warnings dropped after a failed blocker write",
 				"error", statusErr.Error())
 		}
@@ -366,6 +362,10 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 		}
 		return ctrl.Result{}, stderrors.Join(err, statusErr)
 	}
+
+	// preCheck passed: the object is valid, so its last failure identity is gone and the same
+	// failure must be reported again if it returns.
+	r.preCheckWarnings.forget(rbg.UID)
 
 	// Step 1: Process revisions
 	expectedRolesRevisionHash, err := r.handleRevisions(ctx, rbg)
@@ -620,61 +620,25 @@ type preCheckEvent struct {
 }
 
 // emitPreCheckEvents emits the warnings preCheck buffered, once per distinct
-// controller-owned failure per generation. It runs only after reportRBGProgressingBlocker
-// recorded the blocker durably, so a failed status write retries the condition and its
-// warning together instead of re-emitting warnings whose condition never landed.
+// controller-owned failure. It runs only after reportRBGProgressingBlocker recorded the
+// blocker durably, so a failed status write retries the condition and its warning together
+// instead of re-emitting warnings whose condition never landed.
 //
-// The buffer is emitted or dropped as a whole: preCheck stops at its first failure, so
-// every event in it belongs to the one error the caller passes in as own.
+// The decision comes from the in-memory cache keyed by the object's UID, not from the
+// persisted condition text: the condition message is a user-facing diagnostic that the child
+// aggregation rewrites on its own, and reading event delivery out of it made a formatting
+// change able to alter when warnings fire. The buffer is emitted or dropped as a whole:
+// preCheck stops at its first failure, so every event in it belongs to that one failure.
 func (r *RoleBasedGroupReconciler) emitPreCheckEvents(
 	rbg *workloadsv1alpha2.RoleBasedGroup,
-	previous *metav1.Condition,
-	own string,
 	events []preCheckEvent,
 ) {
-	if preCheckBlockerUnchanged(rbg, previous, own) {
+	if !r.preCheckWarnings.shouldEmit(rbg.UID, rbg.Generation, events) {
 		return
 	}
 	for _, event := range events {
 		r.recorder.Event(rbg, corev1.EventTypeWarning, event.reason, event.message)
 	}
-}
-
-// preCheckBlockerUnchanged reports whether this preflight failure was already reported for
-// this generation. It only answers for a configuration-family blocker: any other condition
-// a previous reconcile stored says nothing about this failure.
-//
-// The comparison is on the controller-owned part of the message, not the whole text. The
-// stored message is either the preCheck error itself or that error as the tail of the
-// child-aggregated "<family> affects roles <roles>; <own>" form, and the child part moves
-// on its own: a RoleInstanceSet read that fails replaces the aggregate with the bare error,
-// and a role list that shrinks changes the aggregate. Both flips leave the preCheck failure
-// identical, so comparing whole messages would replay the buffer for a condition change the
-// controller did not cause. When the two stored texts are identical the answer is yes
-// outright, which also covers a blocker long enough to be cut inside the own message.
-func preCheckBlockerUnchanged(
-	rbg *workloadsv1alpha2.RoleBasedGroup,
-	previous *metav1.Condition,
-	own string,
-) bool {
-	if previous == nil ||
-		previous.Status != metav1.ConditionTrue ||
-		previous.Reason != constants.ProgressingReasonInvalidSpec ||
-		previous.ObservedGeneration != rbg.Generation {
-		return false
-	}
-	stored := apimeta.FindStatusCondition(rbg.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
-	if stored == nil ||
-		stored.Status != metav1.ConditionTrue ||
-		stored.Reason != previous.Reason ||
-		stored.ObservedGeneration != previous.ObservedGeneration {
-		return false
-	}
-	if stored.Message == previous.Message {
-		return true
-	}
-	return rbgBlockerMessageCarriesOwnMessage(previous.Message, own) &&
-		rbgBlockerMessageCarriesOwnMessage(stored.Message, own)
 }
 
 // preCheck validates the parts of the spec the reconciler cannot act on. Warnings are
