@@ -198,25 +198,27 @@ func (c *realControl) refreshDuringGangDrain(ctx context.Context, instance *work
 	return delay, nil
 }
 
-// hasSupersededGrace reports whether a gang member holds a pending grace patch
-// for a revision the update target has already moved past.
+// hasSupersededGrace reports whether a Pod under an in-place update policy
+// holds a pending grace patch for a revision the update target has already
+// moved past. RecreatePod instances delete outdated Pods directly instead of
+// retargeting an obsolete grace patch.
 func hasSupersededGrace(instance *workloadsv1alpha2.RoleInstance, pod *v1.Pod, target string) bool {
-	if !isGangSchedulingEnabled(instance) {
+	if instance.Spec.GetUpdatePolicy().RecreatesPods() {
 		return false
 	}
 	_, pending := pod.Annotations[constants.InPlaceUpdateGraceKey]
 	return pending && !instanceutil.EqualToRevisionHash("", pod, target)
 }
 
-// retargetSupersededGrace supersedes a gang member's pending grace patch for
-// an abandoned revision: the target moved on after the Pod claimed the
-// abandoned revision's hash but before the grace applied its image. Without a
-// retarget the readiness gate stays closed for the whole drain, and the
-// post-drain refresh would apply the abandoned image before the target
-// supersedes it. The retarget is in-place only: a Pod that cannot reach the
-// target in place keeps serving its current image with the abandoned grace
-// dropped, and the normal update path converges it after the drain. It never
-// deletes a Pod, so the creation barrier keeps holding. In-place update
+// retargetSupersededGrace supersedes a Pod's pending grace patch for an
+// abandoned revision: the target moved on after the Pod claimed the abandoned
+// revision's hash but before the grace applied its image. Without a retarget,
+// an expired refresh would apply the abandoned image before the target
+// supersedes it, and during a gang drain the readiness gate would stay closed
+// for the whole drain. The retarget is in-place only: a Pod that cannot reach
+// the target in place keeps serving its current image with the abandoned grace
+// dropped, and the normal update path converges it on the next pass. It never
+// deletes a Pod, so any gang creation barrier keeps holding. In-place update
 // baselines are recorded on the given status (the revision copy during a gang
 // drain, the reconciled status from Update) so the retargeted containers keep
 // their crash-detection baselines.

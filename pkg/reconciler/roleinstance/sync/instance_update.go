@@ -51,11 +51,11 @@ func (c *realControl) Update(ctx context.Context, instance *workloadsv1alpha2.Ro
 	for i := range pods {
 		// A pending grace for a revision the target has moved past must not be
 		// applied by the ordinary Refresh below: it would write the abandoned
-		// image into the spec before the target supersedes it. This reaches
-		// Update when the gang drain barrier did not hold it (a dependency-gated
-		// scale diff creates nothing, or a drain retarget write failed and the
-		// held finalizer cleared before the retry). Retarget it exactly like
-		// the drain does; the budget guard above keeps its priority.
+		// image into the spec before the target supersedes it. This covers both
+		// non-gang instances observing a target change after the grace expires
+		// (for example after a controller restart or reconcile delay) and gang
+		// instances whose drain barrier did not hold the reconcile. Retarget it
+		// before Refresh; the budget guard above keeps its priority.
 		if hasSupersededGrace(instance, pods[i], updateRevision.Name) {
 			delay, err := c.retargetSupersededGrace(ctx, instance, newStatus, updateRevision, revisions, pods[i])
 			if err != nil {
