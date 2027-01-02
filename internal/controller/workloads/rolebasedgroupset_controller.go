@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"time"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -94,16 +95,8 @@ func (r *RoleBasedGroupSetReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// 2. List all child RoleBasedGroup instances currently associated with this RoleBasedGroupSet.
 	var rbglist workloadsv1alpha2.RoleBasedGroupList
 	selector, _ := labels.Parse(fmt.Sprintf("%s=%s", constants.GroupSetNameLabelKey, rbgset.Name))
-	if err := r.client.List(
-		ctx, &rbglist, client.InNamespace(rbgset.Namespace), client.MatchingLabelsSelector{Selector: selector},
-	); err != nil {
-		logger.Error(err, "Failed to list child RoleBasedGroups")
-		return ctrl.Result{}, err
-	}
-	// The set and its children come from separate informers, so the cached set can predate the
-	// deletion that released an orphan in this listing.
-	if err := r.recheckGroupSetForListedOrphans(ctx, rbgset, rbglist.Items); err != nil {
-		return ctrl.Result{}, err
+	if result, err := r.listAndRepairGroupSetChildren(ctx, rbgset, &rbglist, selector); err != nil || !result.IsZero() {
+		return result, err
 	}
 
 	// 3. Calculate the difference between the desired state and the current state to determine which RBGs to create or delete.
@@ -281,6 +274,56 @@ func (r *RoleBasedGroupSetReconciler) recheckGroupSetForListedOrphans(
 	return nil
 }
 
+// listAndRepairGroupSetChildren lists the set's children and restores their broken ordinal labels.
+// Reconcile places each child by that label and would delete a child without one, so a pass that
+// restored a label ends here with a requeue.
+func (r *RoleBasedGroupSetReconciler) listAndRepairGroupSetChildren(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet,
+	rbglist *workloadsv1alpha2.RoleBasedGroupList, selector labels.Selector,
+) (ctrl.Result, error) {
+	if err := r.client.List(
+		ctx, rbglist, client.InNamespace(rbgset.Namespace), client.MatchingLabelsSelector{Selector: selector},
+	); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list child RoleBasedGroups")
+		return ctrl.Result{}, err
+	}
+	// The set and its children come from separate informers, so the cached set can predate the
+	// deletion that released an orphan in this listing.
+	if err := r.recheckGroupSetForListedOrphans(ctx, rbgset, rbglist.Items); err != nil {
+		return ctrl.Result{}, err
+	}
+	repaired, err := r.repairGroupSetOrdinalLabels(ctx, rbgset, rbglist.Items)
+	if err != nil || !repaired {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: time.Second}, nil
+}
+
+// repairGroupSetOrdinalLabels restores the ordinal label of every listed child this set controls
+// whose label does not match its name, and reports whether it wrote. A child whose name maps to no
+// ordinal is left to the caller.
+func (r *RoleBasedGroupSetReconciler) repairGroupSetOrdinalLabels(
+	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, rbgs []workloadsv1alpha2.RoleBasedGroup,
+) (bool, error) {
+	repaired := false
+	for i := range rbgs {
+		rbg := &rbgs[i]
+		if !rbg.DeletionTimestamp.IsZero() || !metav1.IsControlledBy(rbg, rbgset) {
+			continue
+		}
+		index, ok := groupSetNameOrdinal(rbgset, rbg)
+		if !ok {
+			continue
+		}
+		wrote, err := r.restoreGroupSetChildIdentity(ctx, rbg, rbgset.Name, strconv.Itoa(index))
+		if err != nil {
+			return repaired, err
+		}
+		repaired = repaired || wrote
+	}
+	return repaired, nil
+}
+
 // scaleUp concurrently creates a given set of RoleBasedGroup instances.
 func (r *RoleBasedGroupSetReconciler) scaleUp(
 	ctx context.Context, rbgset *workloadsv1alpha2.RoleBasedGroupSet, rbgsToCreate []*workloadsv1alpha2.RoleBasedGroup,
@@ -304,6 +347,14 @@ func (r *RoleBasedGroupSetReconciler) scaleUp(
 			if ref := metav1.GetControllerOfNoCopy(got); ref != nil && ref.UID != rbgset.UID {
 				logger.Info("Skipping RoleBasedGroup controlled by a different RoleBasedGroupSet",
 					"name", rbg.Name, "foreignUID", ref.UID)
+			} else if ref != nil && got.DeletionTimestamp.IsZero() {
+				// The listing skipped a child of this set because its set-name label is missing or
+				// wrong. Restore the labels, or the set never counts or updates this child again.
+				if _, err := r.restoreGroupSetChildIdentity(ctx, got,
+					rbg.Labels[constants.GroupSetNameLabelKey], rbg.Labels[constants.GroupSetIndexLabelKey],
+				); err != nil {
+					allErrs = append(allErrs, fmt.Errorf("failed to restore the labels of RoleBasedGroup %s: %w", rbg.Name, err))
+				}
 			}
 			continue
 		}
@@ -506,6 +557,18 @@ func normalizeRolloutUpdateTypes(roles []workloadsv1alpha2.RoleSpec) {
 		roles[i].RolloutStrategy.RollingUpdate.Type = workloadsv1alpha2.NormalizeUpdateStrategyType(
 			ru.RollingUpdate.Type,
 		)
+	}
+}
+
+// healLegacyUpdateStrategyTypes rewrites only the legacy spellings that needsUpdateStrategyTypeHeal
+// reports. An unset type stays unset. Callers must pass a slice they own.
+func healLegacyUpdateStrategyTypes(roles []workloadsv1alpha2.RoleSpec) {
+	for i := range roles {
+		ru := roles[i].RolloutStrategy
+		if ru == nil || ru.RollingUpdate == nil || ru.RollingUpdate.Type == "" {
+			continue
+		}
+		ru.RollingUpdate.Type = workloadsv1alpha2.NormalizeUpdateStrategyType(ru.RollingUpdate.Type)
 	}
 }
 
