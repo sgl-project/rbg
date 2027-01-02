@@ -1088,9 +1088,10 @@ func TestPrepareLifecycleOperationClearsStaleStateWhenOwningHookRemoved(t *testi
 	require.Contains(t, live.Labels, "consumer.example/recover")
 }
 
-// The controller must fail safely when admission is bypassed: a reserved-prefix
-// signal key cannot execute the protocol or forge protocol state, and any
-// existing state is cleaned up instead.
+// The controller must fail safely when admission is bypassed: an invalid
+// snapshot neither executes the protocol nor counts as hook removal. Existing
+// state and deletion protection stay until the snapshot is repaired or the
+// hooks are validly removed.
 func TestReconcileInvalidLifecyclePreservesProtection(t *testing.T) {
 	const drain = "consumer.example/drain"
 	for _, tc := range []struct {
