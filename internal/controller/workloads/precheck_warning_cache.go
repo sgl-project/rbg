@@ -111,6 +111,7 @@ func warningDigest(events []preCheckEvent) [sha256.Size]byte {
 func writeLengthPrefixed(h hash.Hash, s string) {
 	var n [8]byte
 	binary.BigEndian.PutUint64(n[:], uint64(len(s)))
-	h.Write(n[:])
-	io.WriteString(h, s)
+	// hash.Hash cannot fail, so the two writes' results are deliberately dropped.
+	_, _ = h.Write(n[:])
+	_, _ = io.WriteString(h, s)
 }
