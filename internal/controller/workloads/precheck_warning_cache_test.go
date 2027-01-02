@@ -87,6 +87,13 @@ func TestPreCheckWarningCache(t *testing.T) {
 		assert.True(t, c.shouldEmit("uid-1", 1, []preCheckEvent{{reason: "a", message: "bc"}}))
 	})
 
+	t.Run("messages that differ only past the condition limit are different failures", func(t *testing.T) {
+		var c preCheckWarningCache
+		long := strings.Repeat("x", 40000)
+		assert.True(t, c.shouldEmit("uid-1", 1, batch(InvalidRoleTemplates, long+"1")))
+		assert.True(t, c.shouldEmit("uid-1", 1, batch(InvalidRoleTemplates, long+"2")))
+	})
+
 	t.Run("eviction brings a warning back", func(t *testing.T) {
 		var c preCheckWarningCache
 		c.entries = nil

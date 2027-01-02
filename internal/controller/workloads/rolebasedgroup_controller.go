@@ -350,7 +350,7 @@ func (r *RoleBasedGroupReconciler) reconcile(ctx context.Context, rbg *workloads
 			// emits the batch instead of losing it.
 			r.emitPreCheckEvents(rbg, events)
 		} else {
-			logger.V(1).Info("preCheck warnings dropped after a failed blocker write",
+			logger.V(1).Info("preCheck warnings held until the blocker write succeeds",
 				"error", statusErr.Error())
 		}
 		// Leave roles untouched — the spec is invalid — but still free the
@@ -682,8 +682,7 @@ func (r *RoleBasedGroupReconciler) preCheck(ctx context.Context, rbg *workloadsv
 		return events, blocker
 	}
 
-	// Validate role workload declarations. Status stores one aggregate for this
-	// validation step, so use it to gate the warnings without dropping per-role detail.
+	// Validate role workload declarations
 	var errs []error
 	var warnings []string
 	for _, role := range rbg.Spec.Roles {

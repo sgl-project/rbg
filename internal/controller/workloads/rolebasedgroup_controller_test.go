@@ -4024,6 +4024,92 @@ func TestReconcileRequeuesConflictClearingRoleBlocker(t *testing.T) {
 	require.NotEqual(t, constants.ProgressingReasonPermissionDenied, apimeta.FindStatusCondition(stored.Status.Conditions, progressingType).Reason)
 }
 
+// TestRoleBasedGroupReconciler_PreCheckWarningAfterRecovery repairs the failure and
+// then reintroduces it in the same generation: a passing preCheck clears the
+// remembered failure, so the same warning is emitted again.
+func TestRoleBasedGroupReconciler_PreCheckWarningAfterRecovery(t *testing.T) {
+	testScheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(testScheme))
+	both := map[string]string{
+		constants.GangSchedulingAnnotationKey:             "true",
+		constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+	}
+	rbg := wrappersv2.BuildBasicRoleBasedGroup("test-rbg", "default").WithAnnotations(both).Obj()
+	rbg.Generation, rbg.UID = 3, "test-rbg-uid"
+	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(rbg).
+		WithStatusSubresource(&workloadsv1alpha2.RoleBasedGroup{}).Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupReconciler{
+		client: fakeClient, apiReader: fakeClient, scheme: testScheme, recorder: recorder,
+		workloadReconciler: make(map[string]reconciler.WorkloadReconciler),
+	}
+	ctx := context.Background()
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rbg)}
+	for _, annotations := range []map[string]string{both, nil, both} {
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, rbg))
+		rbg.Annotations = annotations
+		require.NoError(t, fakeClient.Update(ctx, rbg))
+		// The repaired pass may fail later in this bare reconciler; only preCheck matters here.
+		_, _ = r.Reconcile(ctx, req)
+	}
+	require.EqualValues(t, 3, rbg.Generation)
+	count := 0
+	for len(recorder.Events) > 0 {
+		if strings.HasPrefix(<-recorder.Events, "Warning "+InvalidGangSchedulingAnnotations+" ") {
+			count++
+		}
+	}
+	assert.Equal(t, 2, count)
+}
+
+// TestRoleBasedGroupReconciler_PreCheckWarningSurvivesChildReadFlap keeps one
+// preCheck failure in place while the RoleInstanceSet read fails and recovers.
+// The stored Progressing message changes each time; the warning must not repeat.
+func TestRoleBasedGroupReconciler_PreCheckWarningSurvivesChildReadFlap(t *testing.T) {
+	group := newProgressingRBG()
+	group.Namespace, group.UID = "default", "group-uid"
+	group.Annotations = map[string]string{
+		constants.GangSchedulingAnnotationKey:             "true",
+		constants.RoleInstanceGangSchedulingAnnotationKey: "true",
+	}
+	child := exhaustedRoleSet(group, &group.Spec.Roles[0])
+	child.Status.Conditions = []workloadsv1alpha2.RoleInstanceSetCondition{{
+		Type: workloadsv1alpha2.RoleInstanceSetProgressing, Status: corev1.ConditionTrue,
+		Reason: constants.ProgressingReasonInvalidSpec, ObservedGeneration: child.Generation,
+	}}
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	failChildRead := false
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(group, child).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*workloadsv1alpha2.RoleInstanceSet); ok && failChildRead {
+				return apierrors.NewServiceUnavailable("child read unavailable")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	recorder := record.NewFakeRecorder(20)
+	r := &RoleBasedGroupReconciler{client: fc, apiReader: fc, scheme: scheme, recorder: recorder}
+	ctx := context.Background()
+	key := client.ObjectKeyFromObject(group)
+	messages := make([]string, 0, 3)
+	for _, fail := range []bool{false, true, false} {
+		failChildRead = fail
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.ErrorContains(t, err, "cannot be set simultaneously")
+		require.NoError(t, fc.Get(ctx, key, group))
+		condition := apimeta.FindStatusCondition(group.Status.Conditions, string(workloadsv1alpha2.RoleBasedGroupProgressing))
+		require.NotNil(t, condition)
+		messages = append(messages, condition.Message)
+	}
+	require.NotEqual(t, messages[0], messages[1], "the fixture must change the stored message when the child read fails")
+	require.Equal(t, messages[0], messages[2])
+	require.Len(t, recorder.Events, 1)
+	require.Contains(t, <-recorder.Events, InvalidGangSchedulingAnnotations)
+}
+
 func TestRoleBasedGroupReconciler_PreCheckWarningWithChildBlocker(t *testing.T) {
 	group := newProgressingRBG()
 	group.Namespace, group.UID = "default", "group-uid"
