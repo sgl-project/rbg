@@ -149,7 +149,7 @@ Keep the scale consistent across rounds of the same PR.
 - **Language and wording:**
   - Write GitHub comments in English, which is the repository convention.
   - Reply to the requester in their own language.
-  - Refer to environments neutrally ("on a Kubernetes cluster"), without vendor or internal names.
+  - Refer to environments neutrally. In Chinese, write "K8s 集群"; in English, write "Kubernetes cluster". Do not use "ACK 集群" or vendor/internal environment names, even when the environment is ACK.
 - **Inline comments:**
   - Anchor them only on lines inside the diff hunks, pinned to the head SHA.
   - Check for an existing pending review from the same account first.
