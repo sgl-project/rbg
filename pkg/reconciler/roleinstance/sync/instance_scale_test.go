@@ -4240,6 +4240,232 @@ func TestUpdateRetargetsSupersededGrace(t *testing.T) {
 		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
 		require.Zero(t, bWrites, "the abandoned B image must never reach the spec")
 	})
+
+	// Non-gang RoleInstances can also observe a new target after a pending
+	// grace period has already expired (e.g. after a controller restart or
+	// reconcile delay). Update must retarget or drop the superseded grace
+	// before Refresh so the abandoned image never reaches the Pod spec.
+	t.Run("non-gang rollback after expired grace stays on serving image", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		instance.Annotations = map[string]string{
+			constants.RoleInplaceUpdateGracePeriodSecondsKey: "10",
+		}
+		revA := gangWorkerRevision("revision-a", "main:v1", "run")
+		revB := gangWorkerRevision("revision-b", "main:v2", "run")
+		revisions := []*apps.ControllerRevision{revA, revB}
+		pod := pods[0]
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		pod.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+		pod.Status.Conditions = []corev1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: corev1.ConditionFalse}}
+		start := time.Now().Add(-time.Minute)
+		pod.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1"}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "main:v1", ImageID: "main:v1"}}
+		bWrites := 0
+		c, control := restartScaleClient(t, instance, []*corev1.Pod{pod}, interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if p, ok := obj.(*corev1.Pod); ok && len(p.Spec.Containers) > 0 && p.Spec.Containers[0].Image == "main:v2" {
+					bWrites++
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		control.inplaceControl = inplaceupdate.New(c)
+		t.Cleanup(func() { instanceutil.ResourceVersionExpectations.Delete(pod) })
+
+		newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
+		for i := range 2 {
+			fresh := &corev1.Pod{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), fresh))
+			_, err := control.Update(ctx, instance, newStatus, nil, revA, revisions, []*corev1.Pod{fresh})
+			require.NoError(t, err, "round %d", i)
+		}
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+		require.Equal(t, "main:v1", got.Spec.Containers[0].Image, "rollback must keep serving A")
+		require.Equal(t, "a", got.Labels[apps.ControllerRevisionHashLabelKey])
+		require.Equal(t, pod.UID, got.UID)
+		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+		require.Equal(t, corev1.ConditionTrue, got.Status.Conditions[0].Status, "readiness gate must recover on rollback")
+		require.Zero(t, bWrites, "the abandoned B image must never reach the spec")
+	})
+
+	t.Run("non-gang retarget after expired grace skips abandoned image", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		instance.Annotations = map[string]string{
+			constants.RoleInplaceUpdateGracePeriodSecondsKey: "10",
+		}
+		revA := gangWorkerRevision("revision-a", "main:v1", "run")
+		revB := gangWorkerRevision("revision-b", "main:v2", "run")
+		revC := gangWorkerRevision("revision-c", "main:v3", "run")
+		revisions := []*apps.ControllerRevision{revA, revB, revC}
+		pod := pods[0]
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		pod.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+		pod.Status.Conditions = []corev1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: corev1.ConditionFalse}}
+		start := time.Now().Add(-time.Minute)
+		pod.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1"}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "main:v1", ImageID: "main:v1"}}
+		bWrites := 0
+		c, control := restartScaleClient(t, instance, []*corev1.Pod{pod}, interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if p, ok := obj.(*corev1.Pod); ok && len(p.Spec.Containers) > 0 && p.Spec.Containers[0].Image == "main:v2" {
+					bWrites++
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		control.inplaceControl = inplaceupdate.New(c)
+		t.Cleanup(func() { instanceutil.ResourceVersionExpectations.Delete(pod) })
+
+		newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
+		delay, err := control.Update(ctx, instance, newStatus, nil, revC, revisions, []*corev1.Pod{pod})
+		require.NoError(t, err)
+		require.Positive(t, delay)
+		require.LessOrEqual(t, delay, 10*time.Second)
+
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+		require.Equal(t, "main:v1", got.Spec.Containers[0].Image, "grace period must hold spec on A")
+		require.Equal(t, "c", got.Labels[apps.ControllerRevisionHashLabelKey])
+		require.Contains(t, got.Annotations[constants.InPlaceUpdateGraceKey], "main:v3")
+		require.NotContains(t, got.Annotations[constants.InPlaceUpdateGraceKey], "main:v2")
+		require.Contains(t, newStatus.GetRestartContainerBaselines()[pod.Name], "main")
+
+		// Once C's grace expires, Update applies C directly and preserves the Pod UID.
+		got.Annotations[constants.InPlaceUpdateStateKey] = fmt.Sprintf(`{"revision":"revision-c","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"}}}`, time.Now().Add(-time.Minute).UTC().Format(time.RFC3339))
+		require.NoError(t, c.Update(ctx, got))
+		_, err = control.Update(ctx, instance, newStatus, nil, revC, revisions, []*corev1.Pod{got})
+		require.NoError(t, err)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+		require.Equal(t, "main:v3", got.Spec.Containers[0].Image)
+		require.Equal(t, pod.UID, got.UID)
+		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+		require.Zero(t, bWrites, "the abandoned B image must never reach the spec")
+	})
+
+	t.Run("non-gang multi-container retarget carries pending change without applying B", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		instance.Spec.Components[0].Template.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v2"}, {Name: "side", Image: "side:v2"}}
+		instance.Annotations = map[string]string{
+			constants.RoleInplaceUpdateGracePeriodSecondsKey: "10",
+		}
+		revA := twoContainerWorkerRevision("revision-a", "main:v1", "side:v1")
+		revB := twoContainerWorkerRevision("revision-b", "main:v2", "side:v1")
+		revC := twoContainerWorkerRevision("revision-c", "main:v2", "side:v2")
+		revisions := []*apps.ControllerRevision{revA, revB, revC}
+		pod := pods[0]
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		pod.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}}
+		pod.Status.Conditions = []corev1.PodCondition{{Type: constants.InPlaceUpdateReady, Status: corev1.ConditionFalse}}
+		start := time.Now().Add(-time.Minute)
+		pod.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"},"side":{"imageID":"side:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1"}, {Name: "side", Image: "side:v1"}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: "main", Image: "main:v1", ImageID: "main:v1"},
+			{Name: "side", Image: "side:v1", ImageID: "side:v1"},
+		}
+		bWrites := 0
+		c, control := restartScaleClient(t, instance, []*corev1.Pod{pod}, interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if p, ok := obj.(*corev1.Pod); ok && len(p.Spec.Containers) == 2 &&
+					p.Spec.Containers[0].Image == "main:v2" && p.Spec.Containers[1].Image == "side:v1" {
+					bWrites++
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		control.inplaceControl = inplaceupdate.New(c)
+		t.Cleanup(func() { instanceutil.ResourceVersionExpectations.Delete(pod) })
+
+		newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
+		delay, err := control.Update(ctx, instance, newStatus, nil, revC, revisions, []*corev1.Pod{pod})
+		require.NoError(t, err)
+		require.Positive(t, delay)
+		require.LessOrEqual(t, delay, 10*time.Second)
+
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+		require.Equal(t, "main:v1", got.Spec.Containers[0].Image)
+		require.Equal(t, "side:v1", got.Spec.Containers[1].Image)
+		require.Contains(t, got.Annotations[constants.InPlaceUpdateGraceKey], `"main":"main:v2"`)
+		require.Contains(t, got.Annotations[constants.InPlaceUpdateGraceKey], `"side":"side:v2"`)
+		require.Equal(t, "c", got.Labels[apps.ControllerRevisionHashLabelKey])
+		baselines := newStatus.GetRestartContainerBaselines()
+		require.Contains(t, baselines[pod.Name], "main")
+		require.Contains(t, baselines[pod.Name], "side")
+
+		got.Annotations[constants.InPlaceUpdateStateKey] = fmt.Sprintf(`{"revision":"revision-c","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"},"side":{"imageID":"side:v1"}}}`, time.Now().Add(-time.Minute).UTC().Format(time.RFC3339))
+		require.NoError(t, c.Update(ctx, got))
+		_, err = control.Update(ctx, instance, newStatus, nil, revC, revisions, []*corev1.Pod{got})
+		require.NoError(t, err)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+		require.Equal(t, "main:v2", got.Spec.Containers[0].Image)
+		require.Equal(t, "side:v2", got.Spec.Containers[1].Image)
+		require.Equal(t, pod.UID, got.UID)
+		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+		require.Zero(t, bWrites, "no intermediate write may leave the spec at B's state (main:v2, side:v1)")
+	})
+
+	t.Run("non-gang incompatible target drops grace before recreate", func(t *testing.T) {
+		ctx := context.Background()
+		instance, pods := restartScaleFixture()
+		instance.Spec.RestartPolicyConfig = nil
+		revB := gangWorkerRevision("revision-b", "main:v2", "run")
+		revC := gangWorkerRevision("revision-c", "main:v3", "different-cmd")
+		revisions := []*apps.ControllerRevision{revB, revC}
+		pod := pods[0]
+		pod.Labels[apps.ControllerRevisionHashLabelKey] = "b"
+		start := time.Now().Add(-time.Minute)
+		pod.Annotations = map[string]string{
+			constants.InPlaceUpdateStateKey: fmt.Sprintf(`{"revision":"revision-b","updateTimestamp":%q,"lastContainerStatuses":{"main":{"imageID":"main:v1"}}}`, start.UTC().Format(time.RFC3339)),
+			constants.InPlaceUpdateGraceKey: `{"revision":"revision-b","containerImages":{"main":"main:v2"},"graceSeconds":10}`,
+		}
+		pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "main:v1", Command: []string{"run"}}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "main:v1", ImageID: "main:v1"}}
+		bWrites := 0
+		c, control := restartScaleClient(t, instance, []*corev1.Pod{pod}, interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if p, ok := obj.(*corev1.Pod); ok && len(p.Spec.Containers) > 0 && p.Spec.Containers[0].Image == "main:v2" {
+					bWrites++
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		control.inplaceControl = inplaceupdate.New(c)
+
+		newStatus := &workloadsv1alpha2.RoleInstanceStatus{}
+		// First pass drops the superseded grace without applying B.
+		_, err := control.Update(ctx, instance, newStatus, nil, revC, revisions, []*corev1.Pod{pod})
+		require.NoError(t, err)
+		got := &corev1.Pod{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), got))
+		require.Equal(t, "main:v1", got.Spec.Containers[0].Image)
+		require.NotContains(t, got.Annotations, constants.InPlaceUpdateGraceKey)
+
+		// Next pass falls back to recreation directly without touching B.
+		_, err = control.Update(ctx, instance, newStatus, nil, revC, revisions, []*corev1.Pod{got})
+		require.NoError(t, err)
+		err = c.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})
+		require.True(t, apierrors.IsNotFound(err), "incompatible target must recreate the Pod on the next pass")
+		require.Zero(t, bWrites, "the abandoned B image must never reach the spec")
+	})
 }
 
 // gangLeaderWorkerFixture builds a two-component gang instance whose worker
